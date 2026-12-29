@@ -346,7 +346,7 @@ function updateCamera(dt: number): void {
     const p = route.posAt(aheadS);
     const side = route.sideAt(aheadS);
     const flip = Math.floor(s / 380) % 2 === 0 ? 1 : -1;
-    camera.position.set(p.x + side.x * 15 * flip, p.y + 3.4, p.z + side.z * 15 * flip);
+    camera.position.set(p.x + side.x * 11 * flip, p.y + 5.5, p.z + side.z * 11 * flip);
     const mid = route.posAt(s - 30);
     camera.lookAt(mid.x, mid.y + 2.2, mid.z);
     camera.fov += (50 - camera.fov) * Math.min(1, dt * 5);

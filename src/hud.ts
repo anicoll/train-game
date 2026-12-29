@@ -112,8 +112,8 @@ export class Hud {
 
     const topLeft = el("div", "panel");
     topLeft.id = "topLeft";
-    topLeft.innerHTML = `<div class="logo">Little Conductor Line</div><div class="core" id="coreLabel">Simulation core: starting…</div>`;
-    this.coreEl = topLeft.querySelector("#coreLabel")!;
+    topLeft.innerHTML = `<div class="logo">Little Conductor Line</div>`;
+    this.coreEl = document.createElement("div");
     this.gameHud.appendChild(topLeft);
 
     const card = el("div", "panel");
@@ -226,6 +226,7 @@ export class Hud {
           <b>C</b> camera &nbsp; <b>W</b> rain on/off &nbsp; <b>M</b> sound<br/>
           <b>R</b> back to last station &nbsp; <b>P</b>/<b>Esc</b> resume
         </div>
+        <p class="credit" id="pauseCore">Simulation core: starting…</p>
         <div>
           <button class="bigbtn" id="resumeBtn">▶ Keep driving</button>
           <button class="bigbtn alt" id="restartBtn">Restart ride</button>
@@ -297,7 +298,11 @@ export class Hud {
 
   setStars(n: number): void { this.starsEl.textContent = String(n); }
   setPassengers(n: number): void { this.paxEl.textContent = String(n); }
-  setCoreLabel(s: string): void { this.coreEl.textContent = s; }
+  setCoreLabel(s: string): void {
+    const el2 = document.querySelector("#pauseCore");
+    if (el2) el2.textContent = s;
+    this.coreEl.textContent = s;
+  }
   setLightsOn(on: boolean): void { this.lightsBtn.classList.toggle("active", on); }
   setHornActive(on: boolean): void { this.hornBtn.classList.toggle("active", on); }
   setDoors(open: boolean, needed: boolean, locked: boolean): void {

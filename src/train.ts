@@ -238,6 +238,8 @@ export class Train {
     const winParts: THREE.BufferGeometry[] = [];
     for (const side of [1, -1]) {
       for (const z of WIN_Z) {
+        if (frontCab && z > 5.5) continue;
+        if (rearCab && z < -5.5) continue;
         const wg = new THREE.BoxGeometry(0.05, 0.85, 1.55);
         wg.translate(side * 1.415, 2.72, z);
         winParts.push(wg);
@@ -324,12 +326,12 @@ export class Train {
     const skirt = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.6, 0.12), this.darkMetal);
     skirt.position.set(0, 0.75, dir * (HALF - 0.1));
     g.add(skirt);
-    const header = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.42, 0.3), this.paint);
-    header.position.set(0, 3.62, dir * (HALF - 0.02));
+    const header = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.34, 0.3), this.paint);
+    header.position.set(0, 3.55, dir * (HALF - 0.02));
     g.add(header);
-    const pillarMat = yellow;
+    const pillarMat = this.darkMetal;
     for (const px of [-1.12, 0, 1.12]) {
-      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.13, 1.3, 0.16), pillarMat);
+      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.09, 1.3, 0.16), pillarMat);
       pillar.position.set(px, 2.82, dir * (HALF + 0.03));
       pillar.rotation.x = dir * -0.32;
       g.add(pillar);
@@ -450,14 +452,10 @@ export class Train {
     car.add(floor);
     const sideGlass = this.glassMat();
     for (const sx of [-1.36, 1.36]) {
-      const wall = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.55, 4.0), wallMat);
-      wall.position.set(sx, 1.98, HALF - 2.2);
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.85, 4.0), wallMat);
+      wall.position.set(sx, 1.62, HALF - 2.2);
       car.add(wall);
-      const glass = new THREE.Mesh(new THREE.PlaneGeometry(4.0, 0.95), sideGlass);
-      glass.position.set(sx, 3.22, HALF - 2.2);
-      glass.rotation.y = sx > 0 ? Math.PI / 2 : -Math.PI / 2;
-      glass.renderOrder = 5;
-      car.add(glass);
+      void sideGlass; // open droplight window: no glazing (driver sees platform)
     }
     const desk = new THREE.Mesh(new RoundedBoxGeometry(2.5, 0.95, 0.65, 2, 0.04), deskMat);
     desk.position.set(0, 1.68, HALF - 1.35);
