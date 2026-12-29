@@ -1,7 +1,12 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { Sky } from "three/addons/objects/Sky.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { pbrMaterial, pbrSet } from "./pbr";
+
+function mergeGeoParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  return mergeGeometries(parts)!;
+}
 import { route } from "./track";
 import { mulberry32, signTexture, glowTexture } from "./textures";
 
@@ -29,6 +34,8 @@ interface StationRig {
   ring: THREE.Mesh;
   waiting: THREE.Group[];
   anims: PassengerAnim[];
+  sigRed: THREE.MeshStandardMaterial;
+  sigGreen: THREE.MeshStandardMaterial;
 }
 
 function profileStrip(
@@ -356,6 +363,44 @@ export class World {
       bench.castShadow = true;
       g.add(bench);
     }
+    {
+      const fenceMat = std(0x5a4632, 0.9);
+      const fenceParts: THREE.BufferGeometry[] = [];
+      for (let z = -84; z <= 8; z += 3) {
+        const post = new THREE.BoxGeometry(0.09, 1.15, 0.09);
+        post.translate(-6.3, 1.55, z);
+        fenceParts.push(post);
+      }
+      for (const ry of [1.55, 1.95]) {
+        const rail = new THREE.BoxGeometry(0.05, 0.09, 94);
+        rail.translate(-6.3, ry, -38);
+        fenceParts.push(rail);
+      }
+      const fence = new THREE.Mesh(mergeGeoParts(fenceParts), fenceMat);
+      fence.castShadow = true;
+      g.add(fence);
+    }
+    const sigGroup = new THREE.Group();
+    sigGroup.position.set(2.7, 0, 52);
+    const sigPole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.9, 8), std(0x8a9099, 0.5, 0.7));
+    sigPole.position.y = 1.95;
+    sigPole.castShadow = true;
+    sigGroup.add(sigPole);
+    const sigHead = new THREE.Mesh(new THREE.BoxGeometry(0.44, 1.0, 0.3), std(0x14171a, 0.6, 0.3));
+    sigHead.position.y = 3.45;
+    sigHead.castShadow = true;
+    sigGroup.add(sigHead);
+    const mkLamp = (y: number, color: number) => {
+      const m = new THREE.MeshStandardMaterial({ color: 0x20181a, emissive: color, emissiveIntensity: 0.08, roughness: 0.4 });
+      const lampMesh = new THREE.Mesh(new THREE.CircleGeometry(0.115, 18), m);
+      lampMesh.position.set(0, y, -0.16);
+      lampMesh.rotation.y = Math.PI;
+      sigGroup.add(lampMesh);
+      return m;
+    };
+    const sigGreenMat = mkLamp(3.68, 0x2aff66);
+    const sigRedMat = mkLamp(3.24, 0xff2a1a);
+    g.add(sigGroup);
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(1.1, 1.55, 40),
       new THREE.MeshBasicMaterial({ color: 0x7fe388, transparent: true, opacity: 0.0, side: THREE.DoubleSide }),
@@ -373,7 +418,7 @@ export class World {
       waiting.push(fig);
     }
     this.group.add(g);
-    this.stations.push({ group: g, ring, waiting, anims: [] });
+    this.stations.push({ group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
   }
 
   private doorZs(): number[] {
@@ -455,6 +500,23 @@ export class World {
     const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 5.6, 20, false), tubeMat);
     tube.receiveShadow = false;
     this.group.add(tube);
+    {
+      const ringParts: THREE.BufferGeometry[] = [];
+      for (let sPos = s0 + 8; sPos < s1 - 4; sPos += 11) {
+        const pp = route.posAt(sPos);
+        const tt = route.tanAt(sPos);
+        const ringGeo = new THREE.TorusGeometry(5.32, 0.17, 6, 22, Math.PI);
+        const m4 = new THREE.Matrix4().compose(
+          new THREE.Vector3(pp.x, pp.y + 0.1, pp.z),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.atan2(tt.x, tt.z), 0)),
+          new THREE.Vector3(1, 1, 1),
+        );
+        ringGeo.applyMatrix4(m4);
+        ringParts.push(ringGeo);
+      }
+      const rings = new THREE.Mesh(mergeGeoParts(ringParts), std(0x3f454e, 0.95));
+      this.group.add(rings);
+    }
     const glowTex = glowTexture();
     for (let s = s0 + 14; s < s1 - 8; s += 25) {
       const p = route.posAt(s);
@@ -514,7 +576,7 @@ export class World {
     for (const m of this.wetMaterials) m.userData.dry = m.roughness;
   }
 
-  update(dt: number, trainS: number, targetStation: number): void {
+  update(dt: number, trainS: number, targetStation: number, signalGreen = true): void {
     this.time += dt;
     const tp = route.posAt(trainS);
     const snapped = new THREE.Vector3(Math.round(tp.x * 2) / 2, tp.y, Math.round(tp.z * 2) / 2);
@@ -524,6 +586,8 @@ export class World {
     this.tunnelDark += (inT - this.tunnelDark) * Math.min(1, dt * 3);
     for (let i = 0; i < this.stations.length; i++) {
       const rig = this.stations[i];
+      rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 : 0.08;
+      rig.sigRed.emissiveIntensity = signalGreen ? 0.08 : 2.8;
       const ringMat = rig.ring.material as THREE.MeshBasicMaterial;
       ringMat.opacity = i === targetStation ? 0.55 + 0.4 * Math.sin(this.time * 4) : 0.0;
       const sc = 1 + (i === targetStation ? 0.12 * Math.sin(this.time * 4) : 0);

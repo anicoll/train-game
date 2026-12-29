@@ -24,3 +24,14 @@ committed, under `public/textures/`.
 
 Concept frames in `concept/` were generated for this project as art targets
 and are not shipped in the game build.
+
+## Models
+
+| Folder | Poly Haven asset | Notes |
+| --- | --- | --- |
+| models/boulder_01 | Boulder 01 | CC0 scan, 66k tris single material; used sparingly (7 clones) |
+
+Scanned fir/pine/island trees from Poly Haven are 400-900 MB uncompressed in
+the source bundles; they are deliberately NOT shipped until a decimation +
+meshopt pipeline exists (research/models.md). Procedural/card vegetation
+stands in meanwhile.

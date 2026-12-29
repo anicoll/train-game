@@ -85,3 +85,15 @@ Build hash: `e1b3c35251f1088a8a7a641a64886f257e7d1006de4c6c8045830f085efe5eed`
 - Single reverser control shipped separately (PR #3): push back to brake.
 - Browser evidence: cab view through windscreen with TFT/AWS/wipers in frame;
   trackside profile vs concept/05. Zero console errors.
+
+## Visual overhaul V3 — scenery (this build)
+Build hash: `51de20752480cd84e5fa5c5b66a9b1a052365b677f1a1889651278a803edef9e`
+- Alpha-card trees (3 crossed leaf cards + trunk, wind) in near/mid rings;
+  blob trees pushed to far field only. Poly Haven CC0 boulder scans (7 clones,
+  66k tris each, frustum-culled) along the line. Scanned fir/pine deferred:
+  source bundles are 400-900 MB uncompressed, need decimation pipeline.
+- Colour-light signals at station exits (red while doors open, green to go),
+  platform fencing, tunnel lining ring ribs, crossing yellow-box hatch +
+  stop lines, asphalt roads.
+- Browser evidence: crossing chase (hatch, waiting cars, roof pods), trackside
+  card trees, serve still 5 pax / 2 stars. Zero console errors.
