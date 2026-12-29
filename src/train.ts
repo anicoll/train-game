@@ -381,7 +381,6 @@ export class Train {
         color: 0xffdf9e, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
       }));
       this.cone.position.set(0, 2.05, HALF + 0.4);
-      this.cone.rotation.x = Math.PI;
       car.add(this.cone);
       const glowTex = glowTexture();
       this.headGlow = new THREE.Sprite(new THREE.SpriteMaterial({
