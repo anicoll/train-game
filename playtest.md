@@ -54,3 +54,20 @@ Blood core:
   not screenshot-verified; terrain patchiness above)
 - Full-mode AAA gates (concept sheets, sourced models, 8/10 critic waves,
   trailer): WAIVED in direction.md — not claimed.
+
+## Visual overhaul V1 (this build)
+Build hash: `57c2ca9fed9b25ae81d20c9e1f28e24c6018e005431d0bdde555c126a99d171f` (supersedes the hash at top of this file)
+- Research wave: research/renderer.md, textures.md, models.md,
+  vegetation-terrain.md, track-infra.md, train-cab.md; concepts in concept/01-08.
+- Sky addon PMREM (environmentIntensity 0.45) under a controlled gradient dome
+  (physical Sky washed near-white at our sun elevation under ACES — empirical);
+  FogExp2 0.00065, exposure 0.65, sun 3.0, hemi 0.25, texel-snapped +/-65 m shadows.
+- CC0 Poly Haven PBR (grass/gravel/asphalt/concrete/brick/wood/roof/dirt/plaster)
+  on terrain (slope/dirt blend shader), 60E1-profile rails, concrete sleepers,
+  ballast, roads, tunnel concrete, houses with instanced windows.
+- Trees: merged 3-blob canopies with leaf-noise texture + wind; tiered conifers;
+  9,000 instanced grass tufts along the line. Train paint: metalness 0 clearcoat.
+- Browser evidence (headless Chromium, real key/mouse input): zero console errors;
+  title/cab/chase screenshots compared against concept/01,02,04,05. Remaining
+  tells queued for V2/V3: blob-tree silhouettes, terrain flatness at distance,
+  skyline solidity, train still rounded-box based (lofted EMU spec next).

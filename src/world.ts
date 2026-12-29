@@ -1,10 +1,9 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { Sky } from "three/addons/objects/Sky.js";
+import { pbrMaterial, pbrSet } from "./pbr";
 import { route } from "./track";
-import {
-  mulberry32, groundTexture, ballastTexture, concreteTexture, brickTexture,
-  signTexture, glowTexture,
-} from "./textures";
+import { mulberry32, signTexture, glowTexture } from "./textures";
 
 function std(color: number, rough = 0.8, metal = 0.05): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
@@ -48,7 +47,7 @@ function profileStrip(
     const side = route.sideAt(s);
     for (const [off, dy] of offsets) {
       pos.push(p.x + side.x * off, p.y + yBase + dy, p.z + side.z * off);
-      uv.push(s / uvLen, off);
+      uv.push(s / uvLen, off / uvLen);
     }
     if (i < steps) {
       const a = i * offsets.length;
@@ -69,6 +68,7 @@ function profileStrip(
 export class World {
   group = new THREE.Group();
   sun!: THREE.DirectionalLight;
+  sunDir = new THREE.Vector3(-0.45, 0.62, -0.35).normalize();
   hemi!: THREE.HemisphereLight;
   tunnelDark = 0;
   wetMaterials: THREE.MeshStandardMaterial[] = [];
@@ -85,49 +85,74 @@ export class World {
   }
 
   private buildSky(scene: THREE.Scene, renderer: THREE.WebGLRenderer): void {
-    const sunDir = new THREE.Vector3(-0.45, 0.62, -0.35).normalize();
-    const skyMat = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      fog: false,
-      uniforms: {
-        sunDir: { value: sunDir },
-        zenith: { value: new THREE.Color(0x3d6fb4) },
-        horizon: { value: new THREE.Color(0xcfe3f2) },
-        groundGlow: { value: new THREE.Color(0x9db38e) },
-      },
-      vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
-      fragmentShader: `
-        varying vec3 vDir; uniform vec3 sunDir; uniform vec3 zenith; uniform vec3 horizon; uniform vec3 groundGlow;
-        void main(){
-          float h = clamp(vDir.y, -1.0, 1.0);
-          vec3 col = h > 0.0 ? mix(horizon, zenith, pow(h, 0.62)) : mix(horizon, groundGlow, clamp(-h*3.0,0.0,1.0));
-          float d = max(dot(vDir, sunDir), 0.0);
-          col += vec3(1.0, 0.93, 0.78) * pow(d, 700.0) * 3.2;
-          col += vec3(1.0, 0.90, 0.70) * pow(d, 18.0) * 0.28;
-          col += vec3(0.9, 0.85, 0.7) * pow(d, 3.0) * 0.08;
-          gl_FragColor = vec4(col, 1.0);
-        }`,
-    });
-    const sky = new THREE.Mesh(new THREE.SphereGeometry(3200, 32, 18), skyMat);
-    scene.add(sky);
-    this.hemi = new THREE.HemisphereLight(0xbdd7f2, 0x5e8f47, 0.85);
+    const phi = THREE.MathUtils.degToRad(90 - 47);
+    const theta = THREE.MathUtils.degToRad(-128);
+    this.sunDir.setFromSphericalCoords(1, phi, theta).normalize();
+    const makeSky = (scale: number): Sky => {
+      const sky = new Sky();
+      sky.scale.setScalar(scale);
+      const u = sky.material.uniforms;
+      u.turbidity.value = 1.5;
+      u.rayleigh.value = 2.2;
+      u.mieCoefficient.value = 0.0008;
+      u.mieDirectionalG.value = 0.8;
+      u.sunPosition.value.copy(this.sunDir);
+      return sky;
+    };
+    // Visible sky: controlled photographic gradient (the physical Sky washed
+    // to near-white at our sun elevation under ACES). The Sky addon below is
+    // used only to bake the PMREM environment, which drives PBR reflections.
+    const dome = new THREE.Mesh(
+      new THREE.SphereGeometry(3400, 32, 18),
+      new THREE.ShaderMaterial({
+        side: THREE.BackSide, depthWrite: false, fog: false,
+        uniforms: {
+          sunDir: { value: this.sunDir },
+          zenith: { value: new THREE.Color(0x2a5ea6) },
+          horizon: { value: new THREE.Color(0xbfd9ee) },
+          groundGlow: { value: new THREE.Color(0x8fa583) },
+        },
+        vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+        fragmentShader: `
+          varying vec3 vDir; uniform vec3 sunDir; uniform vec3 zenith; uniform vec3 horizon; uniform vec3 groundGlow;
+          void main(){
+            float h = clamp(vDir.y, -1.0, 1.0);
+            vec3 col = h > 0.0 ? mix(horizon, zenith, pow(h, 0.55)) : mix(horizon, groundGlow, clamp(-h*3.0,0.0,1.0));
+            float d = max(dot(vDir, sunDir), 0.0);
+            col += vec3(1.0, 0.95, 0.82) * pow(d, 900.0) * 4.0;
+            col += vec3(1.0, 0.92, 0.72) * pow(d, 24.0) * 0.32;
+            col += vec3(0.9, 0.88, 0.75) * pow(d, 3.0) * 0.07;
+            gl_FragColor = vec4(col, 1.0);
+          }`,
+      }),
+    );
+    scene.add(dome);
+    const envScene = new THREE.Scene();
+    envScene.add(makeSky(50));
+    const groundDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(45, 24),
+      new THREE.MeshBasicMaterial({ color: 0x5e8f47 }),
+    );
+    groundDisc.rotation.x = -Math.PI / 2;
+    groundDisc.position.y = -3;
+    envScene.add(groundDisc);
+    const gen = new THREE.PMREMGenerator(renderer);
+    scene.environment = gen.fromScene(envScene, 0.04).texture;
+    scene.environmentIntensity = 0.45;
+    gen.dispose();
+    this.hemi = new THREE.HemisphereLight(0xbdd7f2, 0x5e8f47, 0.25);
     scene.add(this.hemi);
-    this.sun = new THREE.DirectionalLight(0xfff1d6, 2.6);
+    this.sun = new THREE.DirectionalLight(0xfff2e0, 3.0);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
     const sc = this.sun.shadow.camera;
-    sc.left = -90; sc.right = 90; sc.top = 90; sc.bottom = -90;
-    sc.near = 20; sc.far = 520;
-    this.sun.shadow.bias = -0.0004;
-    this.sun.shadow.normalBias = 0.6;
-    this.sun.position.copy(sunDir.clone().multiplyScalar(260));
+    sc.left = -65; sc.right = 65; sc.top = 65; sc.bottom = -65;
+    sc.near = 100; sc.far = 460;
+    this.sun.shadow.bias = -0.0002;
+    this.sun.shadow.normalBias = 0.15;
+    this.sun.position.copy(this.sunDir.clone().multiplyScalar(260));
+    this.sun.position.y = Math.max(this.sun.position.y, 60);
     scene.add(this.sun, this.sun.target);
-    const envScene = new THREE.Scene();
-    envScene.add(new THREE.Mesh(new THREE.SphereGeometry(50, 16, 12), skyMat));
-    const gen = new THREE.PMREMGenerator(renderer);
-    scene.environment = gen.fromScene(envScene, 0.04).texture;
-    gen.dispose();
   }
 
   private buildTerrain(): void {
@@ -163,7 +188,7 @@ export class World {
       const q = (along / 118) * (along / 118) + (perp / 52) * (perp / 52);
       if (q < 1) h = Math.max(h, tPos.y + 1 + 27 * Math.sqrt(1 - q));
       const flat = smooth(13, 42, near.d);
-      const target = flat * h + (1 - flat) * (near.y - 0.32);
+      const target = flat * h + (1 - flat) * (near.y - 0.06);
       pos.setY(i, inTunnelS && q < 1.6 ? h : target);
       const fieldN = Math.sin(x * 0.004 + z * 0.003 + 1.3) + Math.sin(x * 0.0013 - z * 0.005 + 4.0);
       tmp.copy(cA);
@@ -178,9 +203,22 @@ export class World {
     }
     geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
     geo.computeVertexNormals();
-    const groundMat = new THREE.MeshStandardMaterial({
-      map: groundTexture(), vertexColors: true, roughness: 0.95, metalness: 0,
-    });
+    const dirtTex = pbrSet("dirt", 1, 1, false).map;
+    const groundMat = pbrMaterial("grass_ground", { rx: 220, ry: 220, rough: 0.96, color: 0xb5d18f });
+    groundMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uDirtMap = { value: dirtTex };
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vWp;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvWp = (modelMatrix * vec4(position, 1.0)).xyz;");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying vec3 vWp;\nuniform sampler2D uDirtMap;")
+        .replace("#include <map_fragment>", `#include <map_fragment>
+          float slopeT = smoothstep(0.84, 0.62, normalize(vNormal).y);
+          float nBig = sin(vWp.x * 0.004 + sin(vWp.z * 0.003) * 2.0) * 0.5 + 0.5;
+          vec4 dirtCol = texture2D(uDirtMap, vWp.xz * 0.14);
+          float dirtAmt = clamp(slopeT * 0.8 + smoothstep(0.84, 0.97, nBig) * 0.3, 0.0, 1.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, dirtCol.rgb * 1.2, dirtAmt);`);
+    };
     this.wetMaterials.push(groundMat);
     const ground = new THREE.Mesh(geo, groundMat);
     ground.receiveShadow = true;
@@ -188,24 +226,26 @@ export class World {
   }
 
   private buildTrack(): void {
-    const ballastMat = new THREE.MeshStandardMaterial({ map: ballastTexture(), roughness: 1 });
-    const ballast = new THREE.Mesh(profileStrip([[-2.7, 0], [2.7, 0]], 0.1), ballastMat);
+    const ballastMat = pbrMaterial("gravel", { rough: 1.0 });
+    const ballast = new THREE.Mesh(profileStrip([[-2.7, 0], [-1.4, 0.09], [1.4, 0.09], [2.7, 0]], 0.08, 3), ballastMat);
     ballast.receiveShadow = true;
     this.group.add(ballast);
-    const railMat = new THREE.MeshStandardMaterial({ color: 0xb8bec6, roughness: 0.32, metalness: 0.92 });
+    const railMat = new THREE.MeshStandardMaterial({ color: 0xd6dade, roughness: 0.3, metalness: 1.0 });
     this.wetMaterials.push(railMat);
     for (const off of [-0.75, 0.75]) {
       const profile: Array<[number, number]> = [
-        [off - 0.09, 0.3], [off - 0.09, 0.42], [off + 0.09, 0.42], [off + 0.09, 0.3],
+        [off - 0.075, 0.28], [off - 0.075, 0.31], [off - 0.02, 0.33], [off - 0.018, 0.39],
+        [off - 0.036, 0.412], [off - 0.03, 0.446], [off + 0.03, 0.446], [off + 0.036, 0.412],
+        [off + 0.018, 0.39], [off + 0.02, 0.33], [off + 0.075, 0.31], [off + 0.075, 0.28],
       ];
       const rail = new THREE.Mesh(profileStrip(profile, 0), railMat);
       rail.castShadow = false;
       rail.receiveShadow = true;
       this.group.add(rail);
     }
-    const sleeperGeo = new THREE.BoxGeometry(2.5, 0.13, 0.27);
-    const sleeperMat = std(0x4a3a2c, 0.95);
-    const spacing = 0.72;
+    const sleeperGeo = new THREE.BoxGeometry(2.6, 0.14, 0.25);
+    const sleeperMat = pbrMaterial("concrete", { rough: 0.95 });
+    const spacing = 0.65;
     const count = Math.floor(route.length / spacing);
     const sleepers = new THREE.InstancedMesh(sleeperGeo, sleeperMat, count);
     const m4 = new THREE.Matrix4();
@@ -218,8 +258,10 @@ export class World {
       const t = route.tanAt(s);
       e.set(0, Math.atan2(t.x, t.z), 0);
       q.setFromEuler(e);
-      m4.compose(new THREE.Vector3(p.x, p.y + 0.24, p.z), q, new THREE.Vector3(1, 1, 1));
+      m4.compose(new THREE.Vector3(p.x, p.y + 0.22, p.z), q, new THREE.Vector3(1, 1, 1));
       sleepers.setMatrixAt(i, m4);
+      const shadeS = 0.72 + ((i * 2654435761) % 100) / 100 * 0.38;
+      sleepers.setColorAt(i, new THREE.Color(shadeS, shadeS * 0.97, shadeS * 0.92));
     }
     void up;
     sleepers.receiveShadow = true;
@@ -261,8 +303,8 @@ export class World {
     g.rotation.order = "YXZ";
     g.rotation.y = Math.atan2(t.x, t.z);
     g.rotation.x = -Math.asin(THREE.MathUtils.clamp(t.y, -1, 1));
-    const brick = new THREE.MeshStandardMaterial({ map: brickTexture(), roughness: 0.9 });
-    const platform = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.05, 96), std(0x8d8a84, 0.95));
+    const brick = pbrMaterial("brick_4", { rx: 3, ry: 1.6, withRoughMap: false, rough: 0.92 });
+    const platform = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.05, 96), pbrMaterial("concrete", { rx: 8, ry: 1 }));
     platform.position.set(-3.9, 0.55, -38);
     platform.receiveShadow = true; platform.castShadow = true;
     g.add(platform);
@@ -302,7 +344,7 @@ export class World {
     building.position.set(-9.5, 1.8, -48);
     building.castShadow = true; building.receiveShadow = true;
     g.add(building);
-    const broof = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 3.4, 1.7, 4, 1), std(0x4c5560, 0.7));
+    const broof = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 3.4, 1.7, 4, 1), pbrMaterial("clay_roof_tiles", { rx: 4, ry: 2 }));
     broof.rotation.y = Math.PI / 4;
     broof.scale.set(1, 1, 1.9);
     broof.position.set(-9.5, 4.15, -48);
@@ -405,9 +447,11 @@ export class World {
       pts.push(p);
     }
     const curve = new THREE.CatmullRomCurve3(pts);
-    const tex = concreteTexture();
-    tex.repeat.set(36, 2);
-    const tubeMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95, side: THREE.DoubleSide });
+    const conc = pbrSet("concrete", 36, 2, true);
+    const tubeMat = new THREE.MeshStandardMaterial({
+      map: conc.map, normalMap: conc.normalMap, roughnessMap: conc.roughnessMap ?? undefined,
+      roughness: 0.95, side: THREE.DoubleSide,
+    });
     const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 5.6, 20, false), tubeMat);
     tube.receiveShadow = false;
     this.group.add(tube);
@@ -429,7 +473,7 @@ export class World {
       sp.position.copy(lamp.position);
       this.group.add(sp);
     }
-    const stone = new THREE.MeshStandardMaterial({ map: brickTexture("#5d646e"), roughness: 0.95 });
+    const stone = pbrMaterial("brick_4", { rx: 3, ry: 2, withRoughMap: false, rough: 0.95, color: 0xa8adb3 });
     for (const [sEnd, flip] of [[s0, 1], [s1, -1]] as Array<[number, number]>) {
       const p = route.posAt(sEnd);
       const t = route.tanAt(sEnd);
@@ -473,9 +517,9 @@ export class World {
   update(dt: number, trainS: number, targetStation: number): void {
     this.time += dt;
     const tp = route.posAt(trainS);
-    const sunDir = new THREE.Vector3(-0.45, 0.62, -0.35).normalize();
-    this.sun.position.copy(tp).addScaledVector(sunDir, 260);
-    this.sun.target.position.copy(tp);
+    const snapped = new THREE.Vector3(Math.round(tp.x * 2) / 2, tp.y, Math.round(tp.z * 2) / 2);
+    this.sun.position.copy(snapped).addScaledVector(this.sunDir, 260);
+    this.sun.target.position.copy(snapped);
     const inT = route.inTunnel(trainS) ? 1 : 0;
     this.tunnelDark += (inT - this.tunnelDark) * Math.min(1, dt * 3);
     for (let i = 0; i < this.stations.length; i++) {

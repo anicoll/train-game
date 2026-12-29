@@ -1,7 +1,9 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { route } from "./track";
-import { mulberry32, houseTexture, skylineTexture, cloudTexture, glowTexture } from "./textures";
+import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
+import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture } from "./textures";
+import { pbrMaterial } from "./pbr";
 
 const smooth = (a: number, b: number, x: number) => {
   const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
@@ -25,7 +27,26 @@ export function approxGround(x: number, z: number): number {
   const inTunnelS = near.s >= route.tunnel.s0 - 12 && near.s <= route.tunnel.s1 + 12;
   if (inTunnelS && q < 1.6) return h;
   const flat = smooth(13, 42, near.d);
-  return flat * h + (1 - flat) * (near.y - 0.32);
+  return flat * h + (1 - flat) * (near.y - 0.06);
+}
+
+export const WIND_TIME = { value: 0 };
+
+function addWind(mat: THREE.MeshStandardMaterial, strength: number): void {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = WIND_TIME;
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nuniform float uTime;")
+      .replace("#include <begin_vertex>", `#include <begin_vertex>
+        {
+          vec4 iPos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          float wPhase = iPos.x * 0.35 + iPos.z * 0.27;
+          float wAmt = smoothstep(0.0, 1.4, transformed.y);
+          transformed.x += (sin(uTime * 1.7 + wPhase) + 0.5 * sin(uTime * 3.1 + wPhase * 1.7)) * ${strength} * wAmt;
+          transformed.z += cos(uTime * 1.3 + wPhase * 1.3) * ${strength} * 0.6 * wAmt;
+        }`);
+  };
+  mat.customProgramCacheKey = () => "wind" + strength;
 }
 
 interface CarRig {
@@ -57,6 +78,7 @@ export class Scenery {
   constructor() {
     this.buildClouds();
     this.buildTrees();
+    this.buildGrassTufts();
     this.buildTown();
     this.buildSkyline();
     for (const c of route.crossings) this.buildCrossing(c.s);
@@ -90,25 +112,38 @@ export class Scenery {
 
   private buildTrees(): void {
     const rnd = mulberry32(4242);
-    const trunkGeo = new THREE.CylinderGeometry(0.13, 0.24, 2.6, 6);
+    const trunkGeo = new THREE.CylinderGeometry(0.17, 0.3, 2.6, 6);
     trunkGeo.translate(0, 1.3, 0);
-    const canopyGeo = new THREE.IcosahedronGeometry(1.7, 1);
-    {
-      const p = canopyGeo.attributes.position as THREE.BufferAttribute;
-      const r2 = mulberry32(5);
-      for (let i = 0; i < p.count; i++) {
-        const f = 0.82 + r2() * 0.42;
-        p.setXYZ(i, p.getX(i) * f, p.getY(i) * f * 0.85, p.getZ(i) * f);
-      }
-      canopyGeo.computeVertexNormals();
-    }
-    const N = 920;
+    const canopyGeo = (() => {
+      const parts: THREE.BufferGeometry[] = [];
+      const blob = (r: number, ox: number, oy: number, oz: number, seed: number) => {
+        const geo = new THREE.IcosahedronGeometry(r, 1);
+        const pp = geo.attributes.position as THREE.BufferAttribute;
+        const r2 = mulberry32(seed);
+        for (let i = 0; i < pp.count; i++) {
+          const vx = pp.getX(i); const vy = pp.getY(i); const vz = pp.getZ(i);
+          const len = Math.hypot(vx, vy, vz) || 1;
+          const dx = vx / len; const dy = vy / len; const dz = vz / len;
+          const f = 0.92 + 0.16 * Math.sin(dx * 12.9 + dy * 7.7 + dz * 9.3 + seed)
+            + 0.1 * Math.sin(dx * 23.1 - dz * 17.3 + seed * 2.0);
+          pp.setXYZ(i, vx * f, vy * f * 0.85, vz * f);
+        }
+        void r2;
+        geo.translate(ox, oy, oz);
+        parts.push(geo);
+      };
+      blob(1.55, 0, 0.55, 0, 5);
+      blob(1.12, 1.05, -0.1, 0.35, 9);
+      blob(1.0, -1.0, -0.05, -0.3, 13);
+      const merged = mergeVertices(mergeGeometries(parts)!);
+      merged.computeVertexNormals();
+      return merged;
+    })();
+    const N = 700;
     const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.95 }), N);
-    const canopies = new THREE.InstancedMesh(
-      canopyGeo,
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, flatShading: true }),
-      N,
-    );
+    const canopyMat = new THREE.MeshStandardMaterial({ map: leafTexture(), roughness: 0.95 });
+    addWind(canopyMat, 0.05);
+    const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, N);
     canopies.castShadow = true;
     const m4 = new THREE.Matrix4();
     const q = new THREE.Quaternion();
@@ -127,12 +162,12 @@ export class Scenery {
       q.setFromEuler(e);
       m4.compose(new THREE.Vector3(x, gy - 0.1, z), q, new THREE.Vector3(sc, sc, sc));
       trunks.setMatrixAt(placed, m4);
-      m4.compose(new THREE.Vector3(x, gy + 2.6 * sc + 1.1 * sc, z), q, new THREE.Vector3(sc, sc * (0.9 + rnd() * 0.35), sc));
+      m4.compose(new THREE.Vector3(x, gy + 2.35 * sc, z), q, new THREE.Vector3(sc, sc * (0.9 + rnd() * 0.35), sc));
       canopies.setMatrixAt(placed, m4);
-      col.setHSL(0.25 + rnd() * 0.06, 0.48 + rnd() * 0.18, 0.21 + rnd() * 0.12);
+      col.setHSL(0.25 + rnd() * 0.05, 0.28 + rnd() * 0.14, 0.52 + rnd() * 0.24);
       canopies.setColorAt(placed, col);
       placed++;
-      if (placed >= 620) break;
+      if (placed >= 450) break;
     }
     while (placed < N) {
       const sPos = rnd() * route.length;
@@ -148,18 +183,30 @@ export class Scenery {
       q.setFromEuler(e);
       m4.compose(new THREE.Vector3(x, gy - 0.1, z), q, new THREE.Vector3(sc, sc, sc));
       trunks.setMatrixAt(placed, m4);
-      m4.compose(new THREE.Vector3(x, gy + 2.6 * sc + 1.1 * sc, z), q, new THREE.Vector3(sc, sc * (0.9 + rnd() * 0.35), sc));
+      m4.compose(new THREE.Vector3(x, gy + 2.35 * sc, z), q, new THREE.Vector3(sc, sc * (0.9 + rnd() * 0.35), sc));
       canopies.setMatrixAt(placed, m4);
-      col.setHSL(0.25 + rnd() * 0.06, 0.48 + rnd() * 0.18, 0.21 + rnd() * 0.12);
+      col.setHSL(0.25 + rnd() * 0.05, 0.28 + rnd() * 0.14, 0.52 + rnd() * 0.24);
       canopies.setColorAt(placed, col);
       placed++;
     }
     trunks.count = placed;
     canopies.count = placed;
     this.group.add(trunks, canopies);
-    const coneGeo = new THREE.ConeGeometry(1.5, 4.6, 8);
-    coneGeo.translate(0, 2.3, 0);
-    const cones = new THREE.InstancedMesh(coneGeo, new THREE.MeshStandardMaterial({ color: 0x2f5233, roughness: 0.92, flatShading: true }), 170);
+    const coneGeo = (() => {
+      const tiers: THREE.BufferGeometry[] = [];
+      const tier = (r: number, h: number, y: number) => {
+        const cg = new THREE.ConeGeometry(r, h, 8);
+        cg.translate(0, y, 0);
+        tiers.push(cg);
+      };
+      tier(1.55, 2.6, 1.3);
+      tier(1.18, 2.2, 3.0);
+      tier(0.78, 1.9, 4.5);
+      return mergeGeometries(tiers)!;
+    })();
+    const coneMat = new THREE.MeshStandardMaterial({ map: leafTexture(), color: 0x8fae86, roughness: 0.95 });
+    addWind(coneMat, 0.03);
+    const cones = new THREE.InstancedMesh(coneGeo, coneMat, 170);
     cones.castShadow = true;
     let pc = 0;
     guard = 0;
@@ -171,12 +218,55 @@ export class Scenery {
       const sc = 0.9 + rnd() * 1.2;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
-      m4.compose(new THREE.Vector3(x, gy + 1.4 * sc, z), q, new THREE.Vector3(sc, sc, sc));
+      m4.compose(new THREE.Vector3(x, gy + 0.9 * sc, z), q, new THREE.Vector3(sc, sc, sc));
       cones.setMatrixAt(pc, m4);
       pc++;
     }
     cones.count = pc;
     this.group.add(cones);
+  }
+
+  private buildGrassTufts(): void {
+    const rnd = mulberry32(777);
+    const planeA = new THREE.PlaneGeometry(0.95, 0.8);
+    planeA.translate(0, 0.38, 0);
+    const planeB = planeA.clone();
+    planeB.rotateY(Math.PI / 2);
+    const tuftGeo = mergeGeometries([planeA, planeB])!;
+    const tuftMat = new THREE.MeshStandardMaterial({
+      map: grassBladeTexture(), alphaTest: 0.35, side: THREE.DoubleSide, roughness: 1,
+    });
+    addWind(tuftMat, 0.13);
+    const COUNT = 9000;
+    const tufts = new THREE.InstancedMesh(tuftGeo, tuftMat, COUNT);
+    tufts.receiveShadow = true;
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const col = new THREE.Color();
+    let placed = 0;
+    let guard = 0;
+    while (placed < COUNT && guard++ < COUNT * 6) {
+      const sPos = rnd() * route.length;
+      const pp = route.posAt(sPos);
+      const side = route.sideAt(sPos);
+      const off = (3 + 27 * Math.pow(rnd(), 1.6)) * (rnd() > 0.5 ? 1 : -1);
+      const x = pp.x + side.x * off;
+      const z = pp.z + side.z * off;
+      if (this.onRoad(x, z)) continue;
+      const gy = approxGround(x, z);
+      const sc = 0.55 + rnd() * 0.75;
+      e.set(0, rnd() * Math.PI, 0);
+      q.setFromEuler(e);
+      m4.compose(new THREE.Vector3(x, gy - 0.03, z), q, new THREE.Vector3(sc, sc, sc));
+      tufts.setMatrixAt(placed, m4);
+      const tint = 0.72 + rnd() * 0.4;
+      col.setHSL(0.24 + rnd() * 0.04, 0.4, tint);
+      tufts.setColorAt(placed, col);
+      placed++;
+    }
+    tufts.count = placed;
+    this.group.add(tufts);
   }
 
   private buildTown(): void {
@@ -187,9 +277,14 @@ export class Scenery {
     const outward = (sp.x * side.x + sp.z * side.z >= 0 ? 1 : -1);
     const cx = sp.x + side.x * outward * 78;
     const cz = sp.z + side.z * outward * 78;
-    const wallCols = ["#e3d7be", "#9a5a44", "#c9b8a0", "#8d99a4"];
-    const wallMats = wallCols.map((c, i) => new THREE.MeshStandardMaterial({ map: houseTexture(c, 60 + i * 7), roughness: 0.9 }));
-    const roofMat = new THREE.MeshStandardMaterial({ color: 0x4c5560, roughness: 0.75 });
+    const wallMats = [
+      pbrMaterial("painted_plaster_wall", { rx: 2, ry: 1, withRoughMap: false, rough: 0.92 }),
+      pbrMaterial("grey_plaster_02", { rx: 2, ry: 1, withRoughMap: false, rough: 0.92 }),
+      pbrMaterial("brick_4", { rx: 2, ry: 1, withRoughMap: false, rough: 0.92 }),
+      pbrMaterial("painted_plaster_wall", { rx: 2, ry: 1, withRoughMap: false, rough: 0.92, color: 0xe6d3ae }),
+    ];
+    const roofMat = pbrMaterial("clay_roof_tiles", { rx: 6, ry: 2 });
+    const windowMats: THREE.Matrix4[] = [];
     const hedgeMat = new THREE.MeshStandardMaterial({ color: 0x3d6034, roughness: 0.95 });
     let houses = 0;
     let guard = 0;
@@ -223,8 +318,31 @@ export class Scenery {
       hedge.position.set(0, 0.4, d / 2 + 1.6);
       g.add(hedge);
       this.group.add(g);
+      {
+        const houseQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, g.rotation.y, 0));
+        const houseM = new THREE.Matrix4().compose(new THREE.Vector3(x, gy, z), houseQ, new THREE.Vector3(1, 1, 1));
+        for (const faceSign of [1, -1]) {
+          for (const wx of [-w * 0.28, w * 0.28]) {
+            for (const wy of [h * 0.36, h * 0.68]) {
+              const local = new THREE.Matrix4().compose(
+                new THREE.Vector3(wx, wy, faceSign * (d / 2 + 0.04)),
+                new THREE.Quaternion().setFromEuler(new THREE.Euler(0, faceSign > 0 ? 0 : Math.PI, 0)),
+                new THREE.Vector3(1, 1, 1),
+              );
+              windowMats.push(new THREE.Matrix4().multiplyMatrices(houseM, local));
+            }
+          }
+        }
+      }
       houses++;
     }
+    const winInst = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.95, 1.25, 0.07),
+      new THREE.MeshStandardMaterial({ color: 0x1e2c38, roughness: 0.08, metalness: 0.1 }),
+      windowMats.length,
+    );
+    windowMats.forEach((m, i) => winInst.setMatrixAt(i, m));
+    this.group.add(winInst);
   }
 
   private buildSkyline(): void {
@@ -289,7 +407,7 @@ export class Scenery {
     g.position.set(p.x, p.y, p.z);
     g.rotation.order = "YXZ";
     g.rotation.y = Math.atan2(t.x, t.z);
-    const asphalt = new THREE.MeshStandardMaterial({ color: 0x3b3f44, roughness: 0.92 });
+    const asphalt = pbrMaterial("asphalt_03", { rough: 0.96 });
     const roadLen = 160;
     const segN = 28;
     const roadGeo = new THREE.PlaneGeometry(6.8, roadLen, 1, segN);
@@ -304,6 +422,10 @@ export class Scenery {
         pos.setY(i, approxGround(wx, wz) - p.y + 0.07);
       }
       roadGeo.computeVertexNormals();
+    }
+    {
+      const uvA = roadGeo.attributes.uv as THREE.BufferAttribute;
+      for (let i = 0; i < uvA.count; i++) uvA.setXY(i, uvA.getX(i) * 2, uvA.getY(i) * 30);
     }
     const road = new THREE.Mesh(roadGeo, asphalt);
     road.rotation.y = Math.PI / 2;
@@ -422,6 +544,7 @@ export class Scenery {
 
   update(dt: number, trainS: number, rainOn: boolean, camPos: THREE.Vector3): boolean {
     this.time += dt;
+    WIND_TIME.value = this.time;
     let bellEdge = false;
     for (const cloud of this.clouds) {
       cloud.position.x += dt * 2.2;
