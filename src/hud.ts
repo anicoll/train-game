@@ -25,6 +25,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, html?: 
 export class Hud {
   power = 0;
   brake = 0;
+  lever = 0; // single reverser: -1 full brake .. +1 full power
   private cb: HudCallbacks;
   private brakeHandle!: HTMLElement;
   private powerHandle!: HTMLElement;
@@ -71,8 +72,7 @@ export class Hud {
     const apply = (clientY: number) => {
       const r = lever.getBoundingClientRect();
       const ratio = (clientY - r.top) / r.height;
-      if (kind === "brake") this.setBrake(ratio);
-      else this.setPower(1 - ratio);
+      this.setLeverValue(1 - 2 * ratio);
     };
     lever.addEventListener("pointerdown", (ev) => {
       lever.setPointerCapture(ev.pointerId);
@@ -87,14 +87,8 @@ export class Hud {
       lever.addEventListener("pointerup", up);
       lever.addEventListener("pointercancel", up);
     });
-    topBtn.addEventListener("click", () => {
-      if (kind === "power") this.setPower(this.power + 0.2);
-      else this.setBrake(this.brake - 0.2);
-    });
-    botBtn.addEventListener("click", () => {
-      if (kind === "power") this.setPower(this.power - 0.2);
-      else this.setBrake(this.brake + 0.2);
-    });
+    topBtn.addEventListener("click", () => this.setLeverValue(this.lever + 0.2));
+    botBtn.addEventListener("click", () => this.setLeverValue(this.lever - 0.2));
     topBtn.setAttribute("aria-label", kind + " increase");
     botBtn.setAttribute("aria-label", kind + " decrease");
     return wrap;
@@ -164,8 +158,7 @@ export class Hud {
     this.speedNum = speedo.querySelector("#speedNum")!;
     root.appendChild(speedo);
 
-    root.appendChild(this.leverWrap("brakeWrap", "■ BRAKE", "", "brake", "▲", "▼"));
-    root.appendChild(this.leverWrap("powerWrap", "POWER ▲", "", "power", "▲", "▼"));
+    root.appendChild(this.leverWrap("powerWrap", "GO ▲", "", "power", "▲ GO", "▼ BRAKE"));
 
     const verbs = el("div", "verblabels");
     this.hornBtn = el("button", "verb", `<span class="glyph">♪</span><span>HORN</span>`) as HTMLButtonElement;
@@ -217,7 +210,7 @@ export class Hud {
       <div class="panel card">
         <h2>Paused</h2>
         <div class="keys">
-          <b>↑</b> more power &nbsp; <b>↓</b> more brake<br/>
+          <b>↑</b> push lever up — faster &nbsp; <b>↓</b> push lever back — brake<br/>
           <b>Space</b> hold to sound the horn<br/>
           <b>L</b> lights &nbsp; <b>Enter</b>/<b>D</b> doors at stations<br/>
           <b>C</b> camera &nbsp; <b>W</b> rain on/off &nbsp; <b>M</b> sound<br/>
@@ -246,25 +239,31 @@ export class Hud {
   }
 
   private syncLevers(): void {
-    if (this.brakeHandle) this.brakeHandle.style.bottom = `${84 - this.brake * 72}%`;
-    if (this.powerHandle) this.powerHandle.style.bottom = `${12 + this.power * 72}%`;
+    if (this.powerHandle) this.powerHandle.style.bottom = `${48 + this.lever * 36}%`;
+  }
+
+  setLeverValue(v: number): void {
+    const nv = Math.min(1, Math.max(-1, v));
+    const oldPower = this.power;
+    const oldBrake = this.brake;
+    this.lever = nv;
+    this.power = Math.max(0, nv);
+    this.brake = Math.max(0, -nv);
+    if (Math.abs(this.power - oldPower) > 0.001) this.cb.onLever("power", this.power);
+    if (Math.abs(this.brake - oldBrake) > 0.001) this.cb.onLever("brake", this.brake);
+    this.syncLevers();
   }
 
   setPower(v: number): void {
-    const nv = THREEClamp(v);
-    if (Math.abs(nv - this.power) > 0.001) this.cb.onLever("power", nv);
-    this.power = nv;
-    this.syncLevers();
+    this.setLeverValue(THREEClamp(v));
   }
 
   setBrake(v: number): void {
-    const nv = THREEClamp(v);
-    if (Math.abs(nv - this.brake) > 0.001) this.cb.onLever("brake", nv);
-    this.brake = nv;
-    this.syncLevers();
+    this.setLeverValue(-THREEClamp(v));
   }
 
   resetLevers(): void {
+    this.lever = 0;
     this.power = 0;
     this.brake = 0;
     this.syncLevers();
@@ -311,7 +310,7 @@ export class Hud {
     }
     document.querySelectorAll(".highlight").forEach((e) => e.classList.remove("highlight"));
     if (target) {
-      const sel = target === "power" ? "#powerWrap .lever" : target === "brake" ? "#brakeWrap .lever"
+      const sel = target === "power" || target === "brake" ? "#powerWrap .lever"
         : target === "doors" ? "#btnDoors" : target === "horn" ? "#btnHorn" : "#btnLights";
       document.querySelector(sel)?.classList.add("highlight");
     }

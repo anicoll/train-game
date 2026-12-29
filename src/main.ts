@@ -281,8 +281,8 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "KeyP" || e.code === "Escape") { if (phase === "playing" || phase === "paused") togglePause(); return; }
   if (phase !== "playing") return;
   switch (e.code) {
-    case "ArrowUp": hud.setPower(hud.power + 0.2); break;
-    case "ArrowDown": hud.setBrake(hud.brake + 0.2); break;
+    case "ArrowUp": hud.setLeverValue(hud.lever + 0.2); break;
+    case "ArrowDown": hud.setLeverValue(hud.lever - 0.2); break;
     case "Space": if (!e.repeat) { hornKey = true; setHorn(true); } break;
     case "KeyL": if (!e.repeat) toggleLights(); break;
     case "Enter": case "KeyD": if (!e.repeat) toggleDoors(); break;
@@ -361,9 +361,9 @@ function updateCoach(dt: number): void {
   const distT = route.distAhead(s, st.s);
   if (tutorialStep >= 0) {
     tutorialIdleT += dt;
-    if (tutorialStep === 0) { text = "Push the POWER lever up to go!"; target = "power"; key = "t0"; }
-    else if (tutorialStep === 1) { text = "Push POWER again — feel the speed!"; target = "power"; key = "t1"; }
-    else if (tutorialStep === 2) { text = "Nearly there — BRAKE gently into the green zone!"; target = "brake"; key = "t2"; }
+    if (tutorialStep === 0) { text = "Push the lever UP to go!"; target = "power"; key = "t0"; }
+    else if (tutorialStep === 1) { text = "Push the lever up again — feel the speed!"; target = "power"; key = "t1"; }
+    else if (tutorialStep === 2) { text = "Nearly there — push the lever DOWN (back) to brake gently!"; target = "brake"; key = "t2"; }
     else if (tutorialStep === 3) { text = "You stopped! Open the DOORS — passengers are waiting!"; target = "doors"; key = "t3"; }
   } else if (lightsOn === false && route.nearTunnelAhead(s, 110)) {
     text = "Tunnel ahead — switch the LIGHTS on!"; target = "lights"; key = "tunnel";
