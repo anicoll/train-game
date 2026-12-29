@@ -305,7 +305,7 @@ export class Scenery {
         const sPos = rnd() * route.length;
         const pp = route.posAt(sPos);
         const side = route.sideAt(sPos);
-        const off = (9 + 46 * Math.pow(rnd(), 1.4)) * (rnd() > 0.5 ? 1 : -1);
+        const off = (14 + 46 * Math.pow(rnd(), 1.4)) * (rnd() > 0.5 ? 1 : -1);
         x = pp.x + side.x * off;
         z = pp.z + side.z * off;
         if (route.inTunnel(sPos) || route.nearTunnelAhead(sPos, 30)) continue;
@@ -315,7 +315,7 @@ export class Scenery {
         if (route.distToTrack(x, z) < 24) continue;
       }
       if (this.onRoad(x, z)) continue;
-      if (route.distToTrack(x, z) < 8) continue;
+      if (route.distToTrack(x, z) < 13) continue;
       const gy = approxGround(x, z);
       const sc = 0.85 + rnd() * 0.9;
       e.set(0, rnd() * Math.PI * 2, 0);
@@ -443,12 +443,12 @@ export class Scenery {
 
   private buildSkyline(): void {
     const rnd = mulberry32(2024);
-    const cx = 580;
-    const cz = -520;
+    const cx = 820;
+    const cz = -740;
     for (let v = 0; v < 3; v++) {
       const mat = new THREE.MeshStandardMaterial({
-        map: skylineTexture(300 + v * 13), color: 0x9db2c8, roughness: 0.85,
-        emissive: 0x8899aa, emissiveMap: skylineTexture(300 + v * 13), emissiveIntensity: 0.15,
+        map: skylineTexture(300 + v * 13), color: 0xb9cbdd, roughness: 0.85,
+        emissive: 0x8899aa, emissiveMap: skylineTexture(300 + v * 13), emissiveIntensity: 0.22,
       });
       const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 14);
       const m4 = new THREE.Matrix4();
