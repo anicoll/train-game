@@ -476,11 +476,11 @@ export class World {
     const sigRedMat = mkLamp(3.24, 0xff2a1a);
     g.add(sigGroup);
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(1.1, 1.55, 40),
+      new THREE.RingGeometry(0.95, 1.3, 40),
       new THREE.MeshBasicMaterial({ color: 0x7fe388, transparent: true, opacity: 0.0, side: THREE.DoubleSide }),
     );
     ring.rotation.x = -Math.PI / 2;
-    ring.position.set(-2.55, 1.12, 0);
+    ring.position.set(-3.55, 1.12, 0);
     g.add(ring);
     const waiting: THREE.Group[] = [];
     const nWait = 4 + ((rnd() * 4) | 0);

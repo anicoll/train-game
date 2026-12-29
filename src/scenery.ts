@@ -952,21 +952,27 @@ export class Scenery {
       barriers: [], lightMats: [], cars: [], active: false, angle: 0,
     };
     const postStaticMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45 });
-    for (const sx of [-4.6, 4.6]) {
+    // Half barriers: one post per road direction. Each arm lies across
+    // its approaching lane (along local z) just before the track, and
+    // the flashing lamps face the road traffic that must stop.
+    for (const cfg of [
+      { px: -5.3, pz: 2.9, armDir: -1, faceX: -1 },
+      { px: 5.3, pz: -2.9, armDir: 1, faceX: 1 },
+    ]) {
       const post = new THREE.Group();
-      post.position.set(sx, 0, -4.4);
+      post.position.set(cfg.px, 0, cfg.pz);
       const staticParts: THREE.BufferGeometry[] = [];
       staticParts.push(paintGeo(xformGeo(new THREE.CylinderGeometry(0.07, 0.09, 3.4, 8), 0, 1.7, 0), 0x8a9099));
-      for (const rz of [0.7, -0.7]) {
-        staticParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.12, 1.5, 0.04), 0, 3.35, 0, rz, 0, 0), 0xe8e4da));
+      for (const rx of [0.7, -0.7]) {
+        staticParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.04, 1.5, 0.12), 0, 3.35, 0, rx, 0, 0), 0xe8e4da));
       }
       const lampMats: THREE.MeshStandardMaterial[] = [];
-      for (const lx of [-0.28, 0.28]) {
-        staticParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.34, 0.34, 0.18), lx, 2.75, 0.1), 0x8a9099));
+      for (const lz of [-0.28, 0.28]) {
+        staticParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.18, 0.34, 0.34), cfg.faceX * 0.1, 2.75, lz), 0x8a9099));
         const lm = new THREE.MeshStandardMaterial({ color: 0x551111, emissive: 0xff2a1a, emissiveIntensity: 0.05 });
         const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.08, 14), lm);
-        lamp.rotation.x = Math.PI / 2;
-        lamp.position.set(lx, 2.75, 0.22);
+        lamp.rotation.z = Math.PI / 2;
+        lamp.position.set(cfg.faceX * 0.22, 2.75, lz);
         post.add(lamp);
         lampMats.push(lm);
       }
@@ -975,15 +981,15 @@ export class Scenery {
       post.add(staticMesh);
       rig.lightMats.push(lampMats[0], lampMats[1]);
       const pivot = new THREE.Group();
-      pivot.position.set(sx > 0 ? -0.3 : 0.3, 1.05, 0.25);
+      pivot.position.set(0, 1.05, 0);
       const segParts: THREE.BufferGeometry[] = [];
       for (let i = 0; i < 6; i++) {
-        segParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.55, 0.16, 0.07), (sx > 0 ? -1 : 1) * (0.45 + i * 0.58), 0, 0), i % 2 ? 0xe8e4da : 0xd23b2a));
+        segParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.07, 0.16, 0.55), 0, 0, cfg.armDir * (0.45 + i * 0.58)), i % 2 ? 0xe8e4da : 0xd23b2a));
       }
       const segMesh = new THREE.Mesh(mergeGeometries(segParts)!, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55 }));
       segMesh.castShadow = true;
       pivot.add(segMesh);
-      pivot.userData.dirSign = sx > 0 ? -1 : 1;
+      pivot.userData.armDir = cfg.armDir;
       post.add(pivot);
       rig.barriers.push(pivot);
       g.add(post);
@@ -1080,7 +1086,7 @@ export class Scenery {
       rig.active = nowActive;
       const targetAngle = nowActive ? 0.06 : 1.35;
       rig.angle += (targetAngle - rig.angle) * Math.min(1, dt * 1.8);
-      for (const b of rig.barriers) b.rotation.z = rig.angle * (b.userData.dirSign as number);
+      for (const b of rig.barriers) b.rotation.x = -rig.angle * (b.userData.armDir as number);
       const flash = Math.sin(this.time * 7) > 0;
       rig.lightMats.forEach((m, i) => {
         const on = nowActive && (((i % 2 === 0) && flash) || ((i % 2 === 1) && !flash));
