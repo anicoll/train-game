@@ -32,6 +32,9 @@ class Route {
   crossings: CrossingDef[] = [];
   tunnel: TunnelDef = { s0: 0, s1: 0, len: 0 };
   samples: THREE.Vector3[] = [];
+  private _ta = new THREE.Vector3();
+  private _tb = new THREE.Vector3();
+  private _tt = new THREE.Vector3();
 
   constructor() {
     const v3 = PTS.map(([x, z], i) => new THREE.Vector3(x, heightAtU(i / PTS.length), z));
@@ -59,28 +62,31 @@ class Route {
     return this.wrap(s) / this.length;
   }
 
-  posAt(s: number): THREE.Vector3 {
+  posAt(s: number, out?: THREE.Vector3): THREE.Vector3 {
     const u = this.uAt(s);
-    const p = this.curve.getPointAt(u);
+    const p = this.curve.getPointAt(u, out);
     p.y = heightAtU(u);
     return p;
   }
 
-  tanAt(s: number): THREE.Vector3 {
-    const a = this.posAt(s - 2);
-    const b = this.posAt(s + 2);
-    return b.sub(a).normalize();
+  tanAt(s: number, out?: THREE.Vector3): THREE.Vector3 {
+    const a = this.posAt(s - 2, this._ta);
+    const b = this.posAt(s + 2, this._tb);
+    const r = out ?? new THREE.Vector3();
+    return r.copy(b).sub(a).normalize();
   }
 
-  sideAt(s: number): THREE.Vector3 {
-    const t = this.tanAt(s);
-    return new THREE.Vector3(-t.z, 0, t.x).normalize();
+  sideAt(s: number, out?: THREE.Vector3): THREE.Vector3 {
+    const t = this.tanAt(s, this._tt);
+    const r = out ?? new THREE.Vector3();
+    r.set(-t.z, 0, t.x);
+    return r.normalize();
   }
 
   gradeAt(s: number): number {
-    const h1 = this.posAt(s - 3).y;
-    const h2 = this.posAt(s + 3).y;
-    return (h2 - h1) / 6;
+    // posAt(s).y is heightAtU(uAt(s)) by construction, so the grade needs
+    // no curve evaluations or allocations (this runs every physics substep).
+    return (heightAtU(this.uAt(s + 3)) - heightAtU(this.uAt(s - 3))) / 6;
   }
 
   distAhead(from: number, to: number): number {

@@ -17,10 +17,15 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.35));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.65;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 app.appendChild(renderer.domElement);
+
+const urlParams = new URLSearchParams(location.search);
+const perfOff = urlParams.get("perf") === "off";
+const fpsOn = urlParams.has("fps");
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0xbccfe0, 0.00065);
@@ -307,11 +312,15 @@ window.addEventListener("resize", () => {
 const tmpV = new THREE.Vector3();
 const tmpV2 = new THREE.Vector3();
 const chasePos = new THREE.Vector3();
+const tmpLoco = new THREE.Vector3();
+const tmpTan = new THREE.Vector3();
+const tmpSide = new THREE.Vector3();
+const tmpA = new THREE.Vector3();
+const tmpB = new THREE.Vector3();
 
 function updateCamera(dt: number): void {
-  train.group.updateMatrixWorld(true);
-  const locoPos = route.posAt(s);
-  const tan = route.tanAt(s);
+  const locoPos = route.posAt(s, tmpLoco);
+  const tan = route.tanAt(s, tmpTan);
   if (phase === "title") {
     const a = elapsed * 0.07;
     camera.position.set(locoPos.x + Math.sin(a) * 34, locoPos.y + 9, locoPos.z + Math.cos(a) * 34);
@@ -331,7 +340,7 @@ function updateCamera(dt: number): void {
     camera.lookAt(tmpV2);
     camera.fov += (63 - camera.fov) * Math.min(1, dt * 5);
   } else if (camMode === 1) {
-    const side = route.sideAt(s);
+    const side = route.sideAt(s, tmpSide);
     tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, 6.5);
     tmpV.y += 9.5;
     if (chasePos.lengthSq() === 0) chasePos.copy(tmpV);
@@ -343,11 +352,11 @@ function updateCamera(dt: number): void {
     camera.fov += (56 + v * 0.35 - camera.fov) * Math.min(1, dt * 3);
   } else {
     const aheadS = s + 58;
-    const p = route.posAt(aheadS);
-    const side = route.sideAt(aheadS);
+    const p = route.posAt(aheadS, tmpA);
+    const side = route.sideAt(aheadS, tmpSide);
     const flip = Math.floor(s / 380) % 2 === 0 ? 1 : -1;
     camera.position.set(p.x + side.x * 11 * flip, p.y + 5.5, p.z + side.z * 11 * flip);
-    const mid = route.posAt(s - 30);
+    const mid = route.posAt(s - 30, tmpB);
     camera.lookAt(mid.x, mid.y + 2.2, mid.z);
     camera.fov += (50 - camera.fov) * Math.min(1, dt * 5);
   }
@@ -386,6 +395,10 @@ function updateCoach(dt: number): void {
   void distT;
 }
 
+const simInp = { dt: 0, power: 0, brake: 0, doors: false, grade: 0 };
+const simState = { s: 0, v: 0, accel: 0 };
+const simOut = { s: 0, v: 0, accel: 0 };
+
 function stepGame(dt: number): void {
   let remaining = dt;
   while (remaining > 0) {
@@ -396,14 +409,16 @@ function stepGame(dt: number): void {
     if (tutorialStep === 1 && v > 6) { tutorialStep = 2; tutorialIdleT = 0; }
     if (tutorialStep === 0) power = Math.min(power, 0.45);
     if (tutorialStep === 1) power = Math.min(power, 0.75);
-    const out = blood.step(
-      { dt: h, power, brake: hud.brake, doors: doorsOpen, grade: route.gradeAt(s) },
-      { s, v, accel },
-      route.length,
-    );
-    s = out.s;
-    v = out.v;
-    accel = out.accel;
+    simInp.dt = h;
+    simInp.power = power;
+    simInp.brake = hud.brake;
+    simInp.doors = doorsOpen;
+    simInp.grade = route.gradeAt(s);
+    simState.s = s; simState.v = v; simState.accel = accel;
+    blood.step(simInp, simState, route.length, simOut);
+    s = simOut.s;
+    v = simOut.v;
+    accel = simOut.accel;
   }
 
   const distT = route.distAhead(s, route.stations[targetIdx].s);
@@ -451,29 +466,56 @@ const clock = new THREE.Clock();
 let perfFrames = 0;
 let perfTime = 0;
 let perfTier = 0;
+let perfWindows = 0;
+let totalFrames = 0;
+let lastFps = 60;
+let shadowDirtyNow = true;
+
+function applyPerfTier(): void {
+  if (perfTier === 1) {
+    renderer.setPixelRatio(1.0);
+  } else if (perfTier === 2) {
+    renderer.setPixelRatio(0.85);
+    world.sun.shadow.mapSize.set(1024, 1024);
+    world.sun.shadow.map?.dispose();
+    world.sun.shadow.map = null;
+    scenery.setCloudsVisible(false);
+  } else if (perfTier === 3) {
+    renderer.setPixelRatio(0.75);
+    scenery.setGrassVisible(false);
+    world.sun.castShadow = false;
+  } else if (perfTier >= 4) {
+    renderer.setPixelRatio(0.6);
+  }
+  shadowDirtyNow = true;
+}
+
+const fpsEl = ((): HTMLDivElement | null => {
+  if (!fpsOn) return null;
+  const d = document.createElement("div");
+  d.id = "fpsHud";
+  d.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:60;font:600 12px ui-monospace,monospace;color:#dff3ff;background:rgba(8,14,20,.55);padding:6px 8px;border-radius:6px;pointer-events:none;white-space:pre";
+  document.body.appendChild(d);
+  return d;
+})();
+let fpsUiT = 0;
 
 function animate(): void {
   requestAnimationFrame(animate);
   const perfDt = clock.getDelta();
   const rawDt = Math.min(perfDt, 0.05);
   elapsed += rawDt;
+  totalFrames++;
 
   perfFrames++; perfTime += perfDt;
   if (perfTime > 2.5) {
     const avg = perfTime / Math.max(1, perfFrames);
     const fps = 1 / Math.max(0.001, avg);
-    if (fps < 24 && perfTier < 3) {
+    lastFps = fps;
+    perfWindows++;
+    if (!perfOff && perfWindows > 1 && fps < 24 && perfTier < 4) {
       perfTier++;
-      if (perfTier === 1) renderer.setPixelRatio(1.0);
-      else if (perfTier === 2) {
-        renderer.setPixelRatio(0.85);
-        world.sun.shadow.mapSize.set(1024, 1024);
-        world.sun.shadow.map?.dispose();
-        world.sun.shadow.map = null;
-      } else {
-        renderer.setPixelRatio(0.7);
-        scenery.setGrassVisible(false);
-      }
+      applyPerfTier();
     }
     perfFrames = 0; perfTime = 0;
   }
@@ -511,7 +553,34 @@ function animate(): void {
   hud.setDoors(doorsOpen, tutorialStep === 3 || (av.ok && servedAtStation !== av.idx), !av.ok && !doorsOpen);
   hud.setRainGlass(rainOn && camMode === 0 && phase !== "title");
 
+  // The cab interior is only visible from the cab or from ahead of the
+  // loco (through the windshield); hide it in chase/behind views.
+  let cabVis = camMode === 0;
+  if (!cabVis) {
+    route.posAt(s, tmpLoco);
+    route.tanAt(s, tmpTan);
+    cabVis = (camera.position.x - tmpLoco.x) * tmpTan.x + (camera.position.z - tmpLoco.z) * tmpTan.z > 0;
+  }
+  train.setCabVisible(cabVis);
+
+  // The shadow camera is snapped to the train and the world is static, so
+  // the shadow map only needs re-rendering while something inside it moves.
+  shadowDirtyNow = shadowDirtyNow
+    || (phase !== "paused" && (v > 0.005 || train.doorsMoving || world.passengersAnimating || scenery.nearbyMotion(s)))
+    || totalFrames < 3;
+  renderer.shadowMap.needsUpdate = shadowDirtyNow;
+  shadowDirtyNow = false;
+
   renderer.render(scene, camera);
+
+  if (fpsEl) {
+    fpsUiT += rawDt;
+    if (fpsUiT > 0.5) {
+      fpsUiT = 0;
+      const info = renderer.info;
+      fpsEl.textContent = `${lastFps.toFixed(0)} fps · tier ${perfTier}${perfOff ? " (perf off)" : ""}\n${info.render.calls} calls · ${(info.render.triangles / 1000).toFixed(0)}k tris`;
+    }
+  }
 }
 
 (window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene };

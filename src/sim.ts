@@ -18,7 +18,7 @@ export interface SimState {
   accel: number;
 }
 
-export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number): SimState {
+export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number, out?: SimState): SimState {
   const effPower = inp.brake > 0.02 || inp.doors ? 0 : inp.power;
   const headroom = st.v >= 30 ? 0 : 1 - st.v / 30;
   const tractive = effPower * 1.15 * headroom;
@@ -30,7 +30,9 @@ export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number): Si
   if (v2 < 0) v2 = 0;
   let s2 = st.s + v2 * inp.dt;
   if (trackLen > 0 && s2 >= trackLen) s2 -= trackLen;
-  return { s: s2, v: v2, accel };
+  const o = out ?? { s: 0, v: 0, accel: 0 };
+  o.s = s2; o.v = v2; o.accel = accel;
+  return o;
 }
 
 export function stationStars(gentle: boolean, contextual: boolean): number {
@@ -51,6 +53,7 @@ type WasmExports = {
 export class BloodSim {
   private ex: WasmExports | null = null;
   private ptr = 0;
+  private buf: Float32Array | null = null;
   ready = false;
   label = "TypeScript mirror sim (Blood WASM pending)";
 
@@ -88,21 +91,27 @@ export class BloodSim {
     return stationStars(gentle, contextual);
   }
 
-  step(inp: SimInput, st: SimState, trackLen: number): SimState {
-    if (!this.ready || !this.ex) return stepPhysicsTs(inp, st, trackLen);
+  step(inp: SimInput, st: SimState, trackLen: number, out?: SimState): SimState {
+    if (!this.ready || !this.ex) return stepPhysicsTs(inp, st, trackLen, out);
     try {
-      const buf = new Float32Array(this.ex.memory.buffer, this.ptr, 12);
+      // Reuse the buffer view across calls; recreate only if the WASM
+      // memory buffer object changed (memory growth detaches the old one).
+      if (!this.buf || this.buf.buffer !== this.ex.memory.buffer) {
+        this.buf = new Float32Array(this.ex.memory.buffer, this.ptr, 12);
+      }
+      const buf = this.buf;
       buf[0] = inp.dt; buf[1] = inp.power; buf[2] = inp.brake;
       buf[3] = st.s; buf[4] = st.v; buf[5] = inp.grade;
       buf[6] = inp.doors ? 1 : 0; buf[7] = trackLen;
       const rc = this.ex.tg_step(this.ptr, 12);
       if (rc !== 1) throw new Error("tg_step rc=" + rc);
-      const out = new Float32Array(this.ex.memory.buffer, this.ptr, 12);
-      return { s: out[8], v: out[9], accel: out[10] };
+      const o = out ?? { s: 0, v: 0, accel: 0 };
+      o.s = buf[8]; o.v = buf[9]; o.accel = buf[10];
+      return o;
     } catch {
       this.ready = false;
       this.label = "TypeScript mirror sim (Blood WASM faulted)";
-      return stepPhysicsTs(inp, st, trackLen);
+      return stepPhysicsTs(inp, st, trackLen, out);
     }
   }
 }

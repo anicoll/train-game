@@ -35,6 +35,8 @@ export class Hud {
   private stMeta!: HTMLElement;
   private stBar!: HTMLElement;
   private stCard!: HTMLElement;
+  private stNextEl!: HTMLElement;
+  private hudCache = { speed: -1, arc: -1, arcCol: "", name: "", next: "", pct: -1, meta: "", zone: null as boolean | null, doors: "", rain: null as boolean | null };
   private coachEl!: HTMLElement;
   private toastTimer = 0;
   private hornBtn!: HTMLButtonElement;
@@ -123,6 +125,7 @@ export class Hud {
     this.stName = card.querySelector("#stName")!;
     this.stMeta = card.querySelector("#stMeta")!;
     this.stBar = card.querySelector("#stBar")!;
+    this.stNextEl = card.querySelector("#stNext")!;
     this.gameHud.appendChild(card);
 
     const topRight = el("div");
@@ -281,19 +284,34 @@ export class Hud {
   }
 
   setSpeed(kmh: number): void {
+    const c = this.hudCache;
     const frac = Math.min(1, kmh / 100);
-    this.speedArc.setAttribute("stroke-dashoffset", String(100 - frac * 100));
-    this.speedArc.setAttribute("stroke", kmh > 82 ? "#ff9a5a" : kmh > 58 ? "#ffd166" : "#7fe388");
-    this.speedNum.textContent = String(Math.round(kmh));
+    if (Math.abs(frac - c.arc) > 0.0005) {
+      c.arc = frac;
+      this.speedArc.setAttribute("stroke-dashoffset", String(100 - frac * 100));
+    }
+    const col = kmh > 82 ? "#ff9a5a" : kmh > 58 ? "#ffd166" : "#7fe388";
+    if (col !== c.arcCol) {
+      c.arcCol = col;
+      this.speedArc.setAttribute("stroke", col);
+    }
+    const rounded = Math.round(kmh);
+    if (rounded !== c.speed) {
+      c.speed = rounded;
+      this.speedNum.textContent = String(rounded);
+    }
   }
 
   setStation(name: string, progress: number, metres: number, inZone: boolean, mode: PlayMode): void {
-    this.stName.textContent = name;
-    const nextEl = this.stCard.querySelector("#stNext");
-    if (nextEl) nextEl.textContent = mode === "free" ? "STATION AHEAD" : "NEXT STATION";
-    this.stBar.style.width = `${Math.round(progress * 100)}%`;
-    this.stMeta.textContent = inZone ? "You are in the green zone — stop here!" : `${Math.max(0, Math.round(metres))} m to go`;
-    this.stCard.classList.toggle("inzone", inZone);
+    const c = this.hudCache;
+    if (name !== c.name) { c.name = name; this.stName.textContent = name; }
+    const next = mode === "free" ? "STATION AHEAD" : "NEXT STATION";
+    if (next !== c.next) { c.next = next; this.stNextEl.textContent = next; }
+    const pct = Math.round(progress * 100);
+    if (pct !== c.pct) { c.pct = pct; this.stBar.style.width = `${pct}%`; }
+    const meta = inZone ? "You are in the green zone — stop here!" : `${Math.max(0, Math.round(metres))} m to go`;
+    if (meta !== c.meta) { c.meta = meta; this.stMeta.textContent = meta; }
+    if (inZone !== c.zone) { c.zone = inZone; this.stCard.classList.toggle("inzone", inZone); }
   }
 
   setStars(n: number): void { this.starsEl.textContent = String(n); }
@@ -306,6 +324,9 @@ export class Hud {
   setLightsOn(on: boolean): void { this.lightsBtn.classList.toggle("active", on); }
   setHornActive(on: boolean): void { this.hornBtn.classList.toggle("active", on); }
   setDoors(open: boolean, needed: boolean, locked: boolean): void {
+    const key = `${open ? 1 : 0}|${needed && !open ? 1 : 0}|${locked ? 1 : 0}`;
+    if (key === this.hudCache.doors) return;
+    this.hudCache.doors = key;
     this.doorsBtn.classList.toggle("active", open);
     this.doorsBtn.classList.toggle("needed", needed && !open);
     this.doorsBtn.classList.toggle("locked", locked);
@@ -313,7 +334,11 @@ export class Hud {
   setRainOn(on: boolean): void { this.rainBtn.classList.toggle("on", on); }
   setSoundOn(on: boolean): void { this.soundBtn.classList.toggle("on", on); this.soundBtn.textContent = on ? "♪" : "∅"; }
 
-  setRainGlass(on: boolean): void { this.rainGlass.classList.toggle("on", on); }
+  setRainGlass(on: boolean): void {
+    if (on === this.hudCache.rain) return;
+    this.hudCache.rain = on;
+    this.rainGlass.classList.toggle("on", on);
+  }
 
   coach(text: string | null, target: "power" | "brake" | "doors" | "horn" | "lights" | null): void {
     if (!text) {
