@@ -41,7 +41,7 @@ interface StationRig {
 function profileStrip(
   offsets: Array<[number, number]>,
   yBase: number,
-  steps = 900,
+  steps = 500,
   uvLen = 10,
 ): THREE.BufferGeometry {
   const pos: number[] = [];
@@ -231,6 +231,7 @@ export class World {
           float dirtAmt = clamp(slopeT * 0.8 + smoothstep(0.84, 0.97, nBig) * 0.3, 0.0, 1.0);
           diffuseColor.rgb = mix(diffuseColor.rgb, dirtCol.rgb * 1.2, dirtAmt);`);
     };
+    if (groundMat.map) groundMat.map.anisotropy = 4;
     this.wetMaterials.push(groundMat);
     const ground = new THREE.Mesh(geo, groundMat);
     ground.receiveShadow = true;
@@ -329,17 +330,21 @@ export class World {
     roof.position.set(-4.3, 3.55, -38);
     roof.castShadow = true;
     g.add(roof);
-    for (let z = -66; z <= -10; z += 14) {
-      const col = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 2.5, 8), std(0x39414a, 0.5, 0.6));
-      col.position.set(-5.2, 2.3, z);
-      col.castShadow = true;
-      g.add(col);
-      const lampHead = new THREE.Mesh(
-        new THREE.SphereGeometry(0.16, 10, 8),
-        new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffca7a, emissiveIntensity: 0.7 }),
-      );
-      lampHead.position.set(-5.2, 3.35, z);
-      g.add(lampHead);
+    {
+      const colParts: THREE.BufferGeometry[] = [];
+      const lampParts: THREE.BufferGeometry[] = [];
+      for (let z = -66; z <= -10; z += 14) {
+        const cg = new THREE.CylinderGeometry(0.09, 0.09, 2.5, 8);
+        cg.translate(-5.2, 2.3, z);
+        colParts.push(cg);
+        const lg = new THREE.SphereGeometry(0.16, 10, 8);
+        lg.translate(-5.2, 3.35, z);
+        lampParts.push(lg);
+      }
+      const cols = new THREE.Mesh(mergeGeoParts(colParts), std(0x39414a, 0.5, 0.6));
+      cols.castShadow = true;
+      g.add(cols);
+      g.add(new THREE.Mesh(mergeGeoParts(lampParts), new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffca7a, emissiveIntensity: 0.7 })));
     }
     const signMat = new THREE.MeshStandardMaterial({ map: signTexture(name, color), roughness: 0.6 });
     for (const z of [-16, -60]) {
@@ -362,11 +367,16 @@ export class World {
     broof.position.set(-9.5, 4.15, -48);
     broof.castShadow = true;
     g.add(broof);
-    for (let i = 0; i < 5; i++) {
-      const bench = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.12, 2.2), std(0x5a4632, 0.85));
-      bench.position.set(-5.0, 1.5, -64 + i * 13);
-      bench.castShadow = true;
-      g.add(bench);
+    {
+      const benchParts: THREE.BufferGeometry[] = [];
+      for (let i = 0; i < 5; i++) {
+        const bg = new THREE.BoxGeometry(0.55, 0.12, 2.2);
+        bg.translate(-5.0, 1.5, -64 + i * 13);
+        benchParts.push(bg);
+      }
+      const benches = new THREE.Mesh(mergeGeoParts(benchParts), std(0x5a4632, 0.85));
+      benches.castShadow = true;
+      g.add(benches);
     }
     {
       const fenceMat = std(0x5a4632, 0.9);
