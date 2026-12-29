@@ -140,19 +140,27 @@ export class Scenery {
 
   constructor() {
     this.buildClouds();
+    this.buildFields();
     this.buildTrees();
     this.buildCardTrees();
+    this.buildBushes();
     this.buildGrassTufts();
     this.buildBoulders();
-    this.buildTown();
+    this.buildTownAt(2, 24, 200, 808, 78);
+    this.buildTownAt(1, 13, 150, 909, 66);
+    this.buildTownAt(3, 11, 140, 1010, 72);
     this.buildSkyline();
+    this.buildSkylineWest();
+    this.buildTelegraphPoles();
+    this.buildLinesideFence();
+    this.buildSignals();
     for (const c of route.crossings) this.buildCrossing(c.s);
     this.buildRain();
   }
 
   private buildClouds(): void {
     const rnd = mulberry32(7);
-    for (let i = 0; i < 22; i++) {
+    for (let i = 0; i < 28; i++) {
       const tex = cloudTexture(20 + i);
       const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: 0.75, depthWrite: false, fog: false }));
       sp.position.set(-900 + rnd() * 1800, 150 + rnd() * 90, -900 + rnd() * 1800);
@@ -203,7 +211,7 @@ export class Scenery {
       merged.computeVertexNormals();
       return merged;
     })();
-    const N = 320;
+    const N = 380;
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.95 });
     const canopyMat = new THREE.MeshStandardMaterial({ map: leafTexture(), roughness: 0.95 });
     addWind(canopyMat, 0.05);
@@ -232,7 +240,7 @@ export class Scenery {
       col.setHSL(0.25 + rnd() * 0.05, 0.28 + rnd() * 0.14, 0.52 + rnd() * 0.24);
       canopyBuckets[b].push({ m: m4.clone(), c: col.clone() });
       placed++;
-      if (placed >= 200) break;
+      if (placed >= 240) break;
     }
     while (placed < N) {
       const sPos = rnd() * route.length;
@@ -273,7 +281,7 @@ export class Scenery {
     const coneBuckets = makeBuckets();
     let pc = 0;
     guard = 0;
-    while (pc < 170 && guard++ < 6000) {
+    while (pc < 230 && guard++ < 8000) {
       const x = -780 + rnd() * 1560;
       const z = -780 + rnd() * 1560;
       const near = route.nearestTrack(x, z);
@@ -300,7 +308,7 @@ export class Scenery {
       map: grassBladeTexture(), alphaTest: 0.35, side: THREE.DoubleSide, roughness: 1,
     });
     addWind(tuftMat, 0.13);
-    const COUNT = 9000;
+    const COUNT = 12500;
     const buckets = makeBuckets();
     const m4 = new THREE.Matrix4();
     const q = new THREE.Quaternion();
@@ -312,7 +320,7 @@ export class Scenery {
       const sPos = rnd() * route.length;
       const pp = route.posAt(sPos);
       const side = route.sideAt(sPos);
-      const off = (3 + 27 * Math.pow(rnd(), 1.6)) * (rnd() > 0.5 ? 1 : -1);
+      const off = (2.5 + 30 * Math.pow(rnd(), 1.9)) * (rnd() > 0.5 ? 1 : -1);
       const x = pp.x + side.x * off;
       const z = pp.z + side.z * off;
       if (this.onRoad(x, z)) continue;
@@ -347,7 +355,7 @@ export class Scenery {
       map: leafCardTexture(), alphaTest: 0.38, side: THREE.DoubleSide, roughness: 0.95,
     });
     addWind(cardMat, 0.16);
-    const COUNT = 550;
+    const COUNT = 820;
     const trunkGeo = new THREE.CylinderGeometry(0.14, 0.3, 3.0, 7);
     trunkGeo.translate(0, 1.5, 0);
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4f3d2c, roughness: 0.95 });
@@ -362,11 +370,11 @@ export class Scenery {
     while (placed < COUNT && guard++ < COUNT * 30) {
       let x: number;
       let z: number;
-      if (rnd() < 0.62) {
+      if (rnd() < 0.7) {
         const sPos = rnd() * route.length;
         const pp = route.posAt(sPos);
         const side = route.sideAt(sPos);
-        const off = (14 + 46 * Math.pow(rnd(), 1.4)) * (rnd() > 0.5 ? 1 : -1);
+        const off = (12 + 52 * Math.pow(rnd(), 1.4)) * (rnd() > 0.5 ? 1 : -1);
         x = pp.x + side.x * off;
         z = pp.z + side.z * off;
         if (route.inTunnel(sPos) || route.nearTunnelAhead(sPos, 30)) continue;
@@ -435,14 +443,14 @@ export class Scenery {
     for (const c of this.clouds) c.visible = v;
   }
 
-  private buildTown(): void {
-    const rnd = mulberry32(808);
-    const st2 = route.stations[2];
+  private buildTownAt(stIdx: number, houseCount: number, spread: number, seed: number, dist: number): void {
+    const rnd = mulberry32(seed);
+    const st2 = route.stations[stIdx];
     const sp = route.posAt(st2.s);
     const side = route.sideAt(st2.s);
     const outward = (sp.x * side.x + sp.z * side.z >= 0 ? 1 : -1);
-    const cx = sp.x + side.x * outward * 78;
-    const cz = sp.z + side.z * outward * 78;
+    const cx = sp.x + side.x * outward * dist;
+    const cz = sp.z + side.z * outward * dist;
     const wallMats = [
       pbrMaterial("painted_plaster_wall", { rx: 2, ry: 1, withRoughMap: false, rough: 0.92 }),
       pbrMaterial("grey_plaster_02", { rx: 2, ry: 1, withRoughMap: false, rough: 0.92 }),
@@ -458,9 +466,9 @@ export class Scenery {
     const chimGeos: THREE.BufferGeometry[] = [];
     let houses = 0;
     let guard = 0;
-    while (houses < 19 && guard++ < 800) {
-      const x = cx + (rnd() - 0.5) * 190;
-      const z = cz + (rnd() - 0.5) * 190;
+    while (houses < houseCount && guard++ < 1200) {
+      const x = cx + (rnd() - 0.5) * spread;
+      const z = cz + (rnd() - 0.5) * spread;
       if (route.distToTrack(x, z) < 26 || this.onRoad(x, z)) continue;
       const gy = approxGround(x, z);
       const w = 6 + rnd() * 4;
@@ -543,12 +551,12 @@ export class Scenery {
         map: skylineTexture(300 + v * 13), color: 0xb9cbdd, roughness: 0.85,
         emissive: 0x8899aa, emissiveMap: skylineTexture(300 + v * 13), emissiveIntensity: 0.22,
       });
-      const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 14);
+      const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 20);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
-      for (let i = 0; i < 14; i++) {
-        const x = cx + (rnd() - 0.5) * 330;
-        const z = cz + (rnd() - 0.5) * 260;
+      for (let i = 0; i < 20; i++) {
+        const x = cx + (rnd() - 0.5) * 420;
+        const z = cz + (rnd() - 0.5) * 320;
         const w = 20 + rnd() * 22;
         const h = 38 + rnd() * rnd() * 115;
         const gy = approxGround(x, z);
@@ -556,6 +564,305 @@ export class Scenery {
         inst.setMatrixAt(i, m4);
       }
       this.group.add(inst);
+    }
+  }
+
+  private ringDiff(a: number, b: number): number {
+    const d = route.wrap(a - b);
+    return Math.min(d, route.length - d);
+  }
+
+  private linesideClear(s: number): boolean {
+    for (const st of route.stations) if (this.ringDiff(s, st.s) < 55) return false;
+    for (const c of route.crossings) if (this.ringDiff(s, c.s) < 13) return false;
+    if (s > route.tunnel.s0 - 6 && s < route.tunnel.s1 + 6) return false;
+    return true;
+  }
+
+  private buildFields(): void {
+    const rnd = mulberry32(5150);
+    const palette = [0x9db45c, 0xd3ac4e, 0x7d5c3d, 0xa9bd5f, 0x6f9a52, 0xdcc26a];
+    const parts: THREE.BufferGeometry[] = [];
+    const col = new THREE.Color();
+    let accepted = 0;
+    let guard = 0;
+    while (accepted < 44 && guard++ < 700) {
+      const x = -720 + rnd() * 1440;
+      const z = -720 + rnd() * 1440;
+      if (route.distToTrack(x, z) < 42) continue;
+      if (this.onRoad(x, z)) continue;
+      if (Math.hypot(x - 820, z + 740) < 230 || Math.hypot(x + 780, z + 560) < 210) continue;
+      const w = 75 + rnd() * 55;
+      const d = 55 + rnd() * 45;
+      const geo = new THREE.PlaneGeometry(w, d, 5, 5);
+      geo.rotateX(-Math.PI / 2);
+      geo.rotateY(rnd() * Math.PI);
+      geo.translate(x, 0, z);
+      const pos = geo.attributes.position as THREE.BufferAttribute;
+      const base = new THREE.Color(palette[(rnd() * palette.length) | 0]);
+      const colors = new Float32Array(pos.count * 3);
+      for (let i = 0; i < pos.count; i++) {
+        const wx = pos.getX(i);
+        const wz = pos.getZ(i);
+        pos.setY(i, approxGround(wx, wz) + 0.06);
+        col.copy(base).multiplyScalar(0.94 + rnd() * 0.12);
+        colors[i * 3] = col.r;
+        colors[i * 3 + 1] = col.g;
+        colors[i * 3 + 2] = col.b;
+      }
+      geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+      geo.computeVertexNormals();
+      parts.push(geo);
+      accepted++;
+    }
+    if (!parts.length) return;
+    const mesh = new THREE.Mesh(mergeGeometries(parts)!, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }));
+    mesh.receiveShadow = true;
+    this.group.add(mesh);
+  }
+
+  private buildBushes(): void {
+    const rnd = mulberry32(6262);
+    const geo = new THREE.IcosahedronGeometry(0.8, 1);
+    const pp = geo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < pp.count; i++) {
+      const vx = pp.getX(i);
+      const vy = pp.getY(i);
+      const vz = pp.getZ(i);
+      const len = Math.hypot(vx, vy, vz) || 1;
+      const f = 0.9 + 0.18 * Math.sin((vx / len) * 11.1 + (vz / len) * 8.3 + 3.7);
+      pp.setXYZ(i, vx * f, vy * f * 0.62, vz * f);
+    }
+    geo.translate(0, 0.45, 0);
+    geo.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({ map: leafTexture(), roughness: 0.95 });
+    addWind(mat, 0.04);
+    const buckets = makeBuckets();
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const col = new THREE.Color();
+    let placed = 0;
+    let guard = 0;
+    while (placed < 800 && guard++ < 800 * 20) {
+      let x: number;
+      let z: number;
+      if (rnd() < 0.72) {
+        const sPos = rnd() * route.length;
+        const p = route.posAt(sPos);
+        const side = route.sideAt(sPos);
+        const off = (6 + 36 * Math.pow(rnd(), 1.5)) * (rnd() > 0.5 ? 1 : -1);
+        x = p.x + side.x * off;
+        z = p.z + side.z * off;
+        if (route.inTunnel(sPos) && Math.abs(off) < 18) continue;
+        let nearStation = false;
+        for (const st of route.stations) if (this.ringDiff(sPos, st.s) < 26) { nearStation = true; break; }
+        if (nearStation) continue;
+      } else {
+        x = -760 + rnd() * 1520;
+        z = -760 + rnd() * 1520;
+        if (route.distToTrack(x, z) < 14) continue;
+      }
+      if (this.onRoad(x, z)) continue;
+      const gy = approxGround(x, z);
+      const sc = 0.7 + rnd() * 1.5;
+      e.set(0, rnd() * Math.PI * 2, 0);
+      q.setFromEuler(e);
+      m4.compose(new THREE.Vector3(x, gy - 0.05, z), q, new THREE.Vector3(sc, sc * (0.8 + rnd() * 0.4), sc));
+      col.setHSL(0.25 + rnd() * 0.05, 0.32 + rnd() * 0.14, 0.3 + rnd() * 0.18);
+      buckets[chunkOfXZ(x, z)].push({ m: m4.clone(), c: col.clone() });
+      placed++;
+    }
+    for (const im of instancedFromBuckets(buckets, geo, mat)) {
+      im.receiveShadow = true;
+      this.group.add(im);
+    }
+  }
+
+  private buildSkylineWest(): void {
+    const rnd = mulberry32(7777);
+    const cx = -780;
+    const cz = -560;
+    for (let v = 0; v < 2; v++) {
+      const mat = new THREE.MeshStandardMaterial({
+        map: skylineTexture(700 + v * 29), color: 0xb9cbdd, roughness: 0.85,
+        emissive: 0x8899aa, emissiveMap: skylineTexture(700 + v * 29), emissiveIntensity: 0.22,
+      });
+      const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 12);
+      const m4 = new THREE.Matrix4();
+      const q = new THREE.Quaternion();
+      for (let i = 0; i < 12; i++) {
+        const x = cx + (rnd() - 0.5) * 300;
+        const z = cz + (rnd() - 0.5) * 240;
+        const w = 18 + rnd() * 20;
+        const h = 30 + rnd() * rnd() * 85;
+        const gy = approxGround(x, z);
+        m4.compose(new THREE.Vector3(x, gy + h / 2 - 4, z), q, new THREE.Vector3(w, h, w * (0.7 + rnd() * 0.5)));
+        inst.setMatrixAt(i, m4);
+      }
+      this.group.add(inst);
+    }
+  }
+
+  private buildTelegraphPoles(): void {
+    const poleGeo = (() => {
+      const parts: THREE.BufferGeometry[] = [];
+      const pole = new THREE.CylinderGeometry(0.09, 0.14, 6.6, 6);
+      pole.translate(0, 3.3, 0);
+      parts.push(pole);
+      const arm1 = new THREE.BoxGeometry(1.8, 0.12, 0.12);
+      arm1.translate(0, 6.05, 0);
+      parts.push(arm1);
+      const arm2 = new THREE.BoxGeometry(1.4, 0.11, 0.11);
+      arm2.translate(0, 5.55, 0);
+      parts.push(arm2);
+      return mergeGeometries(parts)!;
+    })();
+    const mat = new THREE.MeshStandardMaterial({ color: 0x5d4a36, roughness: 0.95 });
+    const buckets = makeBuckets();
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const tops: Array<{ s: number; ends: THREE.Vector3[] }> = [];
+    for (let s = 2; s < route.length; s += 47) {
+      if (!this.linesideClear(s)) continue;
+      const p = route.posAt(s);
+      const sd = route.sideAt(s);
+      const x = p.x - sd.x * 7.4;
+      const z = p.z - sd.z * 7.4;
+      const gy = approxGround(x, z);
+      e.set(0, Math.atan2(-sd.z, sd.x), 0);
+      q.setFromEuler(e);
+      m4.compose(new THREE.Vector3(x, gy - 0.1, z), q, new THREE.Vector3(1, 1, 1));
+      buckets[chunkOfXZ(x, z)].push({ m: m4.clone() });
+      const ends: THREE.Vector3[] = [];
+      for (const [lat, h] of [[-0.8, 6.05], [0.8, 6.05], [-0.6, 5.55], [0.6, 5.55]] as Array<[number, number]>) {
+        ends.push(new THREE.Vector3(x + sd.x * lat, gy + h, z + sd.z * lat));
+      }
+      tops.push({ s, ends });
+    }
+    for (const im of instancedFromBuckets(buckets, poleGeo, mat, true)) this.group.add(im);
+    const pts: number[] = [];
+    for (let i = 1; i < tops.length; i++) {
+      const a = tops[i - 1];
+      const b = tops[i];
+      if (b.s - a.s > 70) continue;
+      for (let w = 0; w < 4; w++) {
+        const pa = a.ends[w];
+        const pb = b.ends[w];
+        const SEG = 5;
+        let prev: THREE.Vector3 | null = null;
+        for (let k = 0; k <= SEG; k++) {
+          const t = k / SEG;
+          const sag = Math.sin(Math.PI * t) * (b.s - a.s) * 0.022;
+          const cur = new THREE.Vector3(
+            pa.x + (pb.x - pa.x) * t,
+            pa.y + (pb.y - pa.y) * t - sag,
+            pa.z + (pb.z - pa.z) * t,
+          );
+          if (prev) pts.push(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z);
+          prev = cur;
+        }
+      }
+    }
+    if (!pts.length) return;
+    const wireGeo = new THREE.BufferGeometry();
+    wireGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(pts), 3));
+    const wires = new THREE.LineSegments(wireGeo, new THREE.LineBasicMaterial({ color: 0x15171a, transparent: true, opacity: 0.55 }));
+    wires.frustumCulled = false;
+    this.group.add(wires);
+  }
+
+  private buildLinesideFence(): void {
+    const step = 3.8;
+    const postGeo = new THREE.BoxGeometry(0.09, 1.05, 0.09);
+    postGeo.translate(0, 0.52, 0);
+    const railGeo = new THREE.BoxGeometry(0.05, 0.07, step + 0.06);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x6b5a44, roughness: 0.95 });
+    const postBuckets = makeBuckets();
+    const railBuckets = makeBuckets();
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    for (const sign of [-1, 1]) {
+      let prev: { s: number; x: number; y: number; z: number } | null = null;
+      for (let s = 0; s < route.length; s += step) {
+        if (!this.linesideClear(s)) { prev = null; continue; }
+        const p = route.posAt(s);
+        const sd = route.sideAt(s);
+        const tn = route.tanAt(s);
+        const x = p.x + sd.x * 5.4 * sign;
+        const z = p.z + sd.z * 5.4 * sign;
+        const y = approxGround(x, z);
+        e.set(0, Math.atan2(tn.x, tn.z), 0);
+        q.setFromEuler(e);
+        m4.compose(new THREE.Vector3(x, y - 0.05, z), q, new THREE.Vector3(1, 1, 1));
+        postBuckets[chunkOfXZ(x, z)].push({ m: m4.clone() });
+        if (prev && s - prev.s < step * 1.6) {
+          for (const h of [0.62, 0.95]) {
+            const mx = (x + prev.x) / 2;
+            const mz = (z + prev.z) / 2;
+            m4.compose(new THREE.Vector3(mx, (y + prev.y) / 2 + h, mz), q, new THREE.Vector3(1, 1, 1));
+            railBuckets[chunkOfXZ(mx, mz)].push({ m: m4.clone() });
+          }
+        }
+        prev = { s, x, y, z };
+      }
+    }
+    for (const im of instancedFromBuckets(postBuckets, postGeo, mat)) { im.receiveShadow = true; this.group.add(im); }
+    for (const im of instancedFromBuckets(railBuckets, railGeo, mat)) { im.receiveShadow = true; this.group.add(im); }
+  }
+
+  private buildSignals(): void {
+    const grey = new THREE.MeshStandardMaterial({ color: 0x9aa0a6, roughness: 0.5, metalness: 0.6 });
+    const black = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.6, metalness: 0.3 });
+    const redMat = new THREE.MeshStandardMaterial({ color: 0x330d0b, emissive: 0xff2a1a, emissiveIntensity: 0.12, roughness: 0.4 });
+    const greenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 1.5, roughness: 0.4 });
+    const ladderParts: THREE.BufferGeometry[] = [];
+    for (const lx of [-0.15, 0.15]) {
+      const rail = new THREE.BoxGeometry(0.045, 3.9, 0.045);
+      rail.translate(lx, 1.95, -0.24);
+      ladderParts.push(rail);
+    }
+    for (let i = 0; i < 11; i++) {
+      const rung = new THREE.BoxGeometry(0.34, 0.04, 0.04);
+      rung.translate(0, 0.35 + i * 0.33, -0.24);
+      ladderParts.push(rung);
+    }
+    const ladderGeo = mergeGeometries(ladderParts)!;
+    const template = new THREE.Group();
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.11, 4.5, 8), grey);
+    post.position.y = 2.25;
+    post.castShadow = true;
+    template.add(post);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.44, 1.2, 0.3), black);
+    head.position.y = 3.95;
+    head.castShadow = true;
+    template.add(head);
+    template.add(new THREE.Mesh(ladderGeo, grey));
+    const lampT = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.07, 12), redMat);
+    lampT.rotation.x = Math.PI / 2;
+    lampT.position.set(0, 4.28, 0.18);
+    template.add(lampT);
+    const lampB = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.07, 12), greenMat);
+    lampB.rotation.x = Math.PI / 2;
+    lampB.position.set(0, 3.66, 0.18);
+    template.add(lampB);
+    for (let i = 0; i < 8; i++) {
+      const s = (0.075 + i * 0.117) * route.length;
+      if (route.inTunnel(s)) continue;
+      let nearStation = false;
+      for (const st of route.stations) if (this.ringDiff(s, st.s) < 70) { nearStation = true; break; }
+      if (nearStation) continue;
+      const p = route.posAt(s);
+      const sd = route.sideAt(s);
+      const tn = route.tanAt(s);
+      const x = p.x + sd.x * 4.7;
+      const z = p.z + sd.z * 4.7;
+      const sig = template.clone(true);
+      sig.position.set(x, approxGround(x, z) - 0.08, z);
+      sig.rotation.y = Math.atan2(tn.x, tn.z) + Math.PI;
+      this.group.add(sig);
     }
   }
 
