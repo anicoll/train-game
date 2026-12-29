@@ -334,3 +334,55 @@ export function cctvTexture(): THREE.Texture {
   g.fillRect(0, 148, 256, 6);
   return tex(c, 1, 1);
 }
+
+export function leafCardTexture(): THREE.Texture {
+  const [c, g] = canvas(256, 256);
+  const rnd = mulberry32(2027);
+  g.clearRect(0, 0, 256, 256);
+  const greens = ["#2f4d24", "#4a7038", "#557f42", "#3d6034", "#678c4a", "#86a860", "#243d1d"];
+  // branch strokes from bottom centre
+  g.strokeStyle = "rgba(74,58,40,0.85)";
+  g.lineWidth = 4;
+  for (let i = 0; i < 7; i++) {
+    g.beginPath();
+    g.moveTo(128, 256);
+    const ex = 40 + rnd() * 176;
+    const ey = 60 + rnd() * 110;
+    g.quadraticCurveTo(128 + (ex - 128) * 0.3, 190, ex, ey);
+    g.stroke();
+  }
+  for (let i = 0; i < 900; i++) {
+    const a = rnd() * Math.PI * 2;
+    const r = Math.pow(rnd(), 0.6) * 118;
+    const x = 128 + Math.cos(a) * r;
+    const y = 128 + Math.sin(a) * r * 0.92;
+    if (y > 252) continue;
+    g.fillStyle = greens[(rnd() * greens.length) | 0];
+    g.globalAlpha = 0.75 + rnd() * 0.25;
+    const w = 4 + rnd() * 9;
+    g.save();
+    g.translate(x, y);
+    g.rotate(rnd() * Math.PI);
+    g.beginPath();
+    g.ellipse(0, 0, w, w * 0.45, 0, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+  }
+  g.globalAlpha = 1;
+  const t2 = new THREE.CanvasTexture(c);
+  t2.colorSpace = THREE.SRGBColorSpace;
+  t2.anisotropy = 4;
+  return t2;
+}
+
+export function crossingMarkingTexture(): THREE.Texture {
+  const [c, g] = canvas(256, 256);
+  g.clearRect(0, 0, 256, 256);
+  g.strokeStyle = "rgba(232,197,58,0.9)";
+  g.lineWidth = 10;
+  for (let x = -256; x < 512; x += 42) {
+    g.beginPath(); g.moveTo(x, 256); g.lineTo(x + 256, 0); g.stroke();
+    g.beginPath(); g.moveTo(x + 256, 256); g.lineTo(x, 0); g.stroke();
+  }
+  return tex(c, 1, 1);
+}

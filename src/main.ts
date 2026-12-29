@@ -473,7 +473,7 @@ function animate(): void {
   if (phase !== "paused") {
     train.pose(s);
     train.update(rawDt, phase === "playing" ? v : 0, hud.power, hud.brake, lightsOn, doorsOpen, rainOn);
-    world.update(rawDt, s, targetIdx);
+    world.update(rawDt, s, targetIdx, !doorsOpen);
     const bell = scenery.update(rawDt, s, rainOn, camera.position);
     if (bell && phase === "playing") audio.bell();
   }

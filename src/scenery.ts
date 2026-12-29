@@ -2,7 +2,8 @@ import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { route } from "./track";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
-import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture } from "./textures";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture, leafCardTexture, crossingMarkingTexture } from "./textures";
 import { pbrMaterial } from "./pbr";
 
 const smooth = (a: number, b: number, x: number) => {
@@ -78,7 +79,9 @@ export class Scenery {
   constructor() {
     this.buildClouds();
     this.buildTrees();
+    this.buildCardTrees();
     this.buildGrassTufts();
+    this.buildBoulders();
     this.buildTown();
     this.buildSkyline();
     for (const c of route.crossings) this.buildCrossing(c.s);
@@ -139,7 +142,7 @@ export class Scenery {
       merged.computeVertexNormals();
       return merged;
     })();
-    const N = 700;
+    const N = 420;
     const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.95 }), N);
     const canopyMat = new THREE.MeshStandardMaterial({ map: leafTexture(), roughness: 0.95 });
     addWind(canopyMat, 0.05);
@@ -167,7 +170,7 @@ export class Scenery {
       col.setHSL(0.25 + rnd() * 0.05, 0.28 + rnd() * 0.14, 0.52 + rnd() * 0.24);
       canopies.setColorAt(placed, col);
       placed++;
-      if (placed >= 450) break;
+      if (placed >= 280) break;
     }
     while (placed < N) {
       const sPos = rnd() * route.length;
@@ -267,6 +270,99 @@ export class Scenery {
     }
     tufts.count = placed;
     this.group.add(tufts);
+  }
+
+  private buildCardTrees(): void {
+    const rnd = mulberry32(31415);
+    const cardParts: THREE.BufferGeometry[] = [];
+    for (const ry of [0, Math.PI / 3, (2 * Math.PI) / 3]) {
+      const pl = new THREE.PlaneGeometry(5.4, 4.8);
+      pl.translate(0, 4.4, 0);
+      pl.rotateY(ry);
+      cardParts.push(pl);
+    }
+    const cardGeo = mergeGeometries(cardParts)!;
+    const cardMat = new THREE.MeshStandardMaterial({
+      map: leafCardTexture(), alphaTest: 0.38, side: THREE.DoubleSide, roughness: 0.95,
+    });
+    addWind(cardMat, 0.16);
+    const COUNT = 550;
+    const cards = new THREE.InstancedMesh(cardGeo, cardMat, COUNT);
+    const trunkGeo = new THREE.CylinderGeometry(0.14, 0.3, 3.0, 7);
+    trunkGeo.translate(0, 1.5, 0);
+    const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x4f3d2c, roughness: 0.95 }), COUNT);
+    trunks.castShadow = true;
+    const m4 = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const col = new THREE.Color();
+    let placed = 0;
+    let guard = 0;
+    while (placed < COUNT && guard++ < COUNT * 30) {
+      let x: number;
+      let z: number;
+      if (rnd() < 0.62) {
+        const sPos = rnd() * route.length;
+        const pp = route.posAt(sPos);
+        const side = route.sideAt(sPos);
+        const off = (9 + 46 * Math.pow(rnd(), 1.4)) * (rnd() > 0.5 ? 1 : -1);
+        x = pp.x + side.x * off;
+        z = pp.z + side.z * off;
+        if (route.inTunnel(sPos) || route.nearTunnelAhead(sPos, 30)) continue;
+      } else {
+        x = -760 + rnd() * 1520;
+        z = -760 + rnd() * 1520;
+        if (route.distToTrack(x, z) < 24) continue;
+      }
+      if (this.onRoad(x, z)) continue;
+      if (route.distToTrack(x, z) < 8) continue;
+      const gy = approxGround(x, z);
+      const sc = 0.85 + rnd() * 0.9;
+      e.set(0, rnd() * Math.PI * 2, 0);
+      q.setFromEuler(e);
+      m4.compose(new THREE.Vector3(x, gy - 0.08, z), q, new THREE.Vector3(sc, sc * (0.95 + rnd() * 0.3), sc));
+      cards.setMatrixAt(placed, m4);
+      trunks.setMatrixAt(placed, m4);
+      col.setHSL(0.25 + rnd() * 0.05, 0.32 + rnd() * 0.16, 0.55 + rnd() * 0.3);
+      cards.setColorAt(placed, col);
+      placed++;
+    }
+    cards.count = placed;
+    trunks.count = placed;
+    this.group.add(cards, trunks);
+  }
+
+  private buildBoulders(): void {
+    const loader = new GLTFLoader();
+    const url = `${import.meta.env.BASE_URL}models/boulder_01/boulder_01_1k.gltf`;
+    loader.load(url, (gltf) => {
+      const rnd = mulberry32(2718);
+      const src = gltf.scene;
+      src.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          o.castShadow = true;
+          o.receiveShadow = true;
+        }
+      });
+      let placed = 0;
+      let guard = 0;
+      while (placed < 7 && guard++ < 300) {
+        const sPos = rnd() * route.length;
+        const pp = route.posAt(sPos);
+        const side = route.sideAt(sPos);
+        const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
+        const x = pp.x + side.x * off;
+        const z = pp.z + side.z * off;
+        if (this.onRoad(x, z)) continue;
+        const clone = src.clone(true);
+        const sc = 0.5 + rnd() * 1.1;
+        clone.scale.setScalar(sc);
+        clone.rotation.y = rnd() * Math.PI * 2;
+        clone.position.set(x, approxGround(x, z) - 0.12 * sc, z);
+        this.group.add(clone);
+        placed++;
+      }
+    }, undefined, () => { /* boulders are dressing; absence is fine */ });
   }
 
   private buildTown(): void {
@@ -431,6 +527,19 @@ export class Scenery {
     road.rotation.y = Math.PI / 2;
     road.receiveShadow = true;
     g.add(road);
+    const hatch = new THREE.Mesh(
+      new THREE.PlaneGeometry(6.6, 6.4),
+      new THREE.MeshStandardMaterial({ map: crossingMarkingTexture(), transparent: true, roughness: 0.85, polygonOffset: true, polygonOffsetFactor: -1 }),
+    );
+    hatch.rotation.x = -Math.PI / 2;
+    hatch.position.set(0, 0.15, 0);
+    g.add(hatch);
+    for (const [lx, lz] of [[-5.4, -1.7], [5.4, 1.7]] as Array<[number, number]>) {
+      const stopLine = new THREE.Mesh(new THREE.PlaneGeometry(0.55, 3.1), new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.85 }));
+      stopLine.rotation.x = -Math.PI / 2;
+      stopLine.position.set(lx, 0.14, lz);
+      g.add(stopLine);
+    }
     for (let u = -roadLen / 2 + 4; u < roadLen / 2; u += 6) {
       const dash = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 2.6), new THREE.MeshStandardMaterial({ color: 0xd8d2b8, roughness: 0.8 }));
       dash.rotation.x = -Math.PI / 2;
