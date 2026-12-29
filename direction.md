@@ -46,6 +46,15 @@ restart, sound, bundled fonts, local loading) with critic passes recorded in
 - Build hash freeze + final critic wave: single written/browser critic pass on the
   shipped build (solo-equivalent), recorded in `playtest.md`.
 
+## Recalibration (operator, 2026-12-29, after V3)
+Near-photographic realism is explicitly NOT the target — the overhaul drifted
+into it. Bar: clearly better quality than the pre-overhaul build, cohesive
+kid-friendly stylised-realistic, no glaring low-quality tells. Concept sheets
+are inspiration above target, not a pass gate. No more realism-chasing slices;
+remaining work is player-visible polish only. The 8/10 photoreal ship gate is
+waived by this recalibration (critic A scored 3/10 against the old bar; its
+jank-only defects were triaged into polish/recalibration-fixes).
+
 ## Design decisions
 - Route: one scenic loop (~2.4 km) — 4 stations, 1 tunnel, 2 level crossings,
   village + distant city skyline. Loop = no reversing/terminus complexity for kids.

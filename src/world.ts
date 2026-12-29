@@ -76,6 +76,7 @@ export class World {
   group = new THREE.Group();
   sun!: THREE.DirectionalLight;
   sunDir = new THREE.Vector3(-0.45, 0.62, -0.35).normalize();
+  rainSky = { value: 0 };
   hemi!: THREE.HemisphereLight;
   tunnelDark = 0;
   wetMaterials: THREE.MeshStandardMaterial[] = [];
@@ -114,6 +115,7 @@ export class World {
       new THREE.ShaderMaterial({
         side: THREE.BackSide, depthWrite: false, fog: false,
         uniforms: {
+          uRain: this.rainSky,
           sunDir: { value: this.sunDir },
           zenith: { value: new THREE.Color(0x2a5ea6) },
           horizon: { value: new THREE.Color(0xbfd9ee) },
@@ -121,14 +123,17 @@ export class World {
         },
         vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
         fragmentShader: `
-          varying vec3 vDir; uniform vec3 sunDir; uniform vec3 zenith; uniform vec3 horizon; uniform vec3 groundGlow;
+          varying vec3 vDir; uniform vec3 sunDir; uniform vec3 zenith; uniform vec3 horizon; uniform vec3 groundGlow; uniform float uRain;
           void main(){
             float h = clamp(vDir.y, -1.0, 1.0);
-            vec3 col = h > 0.0 ? mix(horizon, zenith, pow(h, 0.55)) : mix(horizon, groundGlow, clamp(-h*3.0,0.0,1.0));
+            vec3 zen = mix(zenith, vec3(0.36, 0.42, 0.48), uRain);
+            vec3 hor = mix(horizon, vec3(0.62, 0.68, 0.73), uRain);
+            vec3 col = h > 0.0 ? mix(hor, zen, pow(h, 0.55)) : mix(hor, groundGlow, clamp(-h*3.0,0.0,1.0));
             float d = max(dot(vDir, sunDir), 0.0);
-            col += vec3(1.0, 0.95, 0.82) * pow(d, 900.0) * 4.0;
-            col += vec3(1.0, 0.92, 0.72) * pow(d, 24.0) * 0.32;
-            col += vec3(0.9, 0.88, 0.75) * pow(d, 3.0) * 0.07;
+            float sunAmt = 1.0 - uRain * 0.88;
+            col += vec3(1.0, 0.95, 0.82) * pow(d, 900.0) * 4.0 * sunAmt;
+            col += vec3(1.0, 0.92, 0.72) * pow(d, 24.0) * 0.32 * sunAmt;
+            col += vec3(0.9, 0.88, 0.75) * pow(d, 3.0) * 0.07 * sunAmt;
             gl_FragColor = vec4(col, 1.0);
           }`,
       }),

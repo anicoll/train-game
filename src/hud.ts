@@ -61,6 +61,7 @@ export class Hud {
     wrap.id = id;
     const tagEl = el("div", "tag", tag);
     void tagCls;
+    if (!tag) tagEl.style.display = "none";
     const topBtn = el("button", "leverEnd", topLabel);
     const lever = el("div", "lever");
     lever.innerHTML = `<div class="slot"></div><div class="ticks"><i></i><i></i><i></i><i></i><i></i></div>`;
@@ -94,8 +95,17 @@ export class Hud {
     return wrap;
   }
 
+  private gameHud!: HTMLElement;
+
+  setGameHudVisible(on: boolean): void {
+    this.gameHud?.classList.toggle("hudHidden", !on);
+  }
+
   private build(): void {
     const root = document.body;
+    this.gameHud = el("div", "hudHidden");
+    this.gameHud.id = "gameHud";
+    root.appendChild(this.gameHud);
     this.rainGlass = el("div", "", "");
     this.rainGlass.id = "rainGlass";
     root.appendChild(this.rainGlass);
@@ -104,7 +114,7 @@ export class Hud {
     topLeft.id = "topLeft";
     topLeft.innerHTML = `<div class="logo">Little Conductor Line</div><div class="core" id="coreLabel">Simulation core: starting…</div>`;
     this.coreEl = topLeft.querySelector("#coreLabel")!;
-    root.appendChild(topLeft);
+    this.gameHud.appendChild(topLeft);
 
     const card = el("div", "panel");
     card.id = "stationCard";
@@ -113,7 +123,7 @@ export class Hud {
     this.stName = card.querySelector("#stName")!;
     this.stMeta = card.querySelector("#stMeta")!;
     this.stBar = card.querySelector("#stBar")!;
-    root.appendChild(card);
+    this.gameHud.appendChild(card);
 
     const topRight = el("div");
     topRight.id = "topRight";
@@ -134,15 +144,15 @@ export class Hud {
     camBtn.addEventListener("click", () => this.cb.onCamera());
     pauseBtn.addEventListener("click", () => this.cb.onPause());
     topRight.append(stars, pax, this.rainBtn, this.soundBtn, camBtn, pauseBtn);
-    root.appendChild(topRight);
+    this.gameHud.appendChild(topRight);
 
     this.coachEl = el("div", "panel");
     this.coachEl.id = "coach";
-    root.appendChild(this.coachEl);
+    this.gameHud.appendChild(this.coachEl);
 
     const toastEl = el("div", "panel");
     toastEl.id = "toast";
-    root.appendChild(toastEl);
+    this.gameHud.appendChild(toastEl);
 
     const speedo = el("div");
     speedo.id = "speedo";
@@ -156,9 +166,9 @@ export class Hud {
       <div id="speedNum">0</div><div id="speedUnit">km/h</div>`;
     this.speedArc = speedo.querySelector("#speedArc")!;
     this.speedNum = speedo.querySelector("#speedNum")!;
-    root.appendChild(speedo);
+    this.gameHud.appendChild(speedo);
 
-    root.appendChild(this.leverWrap("powerWrap", "GO ▲", "", "power", "▲ GO", "▼ BRAKE"));
+    this.gameHud.appendChild(this.leverWrap("powerWrap", "", "", "power", "▲ GO", "▼ BRAKE"));
 
     const verbs = el("div", "verblabels");
     this.hornBtn = el("button", "verb", `<span class="glyph">♪</span><span>HORN</span>`) as HTMLButtonElement;
@@ -176,7 +186,7 @@ export class Hud {
     this.lightsBtn.addEventListener("click", () => this.cb.onLights());
     this.doorsBtn.addEventListener("click", () => this.cb.onDoors());
     verbs.append(this.hornBtn, this.lightsBtn, this.doorsBtn);
-    root.appendChild(verbs);
+    this.gameHud.appendChild(verbs);
 
     this.buildOverlays(root);
     this.syncLevers();

@@ -150,6 +150,7 @@ function startRide(m: PlayMode): void {
   resetRide();
   phase = "playing";
   hud.showTitle(false);
+  hud.setGameHudVisible(true);
   toast(m === "timetable" ? `Next stop: ${route.stations[targetIdx].name} — mind the green zone!` : "Free roam! Visit any station you like.");
 }
 
@@ -484,6 +485,7 @@ function animate(): void {
   world.hemi.intensity = THREE.MathUtils.lerp(0.25, 0.22, rainAmt) * (1 - dry * 0.72);
   scene.environmentIntensity = 0.45 * (1 - dry * 0.85);
   (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(0.00065, 0.0019, rainAmt);
+  world.rainSky.value = rainAmt;
 
   updateCamera(rawDt);
 

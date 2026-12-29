@@ -115,3 +115,8 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 
 #vignette { position: absolute; inset: 0; z-index: 5; pointer-events: none;
   background: radial-gradient(ellipse at center, transparent 58%, rgba(4, 10, 16, 0.32) 100%); }
+
+#gameHud { position: absolute; inset: 0; z-index: 20; pointer-events: none; }
+#gameHud > * { pointer-events: auto; }
+#gameHud.hudHidden > * { display: none !important; }
+#gameHud #speedo, #gameHud .verblabels { pointer-events: none; }

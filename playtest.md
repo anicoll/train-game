@@ -97,3 +97,9 @@ Build hash: `51de20752480cd84e5fa5c5b66a9b1a052365b677f1a1889651278a803edef9e`
   stop lines, asphalt roads.
 - Browser evidence: crossing chase (hatch, waiting cars, roof pods), trackside
   card trees, serve still 5 pax / 2 stars. Zero console errors.
+
+Hash provenance note: the V3 hash above used default-locale `sort`. With
+`LC_ALL=C sort -z` the same dist/ hashes to
+959822e5d1e1f9064580961610d48e048a474370ee4776dc507e55c4c7f0f029 (critic A's
+recomputation). Use LC_ALL=C for future hashes:
+`find dist -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do printf '%s\0' "${f#dist/}"; cat "$f"; done | sha256sum`
