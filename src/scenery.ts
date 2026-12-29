@@ -552,7 +552,7 @@ export class Scenery {
     }
     for (const rig of this.crossings) {
       const ahead = route.distAhead(trainS, rig.s);
-      const tailAhead = route.distAhead(trainS - 79, rig.s);
+      const tailAhead = route.distAhead(trainS - 74, rig.s);
       const nowActive = ahead < 175 || tailAhead < 92;
       if (nowActive && !rig.active) bellEdge = true;
       rig.active = nowActive;

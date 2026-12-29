@@ -248,3 +248,89 @@ export function grassBladeTexture(): THREE.Texture {
   t.anisotropy = 4;
   return t;
 }
+
+// 2048x512 transparent livery decal: cream window band, waist stripe, panel
+// seams, door outlines, grime. Real glass geometry sits over the band.
+export function trainDecalTexture(): THREE.Texture {
+  const [c, g] = canvas(2048, 512);
+  const rnd = mulberry32(515);
+  g.clearRect(0, 0, 2048, 512);
+  // cream band behind windows (canvas y 90..300 of 512 -> side plane middle-upper)
+  g.fillStyle = "#e8e2d2";
+  g.fillRect(0, 92, 2048, 208);
+  g.fillStyle = "#14555a";
+  g.fillRect(0, 300, 2048, 26);
+  g.fillStyle = "#e8b33a";
+  g.fillRect(0, 326, 2048, 7);
+  // panel seams every ~2.5 m (128 px)
+  g.fillStyle = "rgba(10,14,18,0.35)";
+  for (let x = 64; x < 2048; x += 128) g.fillRect(x, 60, 3, 420);
+  // door outlines at door centres (canvas x maps -10.1..10.1 m to 0..2048)
+  const doorX = (z: number) => ((z + 10.1) / 20.2) * 2048;
+  g.strokeStyle = "rgba(10,14,18,0.55)";
+  g.lineWidth = 4;
+  for (const dz of [-5.4, 5.4]) {
+    const cx = doorX(dz);
+    g.strokeRect(cx - 66, 118, 132, 300);
+    g.fillStyle = "rgba(10,14,18,0.6)";
+    g.fillRect(cx + 44, 250, 10, 26);
+    g.fillStyle = "rgba(10,14,18,0.55)";
+  }
+  // window frames (dark surrounds; glossy glass geometry overlays centres)
+  g.fillStyle = "#151a1f";
+  const winZ = [-8.7, -7.0, -3.9, -2.2, -0.5, 1.2, 2.9, 7.0, 8.7];
+  for (const z of winZ) {
+    const cx = doorX(z);
+    g.fillRect(cx - 78, 128, 156, 120);
+  }
+  // grime: streaks below windows, splash gradient at skirt
+  for (let i = 0; i < 260; i++) {
+    g.fillStyle = rnd() > 0.5 ? "rgba(20,24,20,0.16)" : "rgba(40,38,30,0.14)";
+    const x = rnd() * 2048;
+    const y = 250 + rnd() * 60;
+    g.fillRect(x, y, 2 + rnd() * 3, 30 + rnd() * 90);
+  }
+  const grad = g.createLinearGradient(0, 400, 0, 512);
+  grad.addColorStop(0, "rgba(38,36,30,0)");
+  grad.addColorStop(1, "rgba(38,36,30,0.55)");
+  g.fillStyle = grad;
+  g.fillRect(0, 400, 2048, 112);
+  // soot under roof edge
+  const soot = g.createLinearGradient(0, 0, 0, 90);
+  soot.addColorStop(0, "rgba(24,26,28,0.5)");
+  soot.addColorStop(1, "rgba(24,26,28,0)");
+  g.fillStyle = soot;
+  g.fillRect(0, 0, 2048, 90);
+  const t = tex(c, 1, 1);
+  t.anisotropy = 8;
+  return t;
+}
+
+export function awsTexture(): THREE.Texture {
+  const [c, g] = canvas(128, 128);
+  for (let i = 0; i < 8; i++) {
+    g.fillStyle = i % 2 ? "#151515" : "#f2c418";
+    g.beginPath();
+    g.moveTo(64, 64);
+    g.arc(64, 64, 62, (i * Math.PI) / 4, ((i + 1) * Math.PI) / 4);
+    g.fill();
+  }
+  return tex(c, 1, 1);
+}
+
+export function cctvTexture(): THREE.Texture {
+  const [c, g] = canvas(256, 160);
+  const grad = g.createLinearGradient(0, 0, 0, 160);
+  grad.addColorStop(0, "#8fb6cc");
+  grad.addColorStop(0.55, "#5d7d8f");
+  grad.addColorStop(0.56, "#3c4654");
+  grad.addColorStop(1, "#2c333d");
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 256, 160);
+  g.fillStyle = "rgba(240,244,248,0.9)";
+  g.font = "bold 20px system-ui";
+  g.fillText("DOORS", 14, 30);
+  g.fillStyle = "rgba(255,220,120,0.95)";
+  g.fillRect(0, 148, 256, 6);
+  return tex(c, 1, 1);
+}
