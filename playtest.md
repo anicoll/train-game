@@ -1,0 +1,56 @@
+# Playtest log — Little Conductor Line
+
+Build hash (sha256 over sorted dist files, path + NUL + contents):
+`3bbbd97dfc476fbeb6820b0c0f8c09841aac5e07ac3abbd6bbdfa66b6cc79984`
+(dist 800K total; JS 571K / 150K gzip; Blood sim.wasm 3.2K)
+
+Mode: full-mode attempted, small-mode delivery (see direction.md waivers).
+Critic evidence below is from driving the real build in headless Chromium
+(system Chromium, SwiftShader WebGL) with CDP keyboard/mouse input — the same
+public controls a player uses. Headless fps is far below a real GPU, and game
+time dilates (dt clamp 0.05s), so speeds in the probe run low; positions,
+state transitions and DOM readouts are the evidence, not lap times.
+
+## Verified rounds (probe: /tmp/train-probe/probe.mjs + probe2.mjs)
+
+Round 1 — title → timetable → drive → brake → chase:
+- Title screen renders over live 3D (orbit camera at Sunnybrook) ✓ screenshot 01
+- Clicking Timetable Ride starts cab view, coach "Push the POWER lever up to go!" ✓ 02
+- ArrowUp nudges power; tutorial advances to "Push POWER again — feel the speed!" ✓
+- ArrowDown braking returns speed readout to 0 ✓
+- C cycles to chase view; station card shows Oakham, 527 m ✓ 05
+
+Round 2 — serve / tunnel / crossing (?s= start-offset param, documented debug):
+- Stopped in Oakham zone + Enter opens doors: passengers 0→5, stars 0→2,
+  DOORS button active, station card turns green ✓ 06
+- Lights (L) on before tunnel; headlight cone + spot illuminate the bore,
+  tunnel fixtures and portal hill visible from cab ✓ 07
+- At crossing: barriers lowered, cars queued both sides, signals present,
+  coach prompts horn ✓ 08
+
+Blood core:
+- `blood test` 7/7, `blood check` ok, `blood lint` 0 findings (v0.0.26)
+- WASM built locally (wasm-ld 23.1.7 extracted to /tmp) and exercised in Node:
+  exports memory/tg_step/tg_stars/tg_version; tg_version()=26; tg_stars(3)=3;
+  tg_step accelerates per physics (accel 1.15 at full power, v=0) ✓
+- In browser the HUD badge reads "Blood/WASM sim core v0.0.26" — the shipped
+  page really runs the Blood module, TS mirror only as fallback ✓
+
+## Defects / polish debt (next slices, not blockers)
+- Ground texture still reads patchy/quilted at distance; soften further.
+- Cab dash face labels (SPEED/POWER/BRAKE) sit partly under the HUD buttons.
+- Cab side walls are plain slabs; add window frames/handles later.
+- Distant skyline is very fog-pale from the south loop (intended haze, watch).
+- No full-loop timetable completion timed in probe (headless dilation);
+  win overlay path is code-reviewed but not yet driven end-to-end.
+- Audio is synthesized and starts on first gesture; not audible in headless
+  evidence (speaker check needed on a real device).
+
+## Gate card (self-assessment, small-mode slice)
+- Playable core loop (drive → stop → doors → passengers → stars): PASS (browser)
+- Tunnels + lights, horn + crossings with traffic: PASS (browser screenshots)
+- Blood/WASM core shipped and running: PASS (Node + browser badge)
+- Realistic look (sky/sun/trees/town/skyline/rain): PARTIAL (rain toggle wired,
+  not screenshot-verified; terrain patchiness above)
+- Full-mode AAA gates (concept sheets, sourced models, 8/10 critic waves,
+  trailer): WAIVED in direction.md — not claimed.
