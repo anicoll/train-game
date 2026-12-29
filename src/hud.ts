@@ -52,6 +52,7 @@ export class Hud {
   private paxEl!: HTMLElement;
   private rainBtn!: HTMLButtonElement;
   private soundBtn!: HTMLButtonElement;
+  private winAnim = 0;
 
   constructor(cb: HudCallbacks) {
     this.cb = cb;
@@ -64,12 +65,12 @@ export class Hud {
     const tagEl = el("div", "tag", tag);
     void tagCls;
     if (!tag) tagEl.style.display = "none";
-    const topBtn = el("button", "leverEnd", topLabel);
+    const topBtn = el("button", "leverEnd leverUp", topLabel);
     const lever = el("div", "lever");
-    lever.innerHTML = `<div class="slot"></div><div class="ticks"><i></i><i></i><i></i><i></i><i></i></div>`;
+    lever.innerHTML = `<div class="slot"></div><div class="centerNotch" aria-hidden="true"></div><div class="ticks"><i></i><i></i><i></i><i></i><i></i></div>`;
     const handle = el("div", "handle");
     lever.appendChild(handle);
-    const botBtn = el("button", "leverEnd", botLabel);
+    const botBtn = el("button", "leverEnd leverDown", botLabel);
     wrap.append(tagEl, topBtn, lever, botBtn);
     if (kind === "brake") this.brakeHandle = handle; else this.powerHandle = handle;
     const apply = (clientY: number) => {
@@ -103,8 +104,48 @@ export class Hud {
     this.gameHud?.classList.toggle("hudHidden", !on);
   }
 
+  private injectPolishStyles(): void {
+    if (document.getElementById("hudPolishStyles")) return;
+    const style = document.createElement("style");
+    style.id = "hudPolishStyles";
+    style.textContent = `
+#speedArc { transition: filter 0.2s ease; }
+.speedTick { stroke: rgba(255,255,255,0.92); stroke-width: 3; stroke-linecap: round; }
+.speedTickMinor { stroke: rgba(255,255,255,0.5); stroke-width: 2; stroke-linecap: round; }
+.speedTickLabel { fill: rgba(255,255,255,0.9); font-size: 12px; font-weight: 800; }
+#stationCard.inzone { animation: hudZonePulse 0.9s ease-in-out infinite alternate; }
+@keyframes hudZonePulse { from { box-shadow: 0 8px 24px rgba(0,0,0,0.35), 0 0 0 2px rgba(127,227,136,0.35); } to { box-shadow: 0 8px 24px rgba(0,0,0,0.35), 0 0 18px 4px rgba(127,227,136,0.55); } }
+#stationCard.inzone #stBar { animation: hudBarPulse 0.9s ease-in-out infinite alternate; }
+@keyframes hudBarPulse { from { filter: brightness(1); } to { filter: brightness(1.45) drop-shadow(0 0 5px rgba(127,227,136,0.9)); } }
+#stationCard.inzone .meta { color: #c2f7cb; animation: hudMetaPulse 0.9s ease-in-out infinite alternate; }
+@keyframes hudMetaPulse { from { opacity: 0.8; } to { opacity: 1; } }
+.verb, .iconbtn, .bigbtn, .leverEnd { transition: transform 0.08s ease, box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease; }
+.verb:active, .iconbtn:active, .bigbtn:active, .leverEnd:active { transform: scale(0.92) translateY(2px); }
+#btnHorn.active { box-shadow: 0 0 0 3px rgba(255,180,107,0.55), 0 0 20px rgba(255,180,107,0.65), 0 8px 20px rgba(0,0,0,0.35); }
+#btnLights.active, #btnDoors.active { box-shadow: 0 0 0 3px rgba(127,227,136,0.5), 0 0 20px rgba(127,227,136,0.6), 0 8px 20px rgba(0,0,0,0.35); }
+#btnDoors.needed { animation: hudNeededPulse 0.8s ease-in-out infinite alternate; }
+@keyframes hudNeededPulse { from { box-shadow: 0 0 0 0 rgba(255,209,102,0.5); } to { box-shadow: 0 0 0 6px rgba(255,209,102,0.12); } }
+#coach.show { animation: hudCoachIn 0.32s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
+@keyframes hudCoachIn { from { opacity: 0; transform: translate(-50%, -12px) scale(0.94); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
+#winScreen.show .card { animation: hudWinPop 0.5s cubic-bezier(0.2, 1.35, 0.4, 1) both; }
+@keyframes hudWinPop { from { opacity: 0; transform: scale(0.82) translateY(16px); } to { opacity: 1; transform: scale(1) translateY(0); } }
+.winStarCount { display: inline-block; color: #ffd166; font-weight: 900; }
+.winPaxCount { display: inline-block; color: #9fd8ff; font-weight: 900; }
+.lever .centerNotch { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 34px; height: 5px; border-radius: 3px; background: #ffd166; box-shadow: 0 0 8px rgba(255,209,102,0.85), 0 0 0 2px rgba(10,16,24,0.35); pointer-events: none; }
+.lever .centerNotch::before, .lever .centerNotch::after { content: ""; position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 50%; background: #ffd166; transform: translateY(-50%); }
+.lever .centerNotch::before { left: -12px; }
+.lever .centerNotch::after { right: -12px; }
+#powerWrap .leverEnd { min-width: 92px; letter-spacing: 0.6px; }
+#powerWrap .leverUp { border-color: #7fe388; color: #c8f7cf; background: rgba(28,110,52,0.55); }
+#powerWrap .leverDown { border-color: #ff9a8a; color: #ffd2c9; background: rgba(158,43,37,0.5); }
+@media (prefers-reduced-motion: reduce) { #stationCard.inzone, #stationCard.inzone #stBar, #stationCard.inzone .meta, #btnDoors.needed, #coach.show, #winScreen.show .card { animation: none !important; } }
+`;
+    document.head.appendChild(style);
+  }
+
   private build(): void {
     const root = document.body;
+    this.injectPolishStyles();
     this.gameHud = el("div", "hudHidden");
     this.gameHud.id = "gameHud";
     root.appendChild(this.gameHud);
@@ -163,6 +204,18 @@ export class Hud {
       <svg viewBox="0 0 300 165">
         <path d="M 30 155 A 125 125 0 0 1 270 155" fill="none" stroke="rgba(10,16,24,0.55)" stroke-width="26" stroke-linecap="round"/>
         <path id="speedArc" d="M 30 155 A 125 125 0 0 1 270 155" fill="none" stroke="#7fe388" stroke-width="16" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/>
+        <line class="speedTick" x1="40" y1="155" x2="12" y2="155"/>
+        <line class="speedTickMinor" x1="41" y1="110" x2="28" y2="104"/>
+        <line class="speedTick" x1="72" y1="77" x2="52" y2="57"/>
+        <line class="speedTickMinor" x1="105" y1="46" x2="100" y2="33"/>
+        <line class="speedTick" x1="150" y1="45" x2="150" y2="17"/>
+        <line class="speedTickMinor" x1="195" y1="46" x2="200" y2="33"/>
+        <line class="speedTick" x1="228" y1="77" x2="248" y2="57"/>
+        <line class="speedTickMinor" x1="259" y1="110" x2="272" y2="104"/>
+        <line class="speedTick" x1="260" y1="155" x2="288" y2="155"/>
+        <text class="speedTickLabel" x="88" y="93" text-anchor="middle">25</text>
+        <text class="speedTickLabel" x="150" y="67" text-anchor="middle">50</text>
+        <text class="speedTickLabel" x="212" y="93" text-anchor="middle">75</text>
         <text x="34" y="148" fill="#fff" font-size="15" font-weight="800">slow</text>
         <text x="232" y="148" fill="#fff" font-size="15" font-weight="800">fast</text>
       </svg>
@@ -171,7 +224,7 @@ export class Hud {
     this.speedNum = speedo.querySelector("#speedNum")!;
     this.gameHud.appendChild(speedo);
 
-    this.gameHud.appendChild(this.leverWrap("powerWrap", "", "", "power", "▲ GO", "▼ BRAKE"));
+    this.gameHud.appendChild(this.leverWrap("powerWrap", "", "", "power", "▲ POWER", "▼ BRAKE"));
 
     const verbs = el("div", "verblabels");
     this.hornBtn = el("button", "verb", `<span class="glyph">♪</span><span>HORN</span>`) as HTMLButtonElement;
@@ -286,14 +339,21 @@ export class Hud {
   setSpeed(kmh: number): void {
     const c = this.hudCache;
     const frac = Math.min(1, kmh / 100);
+    const col = kmh > 82 ? "#ff9a5a" : kmh > 58 ? "#ffd166" : "#7fe388";
+    let arcDirty = false;
     if (Math.abs(frac - c.arc) > 0.0005) {
       c.arc = frac;
+      arcDirty = true;
       this.speedArc.setAttribute("stroke-dashoffset", String(100 - frac * 100));
     }
-    const col = kmh > 82 ? "#ff9a5a" : kmh > 58 ? "#ffd166" : "#7fe388";
     if (col !== c.arcCol) {
       c.arcCol = col;
+      arcDirty = true;
       this.speedArc.setAttribute("stroke", col);
+    }
+    if (arcDirty) {
+      const glow = 2 + Math.max(0, frac) * 12;
+      this.speedArc.style.filter = `drop-shadow(0 0 ${glow.toFixed(1)}px ${col})`;
     }
     const rounded = Math.round(kmh);
     if (rounded !== c.speed) {
@@ -345,7 +405,9 @@ export class Hud {
       this.coachEl.classList.remove("show");
       this.coachEl.innerHTML = "";
     } else {
+      this.coachEl.classList.remove("show");
       this.coachEl.innerHTML = `<span class="dot"></span><span>${text}</span>`;
+      void this.coachEl.offsetWidth;
       this.coachEl.classList.add("show");
     }
     document.querySelectorAll(".highlight").forEach((e) => e.classList.remove("highlight"));
@@ -367,7 +429,21 @@ export class Hud {
   showTitle(on: boolean): void { this.titleEl.classList.toggle("show", on); }
   showPause(on: boolean): void { this.pauseEl.classList.toggle("show", on); }
   showWin(on: boolean, stars: number, pax: number): void {
-    if (on) this.winStats.textContent = `You visited every station, earned ★ ${stars} stars and carried ${pax} passengers. Great driving, conductor!`;
+    window.cancelAnimationFrame(this.winAnim);
+    if (on) {
+      this.winStats.innerHTML = `You visited every station, earned ★ <span class="winStarCount">0</span> stars and carried <span class="winPaxCount">0</span> passengers. Great driving, conductor!`;
+      const starEl = this.winStats.querySelector(".winStarCount");
+      const paxEl = this.winStats.querySelector(".winPaxCount");
+      const t0 = performance.now();
+      const tick = (now: number) => {
+        const t = Math.min(1, (now - t0) / 900);
+        const eased = 1 - Math.pow(1 - t, 3);
+        if (starEl) starEl.textContent = String(Math.round(stars * eased));
+        if (paxEl) paxEl.textContent = String(Math.round(pax * eased));
+        if (t < 1) this.winAnim = window.requestAnimationFrame(tick);
+      };
+      this.winAnim = window.requestAnimationFrame(tick);
+    }
     this.winEl.classList.toggle("show", on);
   }
 }
