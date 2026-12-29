@@ -35,6 +35,20 @@ export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number, out
   return o;
 }
 
+// Station brake assist (kid-friendly): once the driver brakes for the
+// target station, boost the effort to what stopping in the zone needs.
+// distAhead is the distance to the target station point. Never reduces
+// the player's own brake; no-op when not braking or far away.
+export function stationAssistBrake(playerBrake: number, v: number, distAhead: number): number {
+  let brake = playerBrake;
+  if (brake > 0.02 && v > 0.5 && distAhead > 0.5 && distAhead < 300) {
+    const aReq = (v * v) / (2 * Math.max(distAhead - 4, 1));
+    const dragEst = 0.0035 * v * v + 0.015 * v;
+    brake = Math.min(1, Math.max(brake, (aReq - dragEst) / 1.5));
+  }
+  return brake;
+}
+
 export function stationStars(gentle: boolean, contextual: boolean): number {
   return 1 + (gentle ? 1 : 0) + (contextual ? 1 : 0);
 }

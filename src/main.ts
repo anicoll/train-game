@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
-import { BloodSim, stationStars } from "./sim";
+import { BloodSim, stationAssistBrake, stationStars } from "./sim";
 import { World } from "./world";
 import { Scenery } from "./scenery";
 import { Train } from "./train";
@@ -85,7 +85,7 @@ function stationErr(idx: number): number {
 }
 
 function inZone(idx: number): boolean {
-  return Math.abs(stationErr(idx)) <= 34;
+  return Math.abs(stationErr(idx)) <= 40;
 }
 
 function nearestStationIdx(): number {
@@ -341,7 +341,9 @@ function updateCamera(dt: number): void {
     camera.fov += (63 - camera.fov) * Math.min(1, dt * 5);
   } else if (camMode === 1) {
     const side = route.sideAt(s, tmpSide);
-    tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, 6.5);
+    // Offset to the non-platform side: platforms sit on +side, so the
+    // chase camera would otherwise swing through canopy/buildings.
+    tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, -6.5);
     tmpV.y += 9.5;
     if (chasePos.lengthSq() === 0) chasePos.copy(tmpV);
     chasePos.lerp(tmpV, 1 - Math.exp(-dt * 3.2));
@@ -354,8 +356,9 @@ function updateCamera(dt: number): void {
     const aheadS = s + 58;
     const p = route.posAt(aheadS, tmpA);
     const side = route.sideAt(aheadS, tmpSide);
-    const flip = Math.floor(s / 380) % 2 === 0 ? 1 : -1;
-    camera.position.set(p.x + side.x * 11 * flip, p.y + 5.5, p.z + side.z * 11 * flip);
+    // Always the non-platform side (-side): the +side would put the
+    // camera inside station buildings/canopies near stations.
+    camera.position.set(p.x - side.x * 11, p.y + 5.5, p.z - side.z * 11);
     const mid = route.posAt(s - 30, tmpB);
     camera.lookAt(mid.x, mid.y + 2.2, mid.z);
     camera.fov += (50 - camera.fov) * Math.min(1, dt * 5);
@@ -375,6 +378,8 @@ function updateCoach(dt: number): void {
     else if (tutorialStep === 1) { text = "Push the lever up again — feel the speed!"; target = "power"; key = "t1"; }
     else if (tutorialStep === 2) { text = "Nearly there — push the lever DOWN (back) to brake gently!"; target = "brake"; key = "t2"; }
     else if (tutorialStep === 3) { text = "You stopped! Open the DOORS — passengers are waiting!"; target = "doors"; key = "t3"; }
+  } else if (v > 3 && distT > 2 && distT < (v * v) / (2 * 2.2) * 1.15 + 10 && hud.brake < 0.05) {
+    text = "Brake now — your station is ahead!"; target = "brake"; key = "brakenow";
   } else if (lightsOn === false && route.nearTunnelAhead(s, 110)) {
     text = "Tunnel ahead — switch the LIGHTS on!"; target = "lights"; key = "tunnel";
   } else if (!hornedThisLeg && scenery.crossingAheadDist(s) < 150) {
@@ -400,6 +405,7 @@ const simState = { s: 0, v: 0, accel: 0 };
 const simOut = { s: 0, v: 0, accel: 0 };
 
 function stepGame(dt: number): void {
+  const brakeCmd = stationAssistBrake(hud.brake, v, route.distAhead(s, route.stations[targetIdx].s));
   let remaining = dt;
   while (remaining > 0) {
     const h = Math.min(remaining, 1 / 120);
@@ -411,7 +417,7 @@ function stepGame(dt: number): void {
     if (tutorialStep === 1) power = Math.min(power, 0.75);
     simInp.dt = h;
     simInp.power = power;
-    simInp.brake = hud.brake;
+    simInp.brake = brakeCmd;
     simInp.doors = doorsOpen;
     simInp.grade = route.gradeAt(s);
     simState.s = s; simState.v = v; simState.accel = accel;
@@ -460,7 +466,7 @@ function stepGame(dt: number): void {
     audio.clickety();
   }
   audio.setDriving(hud.power, v);
-  audio.setBraking(hud.brake, v);
+  audio.setBraking(brakeCmd, v);
 }
 
 const clock = new THREE.Clock();
