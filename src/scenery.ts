@@ -162,7 +162,7 @@ export class Scenery {
     const rnd = mulberry32(7);
     for (let i = 0; i < 28; i++) {
       const tex = cloudTexture(20 + i);
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: 0.75, depthWrite: false, fog: false }));
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color: 0xfff1dd, transparent: true, opacity: 0.75, depthWrite: false, fog: false }));
       sp.position.set(-900 + rnd() * 1800, 150 + rnd() * 90, -900 + rnd() * 1800);
       sp.scale.set(180 + rnd() * 180, 60 + rnd() * 50, 1);
       this.clouds.push(sp);
@@ -814,8 +814,6 @@ export class Scenery {
   }
 
   private buildSignals(): void {
-    const grey = new THREE.MeshStandardMaterial({ color: 0x9aa0a6, roughness: 0.5, metalness: 0.6 });
-    const black = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.6, metalness: 0.3 });
     const redMat = new THREE.MeshStandardMaterial({ color: 0x330d0b, emissive: 0xff2a1a, emissiveIntensity: 0.12, roughness: 0.4 });
     const greenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 1.5, roughness: 0.4 });
     const ladderParts: THREE.BufferGeometry[] = [];
@@ -830,16 +828,19 @@ export class Scenery {
       ladderParts.push(rung);
     }
     const ladderGeo = mergeGeometries(ladderParts)!;
+    const postGeo = new THREE.CylinderGeometry(0.07, 0.11, 4.5, 8);
+    postGeo.translate(0, 2.25, 0);
+    const headGeo = new THREE.BoxGeometry(0.44, 1.2, 0.3);
+    headGeo.translate(0, 3.95, 0);
+    const staticGeo = mergeGeometries([
+      paintGeo(postGeo, 0x9aa0a6),
+      paintGeo(headGeo, 0x14161a),
+      paintGeo(ladderGeo, 0x9aa0a6),
+    ])!;
     const template = new THREE.Group();
-    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.11, 4.5, 8), grey);
-    post.position.y = 2.25;
-    post.castShadow = true;
-    template.add(post);
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.44, 1.2, 0.3), black);
-    head.position.y = 3.95;
-    head.castShadow = true;
-    template.add(head);
-    template.add(new THREE.Mesh(ladderGeo, grey));
+    const staticMesh = new THREE.Mesh(staticGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.6 }));
+    staticMesh.castShadow = true;
+    template.add(staticMesh);
     const lampT = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.07, 12), redMat);
     lampT.rotation.x = Math.PI / 2;
     lampT.position.set(0, 4.28, 0.18);
@@ -868,15 +869,10 @@ export class Scenery {
 
   private buildCar(color: number): THREE.Group {
     const g = new THREE.Group();
-    const body = new THREE.Mesh(new RoundedBoxGeometry(1.82, 0.62, 4.35, 2, 0.12), new THREE.MeshStandardMaterial({ color, roughness: 0.35, metalness: 0.5 }));
-    body.position.y = 0.62;
-    body.castShadow = true;
-    g.add(body);
-    const cabin = new THREE.Mesh(new RoundedBoxGeometry(1.62, 0.58, 2.15, 2, 0.14), new THREE.MeshStandardMaterial({ color: 0x22303d, roughness: 0.15, metalness: 0.6 }));
-    cabin.position.set(0, 1.18, -0.2);
-    cabin.castShadow = true;
-    g.add(cabin);
-    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x1c1f23, roughness: 0.9 });
+    const bodyGeo = new RoundedBoxGeometry(1.82, 0.62, 4.35, 2, 0.12);
+    bodyGeo.translate(0, 0.62, 0);
+    const cabinGeo = new RoundedBoxGeometry(1.62, 0.58, 2.15, 2, 0.14);
+    cabinGeo.translate(0, 1.18, -0.2);
     const wheelParts: THREE.BufferGeometry[] = [];
     for (const sx of [-0.85, 0.85]) {
       for (const sz of [-1.45, 1.45]) {
@@ -886,7 +882,19 @@ export class Scenery {
         wheelParts.push(wg);
       }
     }
-    g.add(new THREE.Mesh(mergeGeometries(wheelParts)!, wheelMat));
+    // RoundedBoxGeometry is non-indexed while cylinders are indexed;
+    // mergeGeometries needs consistency, so normalise to non-indexed.
+    const flat = (geo: THREE.BufferGeometry) => (geo.index ? geo.toNonIndexed() : geo);
+    const carMesh = new THREE.Mesh(
+      mergeGeometries([
+        paintGeo(flat(bodyGeo), color),
+        paintGeo(flat(cabinGeo), 0x22303d),
+        paintGeo(flat(mergeGeometries(wheelParts)!), 0x1c1f23),
+      ])!,
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.35, metalness: 0.5 }),
+    );
+    carMesh.castShadow = true;
+    g.add(carMesh);
     const hlParts: THREE.BufferGeometry[] = [];
     for (const sx of [-0.55, 0.55]) {
       const hg = new THREE.SphereGeometry(0.11, 8, 8);

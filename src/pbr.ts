@@ -59,6 +59,7 @@ export function pbrMaterial(
     roughnessMap: set.roughnessMap ?? undefined,
     roughness: opts.rough ?? 1.0,
     metalness: 0,
+    envMapIntensity: 1.3,
     color: opts.color ?? 0xffffff,
   });
 }
