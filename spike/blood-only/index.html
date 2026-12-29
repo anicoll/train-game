@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Blood Train — spike (Blood-only browser)</title>
+<style>
+  body { margin: 16px; background: #10131a; color: #e8ecf3; font-family: system-ui, sans-serif; }
+  #surface { position: relative; width: 960px; height: 640px; max-width: 96vw; }
+  #surface canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #error { color: #ff9d9d; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<p id="status">loading…</p>
+<p><span id="renderer"></span> · <span id="counter"></span> · <span id="stats"></span></p>
+<div id="surface" data-height="640">
+  <canvas id="back"></canvas>
+  <canvas id="labels"></canvas>
+  <div id="access"></div>
+</div>
+<pre id="error" hidden></pre>
+<script type="module" src="./js/host.js"></script>
+</body>
+</html>

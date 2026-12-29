@@ -1,0 +1,640 @@
+/// Blood-only browser train spike: `pkg/ui/web` Surface + `@export` WASM glue
+/// driving the vendored `js/host.js` loader. Physics constants copied from
+/// `blood/main.blood` (`trainsim.physics`) on main.
+namespace bloodtrain
+
+pub const TRACK_LEN: f64 = 2000.0
+pub const MAX_SPEED: f64 = 30.0
+
+@derive(Copy)
+pub struct StepOut {
+    s: f64
+    v: f64
+    accel: f64
+}
+
+/// Same constants as `trainsim.physics` in `blood/main.blood`: tractive
+/// 1.15 * headroom to 30 m/s, drag 0.0035v^2 + 0.015v, brake 1.5, doors cut power.
+pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
+    let eff_power: f64 = if brake > 0.02 || doors > 0.5 { 0.0 } else { power }
+    let headroom: f64 = if v >= MAX_SPEED { 0.0 } else { 1.0 - v / MAX_SPEED }
+    let tractive: f64 = eff_power * 1.15 * headroom
+    let drag: f64 = 0.0035 * v * v + 0.015 * v
+    let grade_accel: f64 = -9.81 * grade
+    let accel: f64 = tractive - drag + grade_accel
+    if v > 0.0 {
+        accel -= brake * 1.5
+    }
+    let v2: f64 = v + accel * dt
+    if brake > 0.05 && v > 0.0 && v2 < 0.0 {
+        v2 = 0.0
+    }
+    if v2 < 0.0 {
+        v2 = 0.0
+    }
+    let s2: f64 = s + v2 * dt
+    if track_len > 0.0 {
+        if s2 >= track_len {
+            s2 -= track_len
+        }
+    }
+    StepOut { s: s2, v: v2, accel: accel }
+}
+
+pub fn clamp_lever(x: i32) -> i32 {
+    if x > 8 {
+        8
+    } else if x < -8 {
+        -8
+    } else {
+        x
+    }
+}
+
+pub fn power_of(lever: i32) -> f64 {
+    if lever > 0 {
+        lever.to_f64() / 8.0
+    } else {
+        0.0
+    }
+}
+
+pub fn brake_of(lever: i32) -> f64 {
+    if lever < 0 {
+        lever.to_f64() / -8.0
+    } else {
+        0.0
+    }
+}
+
+pub fn speed_kmh(v: f64) -> i64 {
+    (v * 3.6).to_i64()
+}
+
+/// Forward distance from `from` to `to` on the looping track, in `[0, TRACK_LEN)`.
+pub fn fwd_dist(from: f64, to: f64) -> f64 {
+    let d: f64 = to - from
+    if d < 0.0 {
+        d + TRACK_LEN
+    } else {
+        d
+    }
+}
+
+pub fn station_pos(ix: i32) -> f64 {
+    if ix == 0 {
+        150.0
+    } else if ix == 1 {
+        850.0
+    } else {
+        1600.0
+    }
+}
+
+pub fn station_name(ix: i32) -> str {
+    if ix == 0 {
+        "Alpha"
+    } else if ix == 1 {
+        "Tunnel End"
+    } else {
+        "Gamma"
+    }
+}
+
+/// Station index whose zone (within 18 m) contains `s`, else -1.
+pub fn station_at(s: f64) -> i32 {
+    let ix: i32 = 0
+    while ix < 3 {
+        let d: f64 = fwd_dist(station_pos(ix), s)
+        if d < 18.0 || d > TRACK_LEN - 18.0 {
+            return ix
+        }
+        ix += 1
+    }
+    -1
+}
+
+/// `(index, metres ahead)` of the next station at or after `s`.
+pub fn next_station(s: f64) -> (i32, f64) {
+    let best_ix: i32 = 0
+    let best_d: f64 = fwd_dist(s, station_pos(0))
+    let ix: i32 = 1
+    while ix < 3 {
+        let d: f64 = fwd_dist(s, station_pos(ix))
+        if d < best_d {
+            best_d = d
+            best_ix = ix
+        }
+        ix += 1
+    }
+    (best_ix, best_d)
+}
+
+pub fn in_tunnel(s: f64) -> bool {
+    s > 1150.0 && s < 1500.0
+}
+
+/// Deterministic passengers waiting at station `ix` on visit number `visits`.
+pub fn waiting_for(ix: i32, visits: i64) -> i64 {
+    let base: i64 = ix.to_i64() * 3 + visits * 2
+    3 + base % 9
+}
+
+@derive(Copy)
+pub struct Train {
+    s: f64 = 0.0
+    v: f64 = 0.0
+    t: f64 = 0.0
+    lever: i32 = 0
+    doors_open: bool = false
+    lights: bool = true
+    horn_count: u64 = 0
+    horn_until: f64 = 0.0
+    waiting: i64 = 3
+    served_total: i64 = 0
+    visits: i64 = 0
+    last_station: i32 = -1
+    tick_armed: bool = false
+}
+
+/// Opens doors at a stopped station and serves everyone waiting there.
+/// Returns passengers served (0 when refused: moving, or not at a station).
+pub fn serve_at(mut t: Train) -> i64 {
+    let ix: i32 = station_at(t.s)
+    if ix < 0 || t.v >= 0.05 || t.doors_open {
+        return 0
+    }
+    let served: i64 = t.waiting
+    t.served_total += served
+    t.waiting = 0
+    t.visits += 1
+    t.last_station = ix
+    t.doors_open = true
+    served
+}
+
+pub fn horn_on(mut t: Train) {
+    t.horn_count += 1u64
+    t.horn_until = t.t + 0.6
+}
+
+pub fn horn_visible(t: Train) -> bool {
+    t.t < t.horn_until
+}
+
+/// One fixed physics advance. Doors interlock shut when the lever moves;
+/// entering a new station zone stocks its waiting passengers for the next serve.
+pub fn advance(mut t: Train, dt_in: f64) {
+    let dt: f64 = dt_in
+    if dt < 0.0 {
+        dt = 0.0
+    }
+    if dt > 0.1 {
+        dt = 0.1
+    }
+    t.t += dt
+    if t.doors_open && t.lever != 0 {
+        t.doors_open = false
+    }
+    let doors: f64 = if t.doors_open { 1.0 } else { 0.0 }
+    let out: StepOut = physics(dt, power_of(t.lever), brake_of(t.lever), doors, t.s, t.v, 0.0, TRACK_LEN)
+    t.s = out.s
+    t.v = out.v
+    let ix: i32 = station_at(t.s)
+    if ix >= 0 && ix != t.last_station && !t.doors_open {
+        t.waiting = waiting_for(ix, t.visits)
+        t.last_station = ix
+    }
+}
+
+pub fn lever_label(t: Train) -> str {
+    if t.lever > 0 {
+        "Lever +${t.lever} (power)"
+    } else if t.lever < 0 {
+        "Lever ${t.lever} (brake)"
+    } else {
+        "Lever 0 (coast)"
+    }
+}
+
+pub fn status_line(t: Train) -> str {
+    let doors: str = if t.doors_open { "DOORS OPEN" } else { "doors closed" }
+    "Speed ${speed_kmh(t.v)} km/h · ${lever_label(t)} · $doors · served ${t.served_total}"
+}
+
+pub fn station_line(t: Train) -> str {
+    let at: i32 = station_at(t.s)
+    if at >= 0 {
+        "At ${station_name(at)} station — ${t.waiting} waiting · served ${t.served_total} (D opens doors)"
+    } else {
+        let (ix, d): (i32, f64) = next_station(t.s)
+        let zone: str = if in_tunnel(t.s) { " · TUNNEL" } else { "" }
+        "Next: ${station_name(ix)} in ${d.to_i64()} m$zone — ${t.waiting} waiting at last station"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    LeverUp
+    LeverDown
+    Horn
+    Lights
+    Doors
+    Tick
+}
+
+priv fn paint_scene(s: Train, mut c: ui.canvas.Ctx) {
+    let w: f32 = c.bounds.w
+    let h: f32 = c.bounds.h
+    let cx: f32 = w * 0.5
+    let hy: f32 = h * 0.52
+    let sky = ui.Color.srgb(64u8, 104u8, 158u8, 1.0)
+    let ground = ui.Color.srgb(52u8, 86u8, 54u8, 1.0)
+    let dark = ui.Color.srgb(14u8, 14u8, 20u8, 1.0)
+    let tunnel: bool = in_tunnel(s.s)
+    let sky_ink = if tunnel { dark } else { sky }
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let y: f32 = i.to_f32() * 14.0
+        if y < hy {
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 15.0, ink: sky_ink })
+        }
+        if y >= hy {
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: 15.0, ink: ground })
+        }
+        i += 1u64
+    }
+    if tunnel {
+        let arch = ui.Color.srgb(34u8, 34u8, 44u8, 1.0)
+        let j: u64 = 0u64
+        while j < 7u64 {
+            let x: f32 = j.to_f32() * 11.0
+            c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ui.canvas.StrokeStyle { width: 12.0, ink: arch })
+            c.line(ui.canvas.Pt.new(w - x, 0.0), ui.canvas.Pt.new(w - x, h), ui.canvas.StrokeStyle { width: 12.0, ink: arch })
+            j += 1u64
+        }
+        c.line(ui.canvas.Pt.new(0.0, 8.0), ui.canvas.Pt.new(w, 8.0), ui.canvas.StrokeStyle { width: 18.0, ink: arch })
+    }
+    let ballast = ui.Color.srgb(100u8, 100u8, 108u8, 1.0)
+    let k: u64 = 0u64
+    while k < 12u64 {
+        let f: f32 = k.to_f32() / 11.0
+        let y2: f32 = hy + (h - hy) * f
+        let half_b: f32 = 14.0 + (w * 0.34 - 14.0) * f
+        c.line(ui.canvas.Pt.new(cx - half_b, y2), ui.canvas.Pt.new(cx + half_b, y2), ui.canvas.StrokeStyle { width: 14.0, ink: ballast })
+        k += 1u64
+    }
+    let rail = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(205u8, 210u8, 220u8, 1.0) }
+    c.line(ui.canvas.Pt.new(cx - 9.0, hy), ui.canvas.Pt.new(cx - w * 0.20, h), rail)
+    c.line(ui.canvas.Pt.new(cx + 9.0, hy), ui.canvas.Pt.new(cx + w * 0.20, h), rail)
+    let sleeper = ui.canvas.StrokeStyle { width: 5.0, ink: ui.Color.srgb(58u8, 44u8, 34u8, 1.0) }
+    let phase: f64 = s.s / 12.0
+    let frac: f64 = phase - phase.to_u64().to_f64()
+    let m: u64 = 0u64
+    while m < 9u64 {
+        let f2: f32 = ((m.to_f64() + frac) / 9.0).to_f32()
+        let y3: f32 = hy + (h - hy) * f2 * f2
+        let half_w: f32 = 12.0 + (w * 0.28) * f2 * f2
+        c.line(ui.canvas.Pt.new(cx - half_w, y3), ui.canvas.Pt.new(cx + half_w, y3), sleeper)
+        m += 1u64
+    }
+    let st: (i32, f64) = next_station(s.s)
+    if st.1 < 140.0 && !tunnel {
+        let kk: f32 = 1.0 - st.1.to_f32() / 140.0
+        let px: f32 = cx + 40.0 + 190.0 * kk
+        let py: f32 = hy + 6.0
+        let plat = ui.Color.srgb(168u8, 168u8, 176u8, 1.0)
+        c.line(ui.canvas.Pt.new(px, py + 34.0), ui.canvas.Pt.new(px + 130.0, py + 34.0), ui.canvas.StrokeStyle { width: 9.0, ink: plat })
+        c.line(ui.canvas.Pt.new(px, py + 44.0), ui.canvas.Pt.new(px + 130.0, py + 44.0), ui.canvas.StrokeStyle { width: 9.0, ink: plat })
+        c.line(ui.canvas.Pt.new(px + 30.0, py + 30.0), ui.canvas.Pt.new(px + 30.0, py - 26.0), rail)
+        c.line(ui.canvas.Pt.new(px + 4.0, py - 28.0), ui.canvas.Pt.new(px + 94.0, py - 28.0), ui.canvas.StrokeStyle { width: 11.0, ink: ui.Color.srgb(205u8, 64u8, 64u8, 1.0) })
+        c.line(ui.canvas.Pt.new(px + 14.0, py - 16.0), ui.canvas.Pt.new(px + 84.0, py - 16.0), ui.canvas.StrokeStyle { width: 7.0, ink: ui.Color.srgb(238u8, 190u8, 64u8, 1.0) })
+    }
+    if s.lights {
+        let beam = ui.Color.srgb(255u8, 242u8, 176u8, 0.32)
+        let n: u64 = 0u64
+        while n < 8u64 {
+            let f3: f32 = n.to_f32() / 7.0
+            let y4: f32 = h * 0.82 + h * 0.17 * f3
+            let half_beam: f32 = 18.0 + w * 0.30 * f3
+            c.line(ui.canvas.Pt.new(cx - half_beam, y4), ui.canvas.Pt.new(cx + half_beam, y4), ui.canvas.StrokeStyle { width: 10.0, ink: beam })
+            n += 1u64
+        }
+    }
+    let cab = ui.canvas.StrokeStyle { width: 30.0, ink: ui.Color.srgb(22u8, 24u8, 30u8, 1.0) }
+    c.line(ui.canvas.Pt.new(0.0, h), ui.canvas.Pt.new(w * 0.30, h * 0.60), cab)
+    c.line(ui.canvas.Pt.new(w, h), ui.canvas.Pt.new(w * 0.70, h * 0.60), cab)
+    if horn_visible(s) {
+        let gold = ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.srgb(238u8, 190u8, 64u8, 1.0), caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Breathe { period_ns: 300000000u64, low: 0.3 } }
+        c.ring(ui.canvas.Pt.new(cx, h * 0.24), 30.0, 0.0, 6.283, 1.0, gold)
+    }
+    let spin = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(240u8, 240u8, 245u8, 1.0), caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Spin { rad_per_s: 3.0 } }
+    c.arc(ui.canvas.Pt.new(w - 36.0, 30.0), 16.0, 0.0, 4.2, spin)
+}
+
+
+priv fn train_draw(s: Train, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods {}, Msg.LeverUp)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods {}, Msg.LeverDown)
+    v.key(ui.KeyIn.Char { ch: 104u32 }, ui.Mods {}, Msg.Horn)
+    v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods {}, Msg.Lights)
+    v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods {}, Msg.Doors)
+    v.key(ui.KeyIn.Up, ui.Mods {}, Msg.LeverUp)
+    v.key(ui.KeyIn.Down, ui.Mods {}, Msg.LeverDown)
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 20u8, 28u8, 1.0)), pad: ui.Insets.all(12.0) })
+    v.col("root", ui.Box { gap: 10.0, style: bg }) { mut v =>
+        v.text("title", "Blood Train — driver's view", v.style(ui.Style { font: ui.Font { scale: 1.5, face: ui.FACE_BOLD } }))
+        v.canvas("scene", ui.Size { w: 760.0, h: 300.0 }) { mut c, _ =>
+            paint_scene(s, mut c)
+        }
+        v.text("speed", "${speed_kmh(s.v)} km/h", v.style(ui.Style { font: ui.Font { scale: 2.4, face: ui.FACE_BOLD } }))
+        v.text("status", status_line(s), ui.StyleId.none())
+        v.text("station", station_line(s), ui.StyleId.none())
+        v.row("controls", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("leverup", "Lever + (${s.lever}) [W]", Msg.LeverUp)
+            v.button("leverdown", "Lever - (${s.lever}) [S]", Msg.LeverDown)
+            v.button("horn", "Horn x${s.horn_count} [H]", Msg.Horn)
+            v.button("lights", if s.lights { "Lights ON [L]" } else { "Lights off [L]" }, Msg.Lights)
+            v.button("doors", if s.doors_open { "Doors OPEN [D]" } else { "Doors [D]" }, Msg.Doors)
+        }
+        v.text("help", "Keys: W/S lever, H horn, L lights, D doors at a stopped station. Pointer/touch: tap the buttons.", ui.StyleId.none())
+    }
+}
+
+priv fn train_on(mut s: Train, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if !s.tick_armed {
+        s.tick_armed = true
+        cmds.after(std.time.nanos(16000000u64), Msg.Tick)
+    }
+    match move msg {
+        Msg.LeverUp => {
+            s.lever = clamp_lever(s.lever + 1)
+            if s.doors_open {
+                s.doors_open = false
+            }
+        }
+        Msg.LeverDown => {
+            s.lever = clamp_lever(s.lever - 1)
+            if s.doors_open {
+                s.doors_open = false
+            }
+        }
+        Msg.Horn => horn_on(mut s)
+        Msg.Lights => s.lights = !s.lights
+        Msg.Doors => {
+            if s.doors_open {
+                s.doors_open = false
+            } else {
+                let _ = serve_at(mut s)
+            }
+        }
+        Msg.Tick => cmds.after(std.time.nanos(16000000u64), Msg.Tick)
+    }
+    cmds
+}
+
+pub struct HostState {
+    surf: ui.web.Surface<Msg>
+    app: Train
+    last_ns: u64
+}
+
+@export("open_surface")
+pub fn open_surface(w: f32, h: f32, reduced: i32) -> u64 {
+    let surf = ui.web.Surface.open<Msg>(w, h, reduced != 0)
+    let hs = HostState { surf, app: Train {}, last_ns: 0u64 }
+    match std.hot.try_box_new(move hs) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> i32 {
+    if std.hot.try_box_drop<HostState>(handle) {
+        1
+    } else {
+        0
+    }
+}
+
+@export("step_surface")
+pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> i32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0 }
+    let dt_ns: u64 = if hs.last_ns == 0u64 || now_ns <= hs.last_ns { 0u64 } else { now_ns - hs.last_ns }
+    hs.last_ns = now_ns
+    advance(mut hs.app, dt_ns.to_f64() / 1000000000.0)
+    let hdr = hs.surf.step_with(mut hs.app, now_ns, kind, mods, a, b, train_draw, train_on)
+    let rc: i32 = ui.web.write_header(hdr, mut header).to_i32()
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => rc
+        .None => rc
+    }
+}
+
+@export("edit_surface")
+pub fn edit_surface(handle: u64, id: u64, now_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> i32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0 }
+    let rc: i32 = if hs.surf.edit_with(mut hs.app, id, now_ns, basis, command, anchor, caret, data, train_draw, train_on) { 1 } else { 0 }
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => rc
+        .None => rc
+    }
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_quads(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_tris(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_icons(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_runs(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_glyphs(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_strokes(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_images(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_clips(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_text(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_controls(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_names(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let taken = std.hot.try_box_take<HostState>(handle)
+    let .Some(hs) = taken else { return 0u32 }
+    let n: u32 = hs.surf.copy_surfaces(mut out)
+    match std.hot.try_box_put(handle, move hs) {
+        .Some(_) => n
+        .None => n
+    }
+}
+
+pub fn main() -> u8 {
+    0u8
+}
+
+test "power accelerates from rest" {
+    let out: StepOut = physics(1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2000.0)
+    assert out.v > 0.8
+    assert out.s > 0.3
+}
+
+test "open doors cut power" {
+    let out: StepOut = physics(1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2000.0)
+    assert out.v == 0.0
+}
+
+test "lever clamps to eight notches" {
+    assert clamp_lever(99) == 8
+    assert clamp_lever(-99) == -8
+    assert power_of(8) == 1.0
+    assert brake_of(-8) == 1.0
+    assert power_of(-8) == 0.0
+}
+
+test "advance at full power gains speed" {
+    let t: Train = Train { lever: 8 }
+    let i: u64 = 0u64
+    while i < 10u64 {
+        advance(mut t, 0.1)
+        i += 1u64
+    }
+    assert t.v > 0.8
+    assert speed_kmh(10.0) == 36
+}
+
+test "serve at stopped station boards waiting passengers" {
+    let t: Train = Train { s: 150.0, waiting: 6 }
+    assert serve_at(mut t) == 6
+    assert t.doors_open
+    assert t.served_total == 6
+    assert t.waiting == 0
+}
+
+test "serve refused while moving or away from a station" {
+    let fast: Train = Train { s: 150.0, v: 5.0, waiting: 6 }
+    assert serve_at(mut fast) == 0
+    assert !fast.doors_open
+    let away: Train = Train { s: 400.0, waiting: 6 }
+    assert serve_at(mut away) == 0
+}
+
+test "horn flashes for a short window" {
+    let t: Train = Train {}
+    horn_on(mut t)
+    assert t.horn_count == 1u64
+    assert horn_visible(t)
+    assert station_at(150.0) == 0
+    assert station_at(400.0) == -1
+    assert in_tunnel(1300.0)
+    assert !in_tunnel(400.0)
+}
+
+
