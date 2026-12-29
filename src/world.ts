@@ -20,7 +20,8 @@ const smooth = (a: number, b: number, x: number) => {
 };
 
 function ringDist(a: number, b: number): number {
-  return Math.abs(route.wrap(a - b));
+  const d = route.wrap(a - b);
+  return Math.min(d, route.length - d);
 }
 
 interface PassengerAnim {
@@ -207,7 +208,9 @@ export class World {
       const x = pos.getX(i);
       const z = pos.getZ(i);
       const near = route.nearestTrack(x, z);
-      const inTunnelS = near.s >= route.tunnel.s0 - 12 && near.s <= route.tunnel.s1 + 12;
+      // Uncarved mound only over the tube interior; carve the portal
+      // mouths so the stone portals stand in a notch instead of buried.
+      const inTunnelS = near.s >= route.tunnel.s0 + 18 && near.s <= route.tunnel.s1 - 18;
       let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
         + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
         + 12 * smooth(480, 850, Math.hypot(x, z));

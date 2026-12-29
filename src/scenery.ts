@@ -25,7 +25,7 @@ export function approxGround(x: number, z: number): number {
   const perp = rx * tSide.x + rz * tSide.z;
   const q = (along / 118) * (along / 118) + (perp / 52) * (perp / 52);
   if (q < 1) h = Math.max(h, tPos.y + 1 + 27 * Math.sqrt(1 - q));
-  const inTunnelS = near.s >= route.tunnel.s0 - 12 && near.s <= route.tunnel.s1 + 12;
+  const inTunnelS = near.s >= route.tunnel.s0 + 18 && near.s <= route.tunnel.s1 - 18;
   if (inTunnelS && q < 1.6) return h;
   const flat = smooth(13, 42, near.d);
   return flat * h + (1 - flat) * (near.y - 0.06);
@@ -737,7 +737,8 @@ export class Scenery {
 
   nearbyMotion(trainS: number): boolean {
     for (const rig of this.crossings) {
-      if (Math.abs(route.wrap(trainS - rig.s)) > 260) continue;
+      const rdRaw = route.wrap(trainS - rig.s);
+      if (Math.min(rdRaw, route.length - rdRaw) > 260) continue;
       if (rig.active) return true;
       const target = rig.active ? 0.06 : 1.35;
       if (Math.abs(rig.angle - target) > 0.01) return true;
@@ -761,7 +762,8 @@ export class Scenery {
       if (cloud.position.x > 1000) cloud.position.x = -1000;
     }
     for (const rig of this.crossings) {
-      const rd = Math.abs(route.wrap(trainS - rig.s));
+      const rdRaw = route.wrap(trainS - rig.s);
+      const rd = Math.min(rdRaw, route.length - rdRaw);
       const xvis = rd < 550;
       if (rig.group.visible !== xvis) rig.group.visible = xvis;
       const ahead = route.distAhead(trainS, rig.s);
