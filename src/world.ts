@@ -111,9 +111,9 @@ export class World {
       const sky = new Sky();
       sky.scale.setScalar(scale);
       const u = sky.material.uniforms;
-      u.turbidity.value = 1.5;
-      u.rayleigh.value = 2.2;
-      u.mieCoefficient.value = 0.0008;
+      u.turbidity.value = 2.0;
+      u.rayleigh.value = 2.6;
+      u.mieCoefficient.value = 0.0011;
       u.mieDirectionalG.value = 0.8;
       u.sunPosition.value.copy(this.sunDir);
       return sky;
@@ -128,9 +128,9 @@ export class World {
         uniforms: {
           uRain: this.rainSky,
           sunDir: { value: this.sunDir },
-          zenith: { value: new THREE.Color(0x2a5ea6) },
-          horizon: { value: new THREE.Color(0xbfd9ee) },
-          groundGlow: { value: new THREE.Color(0x8fa583) },
+          zenith: { value: new THREE.Color(0x204e8c) },
+          horizon: { value: new THREE.Color(0xdfe3d2) },
+          groundGlow: { value: new THREE.Color(0x9c9a68) },
         },
         vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
         fragmentShader: `
@@ -139,12 +139,12 @@ export class World {
             float h = clamp(vDir.y, -1.0, 1.0);
             vec3 zen = mix(zenith, vec3(0.36, 0.42, 0.48), uRain);
             vec3 hor = mix(horizon, vec3(0.62, 0.68, 0.73), uRain);
-            vec3 col = h > 0.0 ? mix(hor, zen, pow(h, 0.55)) : mix(hor, groundGlow, clamp(-h*3.0,0.0,1.0));
+            vec3 col = h > 0.0 ? mix(hor, zen, pow(h, 0.62)) : mix(hor, groundGlow, clamp(-h*3.0,0.0,1.0));
             float d = max(dot(vDir, sunDir), 0.0);
             float sunAmt = 1.0 - uRain * 0.88;
             col += vec3(1.0, 0.95, 0.82) * pow(d, 900.0) * 4.0 * sunAmt;
-            col += vec3(1.0, 0.92, 0.72) * pow(d, 24.0) * 0.32 * sunAmt;
-            col += vec3(0.9, 0.88, 0.75) * pow(d, 3.0) * 0.07 * sunAmt;
+            col += vec3(1.0, 0.92, 0.72) * pow(d, 24.0) * 0.36 * sunAmt;
+            col += vec3(0.9, 0.88, 0.75) * pow(d, 3.0) * 0.08 * sunAmt;
             gl_FragColor = vec4(col, 1.0);
           }`,
       }),
@@ -154,18 +154,20 @@ export class World {
     envScene.add(makeSky(50));
     const groundDisc = new THREE.Mesh(
       new THREE.CircleGeometry(45, 24),
-      new THREE.MeshBasicMaterial({ color: 0x5e8f47 }),
+      new THREE.MeshBasicMaterial({ color: 0x7f9c4f }),
     );
     groundDisc.rotation.x = -Math.PI / 2;
     groundDisc.position.y = -3;
     envScene.add(groundDisc);
     const gen = new THREE.PMREMGenerator(renderer);
     scene.environment = gen.fromScene(envScene, 0.04).texture;
-    scene.environmentIntensity = 0.45;
+    scene.environmentIntensity = 0.55;
     gen.dispose();
-    this.hemi = new THREE.HemisphereLight(0xbdd7f2, 0x5e8f47, 0.25);
+    renderer.toneMappingExposure = 0.74;
+    scene.fog = new THREE.FogExp2(0xd9dfd0, 0.0006);
+    this.hemi = new THREE.HemisphereLight(0xcfe0f2, 0x86a353, 0.34);
     scene.add(this.hemi);
-    this.sun = new THREE.DirectionalLight(0xfff2e0, 3.0);
+    this.sun = new THREE.DirectionalLight(0xffdfae, 3.35);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
     const sc = this.sun.shadow.camera;

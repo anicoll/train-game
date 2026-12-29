@@ -1,0 +1,72 @@
+// Camera rigs: cab (mode 0), chase (1), trackside (2), plus the title
+// orbit. Extracted from main.ts so the frame-to-frame camera logic lives
+// in one place. Platforms sit on the +side of the track (station local
+// -x == route sideAt), so chase/trackside stay on the -side to avoid
+// swinging through canopies and station buildings.
+import * as THREE from "three";
+import { route } from "./track";
+
+export type CamMode = 0 | 1 | 2;
+
+export interface CameraEnv {
+  s: number;
+  v: number;
+  elapsed: number;
+  title: boolean;
+  mode: CamMode;
+  cabWorld: (out: THREE.Vector3) => void;
+}
+
+const tmpV = new THREE.Vector3();
+const tmpV2 = new THREE.Vector3();
+const chasePos = new THREE.Vector3();
+const tmpLoco = new THREE.Vector3();
+const tmpTan = new THREE.Vector3();
+const tmpSide = new THREE.Vector3();
+const tmpA = new THREE.Vector3();
+const tmpB = new THREE.Vector3();
+
+export function gameCamera(camera: THREE.PerspectiveCamera, dt: number, env: CameraEnv): void {
+  const { s, v, elapsed } = env;
+  const locoPos = route.posAt(s, tmpLoco);
+  const tan = route.tanAt(s, tmpTan);
+  if (env.title) {
+    const a = elapsed * 0.07;
+    camera.position.set(locoPos.x + Math.sin(a) * 34, locoPos.y + 9, locoPos.z + Math.cos(a) * 34);
+    camera.lookAt(locoPos.x, locoPos.y + 2.5, locoPos.z);
+    camera.fov += (52 - camera.fov) * Math.min(1, dt * 3);
+    camera.updateProjectionMatrix();
+    return;
+  }
+  const vNorm = Math.min(1, v / 25);
+  if (env.mode === 0) {
+    env.cabWorld(tmpV);
+    tmpV.y += Math.sin(elapsed * 7.3) * 0.012 * vNorm;
+    tmpV.x += Math.sin(elapsed * 5.1) * 0.008 * vNorm;
+    camera.position.copy(tmpV);
+    tmpV2.copy(tmpV).addScaledVector(tan, 30);
+    tmpV2.y -= 0.15;
+    camera.lookAt(tmpV2);
+    camera.fov += (63 - camera.fov) * Math.min(1, dt * 5);
+  } else if (env.mode === 1) {
+    const side = route.sideAt(s, tmpSide);
+    tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, -6.5);
+    tmpV.y += 9.5;
+    if (chasePos.lengthSq() === 0) chasePos.copy(tmpV);
+    chasePos.lerp(tmpV, 1 - Math.exp(-dt * 3.2));
+    camera.position.copy(chasePos);
+    tmpV2.copy(locoPos).addScaledVector(tan, 4);
+    tmpV2.y += 2.0;
+    camera.lookAt(tmpV2);
+    camera.fov += (56 + v * 0.35 - camera.fov) * Math.min(1, dt * 3);
+  } else {
+    const aheadS = s + 58;
+    const p = route.posAt(aheadS, tmpA);
+    const side = route.sideAt(aheadS, tmpSide);
+    camera.position.set(p.x - side.x * 11, p.y + 5.5, p.z - side.z * 11);
+    const mid = route.posAt(s - 30, tmpB);
+    camera.lookAt(mid.x, mid.y + 2.2, mid.z);
+    camera.fov += (50 - camera.fov) * Math.min(1, dt * 5);
+  }
+  camera.updateProjectionMatrix();
+}

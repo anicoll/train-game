@@ -2,6 +2,7 @@ import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
 import { BloodSim, stationAssistBrake, stationStars } from "./sim";
+import { gameCamera, type CamMode } from "./cameras";
 import { World } from "./world";
 import { Scenery } from "./scenery";
 import { Train } from "./train";
@@ -19,7 +20,7 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.shadowMap.autoUpdate = false;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.65;
+renderer.toneMappingExposure = 0.74;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 app.appendChild(renderer.domElement);
 
@@ -28,7 +29,7 @@ const perfOff = urlParams.get("perf") === "off";
 const fpsOn = urlParams.has("fps");
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(0xbccfe0, 0.00065);
+scene.fog = new THREE.FogExp2(0xd9dfd0, 0.0006);
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 5200);
 
 const world = new World(scene, renderer);
@@ -44,7 +45,7 @@ const blood = new BloodSim();
 type Phase = "title" | "playing" | "paused" | "win";
 let phase: Phase = "title";
 let mode: PlayMode = "timetable";
-let camMode = 0; // 0 cab, 1 chase, 2 trackside
+let camMode: CamMode = 0; // 0 cab, 1 chase, 2 trackside
 let lightsOn = false;
 let doorsOpen = false;
 let rainOn = false;
@@ -61,6 +62,8 @@ let targetIdx = 1;
 let legStartS = s;
 let stars = 0;
 let passengers = 0;
+let bestStars = Number(localStorage.getItem("tg_best_stars") || 0);
+let bestPax = Number(localStorage.getItem("tg_best_pax") || 0);
 const servedSet = new Set<number>();
 let servedAtStation = -1;
 let hornedThisLeg = false;
@@ -183,6 +186,7 @@ function toggleLights(): void {
 function toggleDoors(): void {
   if (doorsOpen) {
     doorsOpen = false;
+    audio.doorWarning();
     audio.ding();
     return;
   }
@@ -309,61 +313,16 @@ window.addEventListener("resize", () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-const tmpV = new THREE.Vector3();
-const tmpV2 = new THREE.Vector3();
-const chasePos = new THREE.Vector3();
 const tmpLoco = new THREE.Vector3();
 const tmpTan = new THREE.Vector3();
-const tmpSide = new THREE.Vector3();
-const tmpA = new THREE.Vector3();
-const tmpB = new THREE.Vector3();
 
 function updateCamera(dt: number): void {
-  const locoPos = route.posAt(s, tmpLoco);
-  const tan = route.tanAt(s, tmpTan);
-  if (phase === "title") {
-    const a = elapsed * 0.07;
-    camera.position.set(locoPos.x + Math.sin(a) * 34, locoPos.y + 9, locoPos.z + Math.cos(a) * 34);
-    camera.lookAt(locoPos.x, locoPos.y + 2.5, locoPos.z);
-    camera.fov += (52 - camera.fov) * Math.min(1, dt * 3);
-    camera.updateProjectionMatrix();
-    return;
-  }
-  const vNorm = Math.min(1, v / 25);
-  if (camMode === 0) {
-    train.cabWorld(tmpV);
-    tmpV.y += Math.sin(elapsed * 7.3) * 0.012 * vNorm;
-    tmpV.x += Math.sin(elapsed * 5.1) * 0.008 * vNorm;
-    camera.position.copy(tmpV);
-    tmpV2.copy(tmpV).addScaledVector(tan, 30);
-    tmpV2.y -= 0.15;
-    camera.lookAt(tmpV2);
-    camera.fov += (63 - camera.fov) * Math.min(1, dt * 5);
-  } else if (camMode === 1) {
-    const side = route.sideAt(s, tmpSide);
-    // Offset to the non-platform side: platforms sit on +side, so the
-    // chase camera would otherwise swing through canopy/buildings.
-    tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, -6.5);
-    tmpV.y += 9.5;
-    if (chasePos.lengthSq() === 0) chasePos.copy(tmpV);
-    chasePos.lerp(tmpV, 1 - Math.exp(-dt * 3.2));
-    camera.position.copy(chasePos);
-    tmpV2.copy(locoPos).addScaledVector(tan, 4);
-    tmpV2.y += 2.0;
-    camera.lookAt(tmpV2);
-    camera.fov += (56 + v * 0.35 - camera.fov) * Math.min(1, dt * 3);
-  } else {
-    const aheadS = s + 58;
-    const p = route.posAt(aheadS, tmpA);
-    const side = route.sideAt(aheadS, tmpSide);
-    // Always the non-platform side (-side): the +side would put the
-    // camera inside station buildings/canopies near stations.
-    camera.position.set(p.x - side.x * 11, p.y + 5.5, p.z - side.z * 11);
-    const mid = route.posAt(s - 30, tmpB);
-    camera.lookAt(mid.x, mid.y + 2.2, mid.z);
-    camera.fov += (50 - camera.fov) * Math.min(1, dt * 5);
-  }
-  camera.updateProjectionMatrix();
+  gameCamera(camera, dt, {
+    s, v, elapsed,
+    title: phase === "title",
+    mode: camMode,
+    cabWorld: (out) => train.cabWorld(out),
+  });
 }
 
 function updateCoach(dt: number): void {
@@ -444,6 +403,10 @@ function stepGame(dt: number): void {
       if (done && phase === "playing") {
         phase = "win";
         hud.showWin(true, stars, passengers);
+        const records: string[] = [];
+        if (stars > bestStars) { bestStars = stars; localStorage.setItem("tg_best_stars", String(stars)); records.push(`New best: ★ ${stars}!`); }
+        if (passengers > bestPax) { bestPax = passengers; localStorage.setItem("tg_best_pax", String(passengers)); records.push(`Most passengers: ${passengers}!`); }
+        if (records.length) toast(records.join(" "));
         audio.celebrate();
         setHorn(false);
       }
@@ -467,6 +430,7 @@ function stepGame(dt: number): void {
   }
   audio.setDriving(hud.power, v);
   audio.setBraking(brakeCmd, v);
+  audio.setWind(v);
 }
 
 const clock = new THREE.Clock();
@@ -537,14 +501,16 @@ function animate(): void {
     world.update(rawDt, s, targetIdx, !doorsOpen);
     const bell = scenery.update(rawDt, s, rainOn, camera.position);
     if (bell && phase === "playing") audio.bell();
+    const bellNear = phase === "playing" && route.crossings.some((c) => route.distAhead(s, c.s) < 175 || route.distAhead(s - 74, c.s) < 92);
+    audio.setCrossingBell(bellNear);
   }
 
   rainAmt += ((rainOn ? 1 : 0) - rainAmt) * Math.min(1, rawDt * 1.5);
   const dry = world.tunnelDark;
-  world.sun.intensity = THREE.MathUtils.lerp(3.0, 1.15, rainAmt) * (1 - dry * 0.88);
-  world.hemi.intensity = THREE.MathUtils.lerp(0.25, 0.22, rainAmt) * (1 - dry * 0.72);
-  scene.environmentIntensity = 0.45 * (1 - dry * 0.85);
-  (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(0.00065, 0.0019, rainAmt);
+  world.sun.intensity = THREE.MathUtils.lerp(3.35, 1.15, rainAmt) * (1 - dry * 0.88);
+  world.hemi.intensity = THREE.MathUtils.lerp(0.34, 0.22, rainAmt) * (1 - dry * 0.72);
+  scene.environmentIntensity = 0.55 * (1 - dry * 0.85);
+  (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(0.0006, 0.0019, rainAmt);
   world.rainSky.value = rainAmt;
 
   updateCamera(rawDt);
