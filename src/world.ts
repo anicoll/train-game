@@ -19,6 +19,11 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+function ringDist(a: number, b: number): number {
+  const d = route.wrap(a - b);
+  return Math.min(d, route.length - d);
+}
+
 interface PassengerAnim {
   fig: THREE.Group;
   from: THREE.Vector3;
@@ -30,6 +35,7 @@ interface PassengerAnim {
 }
 
 interface StationRig {
+  s: number;
   group: THREE.Group;
   ring: THREE.Mesh;
   waiting: THREE.Group[];
@@ -41,15 +47,16 @@ interface StationRig {
 function profileStrip(
   offsets: Array<[number, number]>,
   yBase: number,
-  steps = 500,
+  s0: number,
+  s1: number,
+  steps: number,
   uvLen = 10,
 ): THREE.BufferGeometry {
   const pos: number[] = [];
   const uv: number[] = [];
   const idx: number[] = [];
-  const L = route.length;
   for (let i = 0; i <= steps; i++) {
-    const s = (i / steps) * L;
+    const s = s0 + (i / steps) * (s1 - s0);
     const p = route.posAt(s);
     const side = route.sideAt(s);
     for (const [off, dy] of offsets) {
@@ -83,6 +90,10 @@ export class World {
   private stations: StationRig[] = [];
   private rnd = mulberry32(99);
   private time = 0;
+  passengersAnimating = false;
+  private tunnelGroup = new THREE.Group();
+  private _tp = new THREE.Vector3();
+  private _snap = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
     this.buildSky(scene, renderer);
@@ -170,13 +181,21 @@ export class World {
   private buildTerrain(): void {
     const size = 1750;
     const seg = 150;
-    const geo = new THREE.PlaneGeometry(size, size, seg, seg);
-    geo.rotateX(-Math.PI / 2);
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const colors = new Float32Array(pos.count * 3);
+    const tiles = 5;
+    const tileSeg = seg / tiles;
+    const tileSize = size / tiles;
     const tPos = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
     const tTan = route.tanAt((route.tunnel.s0 + route.tunnel.s1) / 2);
     const tSide = route.sideAt((route.tunnel.s0 + route.tunnel.s1) / 2);
+    const geos: THREE.BufferGeometry[] = [];
+    for (let tile = 0; tile < tiles * tiles; tile++) {
+    const tx = (tile / tiles) | 0;
+    const tz = tile % tiles;
+    const geo = new THREE.PlaneGeometry(tileSize, tileSize, tileSeg, tileSeg);
+    geo.rotateX(-Math.PI / 2);
+    geo.translate(-size / 2 + tileSize / 2 + tx * tileSize, 0, -size / 2 + tileSize / 2 + tz * tileSize);
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const colors = new Float32Array(pos.count * 3);
     const hash = (x: number, z: number) => {
       const v = Math.sin(x * 127.1 + z * 311.7) * 43758.5453;
       return v - Math.floor(v);
@@ -189,7 +208,9 @@ export class World {
       const x = pos.getX(i);
       const z = pos.getZ(i);
       const near = route.nearestTrack(x, z);
-      const inTunnelS = near.s >= route.tunnel.s0 - 12 && near.s <= route.tunnel.s1 + 12;
+      // Uncarved mound only over the tube interior; carve the portal
+      // mouths so the stone portals stand in a notch instead of buried.
+      const inTunnelS = near.s >= route.tunnel.s0 + 18 && near.s <= route.tunnel.s1 - 18;
       let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
         + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
         + 12 * smooth(480, 850, Math.hypot(x, z));
@@ -215,6 +236,30 @@ export class World {
     }
     geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
     geo.computeVertexNormals();
+    geos.push(geo);
+    }
+    // Average normals at shared tile edges so the tiling is invisible.
+    const acc = new Map<string, [number, number, number]>();
+    for (const g of geos) {
+      const p = g.attributes.position as THREE.BufferAttribute;
+      const n = g.attributes.normal as THREE.BufferAttribute;
+      for (let i = 0; i < p.count; i++) {
+        const key = `${p.getX(i).toFixed(1)}|${p.getZ(i).toFixed(1)}`;
+        const a = acc.get(key) ?? [0, 0, 0];
+        a[0] += n.getX(i); a[1] += n.getY(i); a[2] += n.getZ(i);
+        acc.set(key, a);
+      }
+    }
+    for (const g of geos) {
+      const p = g.attributes.position as THREE.BufferAttribute;
+      const n = g.attributes.normal as THREE.BufferAttribute;
+      for (let i = 0; i < p.count; i++) {
+        const a = acc.get(`${p.getX(i).toFixed(1)}|${p.getZ(i).toFixed(1)}`)!;
+        const l = Math.hypot(a[0], a[1], a[2]) || 1;
+        n.setXYZ(i, a[0] / l, a[1] / l, a[2] / l);
+      }
+      n.needsUpdate = true;
+    }
     const dirtTex = pbrSet("dirt", 1, 1, false).map;
     const groundMat = pbrMaterial("grass_ground", { rx: 220, ry: 220, rough: 0.96, color: 0xb5d18f });
     groundMat.onBeforeCompile = (shader) => {
@@ -233,37 +278,47 @@ export class World {
     };
     if (groundMat.map) groundMat.map.anisotropy = 4;
     this.wetMaterials.push(groundMat);
-    const ground = new THREE.Mesh(geo, groundMat);
-    ground.receiveShadow = true;
-    this.group.add(ground);
+    for (const g of geos) {
+      const ground = new THREE.Mesh(g, groundMat);
+      ground.receiveShadow = true;
+      this.group.add(ground);
+    }
   }
 
   private buildTrack(): void {
+    const L = route.length;
+    const chunkLen = 260;
+    const nCh = Math.ceil(L / chunkLen);
+    const rings = Math.max(2, Math.round(500 / nCh));
     const ballastMat = pbrMaterial("gravel", { rough: 1.0 });
-    const ballast = new THREE.Mesh(profileStrip([[-2.7, 0], [-1.4, 0.09], [1.4, 0.09], [2.7, 0]], 0.08, 3), ballastMat);
-    ballast.receiveShadow = true;
-    this.group.add(ballast);
     const railMat = new THREE.MeshStandardMaterial({ color: 0xd6dade, roughness: 0.3, metalness: 1.0 });
     this.wetMaterials.push(railMat);
-    for (const off of [-0.75, 0.75]) {
-      const profile: Array<[number, number]> = [
-        [off - 0.075, 0.28], [off - 0.075, 0.31], [off - 0.02, 0.33], [off - 0.018, 0.39],
-        [off - 0.036, 0.412], [off - 0.03, 0.446], [off + 0.03, 0.446], [off + 0.036, 0.412],
-        [off + 0.018, 0.39], [off + 0.02, 0.33], [off + 0.075, 0.31], [off + 0.075, 0.28],
-      ];
-      const rail = new THREE.Mesh(profileStrip(profile, 0), railMat);
-      rail.castShadow = false;
-      rail.receiveShadow = true;
-      this.group.add(rail);
+    const ballastProfile: Array<[number, number]> = [[-2.7, 0], [-1.4, 0.09], [1.4, 0.09], [2.7, 0]];
+    const railProfiles: Array<Array<[number, number]>> = [-0.75, 0.75].map((off) => [
+      [off - 0.075, 0.28], [off - 0.075, 0.31], [off - 0.02, 0.33], [off - 0.018, 0.39],
+      [off - 0.036, 0.412], [off - 0.03, 0.446], [off + 0.03, 0.446], [off + 0.036, 0.412],
+      [off + 0.018, 0.39], [off + 0.02, 0.33], [off + 0.075, 0.31], [off + 0.075, 0.28],
+    ]);
+    for (let c = 0; c < nCh; c++) {
+      const s0 = c * chunkLen;
+      const s1 = Math.min(L, (c + 1) * chunkLen);
+      const ballast = new THREE.Mesh(profileStrip(ballastProfile, 0.08, s0, s1, rings, 3), ballastMat);
+      ballast.receiveShadow = true;
+      this.group.add(ballast);
+      for (const profile of railProfiles) {
+        const rail = new THREE.Mesh(profileStrip(profile, 0, s0, s1, rings), railMat);
+        rail.receiveShadow = true;
+        this.group.add(rail);
+      }
     }
     const sleeperGeo = new THREE.BoxGeometry(2.6, 0.14, 0.25);
     const sleeperMat = pbrMaterial("concrete", { rough: 0.95 });
     const spacing = 0.65;
     const count = Math.floor(route.length / spacing);
-    const sleepers = new THREE.InstancedMesh(sleeperGeo, sleeperMat, count);
+    const sCount = 16;
+    const buckets: Array<Array<{ m: THREE.Matrix4; c: THREE.Color }>> = Array.from({ length: sCount }, () => []);
     const m4 = new THREE.Matrix4();
     const q = new THREE.Quaternion();
-    const up = new THREE.Vector3(0, 1, 0);
     const e = new THREE.Euler();
     for (let i = 0; i < count; i++) {
       const s = i * spacing;
@@ -272,13 +327,17 @@ export class World {
       e.set(0, Math.atan2(t.x, t.z), 0);
       q.setFromEuler(e);
       m4.compose(new THREE.Vector3(p.x, p.y + 0.22, p.z), q, new THREE.Vector3(1, 1, 1));
-      sleepers.setMatrixAt(i, m4);
       const shadeS = 0.72 + ((i * 2654435761) % 100) / 100 * 0.38;
-      sleepers.setColorAt(i, new THREE.Color(shadeS, shadeS * 0.97, shadeS * 0.92));
+      const b = Math.min(sCount - 1, Math.floor((s / route.length) * sCount));
+      buckets[b].push({ m: m4.clone(), c: new THREE.Color(shadeS, shadeS * 0.97, shadeS * 0.92) });
     }
-    void up;
-    sleepers.receiveShadow = true;
-    this.group.add(sleepers);
+    for (const bucket of buckets) {
+      if (!bucket.length) continue;
+      const inst = new THREE.InstancedMesh(sleeperGeo, sleeperMat, bucket.length);
+      bucket.forEach((it, i) => { inst.setMatrixAt(i, it.m); inst.setColorAt(i, it.c); });
+      inst.receiveShadow = true;
+      this.group.add(inst);
+    }
   }
 
   private figure(rnd: () => number): THREE.Group {
@@ -433,7 +492,7 @@ export class World {
       waiting.push(fig);
     }
     this.group.add(g);
-    this.stations.push({ group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
+    this.stations.push({ s, group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
   }
 
   private doorZs(): number[] {
@@ -499,6 +558,7 @@ export class World {
 
   private buildTunnel(): void {
     const { s0, s1 } = route.tunnel;
+    this.group.add(this.tunnelGroup);
     const pts: THREE.Vector3[] = [];
     const steps = 24;
     for (let i = 0; i <= steps; i++) {
@@ -514,7 +574,7 @@ export class World {
     });
     const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 5.6, 20, false), tubeMat);
     tube.receiveShadow = false;
-    this.group.add(tube);
+    this.tunnelGroup.add(tube);
     {
       const ringParts: THREE.BufferGeometry[] = [];
       for (let sPos = s0 + 8; sPos < s1 - 4; sPos += 11) {
@@ -530,7 +590,7 @@ export class World {
         ringParts.push(ringGeo);
       }
       const rings = new THREE.Mesh(mergeGeoParts(ringParts), std(0x3f454e, 0.95));
-      this.group.add(rings);
+      this.tunnelGroup.add(rings);
     }
     const glowTex = glowTexture();
     for (let s = s0 + 14; s < s1 - 8; s += 25) {
@@ -541,14 +601,14 @@ export class World {
       );
       lamp.position.set(p.x, p.y + 4.85, p.z);
       lamp.rotation.y = Math.atan2(route.tanAt(s).x, route.tanAt(s).z);
-      this.group.add(lamp);
+      this.tunnelGroup.add(lamp);
       const sp = new THREE.Sprite(new THREE.SpriteMaterial({
         map: glowTex, color: 0xffbe78, transparent: true, opacity: 0.55,
         blending: THREE.AdditiveBlending, depthWrite: false,
       }));
       sp.scale.setScalar(7);
       sp.position.copy(lamp.position);
-      this.group.add(sp);
+      this.tunnelGroup.add(sp);
     }
     const stone = pbrMaterial("brick_4", { rx: 3, ry: 2, withRoughMap: false, rough: 0.95, color: 0xa8adb3 });
     for (const [sEnd, flip] of [[s0, 1], [s1, -1]] as Array<[number, number]>) {
@@ -576,7 +636,7 @@ export class World {
       const cap = new THREE.Mesh(new THREE.BoxGeometry(12.2, 0.5, 1.9), std(0x6b7280, 0.9));
       cap.position.set(0, 8.6, 0);
       g.add(cap);
-      this.group.add(g);
+      this.tunnelGroup.add(g);
     }
   }
 
@@ -593,14 +653,20 @@ export class World {
 
   update(dt: number, trainS: number, targetStation: number, signalGreen = true): void {
     this.time += dt;
-    const tp = route.posAt(trainS);
-    const snapped = new THREE.Vector3(Math.round(tp.x * 2) / 2, tp.y, Math.round(tp.z * 2) / 2);
+    const tp = route.posAt(trainS, this._tp);
+    const snapped = this._snap.set(Math.round(tp.x * 2) / 2, tp.y, Math.round(tp.z * 2) / 2);
     this.sun.position.copy(snapped).addScaledVector(this.sunDir, 260);
     this.sun.target.position.copy(snapped);
     const inT = route.inTunnel(trainS) ? 1 : 0;
     this.tunnelDark += (inT - this.tunnelDark) * Math.min(1, dt * 3);
+    const tunVis = inT === 1 || ringDist(trainS, route.tunnel.s0) < 650 || ringDist(trainS, route.tunnel.s1) < 650;
+    if (this.tunnelGroup.visible !== tunVis) this.tunnelGroup.visible = tunVis;
+    this.passengersAnimating = false;
     for (let i = 0; i < this.stations.length; i++) {
       const rig = this.stations[i];
+      const vis = ringDist(trainS, rig.s) < 480;
+      if (rig.group.visible !== vis) rig.group.visible = vis;
+      if (rig.anims.length > 0) this.passengersAnimating = true;
       rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 : 0.08;
       rig.sigRed.emissiveIntensity = signalGreen ? 0.08 : 2.8;
       const ringMat = rig.ring.material as THREE.MeshBasicMaterial;
@@ -624,7 +690,7 @@ export class World {
           rig.anims.splice(a, 1);
         }
       }
-      for (let wi = 0; wi < rig.waiting.length; wi++) {
+      if (vis) for (let wi = 0; wi < rig.waiting.length; wi++) {
         const fig = rig.waiting[wi];
         fig.position.y = 1.08 + Math.abs(Math.sin(this.time * 2 + wi * 1.7)) * 0.02;
       }

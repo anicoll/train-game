@@ -25,7 +25,7 @@ export function approxGround(x: number, z: number): number {
   const perp = rx * tSide.x + rz * tSide.z;
   const q = (along / 118) * (along / 118) + (perp / 52) * (perp / 52);
   if (q < 1) h = Math.max(h, tPos.y + 1 + 27 * Math.sqrt(1 - q));
-  const inTunnelS = near.s >= route.tunnel.s0 - 12 && near.s <= route.tunnel.s1 + 12;
+  const inTunnelS = near.s >= route.tunnel.s0 + 18 && near.s <= route.tunnel.s1 - 18;
   if (inTunnelS && q < 1.6) return h;
   const flat = smooth(13, 42, near.d);
   return flat * h + (1 - flat) * (near.y - 0.06);
@@ -50,6 +50,61 @@ function addWind(mat: THREE.MeshStandardMaterial, strength: number): void {
   mat.customProgramCacheKey = () => "wind" + strength;
 }
 
+const GRID = 8;
+const CELL = 220;
+const CHUNKS = GRID * GRID;
+
+function chunkOfXZ(x: number, z: number): number {
+  const gx = Math.min(GRID - 1, Math.max(0, Math.floor((x + (GRID * CELL) / 2) / CELL)));
+  const gz = Math.min(GRID - 1, Math.max(0, Math.floor((z + (GRID * CELL) / 2) / CELL)));
+  return gz * GRID + gx;
+}
+
+function xformGeo(geo: THREE.BufferGeometry, px: number, py: number, pz: number, rx = 0, ry = 0, rz = 0): THREE.BufferGeometry {
+  const m = new THREE.Matrix4().compose(
+    new THREE.Vector3(px, py, pz),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)),
+    new THREE.Vector3(1, 1, 1),
+  );
+  geo.applyMatrix4(m);
+  return geo;
+}
+
+function paintGeo(geo: THREE.BufferGeometry, hex: number): THREE.BufferGeometry {
+  const c = new THREE.Color(hex);
+  const n = geo.attributes.position.count;
+  const arr = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute("color", new THREE.BufferAttribute(arr, 3));
+  return geo;
+}
+
+interface Placed {
+  m: THREE.Matrix4;
+  c?: THREE.Color;
+}
+
+function makeBuckets(): Placed[][] {
+  return Array.from({ length: CHUNKS }, () => []);
+}
+
+function instancedFromBuckets(buckets: Placed[][], geo: THREE.BufferGeometry, mat: THREE.Material, cast = false): THREE.InstancedMesh[] {
+  const out: THREE.InstancedMesh[] = [];
+  for (const b of buckets) {
+    if (!b.length) continue;
+    const im = new THREE.InstancedMesh(geo, mat, b.length);
+    im.castShadow = cast;
+    b.forEach((it, i) => {
+      im.setMatrixAt(i, it.m);
+      if (it.c) im.setColorAt(i, it.c);
+    });
+    out.push(im);
+  }
+  return out;
+}
+
 interface CarRig {
   group: THREE.Group;
   dir: number;
@@ -61,6 +116,12 @@ interface CarRig {
 
 interface CrossingRig {
   s: number;
+  group: THREE.Group;
+  px: number;
+  py: number;
+  pz: number;
+  sideX: number;
+  sideZ: number;
   barriers: THREE.Group[];
   lightMats: THREE.MeshStandardMaterial[];
   cars: CarRig[];
@@ -73,7 +134,7 @@ export class Scenery {
   rain!: THREE.Points;
   private crossings: CrossingRig[] = [];
   private clouds: THREE.Sprite[] = [];
-  private grassTufts: THREE.InstancedMesh | null = null;
+  private grassMeshes: THREE.InstancedMesh[] = [];
   private time = 0;
   private rainPos!: Float32Array;
 
@@ -143,11 +204,11 @@ export class Scenery {
       return merged;
     })();
     const N = 320;
-    const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.95 }), N);
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.95 });
     const canopyMat = new THREE.MeshStandardMaterial({ map: leafTexture(), roughness: 0.95 });
     addWind(canopyMat, 0.05);
-    const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, N);
-    canopies.castShadow = false; // far-field blobs: shadow cost outweighs gain
+    const trunkBuckets = makeBuckets();
+    const canopyBuckets = makeBuckets();
     const m4 = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const e = new THREE.Euler();
@@ -157,18 +218,19 @@ export class Scenery {
     while (placed < N && guard++ < N * 30) {
       const x = -780 + rnd() * 1560;
       const z = -780 + rnd() * 1560;
-      if (route.distToTrack(x, z) < 15) continue;
+      const near = route.nearestTrack(x, z);
+      if (near.d < 15) continue;
       if (this.onRoad(x, z)) continue;
       const gy = approxGround(x, z);
       const sc = 1.0 + rnd() * 1.25;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
+      const b = chunkOfXZ(x, z);
       m4.compose(new THREE.Vector3(x, gy - 0.1, z), q, new THREE.Vector3(sc, sc, sc));
-      trunks.setMatrixAt(placed, m4);
+      trunkBuckets[b].push({ m: m4.clone() });
       m4.compose(new THREE.Vector3(x, gy + 2.35 * sc, z), q, new THREE.Vector3(sc, sc * (0.9 + rnd() * 0.35), sc));
-      canopies.setMatrixAt(placed, m4);
       col.setHSL(0.25 + rnd() * 0.05, 0.28 + rnd() * 0.14, 0.52 + rnd() * 0.24);
-      canopies.setColorAt(placed, col);
+      canopyBuckets[b].push({ m: m4.clone(), c: col.clone() });
       placed++;
       if (placed >= 200) break;
     }
@@ -184,17 +246,16 @@ export class Scenery {
       const sc = 1.0 + rnd() * 1.3;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
+      const b = chunkOfXZ(x, z);
       m4.compose(new THREE.Vector3(x, gy - 0.1, z), q, new THREE.Vector3(sc, sc, sc));
-      trunks.setMatrixAt(placed, m4);
+      trunkBuckets[b].push({ m: m4.clone() });
       m4.compose(new THREE.Vector3(x, gy + 2.35 * sc, z), q, new THREE.Vector3(sc, sc * (0.9 + rnd() * 0.35), sc));
-      canopies.setMatrixAt(placed, m4);
       col.setHSL(0.25 + rnd() * 0.05, 0.28 + rnd() * 0.14, 0.52 + rnd() * 0.24);
-      canopies.setColorAt(placed, col);
+      canopyBuckets[b].push({ m: m4.clone(), c: col.clone() });
       placed++;
     }
-    trunks.count = placed;
-    canopies.count = placed;
-    this.group.add(trunks, canopies);
+    for (const im of instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat)) this.group.add(im);
+    for (const im of instancedFromBuckets(canopyBuckets, canopyGeo, canopyMat)) this.group.add(im);
     const coneGeo = (() => {
       const tiers: THREE.BufferGeometry[] = [];
       const tier = (r: number, h: number, y: number) => {
@@ -209,24 +270,23 @@ export class Scenery {
     })();
     const coneMat = new THREE.MeshStandardMaterial({ map: leafTexture(), color: 0x8fae86, roughness: 0.95 });
     addWind(coneMat, 0.03);
-    const cones = new THREE.InstancedMesh(coneGeo, coneMat, 170);
-    cones.castShadow = false;
+    const coneBuckets = makeBuckets();
     let pc = 0;
     guard = 0;
     while (pc < 170 && guard++ < 6000) {
       const x = -780 + rnd() * 1560;
       const z = -780 + rnd() * 1560;
-      if (route.distToTrack(x, z) < 15 || this.onRoad(x, z)) continue;
+      const near = route.nearestTrack(x, z);
+      if (near.d < 15 || this.onRoad(x, z)) continue;
       const gy = approxGround(x, z);
       const sc = 0.9 + rnd() * 1.2;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
       m4.compose(new THREE.Vector3(x, gy + 0.9 * sc, z), q, new THREE.Vector3(sc, sc, sc));
-      cones.setMatrixAt(pc, m4);
+      coneBuckets[chunkOfXZ(x, z)].push({ m: m4.clone() });
       pc++;
     }
-    cones.count = pc;
-    this.group.add(cones);
+    for (const im of instancedFromBuckets(coneBuckets, coneGeo, coneMat)) this.group.add(im);
   }
 
   private buildGrassTufts(): void {
@@ -241,8 +301,7 @@ export class Scenery {
     });
     addWind(tuftMat, 0.13);
     const COUNT = 9000;
-    const tufts = new THREE.InstancedMesh(tuftGeo, tuftMat, COUNT);
-    tufts.receiveShadow = true;
+    const buckets = makeBuckets();
     const m4 = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const e = new THREE.Euler();
@@ -262,15 +321,16 @@ export class Scenery {
       e.set(0, rnd() * Math.PI, 0);
       q.setFromEuler(e);
       m4.compose(new THREE.Vector3(x, gy - 0.03, z), q, new THREE.Vector3(sc, sc, sc));
-      tufts.setMatrixAt(placed, m4);
       const tint = 0.72 + rnd() * 0.4;
       col.setHSL(0.24 + rnd() * 0.04, 0.4, tint);
-      tufts.setColorAt(placed, col);
+      buckets[chunkOfXZ(x, z)].push({ m: m4.clone(), c: col.clone() });
       placed++;
     }
-    tufts.count = placed;
-    this.grassTufts = tufts;
-    this.group.add(tufts);
+    this.grassMeshes = instancedFromBuckets(buckets, tuftGeo, tuftMat);
+    for (const im of this.grassMeshes) {
+      im.receiveShadow = true;
+      this.group.add(im);
+    }
   }
 
   private buildCardTrees(): void {
@@ -288,11 +348,11 @@ export class Scenery {
     });
     addWind(cardMat, 0.16);
     const COUNT = 550;
-    const cards = new THREE.InstancedMesh(cardGeo, cardMat, COUNT);
     const trunkGeo = new THREE.CylinderGeometry(0.14, 0.3, 3.0, 7);
     trunkGeo.translate(0, 1.5, 0);
-    const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x4f3d2c, roughness: 0.95 }), COUNT);
-    trunks.castShadow = true;
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4f3d2c, roughness: 0.95 });
+    const cardBuckets = makeBuckets();
+    const trunkBuckets = makeBuckets();
     const m4 = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const e = new THREE.Euler();
@@ -322,15 +382,14 @@ export class Scenery {
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
       m4.compose(new THREE.Vector3(x, gy - 0.08, z), q, new THREE.Vector3(sc, sc * (0.95 + rnd() * 0.3), sc));
-      cards.setMatrixAt(placed, m4);
-      trunks.setMatrixAt(placed, m4);
+      const b = chunkOfXZ(x, z);
       col.setHSL(0.25 + rnd() * 0.05, 0.32 + rnd() * 0.16, 0.55 + rnd() * 0.3);
-      cards.setColorAt(placed, col);
+      cardBuckets[b].push({ m: m4.clone(), c: col.clone() });
+      trunkBuckets[b].push({ m: m4.clone() });
       placed++;
     }
-    cards.count = placed;
-    trunks.count = placed;
-    this.group.add(cards, trunks);
+    for (const im of instancedFromBuckets(cardBuckets, cardGeo, cardMat)) this.group.add(im);
+    for (const im of instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat, true)) this.group.add(im);
   }
 
   private buildBoulders(): void {
@@ -339,6 +398,8 @@ export class Scenery {
     loader.load(url, (gltf) => {
       const rnd = mulberry32(2718);
       const src = gltf.scene;
+      // The shipped boulder asset is pre-decimated offline (66k -> 1.6k
+      // tris); the scanned original cost more than the rest of the scene.
       src.traverse((o) => {
         if (o instanceof THREE.Mesh) {
           o.castShadow = true;
@@ -367,7 +428,11 @@ export class Scenery {
   }
 
   setGrassVisible(v: boolean): void {
-    if (this.grassTufts) this.grassTufts.visible = v;
+    for (const im of this.grassMeshes) im.visible = v;
+  }
+
+  setCloudsVisible(v: boolean): void {
+    for (const c of this.clouds) c.visible = v;
   }
 
   private buildTown(): void {
@@ -565,39 +630,32 @@ export class Scenery {
     hatch.rotation.x = -Math.PI / 2;
     hatch.position.set(0, 0.15, 0);
     g.add(hatch);
-    for (const [lx, lz] of [[-5.4, -1.7], [5.4, 1.7]] as Array<[number, number]>) {
-      const stopLine = new THREE.Mesh(new THREE.PlaneGeometry(0.55, 3.1), new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.85 }));
-      stopLine.rotation.x = -Math.PI / 2;
-      stopLine.position.set(lx, 0.14, lz);
-      g.add(stopLine);
+    {
+      const markParts: THREE.BufferGeometry[] = [];
+      for (const [lx, lz] of [[-5.4, -1.7], [5.4, 1.7]] as Array<[number, number]>) {
+        markParts.push(xformGeo(new THREE.PlaneGeometry(0.55, 3.1), lx, 0.14, lz, -Math.PI / 2, 0, 0));
+      }
+      for (let u = -roadLen / 2 + 4; u < roadLen / 2; u += 6) {
+        markParts.push(xformGeo(new THREE.PlaneGeometry(0.22, 2.6), u, 0.12, 0, -Math.PI / 2, 0, Math.PI / 2));
+      }
+      g.add(new THREE.Mesh(mergeGeometries(markParts)!, new THREE.MeshStandardMaterial({ color: 0xe0dbc6, roughness: 0.82 })));
     }
-    for (let u = -roadLen / 2 + 4; u < roadLen / 2; u += 6) {
-      const dash = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 2.6), new THREE.MeshStandardMaterial({ color: 0xd8d2b8, roughness: 0.8 }));
-      dash.rotation.x = -Math.PI / 2;
-      dash.rotation.z = Math.PI / 2;
-      dash.position.set(u, 0.12, 0);
-      g.add(dash);
-    }
-    const rig: CrossingRig = { s, barriers: [], lightMats: [], cars: [], active: false, angle: 0 };
-    const poleMat = new THREE.MeshStandardMaterial({ color: 0x8a9099, roughness: 0.5, metalness: 0.7 });
+    const rig: CrossingRig = {
+      s, group: g, px: p.x, py: p.y, pz: p.z, sideX: side.x, sideZ: side.z,
+      barriers: [], lightMats: [], cars: [], active: false, angle: 0,
+    };
+    const postStaticMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45 });
     for (const sx of [-4.6, 4.6]) {
       const post = new THREE.Group();
       post.position.set(sx, 0, -4.4);
-      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 3.4, 8), poleMat);
-      pole.position.y = 1.7;
-      pole.castShadow = true;
-      post.add(pole);
+      const staticParts: THREE.BufferGeometry[] = [];
+      staticParts.push(paintGeo(xformGeo(new THREE.CylinderGeometry(0.07, 0.09, 3.4, 8), 0, 1.7, 0), 0x8a9099));
       for (const rz of [0.7, -0.7]) {
-        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.5, 0.04), new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.6 }));
-        blade.position.y = 3.35;
-        blade.rotation.x = rz;
-        post.add(blade);
+        staticParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.12, 1.5, 0.04), 0, 3.35, 0, rz, 0, 0), 0xe8e4da));
       }
       const lampMats: THREE.MeshStandardMaterial[] = [];
       for (const lx of [-0.28, 0.28]) {
-        const holder = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.34, 0.18), poleMat);
-        holder.position.set(lx, 2.75, 0.1);
-        post.add(holder);
+        staticParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.34, 0.34, 0.18), lx, 2.75, 0.1), 0x8a9099));
         const lm = new THREE.MeshStandardMaterial({ color: 0x551111, emissive: 0xff2a1a, emissiveIntensity: 0.05 });
         const lamp = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.08, 14), lm);
         lamp.rotation.x = Math.PI / 2;
@@ -605,18 +663,19 @@ export class Scenery {
         post.add(lamp);
         lampMats.push(lm);
       }
+      const staticMesh = new THREE.Mesh(mergeGeometries(staticParts)!, postStaticMat);
+      staticMesh.castShadow = true;
+      post.add(staticMesh);
       rig.lightMats.push(lampMats[0], lampMats[1]);
       const pivot = new THREE.Group();
       pivot.position.set(sx > 0 ? -0.3 : 0.3, 1.05, 0.25);
+      const segParts: THREE.BufferGeometry[] = [];
       for (let i = 0; i < 6; i++) {
-        const segBar = new THREE.Mesh(
-          new THREE.BoxGeometry(0.55, 0.16, 0.07),
-          new THREE.MeshStandardMaterial({ color: i % 2 ? 0xe8e4da : 0xd23b2a, roughness: 0.55 }),
-        );
-        segBar.position.set((sx > 0 ? -1 : 1) * (0.45 + i * 0.58), 0, 0);
-        segBar.castShadow = true;
-        pivot.add(segBar);
+        segParts.push(paintGeo(xformGeo(new THREE.BoxGeometry(0.55, 0.16, 0.07), (sx > 0 ? -1 : 1) * (0.45 + i * 0.58), 0, 0), i % 2 ? 0xe8e4da : 0xd23b2a));
       }
+      const segMesh = new THREE.Mesh(mergeGeometries(segParts)!, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55 }));
+      segMesh.castShadow = true;
+      pivot.add(segMesh);
       pivot.userData.dirSign = sx > 0 ? -1 : 1;
       post.add(pivot);
       rig.barriers.push(pivot);
@@ -676,6 +735,18 @@ export class Scenery {
     return false;
   }
 
+  nearbyMotion(trainS: number): boolean {
+    for (const rig of this.crossings) {
+      const rdRaw = route.wrap(trainS - rig.s);
+      if (Math.min(rdRaw, route.length - rdRaw) > 260) continue;
+      if (rig.active) return true;
+      const target = rig.active ? 0.06 : 1.35;
+      if (Math.abs(rig.angle - target) > 0.01) return true;
+      for (const car of rig.cars) if (car.speed > 0.05 || car.hop > 0) return true;
+    }
+    return false;
+  }
+
   crossingAheadDist(trainS: number): number {
     let best = Infinity;
     for (const c of route.crossings) best = Math.min(best, route.distAhead(trainS, c.s));
@@ -691,6 +762,10 @@ export class Scenery {
       if (cloud.position.x > 1000) cloud.position.x = -1000;
     }
     for (const rig of this.crossings) {
+      const rdRaw = route.wrap(trainS - rig.s);
+      const rd = Math.min(rdRaw, route.length - rdRaw);
+      const xvis = rd < 550;
+      if (rig.group.visible !== xvis) rig.group.visible = xvis;
       const ahead = route.distAhead(trainS, rig.s);
       const tailAhead = route.distAhead(trainS - 74, rig.s);
       const nowActive = ahead < 175 || tailAhead < 92;
@@ -704,9 +779,7 @@ export class Scenery {
         const on = nowActive && (((i % 2 === 0) && flash) || ((i % 2 === 1) && !flash));
         m.emissiveIntensity = on ? 3.2 : 0.05;
       });
-      const p = route.posAt(rig.s);
-      const side = route.sideAt(rig.s);
-      for (const car of rig.cars) {
+      if (xvis) for (const car of rig.cars) {
         const stopU = car.dir > 0 ? -7.2 - car.slot * 6.4 : 7.2 + car.slot * 6.4;
         let targetSpeed = 8.5;
         if (nowActive) {
@@ -720,10 +793,10 @@ export class Scenery {
         if (car.u < -82) car.u = 82;
         if (car.hop > 0) car.hop -= dt;
         const lane = -car.dir * 1.7;
-        const wx = p.x + side.x * car.u + -side.z * lane;
-        const wz = p.z + side.z * car.u + side.x * lane;
+        const wx = rig.px + rig.sideX * car.u + -rig.sideZ * lane;
+        const wz = rig.pz + rig.sideZ * car.u + rig.sideX * lane;
         const gy = approxGround(wx, wz);
-        car.group.position.set(car.u, (gy - p.y) + (car.hop > 0 ? Math.abs(Math.sin(car.hop * 14)) * 0.14 : 0), lane);
+        car.group.position.set(car.u, (gy - rig.py) + (car.hop > 0 ? Math.abs(Math.sin(car.hop * 14)) * 0.14 : 0), lane);
         car.group.rotation.y = car.dir > 0 ? Math.PI / 2 : -Math.PI / 2;
       }
     }

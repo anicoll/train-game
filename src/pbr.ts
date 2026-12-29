@@ -30,7 +30,7 @@ function loadTex(url: string, srgb: boolean, rx: number, ry: number): THREE.Text
   t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(rx, ry);
   if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 8;
+  t.anisotropy = 4;
   return t;
 }
 
