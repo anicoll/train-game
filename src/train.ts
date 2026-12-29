@@ -120,6 +120,8 @@ export class Train {
   private axles: THREE.Group[] = [];
   private doors: Array<{ mesh: THREE.Mesh; home: THREE.Vector3 }> = [];
   private headlight!: THREE.SpotLight;
+  private cabLight: THREE.PointLight | null = null;
+  private cabDomeMat: THREE.MeshStandardMaterial | null = null;
   private cone!: THREE.Mesh;
   private headGlow!: THREE.Sprite;
   private powerLever!: THREE.Group;
@@ -451,6 +453,13 @@ export class Train {
     const floor = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.12, 4.4), std(0x2a2e33, 0.9, 0.1));
     floor.position.set(0, 1.18, HALF - 2.3);
     cab.add(floor);
+    this.cabDomeMat = new THREE.MeshStandardMaterial({ color: 0x3a352c, emissive: 0xffdfae, emissiveIntensity: 0, roughness: 0.6 });
+    const dome = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.3, 0.09, 16), this.cabDomeMat);
+    dome.position.set(0, 3.42, HALF - 2.3);
+    cab.add(dome);
+    this.cabLight = new THREE.PointLight(0xffdfae, 0, 4, 1.8);
+    this.cabLight.position.set(0, 3.25, HALF - 2.3);
+    cab.add(this.cabLight);
     const sideGlass = this.glassMat();
     for (const sx of [-1.36, 1.36]) {
       const wall = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.85, 4.0), wallMat);
@@ -627,6 +636,8 @@ export class Train {
       this.headlight.intensity = lights ? 320 : 0;
       (this.cone.material as THREE.MeshBasicMaterial).opacity = lights ? 0.09 : 0;
       (this.headGlow.material as THREE.SpriteMaterial).opacity = lights ? 0.95 : 0;
+      if (this.cabLight) this.cabLight.intensity = lights ? 1.7 : 0;
+      if (this.cabDomeMat) this.cabDomeMat.emissiveIntensity = lights ? 1.6 : 0;
     }
   }
 

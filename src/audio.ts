@@ -7,6 +7,10 @@ export class TrainAudio {
   private rainGain: GainNode | null = null;
   private brakeGain: GainNode | null = null;
   private brakeFilter: BiquadFilterNode | null = null;
+  private windGain: GainNode | null = null;
+  private crossingBellOn = false;
+  private crossingBellTimer: number | null = null;
+  private crossingBellHigh = false;
   private prevBrake = 0;
   private hornNodes: OscillatorNode[] = [];
   private hornGain: GainNode | null = null;
@@ -55,6 +59,15 @@ export class TrainAudio {
     brakeSrc.loop = true;
     brakeSrc.connect(this.brakeFilter).connect(this.brakeGain).connect(this.master);
     brakeSrc.start();
+    this.windGain = ctx.createGain();
+    this.windGain.gain.value = 0;
+    const windFilter = ctx.createBiquadFilter();
+    windFilter.type = "lowpass";
+    windFilter.frequency.value = 400;
+    const windSrc = this.noiseSource();
+    windSrc.loop = true;
+    windSrc.connect(windFilter).connect(this.windGain).connect(this.master);
+    windSrc.start();
   }
 
   private noiseSource(): AudioBufferSourceNode {
@@ -115,6 +128,13 @@ export class TrainAudio {
   setRain(on: boolean): void {
     if (!this.ctx || !this.rainGain) return;
     this.rainGain.gain.setTargetAtTime(on ? 0.14 : 0, this.ctx.currentTime, 0.4);
+  }
+
+  setWind(speed: number): void {
+    if (!this.ctx || !this.windGain) return;
+    const spd = Number.isFinite(speed) ? Math.max(0, speed) : 0;
+    const norm = Math.min(1, spd / 25);
+    this.windGain.gain.setTargetAtTime(norm * norm * 0.12, this.ctx.currentTime, 0.3);
   }
 
   hornStart(): void {
@@ -186,6 +206,39 @@ export class TrainAudio {
   ding(): void {
     this.blip(1175, 0.4, "sine", 0.16);
     this.blip(1568, 0.5, "sine", 0.12, 0.12);
+  }
+
+  doorWarning(): void {
+    this.blip(784, 0.15, "square", 0.09);
+    this.blip(587, 0.2, "square", 0.09, 0.27);
+  }
+
+  setCrossingBell(on: boolean): void {
+    this.crossingBellOn = on;
+    if (!on) {
+      if (this.crossingBellTimer !== null) {
+        window.clearTimeout(this.crossingBellTimer);
+        this.crossingBellTimer = null;
+      }
+      return;
+    }
+    this.ensure();
+    if (this.crossingBellTimer !== null) return;
+    this.scheduleCrossingStrike();
+  }
+
+  private scheduleCrossingStrike(): void {
+    if (!this.crossingBellOn) return;
+    if (this.ctx && this.master) {
+      this.crossingBellHigh = !this.crossingBellHigh;
+      const freq = this.crossingBellHigh ? 880 : 659;
+      this.blip(freq, 0.38, "sine", 0.11);
+      this.blip(freq * 2, 0.22, "sine", 0.04);
+    }
+    this.crossingBellTimer = window.setTimeout(() => {
+      this.crossingBellTimer = null;
+      this.scheduleCrossingStrike();
+    }, 420);
   }
 
   notch(): void {
