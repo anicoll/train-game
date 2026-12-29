@@ -71,3 +71,17 @@ Build hash: `57c2ca9fed9b25ae81d20c9e1f28e24c6018e005431d0bdde555c126a99d171f` (
   title/cab/chase screenshots compared against concept/01,02,04,05. Remaining
   tells queued for V2/V3: blob-tree silhouettes, terrain flatness at distance,
   skyline solidity, train still rounded-box based (lofted EMU spec next).
+
+## Visual overhaul V2 — train (this build)
+Build hash: `e1b3c35251f1088a8a7a641a64886f257e7d1006de4c6c8045830f085efe5eed`
+- Lofted 24-point profile EMU (20.2 m cars, tapered noses both driving ends),
+  merged bogies with spinning per-axle wheel/disc/flange groups, underframe
+  boxes/tanks/fins, gangway bellows, roof AC pods + pantograph.
+- Livery: paint zones (clearcoat, metalness 0) + 2048x512 decal (panel seams,
+  door outlines, grime) under real opaque-gloss glass windows.
+- Cab P0 per research/train-cab.md: live TFT speed screen, analogue needles,
+  AWS sunflower, TPWS lamp, animated levers with gaiters, sun visors, wipers
+  (sweep in rain), GSM-R handset, door-CCTV screens, seat behind eye point.
+- Single reverser control shipped separately (PR #3): push back to brake.
+- Browser evidence: cab view through windscreen with TFT/AWS/wipers in frame;
+  trackside profile vs concept/05. Zero console errors.

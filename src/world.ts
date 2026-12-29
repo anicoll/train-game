@@ -378,7 +378,7 @@ export class World {
 
   private doorZs(): number[] {
     const zs: number[] = [];
-    for (const off of [0, -21.5, -43, -64.5]) for (const dz of [-5, 5]) zs.push(off + dz);
+    for (const off of [0, -21, -42, -63]) for (const dz of [-5.4, 5.4]) zs.push(off + dz);
     return zs;
   }
 
