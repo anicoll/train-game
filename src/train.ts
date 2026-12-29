@@ -10,6 +10,12 @@ function mat(color: number, rough = 0.55, metal = 0.25): THREE.MeshStandardMater
   return new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
 }
 
+function paintMat(color: number, rough = 0.38): THREE.MeshPhysicalMaterial {
+  return new THREE.MeshPhysicalMaterial({
+    color, roughness: rough, metalness: 0, clearcoat: 0.7, clearcoatRoughness: 0.18,
+  });
+}
+
 export class Train {
   group = new THREE.Group();
   vehicles: THREE.Group[] = [];
@@ -27,9 +33,11 @@ export class Train {
   private powerNeedle!: THREE.Group;
   private brakeNeedle!: THREE.Group;
   doorOpenAmt = 0;
+  private envTex: THREE.Texture | null = null;
   private locoLen = 20;
 
-  constructor() {
+  constructor(envTex?: THREE.Texture | null) {
+    this.envTex = envTex ?? null;
     this.vehicles.push(this.buildLoco());
     for (let i = 0; i < 3; i++) this.vehicles.push(this.buildCar(i));
     for (const v of this.vehicles) this.group.add(v);
@@ -57,7 +65,7 @@ export class Train {
 
   private sidePlanes(parent: THREE.Group, len: number, zoff = 0): void {
     const tex = trainSideTexture(LIVERY);
-    const m = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.42, metalness: 0.35 });
+    const m = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.38, metalness: 0 });
     for (const side of [1, -1]) {
       const p = new THREE.Mesh(new THREE.PlaneGeometry(len - 0.6, 2.2), m);
       p.position.set(side * 1.47, 2.35, zoff);
@@ -76,7 +84,7 @@ export class Train {
         dark.position.set(side * 1.44, 2.05, dz);
         dark.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
         car.add(dark);
-        const door = new THREE.Mesh(new RoundedBoxGeometry(0.08, 1.95, 1.15, 2, 0.02), mat(0x14555a, 0.45, 0.35));
+        const door = new THREE.Mesh(new RoundedBoxGeometry(0.08, 1.95, 1.15, 2, 0.02), mat(0x14555a, 0.42, 0.05));
         door.position.set(side * 1.5, 2.05, dz);
         door.castShadow = true;
         car.add(door);
@@ -96,11 +104,11 @@ export class Train {
     const len = 20;
     const car = new THREE.Group();
     car.name = "car" + index;
-    const body = new THREE.Mesh(new RoundedBoxGeometry(2.9, 2.55, len, 3, 0.16), mat(0x14555a, 0.42, 0.35));
+    const body = new THREE.Mesh(new RoundedBoxGeometry(2.9, 2.55, len, 3, 0.16), paintMat(0x14555a));
     body.position.y = 2.42;
     body.castShadow = true; body.receiveShadow = true;
     car.add(body);
-    const roof = new THREE.Mesh(new RoundedBoxGeometry(2.55, 0.5, len - 1.2, 3, 0.2), mat(0xa8b0ae, 0.55, 0.3));
+    const roof = new THREE.Mesh(new RoundedBoxGeometry(2.55, 0.5, len - 1.2, 3, 0.2), paintMat(0xa8b0ae, 0.52));
     roof.position.y = 3.88;
     roof.castShadow = true;
     car.add(roof);
@@ -158,11 +166,11 @@ export class Train {
     loco.name = "loco";
     const len = this.locoLen;
     const bodyLen = len - 4.2;
-    const body = new THREE.Mesh(new RoundedBoxGeometry(2.9, 2.55, bodyLen, 3, 0.16), mat(0x14555a, 0.42, 0.35));
+    const body = new THREE.Mesh(new RoundedBoxGeometry(2.9, 2.55, bodyLen, 3, 0.16), paintMat(0x14555a));
     body.position.set(0, 2.42, -2.1);
     body.castShadow = true; body.receiveShadow = true;
     loco.add(body);
-    const roof = new THREE.Mesh(new RoundedBoxGeometry(2.55, 0.5, bodyLen - 1.2, 3, 0.2), mat(0xa8b0ae, 0.55, 0.3));
+    const roof = new THREE.Mesh(new RoundedBoxGeometry(2.55, 0.5, bodyLen - 1.2, 3, 0.2), paintMat(0xa8b0ae, 0.52));
     roof.position.set(0, 3.88, -2.1);
     roof.castShadow = true;
     loco.add(roof);
@@ -171,7 +179,7 @@ export class Train {
     loco.add(skirt);
     loco.add(this.bogie(-len / 2 + 3.2));
     loco.add(this.bogie(len / 2 - 3.2));
-    const yellow = mat(0xe8b33a, 0.45, 0.3);
+    const yellow = paintMat(0xe8b33a, 0.42);
     const lowerFront = new THREE.Mesh(new RoundedBoxGeometry(2.9, 1.05, 0.55, 2, 0.1), yellow);
     lowerFront.position.set(0, 1.62, len / 2 - 0.28);
     lowerFront.castShadow = true;
@@ -184,7 +192,7 @@ export class Train {
       pillar.position.set(px, 2.72, len / 2 - 0.15);
       loco.add(pillar);
     }
-    const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x9fc4d8, transparent: true, opacity: 0.16, roughness: 0.06, metalness: 0, depthWrite: false });
+    const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x7e9db3, transparent: true, opacity: 0.32, roughness: 0.04, metalness: 0, depthWrite: false, envMap: this.envTex ?? undefined, envMapIntensity: 1.6 });
     for (const gx of [-0.7, 0.7]) {
       const pane = new THREE.Mesh(new THREE.PlaneGeometry(1.28, 1.3), glassMat);
       pane.position.set(gx, 2.72, len / 2 - 0.14);
@@ -232,11 +240,11 @@ export class Train {
   }
 
   private buildCab(loco: THREE.Group, len: number): void {
-    const cabMat = mat(0x5f6b76, 0.7, 0.25);
+    const cabMat = mat(0x707c88, 0.7, 0.25);
     const floor = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.12, 3.6), mat(0x2a2e33, 0.9, 0.1));
     floor.position.set(0, 1.18, len / 2 - 2.1);
     loco.add(floor);
-    const sideGlass = new THREE.MeshPhysicalMaterial({ color: 0x9fc4d8, transparent: true, opacity: 0.14, roughness: 0.06, depthWrite: false });
+    const sideGlass = new THREE.MeshPhysicalMaterial({ color: 0x7e9db3, transparent: true, opacity: 0.3, roughness: 0.04, metalness: 0, depthWrite: false, envMap: this.envTex ?? undefined, envMapIntensity: 1.6 });
     for (const sx of [-1.36, 1.36]) {
       const wall = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.55, 3.8), cabMat);
       wall.position.set(sx, 1.98, len / 2 - 2.1);
@@ -273,6 +281,9 @@ export class Train {
     back.position.set(0.62, 2.1, len / 2 - 3.0);
     loco.add(back);
     this.cabAnchor.position.set(0.5, 2.78, len / 2 - 3.35);
+    const cabLight = new THREE.PointLight(0xffe0b8, 2.6, 5.5, 1.8);
+    cabLight.position.set(0, 3.3, len / 2 - 2.2);
+    loco.add(cabLight);
     loco.add(this.cabAnchor);
   }
 
@@ -282,7 +293,7 @@ export class Train {
       const p = route.posAt(s);
       const t = route.tanAt(s);
       const v = this.vehicles[i];
-      v.position.set(p.x, p.y + 0.34, p.z);
+      v.position.set(p.x, p.y + 0.45, p.z);
       v.rotation.order = "YXZ";
       v.rotation.y = Math.atan2(t.x, t.z);
       v.rotation.x = -Math.asin(THREE.MathUtils.clamp(t.y, -1, 1));

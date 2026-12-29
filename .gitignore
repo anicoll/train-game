@@ -6,3 +6,4 @@ blood/.blood-store/
 *.log
 public/sim.wasm
 .npm-cache/
+assets/incoming/

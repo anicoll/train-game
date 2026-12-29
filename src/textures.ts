@@ -202,3 +202,49 @@ export function dashTexture(): THREE.Texture {
   gauge(410, 44, "BRAKE", "#ff9a8a");
   return tex(c, 1, 1);
 }
+
+export function leafTexture(): THREE.Texture {
+  const [c, g] = canvas(256, 256);
+  const rnd = mulberry32(77);
+  g.fillStyle = "#3d5c2e";
+  g.fillRect(0, 0, 256, 256);
+  const greens = ["#2f4d24", "#4a7038", "#557f42", "#3d6034", "#678c4a", "#243d1d"];
+  for (let i = 0; i < 5200; i++) {
+    g.fillStyle = greens[(rnd() * greens.length) | 0];
+    g.globalAlpha = 0.55 + rnd() * 0.45;
+    const x = rnd() * 256;
+    const y = rnd() * 256;
+    const w = 3 + rnd() * 7;
+    g.save();
+    g.translate(x, y);
+    g.rotate(rnd() * Math.PI);
+    g.beginPath();
+    g.ellipse(0, 0, w, w * 0.45, 0, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+  }
+  g.globalAlpha = 1;
+  return tex(c, 3, 3);
+}
+
+export function grassBladeTexture(): THREE.Texture {
+  const [c, g] = canvas(128, 128);
+  const rnd = mulberry32(31);
+  g.clearRect(0, 0, 128, 128);
+  const greens = ["#4a7038", "#5e8f47", "#3d6034", "#678c4a", "#7aa75a"];
+  for (let i = 0; i < 46; i++) {
+    const x0 = 8 + rnd() * 112;
+    const lean = (rnd() - 0.5) * 36;
+    const h = 52 + rnd() * 68;
+    g.fillStyle = greens[(rnd() * greens.length) | 0];
+    g.beginPath();
+    g.moveTo(x0 - 2.2, 128);
+    g.quadraticCurveTo(x0 - 1 + lean * 0.4, 128 - h * 0.6, x0 + lean, 128 - h);
+    g.quadraticCurveTo(x0 + 1 + lean * 0.4, 128 - h * 0.6, x0 + 2.2, 128);
+    g.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}

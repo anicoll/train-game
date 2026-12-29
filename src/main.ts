@@ -9,18 +9,21 @@ import { TrainAudio } from "./audio";
 import { Hud, type PlayMode } from "./hud";
 
 const app = document.getElementById("app")!;
+const vignette = document.createElement("div");
+vignette.id = "vignette";
+document.body.appendChild(vignette);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.06;
+renderer.toneMappingExposure = 0.65;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 app.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(0xc7d8e8, 185, 980);
+scene.fog = new THREE.FogExp2(0xbccfe0, 0.00065);
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 5200);
 
 const world = new World(scene, renderer);
@@ -28,7 +31,7 @@ scene.add(world.group);
 world.rememberDry();
 const scenery = new Scenery();
 scene.add(scenery.group);
-const train = new Train();
+const train = new Train(scene.environment as THREE.Texture);
 scene.add(train.group);
 const audio = new TrainAudio();
 const blood = new BloodSim();
@@ -323,7 +326,7 @@ function updateCamera(dt: number): void {
     tmpV.x += Math.sin(elapsed * 5.1) * 0.008 * vNorm;
     camera.position.copy(tmpV);
     tmpV2.copy(tmpV).addScaledVector(tan, 30);
-    tmpV2.y -= 0.3;
+    tmpV2.y -= 0.15;
     camera.lookAt(tmpV2);
     camera.fov += (63 - camera.fov) * Math.min(1, dt * 5);
   } else if (camMode === 1) {
@@ -477,12 +480,10 @@ function animate(): void {
 
   rainAmt += ((rainOn ? 1 : 0) - rainAmt) * Math.min(1, rawDt * 1.5);
   const dry = world.tunnelDark;
-  world.sun.intensity = THREE.MathUtils.lerp(2.6, 0.95, rainAmt) * (1 - dry * 0.88);
-  world.hemi.intensity = THREE.MathUtils.lerp(0.85, 0.6, rainAmt) * (1 - dry * 0.72);
-  const fog = scene.fog as THREE.Fog;
-  fog.near = THREE.MathUtils.lerp(185, 95, rainAmt);
-  fog.far = THREE.MathUtils.lerp(980, 430, rainAmt);
-  fog.color.setHex(0xc7d8e8).lerp(new THREE.Color(0x9fb2c2), rainAmt);
+  world.sun.intensity = THREE.MathUtils.lerp(3.0, 1.15, rainAmt) * (1 - dry * 0.88);
+  world.hemi.intensity = THREE.MathUtils.lerp(0.25, 0.22, rainAmt) * (1 - dry * 0.72);
+  scene.environmentIntensity = 0.45 * (1 - dry * 0.85);
+  (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(0.00065, 0.0019, rainAmt);
 
   updateCamera(rawDt);
 
