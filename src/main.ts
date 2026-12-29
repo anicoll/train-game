@@ -13,7 +13,7 @@ const vignette = document.createElement("div");
 vignette.id = "vignette";
 document.body.appendChild(vignette);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.35));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -450,19 +450,30 @@ function stepGame(dt: number): void {
 const clock = new THREE.Clock();
 let perfFrames = 0;
 let perfTime = 0;
-let degraded = false;
+let perfTier = 0;
 
 function animate(): void {
   requestAnimationFrame(animate);
-  const rawDt = Math.min(clock.getDelta(), 0.05);
+  const perfDt = clock.getDelta();
+  const rawDt = Math.min(perfDt, 0.05);
   elapsed += rawDt;
 
-  perfFrames++; perfTime += rawDt;
+  perfFrames++; perfTime += perfDt;
   if (perfTime > 2.5) {
     const avg = perfTime / Math.max(1, perfFrames);
-    if (avg > 0.026 && !degraded) {
-      degraded = true;
-      renderer.setPixelRatio(1.1);
+    const fps = 1 / Math.max(0.001, avg);
+    if (fps < 24 && perfTier < 3) {
+      perfTier++;
+      if (perfTier === 1) renderer.setPixelRatio(1.0);
+      else if (perfTier === 2) {
+        renderer.setPixelRatio(0.85);
+        world.sun.shadow.mapSize.set(1024, 1024);
+        world.sun.shadow.map?.dispose();
+        world.sun.shadow.map = null;
+      } else {
+        renderer.setPixelRatio(0.7);
+        scenery.setGrassVisible(false);
+      }
     }
     perfFrames = 0; perfTime = 0;
   }
@@ -503,6 +514,7 @@ function animate(): void {
   renderer.render(scene, camera);
 }
 
+(window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene };
 train.pose(s);
 updateCamera(0.016);
 animate();
