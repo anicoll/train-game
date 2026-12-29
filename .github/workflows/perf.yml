@@ -1,0 +1,40 @@
+name: Perf regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+        env:
+          GIT_DEFAULT_HASH: sha256
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install clang and wasm-ld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+      - name: Install Blood 0.0.26 and build sim WASM
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          cd blood
+          BLOOD_WASM_LD="$(command -v wasm-ld)" blood build trainsim.main --target wasm32-unknown-unknown --emit cdylib -o ../public/sim.wasm
+          ls -lh ../public/sim.wasm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build game
+        run: npm run build
+      - name: Install headless Chromium
+        run: npx -y @puppeteer/browsers install chrome-headless-shell@stable --path "$HOME/.cache/puppeteer"
+      - name: Perf budgets (draw calls, triangles, geometries, textures)
+        run: npm run perf:check

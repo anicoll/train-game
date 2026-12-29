@@ -1,0 +1,191 @@
+// Perf regression gate: loads the built game headlessly at fixed
+// viewpoints (cab view, ladder frozen at tier 0 via ?perf=off) and
+// checks submitted draw calls / triangles / geometries / textures
+// against per-viewpoint budgets. Any console/page error also fails.
+// Usage: npm run perf:check [-- --report-only]
+// Env: PERF_SCALE multiplies all budgets (used to prove the gate bites).
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+
+const REPORT_ONLY = process.argv.includes("--report-only");
+const SCALE = Number(process.env.PERF_SCALE || 1);
+const DIST = path.resolve("dist");
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
+
+// Budgets are measured on the shipped scene (SwiftShader, tier 0) and
+// set with ~12% headroom. Raising a budget needs a matching density
+// change that is itself the point of the work; never raise to pass.
+const BUDGETS = {
+  start:           { calls: 357, tris: 203800, geoms: 281, texs: 80 },
+  oakhamApproach:  { calls: 329, tris: 190100, geoms: 321, texs: 95 },
+  crossingApproach:{ calls: 380, tris: 218700, geoms: 331, texs: 96 },
+  villageApproach: { calls: 347, tris: 198100, geoms: 399, texs: 109 },
+  tunnelApproach:  { calls: 376, tris: 226100, geoms: 401, texs: 111 },
+  tunnelInterior:  { calls: 349, tris: 206200, geoms: 324, texs: 100 },
+};
+
+const VIEWPOINTS = [
+  { name: "start", frac: "0.02" },
+  { name: "oakhamApproach", frac: "0.245" },
+  { name: "crossingApproach", frac: "0.155" },
+  { name: "villageApproach", frac: "0.50" },
+  { name: "tunnelApproach", frac: "0.62" },
+  { name: "tunnelInterior", frac: "0.67" },
+];
+
+function findChromium() {
+  if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
+  for (const name of ["chromium", "google-chrome", "google-chrome-stable"]) {
+    const r = spawnSync("which", [name], { encoding: "utf8" });
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+  }
+  const root = path.join(os.homedir(), ".cache", "puppeteer");
+  const walk = (dir, depth) => {
+    if (depth > 6 || !fs.existsSync(dir)) return null;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { const hit = walk(p, depth + 1); if (hit) return hit; }
+      else if (e.name === "chrome-headless-shell" || e.name === "chrome") return p;
+    }
+    return null;
+  };
+  return walk(root, 0);
+}
+
+const server = http.createServer((req, res) => {
+  let p = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  if (p === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  if (p === "/") p = "/index.html";
+  const file = path.join(DIST, p);
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); res.end("nf"); return; }
+    res.writeHead(200, { "Content-Type": MIME[path.extname(file)] || "application/octet-stream" });
+    res.end(data);
+  });
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const PORT = server.address().port;
+
+const exe = findChromium();
+if (!exe) { console.error("perf-regression: no chromium found (set CHROMIUM_PATH)"); process.exit(2); }
+const DBG = 9333;
+const chrome = spawn(exe, [
+  "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--no-proxy-server",
+  `--remote-debugging-port=${DBG}`, "--user-data-dir=/tmp/perf-regression-profile",
+  "--window-size=1280,800", "--enable-unsafe-swiftshader", "about:blank",
+], { stdio: ["ignore", "pipe", "pipe"] });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let targets = null;
+for (let i = 0; i < 40; i++) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${DBG}/json`);
+    targets = await res.json();
+    if (targets?.[0]) break;
+  } catch { /* retry */ }
+  await sleep(500);
+}
+if (!targets?.[0]) { console.error("perf-regression: no CDP targets"); chrome.kill("SIGKILL"); process.exit(2); }
+
+const ws = new WebSocket(targets[0].webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+let nextId = 1;
+const pending = new Map();
+const errors = [];
+ws.addEventListener("message", (ev) => {
+  const msg = JSON.parse(ev.data);
+  if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+  if (msg.method === "Runtime.exceptionThrown") errors.push("EXC: " + msg.params.exceptionDetails?.text);
+  if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") errors.push("CONSOLE: " + msg.params.args.map((a) => a.value || a.description || "").join(" "));
+  if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error") errors.push("LOG: " + msg.params.entry.text + " " + (msg.params.entry.url || ""));
+});
+function send(method, params = {}) {
+  const id = nextId++;
+  return new Promise((resolve) => {
+    pending.set(id, resolve);
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+const evalJs = async (expr) => {
+  const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+  return r.result?.result?.value;
+};
+async function key(code, vk) {
+  await send("Input.dispatchKeyEvent", { type: "keyDown", code, key: code.replace("Arrow", ""), windowsVirtualKeyCode: vk });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", code, key: code.replace("Arrow", ""), windowsVirtualKeyCode: vk });
+}
+async function clickSel(sel) {
+  const rect = await evalJs(`(()=>{const e=document.querySelector('${sel}'); if(!e) return null; const r=e.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+  if (!rect) return false;
+  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+  return true;
+}
+
+await send("Page.enable");
+await send("Runtime.enable");
+await send("Log.enable");
+
+const MEASURE = `new Promise((resolve)=>{
+  const g = window.__trainGame;
+  let frames = 0; const t0 = performance.now();
+  function tick(){
+    frames++;
+    if (performance.now() - t0 < 2500) requestAnimationFrame(tick);
+    else {
+      const info = g.renderer.info;
+      resolve({ fps: +(frames/2.5).toFixed(1), calls: info.render.calls, tris: info.render.triangles, geoms: info.memory.geometries, texs: info.memory.textures, programs: info.programs?.length });
+    }
+  }
+  requestAnimationFrame(tick);
+})`;
+
+const rows = [];
+let failed = false;
+for (const vp of VIEWPOINTS) {
+  const errBefore = errors.length;
+  await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=${vp.frac}&perf=off` });
+  let ready = false;
+  for (let i = 0; i < 60; i++) {
+    const v = await evalJs(`!!window.__trainGame`);
+    if (v) { ready = true; break; }
+    await sleep(500);
+  }
+  if (!ready) {
+    console.log(`FAIL ${vp.name}: game did not load`);
+    failed = true;
+    continue;
+  }
+  await sleep(3000);
+  await clickSel("#playTime");
+  await sleep(1500);
+  for (let i = 0; i < 2; i++) { await key("ArrowUp", 38); await sleep(200); }
+  await sleep(1000);
+  const perf = await evalJs(MEASURE);
+  const budget = BUDGETS[vp.name];
+  const breaches = [];
+  if (perf) {
+    for (const k of ["calls", "tris", "geoms", "texs"]) {
+      const limit = Math.floor(budget[k] * SCALE);
+      if (perf[k] > limit) breaches.push(`${k} ${perf[k]} > ${limit}`);
+    }
+  } else {
+    breaches.push("no perf sample");
+  }
+  const newErrors = errors.slice(errBefore);
+  if (newErrors.length) breaches.push(`errors: ${newErrors[0]}`);
+  const ok = breaches.length === 0;
+  if (!ok && !REPORT_ONLY) failed = true;
+  rows.push({ name: vp.name, frac: vp.frac, perf, budget: REPORT_ONLY ? null : budget, breaches });
+  console.log(`${ok || REPORT_ONLY ? "OK  " : "FAIL"} ${vp.name.padEnd(18)} calls=${perf?.calls} tris=${perf?.tris} geoms=${perf?.geoms} texs=${perf?.texs} programs=${perf?.programs} fps=${perf?.fps}${breaches.length ? "  << " + breaches.join("; ") : ""}`);
+}
+
+ws.close();
+chrome.kill("SIGKILL");
+server.close();
+if (REPORT_ONLY) { console.log("report-only: budgets not enforced"); process.exit(0); }
+console.log(failed ? "perf-regression: FAILED" : "perf-regression: all viewpoints within budget");
+process.exit(failed ? 1 : 0);

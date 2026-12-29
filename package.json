@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "perf:check": "node scripts/perf-regression.mjs",
     "test:blood": "PATH=\"$PWD/.blood-root/bin:$PATH\" blood test --manifest-path blood/package.blood 2>/dev/null || (cd blood && PATH=\"$OLDPWD/.blood-root/bin:$PATH\" blood test)"
   },
   "dependencies": {
