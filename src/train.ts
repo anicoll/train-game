@@ -292,9 +292,9 @@ export class Train {
       const armMat = std(0x3a3f46, 0.5, 0.7);
       const panParts: THREE.BufferGeometry[] = [new THREE.BoxGeometry(1.7, 0.12, 2.2)];
       for (const sx of [-0.65, 0.65]) {
-        panParts.push(xformGeo(new THREE.CylinderGeometry(0.04, 0.04, 1.5, 8), sx, 4.75, 0.25, 0.6, 0, 0));
+        panParts.push(xformGeo(new THREE.CylinderGeometry(0.04, 0.04, 1.5, 8), sx, 0.62, 0.25, 0.6, 0, 0));
       }
-      panParts.push(xformGeo(new THREE.BoxGeometry(1.9, 0.08, 0.65), 0, 5.35, 0.65));
+      panParts.push(xformGeo(new THREE.BoxGeometry(1.9, 0.08, 0.65), 0, 1.22, 0.65));
       const panMesh = new THREE.Mesh(mergeGeometries(panParts)!, armMat);
       panMesh.castShadow = true;
       pan.add(panMesh);
