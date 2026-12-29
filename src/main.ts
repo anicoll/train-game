@@ -460,6 +460,7 @@ function stepGame(dt: number): void {
     audio.clickety();
   }
   audio.setDriving(hud.power, v);
+  audio.setBraking(hud.brake, v);
 }
 
 const clock = new THREE.Clock();
@@ -583,7 +584,8 @@ function animate(): void {
   }
 }
 
-(window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene };
+(window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene, camera };
+(window as unknown as { __trainAudio?: unknown }).__trainAudio = audio;
 train.pose(s);
 updateCamera(0.016);
 animate();

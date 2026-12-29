@@ -5,6 +5,9 @@ export class TrainAudio {
   private engineGain: GainNode | null = null;
   private engineFilter: BiquadFilterNode | null = null;
   private rainGain: GainNode | null = null;
+  private brakeGain: GainNode | null = null;
+  private brakeFilter: BiquadFilterNode | null = null;
+  private prevBrake = 0;
   private hornNodes: OscillatorNode[] = [];
   private hornGain: GainNode | null = null;
   muted = false;
@@ -42,6 +45,16 @@ export class TrainAudio {
     rainSrc.loop = true;
     rainSrc.connect(rainFilter).connect(this.rainGain).connect(this.master);
     rainSrc.start();
+    this.brakeFilter = ctx.createBiquadFilter();
+    this.brakeFilter.type = "bandpass";
+    this.brakeFilter.frequency.value = 850;
+    this.brakeFilter.Q.value = 2.2;
+    this.brakeGain = ctx.createGain();
+    this.brakeGain.gain.value = 0;
+    const brakeSrc = this.noiseSource();
+    brakeSrc.loop = true;
+    brakeSrc.connect(this.brakeFilter).connect(this.brakeGain).connect(this.master);
+    brakeSrc.start();
   }
 
   private noiseSource(): AudioBufferSourceNode {
@@ -66,6 +79,37 @@ export class TrainAudio {
     const level = Math.min(0.3, power * 0.22 + speed * 0.004);
     this.engineGain.gain.setTargetAtTime(level, t, 0.15);
     this.engineFilter.frequency.setTargetAtTime(160 + power * 260 + speed * 6, t, 0.2);
+  }
+
+  setBraking(brake: number, speed: number): void {
+    if (!this.ctx || !this.brakeGain || !this.brakeFilter) return;
+    const t = this.ctx.currentTime;
+    const amt = Math.max(0, Math.min(1, brake));
+    const spd = Math.max(0, speed);
+    // Brake squeal: grows with brake effort and speed, warbles a little,
+    // and fades out as the train stops (held brakes at rest are silent).
+    const sf = Math.min(1, spd / 10);
+    this.brakeGain.gain.setTargetAtTime(amt * sf * 0.09, t, 0.08);
+    const wob = Math.sin(t * 6.3) * 90 + Math.sin(t * 17.7) * 35;
+    this.brakeFilter.frequency.setTargetAtTime(680 + spd * 26 + wob * amt, t, 0.06);
+    if (amt > 0.04 && this.prevBrake <= 0.04) this.brakeHiss();
+    this.prevBrake = amt;
+  }
+
+  private brakeHiss(): void {
+    if (!this.ctx || !this.master) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime;
+    const src = this.noiseSource();
+    const f = ctx.createBiquadFilter();
+    f.type = "highpass";
+    f.frequency.value = 2600;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.13, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.32);
+    src.connect(f).connect(g).connect(this.master);
+    src.start(t);
+    src.stop(t + 0.4);
   }
 
   setRain(on: boolean): void {
