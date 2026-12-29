@@ -1,0 +1,6 @@
+Package {
+    name: "trainsim"
+    version: "0.1.0"
+    entry: "trainsim.main"
+    ffi: Ffi { symbols: ["tg_version", "tg_step", "tg_stars"] }
+}

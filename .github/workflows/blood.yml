@@ -1,0 +1,29 @@
+name: Blood core tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and wasm-ld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test, check, lint, build WASM
+        run: |
+          blood --version
+          cd blood
+          blood test
+          blood check
+          blood lint
+          BLOOD_WASM_LD="$(command -v wasm-ld)" blood build trainsim.main --target wasm32-unknown-unknown --emit cdylib -o /tmp/sim.wasm
+          ls -lh /tmp/sim.wasm

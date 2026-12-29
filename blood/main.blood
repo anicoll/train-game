@@ -1,0 +1,107 @@
+namespace trainsim
+
+@derive(Copy)
+pub struct StepOut {
+    s: f64
+    v: f64
+    accel: f64
+}
+
+pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
+    let eff_power: f64 = if brake > 0.02 || doors > 0.5 { 0.0 } else { power }
+    let headroom: f64 = if v >= 30.0 { 0.0 } else { 1.0 - v / 30.0 }
+    let tractive: f64 = eff_power * 1.15 * headroom
+    let drag: f64 = 0.0035 * v * v + 0.015 * v
+    let grade_accel: f64 = -9.81 * grade
+    let accel: f64 = tractive - drag + grade_accel
+    if v > 0.0 {
+        accel -= brake * 1.5
+    }
+    let v2: f64 = v + accel * dt
+    if brake > 0.05 && v > 0.0 && v2 < 0.0 {
+        v2 = 0.0
+    }
+    if v2 < 0.0 {
+        v2 = 0.0
+    }
+    let s2: f64 = s + v2 * dt
+    if track_len > 0.0 {
+        if s2 >= track_len {
+            s2 -= track_len
+        }
+    }
+    StepOut { s: s2, v: v2, accel: accel }
+}
+
+pub fn station_stars(flags: i32) -> i32 {
+    let stars: i32 = 1
+    if flags & 1 == 1 {
+        stars += 1
+    }
+    if flags & 2 == 2 {
+        stars += 1
+    }
+    stars
+}
+
+@export("tg_stars")
+pub fn tg_stars(flags: i32) -> i32 {
+    station_stars(flags)
+}
+
+@export("tg_version")
+pub fn tg_version() -> i32 {
+    26
+}
+
+@export("tg_step")
+pub fn tg_step(mut buf: [f32]) -> i32 {
+    let out: StepOut = physics(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[6].to_f64(), buf[3].to_f64(), buf[4].to_f64(), buf[5].to_f64(), buf[7].to_f64())
+    buf[8] = out.s.to_f32()
+    buf[9] = out.v.to_f32()
+    buf[10] = out.accel.to_f32()
+    buf[11] = 26.0
+    1
+}
+
+pub fn main() -> u8 {
+    0
+}
+
+test "power accelerates from rest" {
+    let out: StepOut = physics(1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2000.0)
+    assert out.v > 0.8
+    assert out.s > 0.3
+}
+
+test "brake stops without reversing" {
+    let out: StepOut = physics(1.0, 0.0, 1.0, 0.0, 100.0, 1.0, 0.0, 2000.0)
+    assert out.v == 0.0
+}
+
+test "brake cuts power" {
+    let out: StepOut = physics(1.0, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 2000.0)
+    assert out.v == 0.0
+}
+
+test "open doors cut power" {
+    let out: StepOut = physics(1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2000.0)
+    assert out.v == 0.0
+}
+
+test "uphill grade slows the train" {
+    let flat: StepOut = physics(1.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 2000.0)
+    let hill: StepOut = physics(1.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.03, 2000.0)
+    assert hill.v < flat.v
+}
+
+test "position wraps at track end" {
+    let out: StepOut = physics(1.0, 0.0, 0.0, 0.0, 1999.5, 2.0, 0.0, 2000.0)
+    assert out.s < 10.0
+}
+
+test "station stars" {
+    assert station_stars(0) == 1
+    assert station_stars(3) == 3
+    assert station_stars(1) == 2
+}
