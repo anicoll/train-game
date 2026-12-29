@@ -247,19 +247,19 @@ export class Train {
       glass.renderOrder = 5;
       loco.add(glass);
     }
-    const dash = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.8, 0.55), mat(0x272c32, 0.6, 0.3));
-    dash.position.set(0, 1.66, len / 2 - 1.05);
+    const dash = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.0, 0.55), mat(0x272c32, 0.6, 0.3));
+    dash.position.set(0, 1.78, len / 2 - 1.05);
     loco.add(dash);
     const face = new THREE.Mesh(
       new THREE.PlaneGeometry(2.35, 0.62),
       new THREE.MeshStandardMaterial({ map: dashTexture(), roughness: 0.55 }),
     );
-    face.position.set(0, 1.82, len / 2 - 1.34);
+    face.position.set(0, 1.98, len / 2 - 1.34);
     face.rotation.y = Math.PI;
     loco.add(face);
-    this.speedNeedle = this.needle(-0.66, 1.88, len / 2 - 1.36);
-    this.powerNeedle = this.needle(0.02, 1.88, len / 2 - 1.36);
-    this.brakeNeedle = this.needle(0.7, 1.88, len / 2 - 1.36);
+    this.speedNeedle = this.needle(-0.66, 2.04, len / 2 - 1.36);
+    this.powerNeedle = this.needle(0.02, 2.04, len / 2 - 1.36);
+    this.brakeNeedle = this.needle(0.7, 2.04, len / 2 - 1.36);
     loco.add(this.speedNeedle, this.powerNeedle, this.brakeNeedle);
     this.brakeLever = this.lever(0xd94f3d);
     this.brakeLever.position.set(-0.55, 1.45, len / 2 - 1.85);

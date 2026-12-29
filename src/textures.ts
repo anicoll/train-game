@@ -33,7 +33,7 @@ export function groundTexture(): THREE.Texture {
   const cols = ["#5e8f47", "#7aa75a", "#557f42", "#8aa860", "#77603f"];
   for (let i = 0; i < 5200; i++) {
     g.fillStyle = cols[(rnd() * cols.length) | 0];
-    g.globalAlpha = 0.10 + rnd() * 0.22;
+    g.globalAlpha = 0.06 + rnd() * 0.16;
     const w = 4 + rnd() * 20;
     g.beginPath();
     g.ellipse(rnd() * 512, rnd() * 512, w, w * (0.4 + rnd() * 0.6), rnd() * Math.PI, 0, Math.PI * 2);
