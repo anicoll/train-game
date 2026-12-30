@@ -35,18 +35,34 @@ export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number, out
   return o;
 }
 
-// Station brake assist (kid-friendly): once the driver brakes for the
-// target station, boost the effort to what stopping in the zone needs.
-// distAhead is the distance to the target station point. Never reduces
-// the player's own brake; no-op when not braking or far away.
-export function stationAssistBrake(playerBrake: number, v: number, distAhead: number): number {
-  let brake = playerBrake;
-  if (brake > 0.02 && v > 0.5 && distAhead > 0.5 && distAhead < 300) {
-    const aReq = (v * v) / (2 * Math.max(distAhead - 4, 1));
+// Station assist (kid-friendly): once the driver brakes at all for the
+// target station, a closed-loop speed controller meters the train onto
+// the stopping profile that lands on the station point — braking when
+// ahead of profile, gentle power when below it (upgrades/drag can stall
+// a brake-only profile short). Releasing the brake (lever to power)
+// disengages instantly. signedDist is the signed distance to the target
+// station point (positive before it, negative past it — staying engaged
+// just past the point brakes the run-out to a stop); grade is the track
+// grade there (positive uphill).
+export interface StationAssistInput {
+  brake: number;
+  power: number;
+  v: number;
+  signedDist: number;
+  grade: number;
+}
+export function stationAssist(inp: StationAssistInput): { brake: number; power: number } {
+  const { brake, power, v, signedDist, grade } = inp;
+  if (brake > 0.02 && v > 0.3 && signedDist < 300 && signedDist > -80) {
+    const aDes = (v * v) / (2 * Math.max(signedDist - 2, 1));
     const dragEst = 0.0035 * v * v + 0.015 * v;
-    brake = Math.min(1, Math.max(brake, (aReq - dragEst) / 1.5));
+    const gradeDecel = 9.81 * grade;
+    const net = aDes - dragEst - gradeDecel; // >0 needs brake, <0 needs power
+    if (net >= 0) return { brake: Math.min(1, net / 1.5), power: 0 };
+    const headroom = v >= 30 ? 0.01 : 1 - v / 30;
+    return { brake: 0, power: Math.min(1, -net / (1.15 * headroom)) };
   }
-  return brake;
+  return { brake, power };
 }
 
 export function stationStars(gentle: boolean, contextual: boolean): number {

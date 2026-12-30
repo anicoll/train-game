@@ -50,11 +50,15 @@ export function gameCamera(camera: THREE.PerspectiveCamera, dt: number, env: Cam
     camera.fov += (63 - camera.fov) * Math.min(1, dt * 5);
   } else if (env.mode === 1) {
     const side = route.sideAt(s, tmpSide);
-    tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, -6.5);
-    tmpV.y += 9.5;
+    const inBore = route.inTunnel(s) || route.inTunnel(s - 27);
+    tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, inBore ? -2.2 : -6.5);
+    tmpV.y += inBore ? 3.1 : 9.5;
     if (chasePos.lengthSq() === 0) chasePos.copy(tmpV);
     chasePos.lerp(tmpV, 1 - Math.exp(-dt * 3.2));
-    camera.position.copy(chasePos);
+    // Inside the bore use the unsmoothed point: the smoothed chase point
+    // lags outside the tube (through the hill shell) on entry.
+    if (inBore) camera.position.copy(tmpV);
+    else camera.position.copy(chasePos);
     tmpV2.copy(locoPos).addScaledVector(tan, 4);
     tmpV2.y += 2.0;
     camera.lookAt(tmpV2);
@@ -63,7 +67,11 @@ export function gameCamera(camera: THREE.PerspectiveCamera, dt: number, env: Cam
     const aheadS = s + 58;
     const p = route.posAt(aheadS, tmpA);
     const side = route.sideAt(aheadS, tmpSide);
-    camera.position.set(p.x - side.x * 11, p.y + 5.5, p.z - side.z * 11);
+    if (route.inTunnel(s) || route.inTunnel(aheadS)) {
+      camera.position.set(p.x - side.x * 3.4, p.y + 3.3, p.z - side.z * 3.4);
+    } else {
+      camera.position.set(p.x - side.x * 11, p.y + 5.5, p.z - side.z * 11);
+    }
     const mid = route.posAt(s - 30, tmpB);
     camera.lookAt(mid.x, mid.y + 2.2, mid.z);
     camera.fov += (50 - camera.fov) * Math.min(1, dt * 5);

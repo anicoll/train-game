@@ -42,7 +42,7 @@ class Route {
     this.length = this.curve.getLength();
     const names = ["Sunnybrook", "Oakham", "Riverton", "Hillcrest"];
     const colors = ["#14555a", "#9e2b25", "#2d5a3d", "#7a4a8c"];
-    const fracs = [0.02, 0.27, 0.52, 0.77];
+    const fracs = [0.02, 0.27, 0.52, 0.785];
     this.stations = fracs.map((frac, i) => ({ name: names[i], frac, s: frac * this.length, color: colors[i] }));
     this.crossings = [0.16, 0.4].map((frac) => ({ frac, s: frac * this.length }));
     this.tunnel = { s0: 0.635 * this.length, s1: 0.715 * this.length, len: 0 };

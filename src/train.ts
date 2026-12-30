@@ -300,7 +300,8 @@ export class Train {
       const panMesh = new THREE.Mesh(mergeGeometries(panParts)!, armMat);
       panMesh.castShadow = true;
       pan.add(panMesh);
-      pan.position.set(0, 4.15, -2);
+      pan.position.set(0, 4.32, -2);
+      pan.scale.set(1, 0.44, 1); // low-profile: clears tunnel bore, ribs and wall lamps
       car.add(pan);
     }
     if (index !== 3) {

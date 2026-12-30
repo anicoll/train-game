@@ -180,15 +180,23 @@ export class World {
     scene.add(this.sun, this.sun.target);
   }
 
+  // Base terrain height (no tunnel mound — the hill over the bore is a
+  // separate lofted mesh in buildTunnel). Shared with scenery.approxGround.
+  private groundBase(x: number, z: number): { y: number; d: number } {
+    const near = route.nearestTrack(x, z);
+    const h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
+      + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
+      + 12 * smooth(480, 850, Math.hypot(x, z));
+    const flat = smooth(13, 42, near.d);
+    return { y: flat * h + (1 - flat) * (near.y - 0.06), d: near.d };
+  }
+
   private buildTerrain(): void {
     const size = 1750;
     const seg = 150;
     const tiles = 5;
     const tileSeg = seg / tiles;
     const tileSize = size / tiles;
-    const tPos = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-    const tTan = route.tanAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-    const tSide = route.sideAt((route.tunnel.s0 + route.tunnel.s1) / 2);
     const geos: THREE.BufferGeometry[] = [];
     for (let tile = 0; tile < tiles * tiles; tile++) {
     const tx = (tile / tiles) | 0;
@@ -209,25 +217,11 @@ export class World {
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
       const z = pos.getZ(i);
-      const near = route.nearestTrack(x, z);
-      // Uncarved mound only over the tube interior; carve the portal
-      // mouths so the stone portals stand in a notch instead of buried.
-      const inTunnelS = near.s >= route.tunnel.s0 + 18 && near.s <= route.tunnel.s1 - 18;
-      let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
-        + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
-        + 12 * smooth(480, 850, Math.hypot(x, z));
-      const rx = x - tPos.x;
-      const rz = z - tPos.z;
-      const along = rx * tTan.x + rz * tTan.z;
-      const perp = rx * tSide.x + rz * tSide.z;
-      const q = (along / 118) * (along / 118) + (perp / 52) * (perp / 52);
-      if (q < 1) h = Math.max(h, tPos.y + 1 + 27 * Math.sqrt(1 - q));
-      const flat = smooth(13, 42, near.d);
-      const target = flat * h + (1 - flat) * (near.y - 0.06);
-      pos.setY(i, inTunnelS && q < 1.6 ? h : target);
+      const gb = this.groundBase(x, z);
+      pos.setY(i, gb.y);
       const fieldN = Math.sin(x * 0.004 + z * 0.003 + 1.3) + Math.sin(x * 0.0013 - z * 0.005 + 4.0);
       tmp.copy(cA);
-      if (near.d > 45) {
+      if (gb.d > 45) {
         if (fieldN > 1.05) tmp.lerp(cB, Math.min(0.7, (fieldN - 1.05) * 0.9));
         else if (fieldN < -1.15) tmp.lerp(cC, Math.min(0.55, (-fieldN - 1.15) * 0.7));
       }
@@ -368,38 +362,74 @@ export class World {
     return g;
   }
 
+  // Track frame at s: local +Z = tangent (incl. grade), +X = up x tangent,
+  // +Y completes the basis. Platform side is local -X == route.sideAt.
+  private frameQuat(s: number, out = new THREE.Quaternion()): THREE.Quaternion {
+    const t = route.tanAt(s);
+    const x = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), t).normalize();
+    const y = new THREE.Vector3().crossVectors(t, x).normalize();
+    return out.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, t));
+  }
+
+  // World point at route position s, lateral offset along sideAt (platform
+  // side positive), dy above the track point. Lateral stays horizontal so
+  // distances to the train are constant on grades.
+  private trackPoint(s: number, lat: number, dy: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const p = route.posAt(s, out);
+    const sd = route.sideAt(s);
+    out.set(p.x + sd.x * lat, p.y + dy, p.z + sd.z * lat);
+    return out;
+  }
+
   private buildStation(name: string, s: number, color: string): void {
     const rnd = mulberry32(1000 + ((s * 10) | 0));
-    const p = route.posAt(s);
-    const t = route.tanAt(s);
+    // Station furniture is built in world space, segmented along the route
+    // curve: a single rigid group diverges from curved track by metres
+    // (Riverton: 14 m at the train's rear), sending the train through the
+    // platform. Station point s is where the loco centre stops; the train
+    // then spans s+10 .. s-73, and the platform covers the stop zone.
     const g = new THREE.Group();
-    g.position.copy(p);
-    g.rotation.order = "YXZ";
-    g.rotation.y = Math.atan2(t.x, t.z);
-    g.rotation.x = -Math.asin(THREE.MathUtils.clamp(t.y, -1, 1));
     const brick = pbrMaterial("brick_4", { rx: 3, ry: 1.6, withRoughMap: false, rough: 0.92 });
-    const platform = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.05, 96), pbrMaterial("concrete", { rx: 8, ry: 1 }));
-    platform.position.set(-3.9, 0.55, -38);
+    const fq = new THREE.Quaternion();
+    const one = new THREE.Vector3(1, 1, 1);
+    const m4 = new THREE.Matrix4();
+    const segGeo = (sPos: number, lat: number, dy: number, w: number, h: number, len: number): THREE.BufferGeometry => {
+      this.frameQuat(sPos, fq);
+      m4.compose(this.trackPoint(sPos, lat, dy, new THREE.Vector3()), fq, one);
+      const geo = new THREE.BoxGeometry(w, h, len);
+      geo.applyMatrix4(m4);
+      return geo;
+    };
+    const platParts: THREE.BufferGeometry[] = [];
+    const edgeParts: THREE.BufferGeometry[] = [];
+    for (let ds = 44; ds >= -108; ds -= 4) {
+      platParts.push(segGeo(s + ds, 3.6, 0.49, 3.4, 1.18, 4.15));
+      edgeParts.push(segGeo(s + ds, 2.06, 1.11, 0.3, 0.05, 4.15));
+    }
+    const platform = new THREE.Mesh(mergeGeoParts(platParts), pbrMaterial("concrete", { rx: 6, ry: 1 }));
     platform.receiveShadow = true; platform.castShadow = true;
     g.add(platform);
-    const edge = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.06, 96), std(0xe8b33a, 0.7));
-    edge.position.set(-2.35, 1.1, -38);
-    g.add(edge);
+    g.add(new THREE.Mesh(mergeGeoParts(edgeParts), std(0xe8b33a, 0.7)));
     const roofMat = std(0x4c5560, 0.6, 0.3);
     this.wetMaterials.push(roofMat);
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.14, 64), roofMat);
-    roof.position.set(-4.3, 3.55, -38);
+    const roofParts: THREE.BufferGeometry[] = [];
+    for (let ds = 10; ds >= -74; ds -= 8) {
+      roofParts.push(segGeo(s + ds, 4.15, 3.55, 3.8, 0.14, 8.2));
+    }
+    const roof = new THREE.Mesh(mergeGeoParts(roofParts), roofMat);
     roof.castShadow = true;
     g.add(roof);
     {
       const colParts: THREE.BufferGeometry[] = [];
       const lampParts: THREE.BufferGeometry[] = [];
-      for (let z = -66; z <= -10; z += 14) {
+      for (let ds = 10; ds >= -74; ds -= 14) {
+        const cp = this.trackPoint(s + ds, 5.05, 2.33, new THREE.Vector3());
         const cg = new THREE.CylinderGeometry(0.09, 0.09, 2.5, 8);
-        cg.translate(-5.2, 2.3, z);
+        cg.translate(cp.x, cp.y, cp.z);
         colParts.push(cg);
+        const lp = this.trackPoint(s + ds, 5.05, 3.32, new THREE.Vector3());
         const lg = new THREE.SphereGeometry(0.16, 10, 8);
-        lg.translate(-5.2, 3.35, z);
+        lg.translate(lp.x, lp.y, lp.z);
         lampParts.push(lg);
       }
       const cols = new THREE.Mesh(mergeGeoParts(colParts), std(0x39414a, 0.5, 0.6));
@@ -408,32 +438,39 @@ export class World {
       g.add(new THREE.Mesh(mergeGeoParts(lampParts), new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffca7a, emissiveIntensity: 0.7 })));
     }
     const signMat = new THREE.MeshStandardMaterial({ map: signTexture(name, color), roughness: 0.6 });
-    for (const z of [-16, -60]) {
+    for (const ds of [-14, -58]) {
+      const sPos = s + ds;
       const sign = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
-      sign.position.set(-2.45, 2.9, z);
-      sign.rotation.y = Math.PI / 2;
+      sign.position.copy(this.trackPoint(sPos, 2.1, 2.9));
+      const lookT = this.trackPoint(sPos, -4, 2.9, new THREE.Vector3());
+      sign.lookAt(lookT.x, lookT.y, lookT.z);
       g.add(sign);
       const back = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
-      back.position.set(-4.32, 2.9, z);
-      back.rotation.y = -Math.PI / 2;
+      back.position.copy(this.trackPoint(sPos, 4.35, 2.9));
+      const lookB = this.trackPoint(sPos, 10, 2.9, new THREE.Vector3());
+      back.lookAt(lookB.x, lookB.y, lookB.z);
       g.add(back);
     }
-    const building = new THREE.Mesh(new RoundedBoxGeometry(4.5, 3.1, 10, 2, 0.08), brick);
-    building.position.set(-9.5, 1.8, -48);
-    building.castShadow = true; building.receiveShadow = true;
-    g.add(building);
-    const broof = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 3.4, 1.7, 4, 1), pbrMaterial("clay_roof_tiles", { rx: 4, ry: 2 }));
-    broof.rotation.y = Math.PI / 4;
-    broof.scale.set(1, 1, 1.9);
-    broof.position.set(-9.5, 4.15, -48);
-    broof.castShadow = true;
-    g.add(broof);
+    {
+      const sB = s - 40;
+      const bGrp = new THREE.Group();
+      bGrp.position.copy(this.trackPoint(sB, 9.3, 1.8));
+      bGrp.quaternion.copy(this.frameQuat(sB, new THREE.Quaternion()));
+      const building = new THREE.Mesh(new RoundedBoxGeometry(4.5, 4.2, 10, 2, 0.08), brick);
+      building.castShadow = true; building.receiveShadow = true;
+      bGrp.add(building);
+      const broof = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 3.4, 1.7, 4, 1), pbrMaterial("clay_roof_tiles", { rx: 4, ry: 2 }));
+      broof.rotation.y = Math.PI / 4;
+      broof.scale.set(1, 1, 1.9);
+      broof.position.set(0, 2.9, 0);
+      broof.castShadow = true;
+      bGrp.add(broof);
+      g.add(bGrp);
+    }
     {
       const benchParts: THREE.BufferGeometry[] = [];
       for (let i = 0; i < 5; i++) {
-        const bg = new THREE.BoxGeometry(0.55, 0.12, 2.2);
-        bg.translate(-5.0, 1.5, -64 + i * 13);
-        benchParts.push(bg);
+        benchParts.push(segGeo(s - 64 + i * 13, 4.7, 1.5, 0.55, 0.12, 2.2));
       }
       const benches = new THREE.Mesh(mergeGeoParts(benchParts), std(0x5a4632, 0.85));
       benches.castShadow = true;
@@ -442,22 +479,23 @@ export class World {
     {
       const fenceMat = std(0x5a4632, 0.9);
       const fenceParts: THREE.BufferGeometry[] = [];
-      for (let z = -84; z <= 8; z += 3) {
+      for (let ds = 44; ds >= -106; ds -= 3) {
+        const pp = this.trackPoint(s + ds, 5.85, 1.5, new THREE.Vector3());
         const post = new THREE.BoxGeometry(0.09, 1.15, 0.09);
-        post.translate(-6.3, 1.55, z);
+        post.translate(pp.x, pp.y, pp.z);
         fenceParts.push(post);
       }
-      for (const ry of [1.55, 1.95]) {
-        const rail = new THREE.BoxGeometry(0.05, 0.09, 94);
-        rail.translate(-6.3, ry, -38);
-        fenceParts.push(rail);
+      for (let ds = 41; ds >= -103; ds -= 6) {
+        fenceParts.push(segGeo(s + ds, 5.85, 1.45, 0.05, 0.09, 6.1));
+        fenceParts.push(segGeo(s + ds, 5.85, 1.85, 0.05, 0.09, 6.1));
       }
       const fence = new THREE.Mesh(mergeGeoParts(fenceParts), fenceMat);
       fence.castShadow = true;
       g.add(fence);
     }
     const sigGroup = new THREE.Group();
-    sigGroup.position.set(2.7, 0, 52);
+    sigGroup.position.copy(this.trackPoint(s + 52, -2.7, 0));
+    sigGroup.quaternion.copy(this.frameQuat(s + 52, new THREE.Quaternion()));
     const sigPole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.9, 8), std(0x8a9099, 0.5, 0.7));
     sigPole.position.y = 1.95;
     sigPole.castShadow = true;
@@ -481,15 +519,20 @@ export class World {
       new THREE.RingGeometry(0.95, 1.3, 40),
       new THREE.MeshBasicMaterial({ color: 0x7fe388, transparent: true, opacity: 0.0, side: THREE.DoubleSide }),
     );
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(-3.55, 1.12, 0);
+    ring.position.copy(this.trackPoint(s, 3.55, 1.12));
+    ring.quaternion.copy(this.frameQuat(s, new THREE.Quaternion()))
+      .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2));
     g.add(ring);
     const waiting: THREE.Group[] = [];
     const nWait = 4 + ((rnd() * 4) | 0);
     for (let i = 0; i < nWait; i++) {
       const fig = this.figure(rnd);
-      fig.position.set(-4.0 - rnd() * 1.2, 1.08, -72 + rnd() * 64);
-      fig.rotation.y = Math.PI / 2;
+      const sPos = s - 72 + rnd() * 64;
+      fig.position.copy(this.trackPoint(sPos, 2.7 + rnd() * 2.1, 1.08));
+      const sdW = route.sideAt(sPos);
+      fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
+      fig.userData.s = sPos;
+      fig.userData.baseY = fig.position.y;
       g.add(fig);
       waiting.push(fig);
     }
@@ -497,23 +540,19 @@ export class World {
     this.stations.push({ s, group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
   }
 
-  private doorZs(): number[] {
-    const zs: number[] = [];
-    for (const off of [0, -21, -42, -63]) for (const dz of [-5.4, 5.4]) zs.push(off + dz);
-    return zs;
-  }
-
-  serveStation(idx: number): { boarded: number; alighted: number } {
+  serveStation(idx: number, trainS: number): { boarded: number; alighted: number } {
     const rig = this.stations[idx];
-    const zs = this.doorZs();
+    const doorSs: number[] = [];
+    for (const off of [0, -21, -42, -63]) for (const dz of [-5.4, 5.4]) doorSs.push(trainS + off + dz);
     let boarded = 0;
     for (const fig of rig.waiting) {
-      let best = zs[0];
+      const fs = fig.userData.s as number;
+      let best = doorSs[0];
       let bd = Infinity;
-      for (const z of zs) { const d = Math.abs(z - fig.position.z); if (d < bd) { bd = d; best = z; } }
+      for (const ds of doorSs) { const d = Math.abs(ds - fs); if (d < bd) { bd = d; best = ds; } }
       rig.anims.push({
         fig, from: fig.position.clone(),
-        to: new THREE.Vector3(-2.0, 1.08, best),
+        to: this.trackPoint(best, 1.98, 1.08, new THREE.Vector3()),
         t: 0, dur: 2.2 + this.rnd() * 1.4, mode: "board", active: true,
       });
       boarded++;
@@ -522,12 +561,13 @@ export class World {
     const nAlight = 3 + ((this.rnd() * 4) | 0);
     for (let i = 0; i < nAlight; i++) {
       const fig = this.figure(this.rnd);
-      const z = zs[(this.rnd() * zs.length) | 0];
-      fig.position.set(-2.0, 1.08, z);
+      const ds = doorSs[(this.rnd() * doorSs.length) | 0];
+      fig.position.copy(this.trackPoint(ds, 1.98, 1.08));
+      fig.userData.baseY = fig.position.y;
       rig.group.add(fig);
       rig.anims.push({
         fig, from: fig.position.clone(),
-        to: new THREE.Vector3(-4.4 - this.rnd() * 1.2, 1.08, z - 6 + this.rnd() * 12),
+        to: this.trackPoint(ds - 6 + this.rnd() * 12, 3.4 + this.rnd() * 1.6, 1.08, new THREE.Vector3()),
         t: 0, dur: 2.5 + this.rnd() * 1.5, mode: "alight", active: true,
       });
     }
@@ -551,8 +591,12 @@ export class World {
     const n = 3 + ((rnd() * 4) | 0);
     for (let i = 0; i < n; i++) {
       const fig = this.figure(rnd);
-      fig.position.set(-4.0 - rnd() * 1.2, 1.08, -72 + rnd() * 64);
-      fig.rotation.y = Math.PI / 2;
+      const sPos = rig.s - 72 + rnd() * 64;
+      fig.position.copy(this.trackPoint(sPos, 2.7 + rnd() * 2.1, 1.08));
+      const sdW = route.sideAt(sPos);
+      fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
+      fig.userData.s = sPos;
+      fig.userData.baseY = fig.position.y;
       rig.group.add(fig);
       rig.waiting.push(fig);
     }
@@ -564,7 +608,7 @@ export class World {
     const pts: THREE.Vector3[] = [];
     const steps = 24;
     for (let i = 0; i <= steps; i++) {
-      const p = route.posAt(s0 + ((s1 - s0) * i) / steps);
+      const p = route.posAt(s0 - 1.2 + ((s1 - s0 + 2.4) * i) / steps);
       p.y += 0.1;
       pts.push(p);
     }
@@ -582,7 +626,7 @@ export class World {
       for (let sPos = s0 + 8; sPos < s1 - 4; sPos += 11) {
         const pp = route.posAt(sPos);
         const tt = route.tanAt(sPos);
-        const ringGeo = new THREE.TorusGeometry(5.32, 0.17, 6, 22, Math.PI);
+        const ringGeo = new THREE.TorusGeometry(5.56, 0.09, 6, 22, Math.PI);
         const m4 = new THREE.Matrix4().compose(
           new THREE.Vector3(pp.x, pp.y + 0.1, pp.z),
           new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.atan2(tt.x, tt.z), 0)),
@@ -601,8 +645,8 @@ export class World {
         new THREE.BoxGeometry(1.5, 0.16, 0.5),
         new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffb46b, emissiveIntensity: 2.4 }),
       );
-      lamp.position.set(p.x, p.y + 4.85, p.z);
-      lamp.rotation.y = Math.atan2(route.tanAt(s).x, route.tanAt(s).z);
+      lamp.position.copy(this.trackPoint(s, -4.3, 3.95, new THREE.Vector3()));
+      lamp.rotation.y = Math.atan2(route.tanAt(s).x, route.tanAt(s).z) + Math.PI / 2;
       this.tunnelGroup.add(lamp);
       const sp = new THREE.Sprite(new THREE.SpriteMaterial({
         map: glowTex, color: 0xffbe78, transparent: true, opacity: 0.55,
@@ -612,33 +656,153 @@ export class World {
       sp.position.copy(lamp.position);
       this.tunnelGroup.add(sp);
     }
-    const stone = pbrMaterial("brick_4", { rx: 3, ry: 2, withRoughMap: false, rough: 0.95, color: 0xa8adb3 });
-    for (const [sEnd, flip] of [[s0, 1], [s1, -1]] as Array<[number, number]>) {
-      const p = route.posAt(sEnd);
-      const t = route.tanAt(sEnd);
-      const g = new THREE.Group();
-      g.position.set(p.x, p.y, p.z);
-      g.rotation.order = "YXZ";
-      g.rotation.y = Math.atan2(t.x * flip, t.z * flip);
-      for (const sx of [-4.6, 4.6]) {
-        const pillar = new THREE.Mesh(new RoundedBoxGeometry(1.6, 7.2, 1.2, 2, 0.1), stone);
-        pillar.position.set(sx, 3.4, 0);
-        pillar.castShadow = true; pillar.receiveShadow = true;
-        g.add(pillar);
-        const wing = new THREE.Mesh(new THREE.BoxGeometry(5.5, 4.6, 0.9), stone);
-        wing.position.set(sx * 1.85, 2.1, -1.6);
-        wing.rotation.y = sx > 0 ? -0.5 : 0.5;
-        wing.castShadow = true;
-        g.add(wing);
+    // Hill over the bore: a lofted shell following the curve, ending in
+    // vertical earth curtains at the portal planes (skipping the bore
+    // opening). The heightfield terrain alone cannot form a portal face —
+    // it cliffed across the bore, so the train drove into a dirt wall.
+    const domeAt = (sPos: number, lat: number): number => {
+      const dPortal = Math.min(sPos - s0, s1 - sPos);
+      const H = 15 + 11 * smooth(0, 42, dPortal);
+      const t = Math.min(1, Math.abs(lat) / 58);
+      return H * Math.pow(Math.cos((Math.PI / 2) * t), 0.75);
+    };
+    const lats = [-70, -58, -48, -39, -31, -24, -18, -13, -9, -6, -3, 0, 3, 6, 9, 13, 18, 24, 31, 39, 48, 58, 70];
+    const hillPoint = (sPos: number, lat: number, out: THREE.Vector3): THREE.Vector3 => {
+      const p = route.posAt(sPos, out);
+      const sd = route.sideAt(sPos);
+      const x = p.x + sd.x * lat;
+      const z = p.z + sd.z * lat;
+      let y = this.groundBase(x, z).y + domeAt(sPos, lat);
+      if (Math.abs(lat) >= 58) y -= 0.35;
+      out.set(x, y, z);
+      return out;
+    };
+    {
+      const rings = 33;
+      const hPos: number[] = [];
+      const hUv: number[] = [];
+      const hIdx: number[] = [];
+      const tmp = new THREE.Vector3();
+      for (let i = 0; i < rings; i++) {
+        const sPos = s0 + ((s1 - s0) * i) / (rings - 1);
+        for (const lat of lats) {
+          hillPoint(sPos, lat, tmp);
+          hPos.push(tmp.x, tmp.y, tmp.z);
+          hUv.push(sPos / 2.2, lat / 2.2);
+        }
+        if (i > 0) {
+          const a = (i - 1) * lats.length;
+          const b = i * lats.length;
+          for (let j = 0; j < lats.length - 1; j++) hIdx.push(a + j, a + j + 1, b + j, b + j, a + j + 1, b + j + 1);
+        }
       }
-      const beam = new THREE.Mesh(new RoundedBoxGeometry(11.4, 2.3, 1.3, 2, 0.12), stone);
-      beam.position.set(0, 7.3, 0);
-      beam.castShadow = true;
-      g.add(beam);
-      const cap = new THREE.Mesh(new THREE.BoxGeometry(12.2, 0.5, 1.9), std(0x6b7280, 0.9));
-      cap.position.set(0, 8.6, 0);
-      g.add(cap);
-      this.tunnelGroup.add(g);
+      const hGeo = new THREE.BufferGeometry();
+      hGeo.setAttribute("position", new THREE.Float32BufferAttribute(hPos, 3));
+      hGeo.setAttribute("uv", new THREE.Float32BufferAttribute(hUv, 2));
+      hGeo.setIndex(hIdx);
+      hGeo.computeVertexNormals();
+      const nrm = hGeo.attributes.normal as THREE.BufferAttribute;
+      const cols = new Float32Array(nrm.count * 3);
+      const dirtC = new THREE.Color(0x8f7a58);
+      const cc = new THREE.Color();
+      for (let i = 0; i < nrm.count; i++) {
+        const dirtAmt = THREE.MathUtils.clamp((0.82 - nrm.getY(i)) * 2.4, 0, 0.85);
+        cc.setRGB(1, 1, 1).lerp(dirtC, dirtAmt);
+        const hv = Math.sin(hPos[i * 3] * 12.9898 + hPos[i * 3 + 2] * 78.233) * 43758.5453;
+        const j = 0.93 + (hv - Math.floor(hv)) * 0.12;
+        cols[i * 3] = cc.r * j;
+        cols[i * 3 + 1] = cc.g * j;
+        cols[i * 3 + 2] = cc.b * j;
+      }
+      hGeo.setAttribute("color", new THREE.BufferAttribute(cols, 3));
+      const hillMat = pbrMaterial("grass_ground", { rough: 0.96, color: 0xb5d18f });
+      hillMat.vertexColors = true;
+      this.wetMaterials.push(hillMat);
+      const hill = new THREE.Mesh(hGeo, hillMat);
+      hill.castShadow = true;
+      hill.receiveShadow = true;
+      this.tunnelGroup.add(hill);
+    }
+    {
+      const curtMat = new THREE.MeshStandardMaterial({ color: 0x8f7a58, roughness: 1, side: THREE.DoubleSide });
+      this.wetMaterials.push(curtMat);
+      const tmp = new THREE.Vector3();
+      for (const sEnd of [s0, s1]) {
+        const cPos: number[] = [];
+        const cIdx: number[] = [];
+        for (const lat of lats) {
+          hillPoint(sEnd, lat, tmp);
+          cPos.push(tmp.x, tmp.y, tmp.z);
+          cPos.push(tmp.x, this.groundBase(tmp.x, tmp.z).y - 0.5, tmp.z);
+        }
+        for (let j = 0; j < lats.length - 1; j++) {
+          if (Math.abs(lats[j]) < 6 || Math.abs(lats[j + 1]) < 6) continue;
+          const a = j * 2;
+          const b = a + 2;
+          cIdx.push(a, b, a + 1, b, b + 1, a + 1);
+        }
+        const cGeo = new THREE.BufferGeometry();
+        cGeo.setAttribute("position", new THREE.Float32BufferAttribute(cPos, 3));
+        cGeo.setIndex(cIdx);
+        cGeo.computeVertexNormals();
+        const curt = new THREE.Mesh(cGeo, curtMat);
+        curt.castShadow = true;
+        curt.receiveShadow = true;
+        this.tunnelGroup.add(curt);
+      }
+    }
+    // Portal headwalls: stone face shaped to the hill profile (top edge
+    // buried in the shell) with an arched hole the tube passes through.
+    const stone = pbrMaterial("brick_4", { rx: 0.85, ry: 0.85, withRoughMap: false, rough: 0.95, color: 0xa8adb3 });
+    for (const [sEnd, isEntry] of [[s0, true], [s1, false]] as Array<[number, boolean]>) {
+      const p = route.posAt(sEnd);
+      const profAt = (shapeX: number): number => {
+        const lat = -shapeX;
+        const sd = route.sideAt(sEnd);
+        const x = p.x + sd.x * lat;
+        const z = p.z + sd.z * lat;
+        return this.groundBase(x, z).y + domeAt(sEnd, lat) - p.y + 1.3;
+      };
+      const shape = new THREE.Shape();
+      shape.moveTo(-20, -2);
+      shape.lineTo(-20, profAt(-20));
+      for (let sx = -18; sx <= 18; sx += 3) shape.lineTo(sx, profAt(sx));
+      shape.lineTo(20, profAt(20));
+      shape.lineTo(20, -2);
+      shape.closePath();
+      const hole = new THREE.Path();
+      hole.moveTo(-5.95, -2);
+      hole.lineTo(-5.95, 0.1);
+      hole.absarc(0, 0.1, 5.95, Math.PI, 0, true);
+      hole.lineTo(5.95, -2);
+      hole.closePath();
+      shape.holes.push(hole);
+      const grp = new THREE.Group();
+      grp.position.copy(p);
+      grp.quaternion.copy(this.frameQuat(sEnd, new THREE.Quaternion()));
+      const wall = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 1.8, bevelEnabled: false }), stone);
+      wall.position.z = -0.9;
+      wall.castShadow = true;
+      wall.receiveShadow = true;
+      grp.add(wall);
+      const plateShape = new THREE.Shape();
+      plateShape.moveTo(-6.5, -1.2);
+      plateShape.lineTo(-6.5, 0.1);
+      plateShape.absarc(0, 0.1, 6.5, Math.PI, 0, true);
+      plateShape.lineTo(6.5, -1.2);
+      plateShape.closePath();
+      const plateHole = new THREE.Path();
+      plateHole.moveTo(-5.5, -1.2);
+      plateHole.lineTo(-5.5, 0.1);
+      plateHole.absarc(0, 0.1, 5.5, Math.PI, 0, true);
+      plateHole.lineTo(5.5, -1.2);
+      plateHole.closePath();
+      plateShape.holes.push(plateHole);
+      const plate = new THREE.Mesh(new THREE.ExtrudeGeometry(plateShape, { depth: 0.22, bevelEnabled: false }), stone);
+      plate.position.z = isEntry ? -1.12 : 0.9;
+      plate.castShadow = true;
+      grp.add(plate);
+      this.tunnelGroup.add(grp);
     }
   }
 
@@ -661,12 +825,13 @@ export class World {
     this.sun.target.position.copy(snapped);
     const inT = route.inTunnel(trainS) ? 1 : 0;
     this.tunnelDark += (inT - this.tunnelDark) * Math.min(1, dt * 3);
-    const tunVis = inT === 1 || ringDist(trainS, route.tunnel.s0) < 650 || ringDist(trainS, route.tunnel.s1) < 650;
-    if (this.tunnelGroup.visible !== tunVis) this.tunnelGroup.visible = tunVis;
+    // tunnelGroup (hill, headwalls, tube) stays visible: the hill is part
+    // of the skyline from anywhere on the loop and distance-gating it
+    // popped the whole mountain in/out.
     this.passengersAnimating = false;
     for (let i = 0; i < this.stations.length; i++) {
       const rig = this.stations[i];
-      const vis = ringDist(trainS, rig.s) < 480;
+      const vis = ringDist(trainS, rig.s) < 650;
       if (rig.group.visible !== vis) rig.group.visible = vis;
       if (rig.anims.length > 0) this.passengersAnimating = true;
       rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 : 0.08;
@@ -681,7 +846,7 @@ export class World {
         an.t += dt;
         const k = Math.min(1, an.t / an.dur);
         an.fig.position.lerpVectors(an.from, an.to, k);
-        an.fig.position.y = an.from.y + Math.abs(Math.sin(an.t * 9)) * 0.05;
+        an.fig.position.y += Math.abs(Math.sin(an.t * 9)) * 0.05;
         const dx = an.to.x - an.from.x;
         const dz = an.to.z - an.from.z;
         if (dx * dx + dz * dz > 0.01) an.fig.rotation.y = Math.atan2(dx, dz);
@@ -694,7 +859,7 @@ export class World {
       }
       if (vis) for (let wi = 0; wi < rig.waiting.length; wi++) {
         const fig = rig.waiting[wi];
-        fig.position.y = 1.08 + Math.abs(Math.sin(this.time * 2 + wi * 1.7)) * 0.02;
+        fig.position.y = (fig.userData.baseY as number) + Math.abs(Math.sin(this.time * 2 + wi * 1.7)) * 0.02;
       }
     }
   }

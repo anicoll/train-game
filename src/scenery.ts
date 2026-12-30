@@ -13,22 +13,24 @@ const smooth = (a: number, b: number, x: number) => {
 
 export function approxGround(x: number, z: number): number {
   const near = route.nearestTrack(x, z);
-  let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
+  const h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
     + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
     + 12 * smooth(480, 850, Math.hypot(x, z));
-  const tPos = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-  const tTan = route.tanAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-  const tSide = route.sideAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-  const rx = x - tPos.x;
-  const rz = z - tPos.z;
-  const along = rx * tTan.x + rz * tTan.z;
-  const perp = rx * tSide.x + rz * tSide.z;
-  const q = (along / 118) * (along / 118) + (perp / 52) * (perp / 52);
-  if (q < 1) h = Math.max(h, tPos.y + 1 + 27 * Math.sqrt(1 - q));
-  const inTunnelS = near.s >= route.tunnel.s0 + 18 && near.s <= route.tunnel.s1 - 18;
-  if (inTunnelS && q < 1.6) return h;
   const flat = smooth(13, 42, near.d);
   return flat * h + (1 - flat) * (near.y - 0.06);
+}
+
+const _tunMid = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
+const _tunTan = route.tanAt((route.tunnel.s0 + route.tunnel.s1) / 2);
+const _tunSide = route.sideAt((route.tunnel.s0 + route.tunnel.s1) / 2);
+// True inside the tunnel hill footprint (+margin): scatter must stay out,
+// or trees/boulders bury into the hill shell or poke through it.
+export function inTunnelHill(x: number, z: number, alongSemi = 132, perpSemi = 80): boolean {
+  const rx = x - _tunMid.x;
+  const rz = z - _tunMid.z;
+  const along = rx * _tunTan.x + rz * _tunTan.z;
+  const perp = rx * _tunSide.x + rz * _tunSide.z;
+  return (along / alongSemi) * (along / alongSemi) + (perp / perpSemi) * (perp / perpSemi) < 1;
 }
 
 export const WIND_TIME = { value: 0 };
@@ -228,6 +230,7 @@ export class Scenery {
       const z = -780 + rnd() * 1560;
       const near = route.nearestTrack(x, z);
       if (near.d < 15) continue;
+      if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       const gy = approxGround(x, z);
       const sc = 1.0 + rnd() * 1.25;
@@ -249,6 +252,7 @@ export class Scenery {
       const off = (10 + rnd() * 20) * (rnd() > 0.5 ? 1 : -1);
       const x = p.x + side.x * off;
       const z = p.z + side.z * off;
+      if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       const gy = approxGround(x, z);
       const sc = 1.0 + rnd() * 1.3;
@@ -285,7 +289,7 @@ export class Scenery {
       const x = -780 + rnd() * 1560;
       const z = -780 + rnd() * 1560;
       const near = route.nearestTrack(x, z);
-      if (near.d < 15 || this.onRoad(x, z)) continue;
+      if (near.d < 15 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
       const gy = approxGround(x, z);
       const sc = 0.9 + rnd() * 1.2;
       e.set(0, rnd() * Math.PI * 2, 0);
@@ -323,6 +327,7 @@ export class Scenery {
       const off = (2.5 + 30 * Math.pow(rnd(), 1.9)) * (rnd() > 0.5 ? 1 : -1);
       const x = pp.x + side.x * off;
       const z = pp.z + side.z * off;
+      if (route.inTunnel(sPos) || inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       const gy = approxGround(x, z);
       const sc = 0.55 + rnd() * 0.75;
@@ -383,6 +388,7 @@ export class Scenery {
         z = -760 + rnd() * 1520;
         if (route.distToTrack(x, z) < 24) continue;
       }
+      if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       if (route.distToTrack(x, z) < 13) continue;
       const gy = approxGround(x, z);
@@ -423,6 +429,7 @@ export class Scenery {
         const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
         const x = pp.x + side.x * off;
         const z = pp.z + side.z * off;
+        if (inTunnelHill(x, z)) continue;
         if (this.onRoad(x, z)) continue;
         const clone = src.clone(true);
         const sc = 0.5 + rnd() * 1.1;
@@ -469,7 +476,7 @@ export class Scenery {
     while (houses < houseCount && guard++ < 1200) {
       const x = cx + (rnd() - 0.5) * spread;
       const z = cz + (rnd() - 0.5) * spread;
-      if (route.distToTrack(x, z) < 26 || this.onRoad(x, z)) continue;
+      if (route.distToTrack(x, z) < 26 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
       const gy = approxGround(x, z);
       const w = 6 + rnd() * 4;
       const h = 3 + rnd() * 2.4;
@@ -590,6 +597,7 @@ export class Scenery {
       const x = -720 + rnd() * 1440;
       const z = -720 + rnd() * 1440;
       if (route.distToTrack(x, z) < 42) continue;
+      if (inTunnelHill(x, z, 175, 120)) continue;
       if (this.onRoad(x, z)) continue;
       if (Math.hypot(x - 820, z + 740) < 230 || Math.hypot(x + 780, z + 560) < 210) continue;
       const w = 75 + rnd() * 55;
@@ -663,6 +671,7 @@ export class Scenery {
         z = -760 + rnd() * 1520;
         if (route.distToTrack(x, z) < 14) continue;
       }
+      if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       const gy = approxGround(x, z);
       const sc = 0.7 + rnd() * 1.5;

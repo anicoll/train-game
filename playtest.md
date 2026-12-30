@@ -103,3 +103,65 @@ Hash provenance note: the V3 hash above used default-locale `sort`. With
 959822e5d1e1f9064580961610d48e048a474370ee4776dc507e55c4c7f0f029 (critic A's
 recomputation). Use LC_ALL=C for future hashes:
 `find dist -type f -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' f; do printf '%s\0' "${f#dist/}"; cat "$f"; done | sha256sum`
+
+## Station + tunnel fix round (operator report: train drives through
+## stations, 3rd station bad, tunnel reads as driving into the mountain)
+Build hash: `731082e873f304575d48457188f858d888bab84559fbaf4a0dd62215af1df71b`
+
+Root causes found by measurement (route L=2107.6 m):
+- Stations were one rigid group pitched at the centre tangent. Riverton's
+  track heading changes 29° across the platform: the straight platform
+  diverges 19.2 m from the curve (13.8 m at the train's rear), so cars
+  ploughed through platform/canopy/signs. Rebuilt curve-following:
+  platform (s+46..s-110 rel station point), canopy, signs, building,
+  benches, fence, signal and passengers all placed per-s along the route;
+  platform face 1.9 m from centreline. Boarding targets use the actual
+  stopped train position. Stop zone ±40 → ±34 (platform covers it).
+- Stop assist was boost-only: braking hard early stopped 55–190 m short;
+  braking-only profiles stalled 40–70 m short on upgrades at speed; and
+  past the station point the wrapped distance disengaged the assist,
+  leaving light brake to run out +38 m. Replaced with a closed-loop
+  station assist (brake or gentle power onto the stopping profile,
+  signed distance, stays engaged until stopped). Numeric sweep (sim
+  formulas, all 4 stations × 30/55/80/100 km/h × brake 0.2/0.4/1.0):
+  coach-timed stops worst |err| 4.9 m; braking at 45% of coach distance
+  worst 24.7 m — all 96 cases inside the ±34 m zone.
+- Clearance sweep (train through every station, 2 m steps): min
+  platform-face clearance 0.43 m, signs 0.37 m, canopy edge 0.52 m —
+  no clipping anywhere (previously up to 19 m of overlap at Riverton).
+- Tunnel: terrain mound + s-window carve cliffed 24 m across the bore
+  18–25 m inside each portal (dirt wall in the bore), and the flat-notch
+  corridor meant no mountain face at the mouth. Rebuilt: heightfield
+  mound removed; hill is a lofted shell following the curve with earth
+  curtains at the portal planes; stone headwalls (40 m wide, top shaped
+  to the hill profile) with arched holes + arch ring plates; tube
+  extended into the headwalls. Hillcrest station moved frac 0.77→0.785
+  so its platform no longer ends 6 m from the exit portal.
+- Tunnel furniture clearances were also clipping: pantograph top was
+  5.86 m rel track vs tube top 5.70 m, ceiling ribs inner 5.25 m, and
+  ceiling lamps sat in its path. Pantograph lowered (scaled 0.44 → top
+  5.32 m), ribs slimmed/raised (inner 5.57 m), lamps moved to the side
+  wall. Measured min train-to-tube 0.25 m, train-to-rib 0.12 m.
+- Chase/trackside cameras now stay inside the bore in the tunnel
+  (previously clipped through the hill shell and saw the tube exterior).
+- Scenery scatter (trees/bushes/boulders/tufts/fields/houses) now
+  excludes the tunnel-hill footprint; approxGround matches new terrain.
+
+Browser evidence (headless Chromium, real key/mouse input, zero console
+errors; probes /tmp/train-probe/fix-probe.mjs, fix-probe3.mjs):
+- Riverton cab/chase/trackside stopped: platform follows the curve
+  alongside the train; doors open → 5 passengers board, ★+1.
+- Oakham/Hillcrest/Sunnybrook stopped: platform aligned, zone-edge stop
+  aligned. Hillcrest platform now ends clear of the exit portal.
+- Tunnel approach (98 m and 33 m): brick portal face with arched hole,
+  bore with rings/lamps receding — reads as a hole in the hill.
+- Tunnel interior (lights on): clear bore, exit daylight hole ahead.
+- Exit portal from outside: train emerges beside Hillcrest platform.
+- Chase/trackside inside bore: cameras stay in the tube.
+- `npm run build` ok; Blood tests 7/7; `npm run perf:check` all six
+  viewpoints within budget (calls down vs previous budgets).
+Not verified by driving in-browser: headless SwiftShader runs ~1.2 fps
+(game time dilates ~17×), so a timed drive-to-stop was not completable
+in the probe; stopping accuracy is instead verified numerically above
+with the exact sim formulas, and station alignment by stopped shots +
+the clearance sweep.
