@@ -17,6 +17,7 @@ export interface HudCallbacks {
   onThrowSwitch(id: number, arm: "through" | "diverge"): void;
   onToggleReverse(): void;
   onLivery(index: number): void;
+  onJob(accept: boolean): void;
 }
 
 // Depot livery swatch data (Phase 3d): main supplies the palette
@@ -115,6 +116,9 @@ export class Hud {
   private btnRouteThrough!: HTMLButtonElement;
   private routeSwitchId = -1;
   private routeCache = "";
+  private jobPanel!: HTMLElement;
+  private jobText!: HTMLElement;
+  private jobCache: string | null = null;
   private reverseBtn!: HTMLButtonElement;
   private reverseLabel!: HTMLElement;
   private revCache = "";
@@ -214,6 +218,9 @@ export class Hud {
 .routeBtn { padding: 12px 18px; font-size: 16px; border-radius: 14px; }
 .routeBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); }
 .routeBtn:disabled { opacity: 0.55; }
+#jobPanel { position: absolute; bottom: 196px; left: 50%; transform: translateX(-50%); z-index: 18; text-align: center; padding: 10px 14px; max-width: 94vw; }
+#jobPanel .jobText { font-weight: 900; font-size: 16px; margin-bottom: 8px; }
+#jobPanel .jobBtns { display: flex; gap: 10px; justify-content: center; }
 #minimap { position: absolute; left: 12px; top: 88px; z-index: 16; padding: 8px 10px 6px; width: 174px; pointer-events: none; }
 #minimap .mapTitle { font-size: 11px; font-weight: 900; letter-spacing: 1.5px; color: #ffd166; text-align: center; margin-bottom: 4px; }
 #mapSvg { width: 100%; height: auto; display: block; }
@@ -380,6 +387,14 @@ export class Hud {
     this.btnRouteDiverge.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "diverge"); });
     this.btnRouteThrough.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "through"); });
     this.gameHud.appendChild(this.routePanel);
+    this.jobPanel = el("div", "panel");
+    this.jobPanel.id = "jobPanel";
+    this.jobPanel.innerHTML = `<div class="jobText" id="jobText"></div><div class="jobBtns"><button class="bigbtn routeBtn" id="btnJobYes">Accept</button><button class="bigbtn routeBtn" id="btnJobNo">Not now</button></div>`;
+    this.jobPanel.style.display = "none";
+    this.jobText = this.jobPanel.querySelector("#jobText")!;
+    this.jobPanel.querySelector("#btnJobYes")!.addEventListener("click", () => this.cb.onJob(true));
+    this.jobPanel.querySelector("#btnJobNo")!.addEventListener("click", () => this.cb.onJob(false));
+    this.gameHud.appendChild(this.jobPanel);
 
     this.minimapEl = el("div", "panel");
     this.minimapEl.id = "minimap";
@@ -546,6 +561,13 @@ export class Hud {
     this.doorsBtn.classList.toggle("needed", needed && !open);
     this.doorsBtn.classList.toggle("locked", locked);
   }
+  setJobCard(text: string | null): void {
+    if (text === this.jobCache) return;
+    this.jobCache = text;
+    this.jobPanel.style.display = text ? "" : "none";
+    if (text) this.jobText.textContent = text;
+  }
+
   setRoutePanel(state: RoutePanelState): void {
     const key = [state.visible ? 1 : 0, state.title, state.divergeLabel, state.throughLabel, state.selected, state.disabled ? 1 : 0, state.switchId].join("|");
     if (key === this.routeCache) return;

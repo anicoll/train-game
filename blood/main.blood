@@ -134,7 +134,7 @@ pub fn tg_stars(flags: i32) -> i32 {
 
 @export("tg_version")
 pub fn tg_version() -> i32 {
-    26
+    27
 }
 
 @export("tg_abi")
@@ -271,6 +271,90 @@ pub fn tg_over(speed: f32, limit: f32) -> i32 {
     overspeed_band(speed.to_f64(), limit.to_f64())
 }
 
+// Freeroam jobs (Phase 3e, ABI stays 4, append-only export): Blood owns
+// the offer gate, the destination cycle, and the loaded/delivered
+// transitions; the host owns the plain-number state. Offer: every
+// second serve (serveCount even) while nothing is loaded and no offer
+// is outstanding. Destination: deterministic cycle over all stations
+// except the origin and the previous destination. Events for
+// job_transition/tg_job: 1 accept, 2 deliver, 3 decline.
+priv fn job_offer(loaded: bool, offer_out: bool, serve_count: i32) -> bool {
+    !loaded && !offer_out && serve_count % 2 == 0
+}
+
+priv fn job_dest_index(serve_count: i32, origin: i32, prev_dest: i32, n: i32) -> i32 {
+    if n < 2 {
+        return -1
+    }
+    let skip2: bool = prev_dest >= 0 && prev_dest != origin && prev_dest < n
+    let count: i32 = if skip2 { n - 2 } else { n - 1 }
+    let want: i32 = ((serve_count % count) + count) % count
+    let c: i32 = 0
+    loop (i: i32 = 0) {
+        if i >= n {
+            break -1
+        }
+        if i != origin && !(skip2 && i == prev_dest) {
+            if c == want {
+                break i
+            }
+            c += 1
+        }
+        continue(i + 1)
+    }
+}
+
+@derive(Copy)
+priv struct JobOut {
+    loaded_dest: i32
+    offer_dest: i32
+    delivered: bool
+}
+
+priv fn job_transition(loaded_dest: i32, offer_dest: i32, ev: i32, at_dest: bool) -> JobOut {
+    if ev == 1 && loaded_dest < 0 && offer_dest >= 0 {
+        return JobOut { loaded_dest: offer_dest, offer_dest: -1, delivered: false }
+    }
+    if ev == 2 && loaded_dest >= 0 && at_dest {
+        return JobOut { loaded_dest: -1, offer_dest: offer_dest, delivered: true }
+    }
+    if ev == 3 {
+        return JobOut { loaded_dest: loaded_dest, offer_dest: -1, delivered: false }
+    }
+    JobOut { loaded_dest: loaded_dest, offer_dest: offer_dest, delivered: false }
+}
+
+// tg_job buffer (len >= 12): in 0 op (0 decide, 1 transition),
+// 1 event, 2 serveCount, 3 originIdx, 4 prevDestIdx, 5 n, 6 atDest01,
+// 7 loadedDest, 8 offerDest; out 0 offer01, 1 destIdx, 2 newLoadedDest,
+// 3 newOfferDest, 4 delivered01.
+@export("tg_job")
+pub fn tg_job(mut buf: [f32]) -> i32 {
+    if buf.len() < 12 {
+        return 0
+    }
+    let loaded: i32 = buf[7].to_i32()
+    let offer: i32 = buf[8].to_i32()
+    if buf[0].to_i32() == 0 {
+        let off: bool = job_offer(loaded >= 0, offer >= 0, buf[2].to_i32())
+        let dest: i32 = if off { job_dest_index(buf[2].to_i32(), buf[3].to_i32(), buf[4].to_i32(), buf[5].to_i32()) } else { -1 }
+        buf[0] = if off { 1.0 } else { 0.0 }
+        buf[1] = dest.to_f32()
+        buf[2] = loaded.to_f32()
+        buf[3] = offer.to_f32()
+        buf[4] = 0.0
+        return 1
+    }
+    let t: JobOut = job_transition(loaded, offer, buf[1].to_i32(), buf[6].to_i32() == 1)
+    buf[0] = 0.0
+    let nd: i32 = -1
+    buf[1] = nd.to_f32()
+    buf[2] = t.loaded_dest.to_f32()
+    buf[3] = t.offer_dest.to_f32()
+    buf[4] = if t.delivered { 1.0 } else { 0.0 }
+    1
+}
+
 @export("tg_switch")
 pub fn tg_switch(locked: i32, dist_ahead_ok: i32) -> i32 {
     if can_throw(locked == 1, dist_ahead_ok == 1) {
@@ -330,7 +414,7 @@ test "station stars" {
 }
 
 test "abi and version pins" {
-    assert tg_version() == 26
+    assert tg_version() == 27
     assert tg_abi() == 4
 }
 
@@ -522,6 +606,99 @@ test "overspeed band" {
     assert tg_over(20.0, 18.0) == 1
     assert tg_over(31.1, 30.0) == 1
     assert tg_over(10.0, 30.0) == 0
+}
+
+test "job offer gating" {
+    assert job_offer(false, false, 0)
+    assert !job_offer(false, false, 1)
+    assert job_offer(false, false, 2)
+    assert !job_offer(false, false, 3)
+    assert job_offer(false, false, 4)
+    assert !job_offer(true, false, 0)
+    assert !job_offer(true, false, 2)
+    assert !job_offer(false, true, 0)
+    assert !job_offer(false, true, 2)
+    assert !job_offer(true, true, 0)
+}
+
+test "job destination cycle" {
+    // n=8, origin 0, no previous: cycle covers 1..7, never 0.
+    assert job_dest_index(0, 0, -1, 8) == 1
+    assert job_dest_index(1, 0, -1, 8) == 2
+    assert job_dest_index(6, 0, -1, 8) == 7
+    assert job_dest_index(7, 0, -1, 8) == 1
+    assert job_dest_index(-1, 0, -1, 8) == 7
+    // Origin skipped mid-range: origin 3 cycles 0,1,2,4,5,6,7.
+    assert job_dest_index(0, 3, -1, 8) == 0
+    assert job_dest_index(3, 3, -1, 8) == 4
+    assert job_dest_index(6, 3, -1, 8) == 7
+    // Previous destination also skipped: origin 0, prev 2 -> 1,3,4,5,6,7.
+    assert job_dest_index(0, 0, 2, 8) == 1
+    assert job_dest_index(1, 0, 2, 8) == 3
+    assert job_dest_index(5, 0, 2, 8) == 7
+    assert job_dest_index(6, 0, 2, 8) == 1
+    // prev == origin counts once; prev out of range ignored.
+    assert job_dest_index(0, 2, 2, 8) == 0
+    assert job_dest_index(0, 0, 99, 8) == 1
+    assert job_dest_index(0, 0, -1, 1) == -1
+    // Sweep: no serve count ever yields origin or previous dest.
+    loop (sc: i32 = -20) {
+        if sc > 40 {
+            break
+        }
+        let d0: i32 = job_dest_index(sc, 5, 2, 8)
+        assert d0 != 5 && d0 != 2 && d0 >= 0 && d0 < 8
+        let d1: i32 = job_dest_index(sc, 5, -1, 8)
+        assert d1 != 5 && d1 >= 0 && d1 < 8
+        continue(sc + 1)
+    }
+}
+
+test "job transitions and tg_job buffer" {
+    let a: JobOut = job_transition(-1, 4, 1, false)
+    assert a.loaded_dest == 4 && a.offer_dest == -1 && !a.delivered
+    // Accept with nothing outstanding or already loaded: no-op.
+    let a2: JobOut = job_transition(-1, -1, 1, false)
+    assert a2.loaded_dest == -1 && a2.offer_dest == -1
+    let a3: JobOut = job_transition(2, 4, 1, false)
+    assert a3.loaded_dest == 2 && a3.offer_dest == 4
+    // Deliver only at destination while loaded.
+    let d: JobOut = job_transition(4, -1, 2, true)
+    assert d.loaded_dest == -1 && d.delivered
+    let dw: JobOut = job_transition(4, -1, 2, false)
+    assert dw.loaded_dest == 4 && !dw.delivered
+    let dn: JobOut = job_transition(-1, 4, 2, true)
+    assert dn.loaded_dest == -1 && dn.offer_dest == 4 && !dn.delivered
+    // Decline clears the offer, keeps any load.
+    let x: JobOut = job_transition(-1, 4, 3, false)
+    assert x.loaded_dest == -1 && x.offer_dest == -1 && !x.delivered
+    let x2: JobOut = job_transition(2, 4, 3, false)
+    assert x2.loaded_dest == 2 && x2.offer_dest == -1
+    // Unknown event: unchanged.
+    let u: JobOut = job_transition(2, 4, 9, true)
+    assert u.loaded_dest == 2 && u.offer_dest == 4 && !u.delivered
+    // tg_job decide: offer at serveCount 0 from origin 0, prev -1.
+    let buf: [f32] = [0.0, 0.0, 0.0, 0.0, -1.0, 8.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0]
+    let b0 = buf.to_vec()
+    assert tg_job(mut b0) == 1
+    assert b0[0] == 1.0 && b0[1] == 1.0 && b0[2] == -1.0 && b0[3] == -1.0 && b0[4] == 0.0
+    // tg_job transition accept then wrong-station deliver then deliver.
+    let buf2: [f32] = [1.0, 1.0, 0.0, 0.0, -1.0, 8.0, 0.0, -1.0, 4.0, 0.0, 0.0, 0.0]
+    let b2 = buf2.to_vec()
+    assert tg_job(mut b2) == 1
+    assert b2[2] == 4.0 && b2[3] == -1.0 && b2[4] == 0.0
+    let buf3: [f32] = [1.0, 2.0, 0.0, 0.0, -1.0, 8.0, 0.0, 4.0, -1.0, 0.0, 0.0, 0.0]
+    let b3 = buf3.to_vec()
+    assert tg_job(mut b3) == 1
+    assert b3[2] == 4.0 && b3[4] == 0.0
+    let buf4: [f32] = [1.0, 2.0, 0.0, 0.0, -1.0, 8.0, 1.0, 4.0, -1.0, 0.0, 0.0, 0.0]
+    let b4 = buf4.to_vec()
+    assert tg_job(mut b4) == 1
+    assert b4[2] == -1.0 && b4[4] == 1.0
+    // Short buffer refused.
+    let short: [f32] = [0.0, 0.0, 0.0]
+    let bs = short.to_vec()
+    assert tg_job(mut bs) == 0
 }
 
 test "emergency release truth table" {

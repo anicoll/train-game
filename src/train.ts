@@ -187,6 +187,11 @@ export class Train {
   private darkMetal = std(0x24282e, 0.7, 0.55);
   private underMat = std(0x23262b, 0.85, 0.3);
   private rubber = std(0x15171a, 0.95, 0);
+  private crates: THREE.Mesh | null = null;
+
+  setCrates(on: boolean): void {
+    if (this.crates) this.crates.visible = on;
+  }
 
   constructor(envTex?: THREE.Texture | null) {
     this.envTex = envTex ?? null;
@@ -385,6 +390,16 @@ export class Train {
       pan.position.set(0, 4.32, -2);
       pan.scale.set(1, 0.44, 1); // low-profile: clears tunnel bore, ribs and wall lamps
       car.add(pan);
+    }
+    if (index === 3) {
+      // Freeroam job crates on the last carriage roof (between the
+      // pods, top ~4.66 m clears the bore like the pantograph);
+      // ONE merged mesh, shared wood material, hidden unless loaded.
+      const parts: THREE.BufferGeometry[] = [];
+      parts.push(box(1.7, 0.3, 1.3, 0, 4.21, -0.68), box(1.7, 0.3, 1.3, 0, 4.21, 0.68), box(1.7, 0.3, 2.6, 0, 4.51, 0));
+      this.crates = mergedMesh(parts, std(0x8a6a48, 0.9, 0));
+      this.crates.visible = false;
+      car.add(this.crates);
     }
     if (index !== 3) {
       const ringParts: THREE.BufferGeometry[] = [];

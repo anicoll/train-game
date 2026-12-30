@@ -168,6 +168,36 @@ export function overspeedBand(speed: number, limit: number): number {
   return speed > lim + 1 ? 1 : 0;
 }
 
+// Freeroam jobs (Phase 3e): offer every second serve while nothing
+// is loaded and no offer is outstanding; destination cycles over all
+// stations except origin and previous destination. Events:
+// 1 accept, 2 deliver, 3 decline. Mirrors Blood job_*/tg_job.
+export function jobOffer(loaded: boolean, offerOut: boolean, sc: number): boolean {
+  return !loaded && !offerOut && sc % 2 === 0;
+}
+export function jobDestIndex(sc: number, origin: number, prev: number, n: number): number {
+  if (n < 2) return -1;
+  const skip2 = prev >= 0 && prev !== origin && prev < n;
+  const count = skip2 ? n - 2 : n - 1;
+  const want = ((sc % count) + count) % count;
+  let c = 0;
+  for (let i = 0; i < n; i++) {
+    if (i === origin || (skip2 && i === prev)) continue;
+    if (c === want) return i;
+    c++;
+  }
+  return -1;
+}
+export interface JobOut { ld: number; od: number; done: boolean }
+export function jobTransition(ld: number, od: number, ev: number, at: boolean): JobOut {
+  if (ev === 1 && ld < 0 && od >= 0) return { ld: od, od: -1, done: false };
+  if (ev === 2 && ld >= 0 && at) return { ld: -1, od, done: true };
+  if (ev === 3) return { ld, od: -1, done: false };
+  return { ld, od, done: false };
+}
+export interface JobIn { op: number; ev?: number; sc?: number; org?: number; prev?: number; n?: number; at?: boolean; ld: number; od: number }
+export interface JobResult { off: boolean; dst: number; ld: number; od: number; done: boolean }
+
 type WasmExports = {
   memory: WebAssembly.Memory;
   blood_alloc: (len: number, align: number) => number;
@@ -184,6 +214,7 @@ type WasmExports = {
   tg_rev?: (edge_kind: number, facing_speed: number) => number;
   tg_jwarn?: (dist_facing: number, in_range: number) => number;
   tg_over?: (speed: number, limit: number) => number;
+  tg_job?: (ptr: number, len: number) => number;
   __wasm_call_ctors?: () => void;
   [k: string]: unknown;
 };
@@ -205,7 +236,7 @@ export class BloodSim {
       const ex = instance.exports as WasmExports;
       if (!ex.memory || !ex.blood_alloc || !ex.tg_step || !ex.tg_version) return false;
       ex.__wasm_call_ctors?.();
-      if (ex.tg_version() !== 26) return false;
+      if (ex.tg_version() !== 27) return false;
       const abi = typeof ex.tg_abi === "function" ? ex.tg_abi() : 0;
       this.abi = abi;
       // 14 f32 slots (ABI 4 buffer). Allocating the larger buffer
@@ -225,7 +256,7 @@ export class BloodSim {
         return true;
       }
       this.ready = true;
-      this.label = `Blood/WASM sim core v0.0.26 (ABI ${abi})`;
+      this.label = `Blood/WASM sim core v0.0.27 (ABI ${abi})`;
       return true;
     } catch {
       return false;
@@ -349,6 +380,35 @@ export class BloodSim {
       }
     }
     return overspeedBand(speed, limit);
+  }
+
+  job(inp: JobIn, out?: JobResult): JobResult {
+    const o = out ?? { off: false, dst: -1, ld: inp.ld, od: inp.od, done: false };
+    if (this.ex && typeof this.ex.tg_job === "function") {
+      try {
+        const buf = this.bufView();
+        if (buf) {
+          buf[0] = inp.op; buf[1] = inp.ev ?? 0; buf[2] = inp.sc ?? 0;
+          buf[3] = inp.org ?? -1; buf[4] = inp.prev ?? -1; buf[5] = inp.n ?? 0;
+          buf[6] = inp.at ? 1 : 0; buf[7] = inp.ld; buf[8] = inp.od;
+          if (this.ex.tg_job(this.ptr, 14) === 1) {
+            o.off = buf[0] === 1; o.dst = Math.round(buf[1]);
+            o.ld = Math.round(buf[2]); o.od = Math.round(buf[3]);
+            o.done = buf[4] === 1;
+            return o;
+          }
+        }
+      } catch {
+        this.faulted();
+      }
+    }
+    const t = inp.op === 0
+      ? { ld: inp.ld, od: inp.od, done: false }
+      : jobTransition(inp.ld, inp.od, inp.ev ?? 0, inp.at === true);
+    o.ld = t.ld; o.od = t.od; o.done = t.done;
+    o.off = inp.op === 0 && jobOffer(inp.ld >= 0, inp.od >= 0, inp.sc ?? 0);
+    o.dst = o.off ? jobDestIndex(inp.sc ?? 0, inp.org ?? -1, inp.prev ?? -1, inp.n ?? 0) : -1;
+    return o;
   }
 
   reverseAllowed(edgeKind: number, facingSpeed: number): boolean {

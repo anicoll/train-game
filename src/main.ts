@@ -128,6 +128,26 @@ function liveryCss(n: number): string {
 function liveryPanelVisibleNow(): boolean {
   return phase === "playing" && onSpurEdge() && speedNow() < 0.35;
 }
+// Freeroam jobs (Phase 3e): host state is plain numbers; Blood
+// (BloodSim.job) decides offers/destinations and transitions.
+// Timetable: inert, no offers. sc counts freeroam serves.
+const jobState = { ld: -1, od: -1, sc: 0, prev: -1, org: -1 };
+const jobResult = { off: false, dst: -1, ld: -1, od: -1, done: false };
+const JOB_NOUN: Record<string, string> = { Eastfield: "milk crates", "City Central": "parcels", "Pier Head": "beach boxes", "Falls Halt": "hiking packs" };
+function jobNoun(idx: number): string {
+  return JOB_NOUN[route.stations[idx].name] ?? "crates";
+}
+function answerJob(accept: boolean): void {
+  if (phase !== "playing" || jobState.od < 0) return;
+  const r = blood.job({ op: 1, ev: accept ? 1 : 3, ld: jobState.ld, od: jobState.od }, jobResult);
+  jobState.ld = r.ld;
+  jobState.od = r.od;
+  hud.setJobCard(null);
+  if (accept && jobState.ld >= 0) {
+    train.setCrates(true);
+    audio.ding();
+  }
+}
 const servedSet = new Set<number>();
 let servedAtStation = -1;
 let hornedThisLeg = false;
@@ -230,6 +250,9 @@ function resetRide(): void {
   stars = 0;
   passengers = 0;
   servedSet.clear();
+  jobState.ld = -1; jobState.od = -1; jobState.sc = 0; jobState.prev = -1; jobState.org = -1;
+  train.setCrates(false);
+  hud.setJobCard(null);
   servedAtStation = -1;
   hornedThisLeg = false;
   lightsUsedThisLeg = false;
@@ -326,11 +349,34 @@ function serveAt(idx: number): void {
   stars += got;
   const counts = world.serveStation(idx, loc);
   passengers += counts.boarded;
+  let jobSuffix = "";
+  if (mode === "free") {
+    if (jobState.ld === idx) {
+      const r = blood.job({ op: 1, ev: 2, at: true, ld: jobState.ld, od: jobState.od }, jobResult);
+      jobState.ld = r.ld;
+      jobState.od = r.od;
+      if (r.done) {
+        jobState.prev = idx;
+        passengers += 1;
+        train.setCrates(false);
+        audio.ding();
+        jobSuffix = ` Job done — ${jobNoun(jobState.org)} done!`;
+      }
+    } else if (jobState.ld < 0 && jobState.od < 0) {
+      const r = blood.job({ op: 0, sc: jobState.sc, org: idx, prev: jobState.prev, n: route.stations.length, ld: -1, od: -1 }, jobResult);
+      if (r.off && r.dst >= 0) {
+        jobState.od = r.dst;
+        jobState.org = idx;
+        hud.setJobCard(`${jobNoun(idx)} for ${route.stations[r.dst].name}!`);
+      }
+    }
+    jobState.sc++;
+  }
   servedSet.add(idx);
   hud.setStars(stars);
   hud.setPassengers(passengers);
   audio.celebrate();
-  toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!${harsh === 2 ? " Bit harsh — ease off the brake next time!" : ""}`);
+  toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!${jobSuffix}${harsh === 2 ? " Bit harsh — ease off the brake next time!" : ""}`);
   if (tutorialStep === 3) tutorialStep = -1;
 }
 
@@ -494,6 +540,7 @@ function buildHud(): Hud {
   onThrowSwitch: (id, arm) => requestThrow(id, arm),
   onToggleReverse: () => toggleReverseMode(),
   onLivery: (i) => requestLivery(i),
+  onJob: (accept) => answerJob(accept),
   });
 }
 
