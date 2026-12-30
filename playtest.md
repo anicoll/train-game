@@ -165,3 +165,42 @@ Not verified by driving in-browser: headless SwiftShader runs ~1.2 fps
 in the probe; stopping accuracy is instead verified numerically above
 with the exact sim formulas, and station alignment by stopped shots +
 the clearance sweep.
+
+## Expansion setup (2026-12-30, branch feat/freeroam-expansion)
+- Interrogation probes (WASM vs TS mirror byte-identical at C=1.5): stop from
+  30 m/s = 147.9 m flat / 170.6 m at −0.036 grade; C=2.6 → 106.2 m; C=3.0 →
+  96.5 m. Late engage boundary (30 m/s): 125 m @1.5, 70 m @3.0. Stale assist
+  divisor stops 4–14 m short at real stations. Full findings in direction.md.
+- Blood Browser 0.1.12 installed project-locally (`.blood-browser/`, SHA-256
+  verified by its installer, no PATH/rc edits). CDP over playwright-core works
+  with `NO_PROXY=127.0.0.1,localhost` (sandbox proxy otherwise breaks loopback
+  discovery). WebGL2 context: present. Game drive: main module script execution
+  timed out during synchronous world/scenery build — title HUD never appeared,
+  screenshot blank dark. Conclusion: Blood Browser is not yet able to drive
+  this game; needs chunked async init (#15). Chromium remains render authority.
+- Machine at probe time: 6 cores, load average 17 (busy) — perf numbers taken
+  now must be repeated on a quieter machine before acting on them.
+
+## Foundation unit (2026-12-30, commit 89f2d10)
+- Exact spatial grid for nearestTrack: parity probe 65,920 random points,
+  0 mismatches vs brute force (exact d/y/s). Near-track queries ~2× faster;
+  far queries fall back to bounded brute force.
+- Chunked async init: HUD/title paints first (Play disabled, loading label),
+  rAF yields between World/Scenery/Train build steps; `__trainGame` still
+  published only when built. Instrumented page-time: HUD 253 ms, PMREM env
+  ~3.1 s (largest step), terrain 423 ms, scenery ~700 ms, complete ~4.9 s.
+  Wall time-to-ready in Chromium gate ~11–18 s/viewpoint under load 5–7
+  (SwiftShader first frames dominate; fps/timing inconclusive).
+- Perf gate hardened without raising budgets: dist-size checks (JS gzip
+  ≤220kB, raw ≤800kB, total ≤24MB — measured 199kB/727kB/21.7MB), chase +
+  trackside viewpoints (363 calls/214,101 tris chase measured), ready-time
+  reporting, report-only ladder/CPU-throttle sample (terminated unverified
+  under load; enforced exit not yet recorded — counts at all 8 viewpoints
+  within existing/new budgets in the report-only run).
+- Blood Browser: title + loading label now paint, but first render times
+  out (software WebGL draw limits; shader VALIDATE_STATUS false). Harness
+  `scripts/blood-browser-drive.mjs` reports UNSUPPORTED exit — honest
+  verdict, Chromium remains render/perf authority. Title screenshot ≠
+  playable evidence.
+- Lead re-verified: `npm run build` ok, `blood test` 7/7. Phases 1–3 not
+  yet implemented; no gameplay change in this unit.

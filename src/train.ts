@@ -151,13 +151,21 @@ export class Train {
     this.screenCtx = sc.getContext("2d")!;
     this.screenTex = new THREE.CanvasTexture(sc);
     this.screenTex.colorSpace = THREE.SRGBColorSpace;
-    this.vehicles.push(this.buildCar(0, true, false));
-    this.vehicles.push(this.buildCar(1, false, false));
-    this.vehicles.push(this.buildCar(2, false, false));
-    this.vehicles.push(this.buildCar(3, false, true));
-    for (const v of this.vehicles) this.group.add(v);
     this.group.name = "train";
     this.drawScreen(0, 0, 0);
+  }
+
+  // Chunked build: yields between cars so init stays responsive.
+  async build(yieldFrame: () => Promise<void>): Promise<void> {
+    const specs: Array<[number, boolean, boolean]> = [
+      [0, true, false], [1, false, false], [2, false, false], [3, false, true],
+    ];
+    for (const [idx, frontCab, rearCab] of specs) {
+      const car = this.buildCar(idx, frontCab, rearCab);
+      this.vehicles.push(car);
+      this.group.add(car);
+      await yieldFrame();
+    }
   }
 
   private glassMat(): THREE.MeshPhysicalMaterial {

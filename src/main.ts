@@ -32,13 +32,12 @@ const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0xd9dfd0, 0.0006);
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 5200);
 
-const world = new World(scene, renderer);
-scene.add(world.group);
-world.rememberDry();
-const scenery = new Scenery();
-scene.add(scenery.group);
-const train = new Train(scene.environment as THREE.Texture);
-scene.add(train.group);
+// Built by init() below in yielded chunks; every use is behind the title
+// screen (Play stays disabled until init finishes), so these are only
+// read after assignment.
+let world: World;
+let scenery: Scenery;
+let train: Train;
 const audio = new TrainAudio();
 const blood = new BloodSim();
 
@@ -46,6 +45,10 @@ type Phase = "title" | "playing" | "paused" | "win";
 let phase: Phase = "title";
 let mode: PlayMode = "timetable";
 let camMode: CamMode = 0; // 0 cab, 1 chase, 2 trackside
+// ?cam=chase|trackside picks the starting camera (default cab, unchanged);
+// used by the perf gate to measure non-cab viewpoints.
+if (urlParams.get("cam") === "chase") camMode = 1;
+else if (urlParams.get("cam") === "trackside") camMode = 2;
 let lightsOn = false;
 let doorsOpen = false;
 let rainOn = false;
@@ -101,9 +104,14 @@ function nearestStationIdx(): number {
   return best;
 }
 
+// Reused result object: callers read it immediately and never retain it,
+// so the per-frame HUD update allocates nothing here.
+const doorsAvail = { ok: false, idx: 0 };
 function doorsAvailable(): { ok: boolean; idx: number } {
   const idx = nearestStationIdx();
-  return { ok: v < 0.35 && inZone(idx), idx };
+  doorsAvail.ok = v < 0.35 && inZone(idx);
+  doorsAvail.idx = idx;
+  return doorsAvail;
 }
 
 function toast(text: string): void {
@@ -259,7 +267,9 @@ function resetToLastStation(): void {
 
 let lastNotchPower = 0;
 let lastNotchBrake = 0;
-const hud = new Hud({
+let hud: Hud;
+function buildHud(): Hud {
+  return new Hud({
   onPlay: (m) => { audio.ensure(); startRide(m); },
   onResume: () => togglePause(),
   onRestart: () => { audio.ensure(); resetRide(); phase = "playing"; hud.showPause(false); },
@@ -279,11 +289,8 @@ const hud = new Hud({
     if (kind === "power" && Math.abs(value - lastNotchPower) > 0.05) { lastNotchPower = value; audio.notch(); }
     if (kind === "brake" && Math.abs(value - lastNotchBrake) > 0.05) { lastNotchBrake = value; audio.notch(); }
   },
-});
-
-blood.init(`${import.meta.env.BASE_URL}sim.wasm`).then(() => {
-  hud.setCoreLabel(`Simulation core: ${blood.label}`);
-});
+  });
+}
 
 window.addEventListener("keydown", (e) => {
   audio.ensure();
@@ -563,8 +570,41 @@ function animate(): void {
   }
 }
 
-(window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene, camera };
-(window as unknown as { __trainAudio?: unknown }).__trainAudio = audio;
-train.pose(s);
-updateCamera(0.016);
-animate();
+const nextFrame = (): Promise<void> =>
+  new Promise((resolve) => { requestAnimationFrame(() => resolve()); });
+
+// Chunked init: the HUD (with Play disabled and the loading label) is
+// created first and painted before any heavy build step runs; each major
+// step then yields a frame. __trainGame is published only once the world
+// is fully built — the perf gate waits on it — and Play enables with it.
+async function init(): Promise<void> {
+  hud = buildHud();
+  blood.init(`${import.meta.env.BASE_URL}sim.wasm`).then(() => {
+    hud.setCoreLabel(`Simulation core: ${blood.label}`);
+  });
+  await nextFrame();
+
+  world = new World(scene, renderer);
+  await world.build(nextFrame);
+  scene.add(world.group);
+  world.rememberDry();
+  await nextFrame();
+
+  scenery = new Scenery();
+  await scenery.build(nextFrame);
+  scene.add(scenery.group);
+  await nextFrame();
+
+  train = new Train(scene.environment as THREE.Texture);
+  await train.build(nextFrame);
+  scene.add(train.group);
+  await nextFrame();
+
+  train.pose(s);
+  updateCamera(0.016);
+  hud.setPlayEnabled(true);
+  (window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene, camera };
+  (window as unknown as { __trainAudio?: unknown }).__trainAudio = audio;
+  animate();
+}
+void init();

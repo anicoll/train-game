@@ -52,6 +52,9 @@ export class Hud {
   private paxEl!: HTMLElement;
   private rainBtn!: HTMLButtonElement;
   private soundBtn!: HTMLButtonElement;
+  private playTimeBtn!: HTMLButtonElement;
+  private playFreeBtn!: HTMLButtonElement;
+  private loadLabel!: HTMLElement;
   private winAnim = 0;
 
   constructor(cb: HudCallbacks) {
@@ -255,9 +258,10 @@ export class Hud {
       <h1>Little Conductor Line</h1>
       <div class="sub">You are the train driver! Glide through tunnels, wave at cars, and pick up passengers at every station.</div>
       <div class="bigbtns">
-        <button class="bigbtn" id="playTime">▶ Timetable Ride</button>
-        <button class="bigbtn alt" id="playFree">Free Roam</button>
+        <button class="bigbtn" id="playTime" disabled>▶ Timetable Ride</button>
+        <button class="bigbtn alt" id="playFree" disabled>Free Roam</button>
       </div>
+      <div class="credit" id="loadLabel">Building the railway…</div>
       <div class="howrow">
         <span><b>↑ ↓</b> arrow keys — or drag the levers with mouse &amp; touch</span>
         <span><b>Space</b> horn when held</span>
@@ -266,8 +270,11 @@ export class Hud {
         <span><b>C</b> camera</span>
       </div>
       <div class="credit">Simulation core in Blood → WebAssembly · 3D world rendered in your browser</div>`;
-    this.titleEl.querySelector("#playTime")!.addEventListener("click", () => this.cb.onPlay("timetable"));
-    this.titleEl.querySelector("#playFree")!.addEventListener("click", () => this.cb.onPlay("free"));
+    this.playTimeBtn = this.titleEl.querySelector("#playTime")! as HTMLButtonElement;
+    this.playFreeBtn = this.titleEl.querySelector("#playFree")! as HTMLButtonElement;
+    this.loadLabel = this.titleEl.querySelector("#loadLabel")!;
+    this.playTimeBtn.addEventListener("click", () => this.cb.onPlay("timetable"));
+    this.playFreeBtn.addEventListener("click", () => this.cb.onPlay("free"));
     root.appendChild(this.titleEl);
 
     this.pauseEl = el("div", "overlay");
@@ -424,6 +431,14 @@ export class Hud {
     t.classList.add("show");
     window.clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => t.classList.remove("show"), 2600);
+  }
+
+  // Play buttons stay disabled (with the loading label showing) until the
+  // chunked world build finishes; then both flip together.
+  setPlayEnabled(on: boolean): void {
+    this.playTimeBtn.disabled = !on;
+    this.playFreeBtn.disabled = !on;
+    this.loadLabel.style.display = on ? "none" : "";
   }
 
   showTitle(on: boolean): void { this.titleEl.classList.toggle("show", on); }

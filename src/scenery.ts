@@ -140,23 +140,43 @@ export class Scenery {
   private time = 0;
   private rainPos!: Float32Array;
 
-  constructor() {
+  // Chunked build: yields between major steps so the title HUD paints and
+  // weak browsers keep making progress instead of blocking on one task.
+  async build(yieldFrame: () => Promise<void>): Promise<void> {
     this.buildClouds();
+    await yieldFrame();
     this.buildFields();
+    await yieldFrame();
     this.buildTrees();
+    await yieldFrame();
     this.buildCardTrees();
+    await yieldFrame();
     this.buildBushes();
+    await yieldFrame();
     this.buildGrassTufts();
+    await yieldFrame();
     this.buildBoulders();
+    await yieldFrame();
     this.buildTownAt(2, 24, 200, 808, 78);
+    await yieldFrame();
     this.buildTownAt(1, 13, 150, 909, 66);
+    await yieldFrame();
     this.buildTownAt(3, 11, 140, 1010, 72);
+    await yieldFrame();
     this.buildSkyline();
+    await yieldFrame();
     this.buildSkylineWest();
+    await yieldFrame();
     this.buildTelegraphPoles();
+    await yieldFrame();
     this.buildLinesideFence();
+    await yieldFrame();
     this.buildSignals();
-    for (const c of route.crossings) this.buildCrossing(c.s);
+    await yieldFrame();
+    for (const c of route.crossings) {
+      this.buildCrossing(c.s);
+      await yieldFrame();
+    }
     this.buildRain();
   }
 

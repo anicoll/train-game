@@ -32,6 +32,15 @@ class Route {
   crossings: CrossingDef[] = [];
   tunnel: TunnelDef = { s0: 0, s1: 0, len: 0 };
   samples: THREE.Vector3[] = [];
+  // Exact spatial grid over the samples (see nearestTrack). Cell size and
+  // ring cap bound the worst case at roughly one brute-force scan.
+  private static readonly CELL = 64;
+  private static readonly MAX_RING = 2;
+  private grid: number[][] = [];
+  private gridMinI = 0;
+  private gridMinJ = 0;
+  private gridW = 0;
+  private gridH = 0;
   private _ta = new THREE.Vector3();
   private _tb = new THREE.Vector3();
   private _tt = new THREE.Vector3();
@@ -51,6 +60,25 @@ class Route {
     for (let i = 0; i < n; i++) {
       this.samples.push(this.posAt((i / n) * this.length));
     }
+    // Bucket samples into the spatial grid used by nearestTrack.
+    const cell = Route.CELL;
+    let minI = Infinity, maxI = -Infinity, minJ = Infinity, maxJ = -Infinity;
+    for (const p of this.samples) {
+      minI = Math.min(minI, Math.floor(p.x / cell));
+      maxI = Math.max(maxI, Math.floor(p.x / cell));
+      minJ = Math.min(minJ, Math.floor(p.z / cell));
+      maxJ = Math.max(maxJ, Math.floor(p.z / cell));
+    }
+    this.gridMinI = minI;
+    this.gridMinJ = minJ;
+    this.gridW = maxI - minI + 1;
+    this.gridH = maxJ - minJ + 1;
+    this.grid = Array.from({ length: this.gridW * this.gridH }, () => [] as number[]);
+    this.samples.forEach((p, i) => {
+      const gx = Math.floor(p.x / cell) - minI;
+      const gz = Math.floor(p.z / cell) - minJ;
+      this.grid[gz * this.gridW + gx].push(i);
+    });
   }
 
   wrap(s: number): number {
@@ -108,17 +136,73 @@ class Route {
   }
 
   nearestTrack(x: number, z: number): { d: number; y: number; s: number } {
+    // Exact nearest sample via expanding grid rings. Ties keep the lowest
+    // sample index, matching a brute-force scan that only replaces on `<`.
+    // A ring stops the search once every unexplored cell is provably
+    // farther than the current best (strictly, so an equal-distance lower
+    // index outside cannot be missed). Queries still unresolved after
+    // MAX_RING fall back to a full scan, which bounds the worst case near
+    // the old brute-force cost; queries whose cell is more than MAX_RING
+    // cells outside the grid bounding box skip the rings entirely.
+    const cell = Route.CELL;
+    const samples = this.samples;
+    const cx = Math.floor(x / cell);
+    const cz = Math.floor(z / cell);
     let best = Infinity;
-    let bp = this.samples[0];
-    let bi = 0;
-    for (let i = 0; i < this.samples.length; i++) {
-      const p = this.samples[i];
+    let bi = -1;
+    const gx0 = cx - this.gridMinI;
+    const gz0 = cz - this.gridMinJ;
+    const outX = gx0 < 0 ? -gx0 : gx0 >= this.gridW ? gx0 - this.gridW + 1 : 0;
+    const outZ = gz0 < 0 ? -gz0 : gz0 >= this.gridH ? gz0 - this.gridH + 1 : 0;
+    if (Math.max(outX, outZ) <= Route.MAX_RING) {
+      const grid = this.grid, gw = this.gridW, gh = this.gridH;
+      const minI = this.gridMinI, minJ = this.gridMinJ;
+      // Visit one grid cell, folding its samples into (best, bi).
+      const visit = (ix: number, iz: number) => {
+        const gx = ix - minI;
+        if (gx < 0 || gx >= gw) return;
+        const gz = iz - minJ;
+        if (gz < 0 || gz >= gh) return;
+        const bucket = grid[gz * gw + gx];
+        for (let k = 0; k < bucket.length; k++) {
+          const i = bucket[k];
+          const p = samples[i];
+          const dx = p.x - x;
+          const dz = p.z - z;
+          const d = dx * dx + dz * dz;
+          if (d < best || (d === best && i < bi)) { best = d; bi = i; }
+        }
+      };
+      let settled = false;
+      for (let r = 0; r <= Route.MAX_RING && !settled; r++) {
+        // Visit the perimeter cells of ring r (ring 0 is the query cell).
+        if (r === 0) {
+          visit(cx, cz);
+        } else {
+          for (let ix = cx - r; ix <= cx + r; ix++) { visit(ix, cz - r); visit(ix, cz + r); }
+          for (let iz = cz - r + 1; iz <= cz + r - 1; iz++) { visit(cx - r, iz); visit(cx + r, iz); }
+        }
+        if (bi < 0) continue;
+        const bd = Math.min(
+          x - (cx - r) * cell, (cx + r + 1) * cell - x,
+          z - (cz - r) * cell, (cz + r + 1) * cell - z,
+        );
+        if (bd * bd > best) settled = true;
+      }
+      if (settled) {
+        const bp = samples[bi];
+        return { d: Math.sqrt(best), y: bp.y, s: (bi / samples.length) * this.length };
+      }
+    }
+    for (let i = 0; i < samples.length; i++) {
+      const p = samples[i];
       const dx = p.x - x;
       const dz = p.z - z;
       const d = dx * dx + dz * dz;
-      if (d < best) { best = d; bp = p; bi = i; }
+      if (d < best || (d === best && i < bi)) { best = d; bi = i; }
     }
-    return { d: Math.sqrt(best), y: bp.y, s: (bi / this.samples.length) * this.length };
+    const bp = samples[bi];
+    return { d: Math.sqrt(best), y: bp.y, s: (bi / samples.length) * this.length };
   }
 }
 

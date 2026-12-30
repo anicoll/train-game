@@ -95,11 +95,27 @@ export class World {
   private _tp = new THREE.Vector3();
   private _snap = new THREE.Vector3();
 
+  private scene: THREE.Scene;
+  private renderer: THREE.WebGLRenderer;
+
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
-    this.buildSky(scene, renderer);
+    this.scene = scene;
+    this.renderer = renderer;
+  }
+
+  // Chunked build: yields between major steps so the title HUD paints and
+  // weak browsers keep making progress instead of blocking on one task.
+  async build(yieldFrame: () => Promise<void>): Promise<void> {
+    this.buildSky(this.scene, this.renderer);
+    await yieldFrame();
     this.buildTerrain();
+    await yieldFrame();
     this.buildTrack();
-    for (const st of route.stations) this.buildStation(st.name, st.s, st.color);
+    await yieldFrame();
+    for (const st of route.stations) {
+      this.buildStation(st.name, st.s, st.color);
+      await yieldFrame();
+    }
     this.buildTunnel();
   }
 

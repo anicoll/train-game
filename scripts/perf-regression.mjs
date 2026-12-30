@@ -2,12 +2,16 @@
 // viewpoints (cab view, ladder frozen at tier 0 via ?perf=off) and
 // checks submitted draw calls / triangles / geometries / textures
 // against per-viewpoint budgets. Any console/page error also fails.
+// Also guards dist/ sizes (JS raw+gzip, total) and reports (never
+// fails on) per-viewpoint time-to-ready plus a CPU-throttled,
+// ladder-on sample at the start viewpoint.
 // Usage: npm run perf:check [-- --report-only]
 // Env: PERF_SCALE multiplies all budgets (used to prove the gate bites).
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { spawn, spawnSync } from "node:child_process";
 
 const REPORT_ONLY = process.argv.includes("--report-only");
@@ -25,7 +29,13 @@ const BUDGETS = {
   villageApproach: { calls: 347, tris: 198100, geoms: 399, texs: 109 },
   tunnelApproach:  { calls: 376, tris: 226100, geoms: 401, texs: 111 },
   tunnelInterior:  { calls: 349, tris: 206200, geoms: 324, texs: 100 },
+  startChase:      { calls: 407, tris: 239800, geoms: 249, texs: 81 },
+  startTrackside:  { calls: 389, tris: 202900, geoms: 297, texs: 89 },
 };
+
+// Dist size budgets (bytes, decimal kB/MB as quoted for the current
+// build: ~725kB raw / ~198kB gzip JS, ~21MB total). Never raised to pass.
+const DIST_LIMITS = { jsRaw: 800000, jsGzip: 220000, total: 24000000 };
 
 const VIEWPOINTS = [
   { name: "start", frac: "0.02" },
@@ -34,7 +44,26 @@ const VIEWPOINTS = [
   { name: "villageApproach", frac: "0.50" },
   { name: "tunnelApproach", frac: "0.62" },
   { name: "tunnelInterior", frac: "0.67" },
+  { name: "startChase", frac: "0.02", cam: "chase" },
+  { name: "startTrackside", frac: "0.02", cam: "trackside" },
 ];
+
+function distSizes() {
+  let jsRaw = 0, jsGzip = 0, total = 0;
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else {
+        const buf = fs.readFileSync(p);
+        total += buf.length;
+        if (p.endsWith(".js")) { jsRaw += buf.length; jsGzip += zlib.gzipSync(buf).length; }
+      }
+    }
+  };
+  walk(DIST);
+  return { jsRaw, jsGzip, total };
+}
 
 function findChromium() {
   if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
@@ -145,14 +174,26 @@ const MEASURE = `new Promise((resolve)=>{
 
 const rows = [];
 let failed = false;
+{
+  const sz = distSizes();
+  const breaches = [];
+  if (sz.jsRaw > DIST_LIMITS.jsRaw) breaches.push(`jsRaw ${sz.jsRaw} > ${DIST_LIMITS.jsRaw}`);
+  if (sz.jsGzip > DIST_LIMITS.jsGzip) breaches.push(`jsGzip ${sz.jsGzip} > ${DIST_LIMITS.jsGzip}`);
+  if (sz.total > DIST_LIMITS.total) breaches.push(`distTotal ${sz.total} > ${DIST_LIMITS.total}`);
+  if (breaches.length && !REPORT_ONLY) failed = true;
+  console.log(`dist sizes: jsRaw=${sz.jsRaw} jsGzip=${sz.jsGzip} total=${sz.total} (limits ${DIST_LIMITS.jsRaw}/${DIST_LIMITS.jsGzip}/${DIST_LIMITS.total}) loadavg=${os.loadavg().map((x) => x.toFixed(2)).join(",")}${breaches.length ? "  << " + breaches.join("; ") : ""}`);
+}
 for (const vp of VIEWPOINTS) {
   const errBefore = errors.length;
-  await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=${vp.frac}&perf=off` });
+  const camQ = vp.cam ? `&cam=${vp.cam}` : "";
+  const navT0 = Date.now();
+  await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=${vp.frac}&perf=off${camQ}` });
   let ready = false;
-  for (let i = 0; i < 60; i++) {
+  let readyMs = null;
+  for (let i = 0; i < 300; i++) {
     const v = await evalJs(`!!window.__trainGame`);
-    if (v) { ready = true; break; }
-    await sleep(500);
+    if (v) { ready = true; readyMs = Date.now() - navT0; break; }
+    await sleep(100);
   }
   if (!ready) {
     console.log(`FAIL ${vp.name}: game did not load`);
@@ -179,8 +220,39 @@ for (const vp of VIEWPOINTS) {
   if (newErrors.length) breaches.push(`errors: ${newErrors[0]}`);
   const ok = breaches.length === 0;
   if (!ok && !REPORT_ONLY) failed = true;
-  rows.push({ name: vp.name, frac: vp.frac, perf, budget: REPORT_ONLY ? null : budget, breaches });
-  console.log(`${ok || REPORT_ONLY ? "OK  " : "FAIL"} ${vp.name.padEnd(18)} calls=${perf?.calls} tris=${perf?.tris} geoms=${perf?.geoms} texs=${perf?.texs} programs=${perf?.programs} fps=${perf?.fps}${breaches.length ? "  << " + breaches.join("; ") : ""}`);
+  rows.push({ name: vp.name, frac: vp.frac, perf, budget: REPORT_ONLY ? null : budget, breaches, readyMs });
+  console.log(`${ok || REPORT_ONLY ? "OK  " : "FAIL"} ${vp.name.padEnd(18)} calls=${perf?.calls} tris=${perf?.tris} geoms=${perf?.geoms} texs=${perf?.texs} programs=${perf?.programs} fps=${perf?.fps} readyMs=${readyMs}${breaches.length ? "  << " + breaches.join("; ") : ""}`);
+}
+
+// Report-only ladder sample: start viewpoint, CPU throttled 4x, ladder ON
+// (no ?perf=off, so the adaptive tiers can engage). Never fails the gate.
+{
+  const errBefore = errors.length;
+  await send("Emulation.enable");
+  await send("Emulation.setCPUThrottlingRate", { rate: 4 });
+  const navT0 = Date.now();
+  await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=0.02&fps=1` });
+  let readyMs = null;
+  for (let i = 0; i < 1200; i++) {
+    const v = await evalJs(`!!window.__trainGame`);
+    if (v) { readyMs = Date.now() - navT0; break; }
+    await sleep(100);
+  }
+  if (readyMs !== null) {
+    await sleep(3000);
+    await clickSel("#playTime");
+    await sleep(1500);
+    for (let i = 0; i < 2; i++) { await key("ArrowUp", 38); await sleep(200); }
+    await sleep(12000);
+    const perf = await evalJs(MEASURE);
+    const tierTxt = await evalJs(`document.querySelector("#fpsHud")?.textContent?.split("\\n")[0] || ""`);
+    console.log(`LADDER (report-only, CPU 4x, ladder on) start: readyMs=${readyMs} calls=${perf?.calls} tris=${perf?.tris} geoms=${perf?.geoms} texs=${perf?.texs} fps=${perf?.fps} hud="${tierTxt}"`);
+  } else {
+    console.log("LADDER (report-only, CPU 4x, ladder on) start: game did not become ready within 120s");
+  }
+  const newErrors = errors.slice(errBefore);
+  if (newErrors.length) console.log(`LADDER errors (report-only): ${newErrors[0]}`);
+  await send("Emulation.setCPUThrottlingRate", { rate: 0 });
 }
 
 ws.close();

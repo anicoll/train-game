@@ -67,5 +67,45 @@ jank-only defects were triaged into polish/recalibration-fixes).
 - Blood core owns: `tg_step` physics step (tractive/brake/drag/grade), station
   scoring. Timetable/HUD/render stay in TS host for now (documented boundary).
 
+## Expansion interrogation (operator, 2026-12-30)
+Goal: stronger brakes, bigger freeroam world, left/right track switches, plus the
+stacked features agreed in chat. Issues #14–#37 (epic #37) on branch
+`feat/freeroam-expansion`. Rules: perf gates (#14) never raised to pass; logic to
+Blood (#16) whenever headlessly testable; weak hardware is the target customer.
+
+Decisions forced by measured probes (design-adversary, WASM vs TS mirror identical):
+- Stopping from 30 m/s today: 147.9 m flat at brake*1.5 (drag does most work,
+  3.6 m/s² at speed). Target service decel 2.8 (BRAKE_DECEL named in both sims):
+  ~100 m stop, in-zone engage boundary ~70 m. Assist divisor moves with it.
+- Switch prompts ≥150 m before a junction; lock inside the 1/120 substep at the
+  node crossing. Keys: ArrowLeft/ArrowRight (unused today).
+- Track shape A (edge/node graph, train state `(edge, s, dir)`) over shape B
+  (loop + branch offsets): B breaks at the first rejoining branch. Migration in
+  playable steps behind a `route.*` shim; stations/tunnel anchors become
+  edge-local. Pre-existing bug to fix in step 1: `heightAtU` 11π term jumps
+  2.0 m at the u seam (grade spike 0.348 at s≈0).
+- Blood ABI: slots 0–11 frozen; `tg_version()==26` stays the compiler pin, add
+  separate `tg_abi()`; new exports (`tg_assist`, `tg_stop`, gates) feature-detected
+  with TS mirrors until parity tests exist. `wasm-ld` absent locally: CI builds
+  WASM, local host falls back to mirrors (labelled in HUD).
+- Blood Browser 0.1.12 (project-local, SHA-checked): CDP works (needs NO_PROXY
+  for loopback in this sandbox); WebGL2 context exists, but the game's synchronous
+  world build times out its script execution before the title HUD appears
+  (probe screenshot blank). Chromium/SwiftShader stays the render+perf authority;
+  Blood Browser drive needs chunked async init (also weak-hardware startup win).
+
+Perf interrogation (run-proven @04af375, fps inconclusive under load ~16):
+- Start viewpoint: 201,024 tris vs 203,800 budget (98.6%) — virtually no
+  headroom for new geometry near start. Budgets never raise; features cut
+  equal triangles elsewhere if needed.
+- Synchronous build blocks first frame 13.1s (dominated by placements ×
+  460-sample brute-force `nearestTrack`). Foundation fix before any growth:
+  exact spatial grid + chunked async init with loading title.
+- Scene totals 998 nodes / 851 meshes / 445 InstancedMeshes but ~337 calls —
+  culling-dependent. 2× world needs culling discipline, not just density.
+- Gate gaps: tier-0 only (`?perf=off`), ladder never exercised, fps printed
+  not asserted, chase/trackside cams and tunnel viewpoints unmeasured,
+  bundle 724kB raw/198kB gzip + 21MB dist unguarded. Proposed gates in #14.
+
 ## Run
 `npm install && npm run dev` | Blood: `blood test` in `blood/` | Pages: push to main.
