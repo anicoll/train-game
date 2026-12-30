@@ -18,7 +18,14 @@ export function approxGround(x: number, z: number): number {
     + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
     + 12 * smooth(480, 850, Math.hypot(x, z));
   const flat = smooth(13, 42, near.d);
-  return flat * h + (1 - flat) * (near.y - 0.06);
+  let target = near.y - 0.06;
+  if (near.loc.edge === route.cityEdge) {
+    // City viaduct corridor (mirrors world.groundBase): terrain
+    // stays natural under elevated city sections so piers show.
+    const clr = near.y - h;
+    target -= smooth(1.5, 3.5, clr) * clr;
+  }
+  return flat * h + (1 - flat) * target;
 }
 
 const _tunMid = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
@@ -32,6 +39,30 @@ export function inTunnelHill(x: number, z: number, alongSemi = 132, perpSemi = 8
   const along = rx * _tunTan.x + rz * _tunTan.z;
   const perp = rx * _tunSide.x + rz * _tunSide.z;
   return (along / alongSemi) * (along / alongSemi) + (perp / perpSemi) * (perp / perpSemi) < 1;
+}
+
+// Oakham approach-corridor cut (Phase 3a perf fix): scatter
+// within 400 m of Oakham station is removed (tufts/bushes/
+// card trees/cones) and canopy trees within 350 m are cut
+// to 20%, so the corridor's instanced buckets empty and stop
+// drawing at the Oakham/J-East viewpoints. Hash-based where
+// partial, like the Sunnybrook tuft trim.
+const _oakPos = route.posAt(route.stations.find((s) => s.name === "Oakham")!.s);
+const OAK_CUT_R2 = 350 * 350;
+const OAK_CUT_R2_WIDE = 400 * 400;
+function inOakCut(x: number, z: number): boolean {
+  const dx = x - _oakPos.x;
+  const dz = z - _oakPos.z;
+  return dx * dx + dz * dz < OAK_CUT_R2;
+}
+function inOakCutWide(x: number, z: number): boolean {
+  const dx = x - _oakPos.x;
+  const dz = z - _oakPos.z;
+  return dx * dx + dz * dz < OAK_CUT_R2_WIDE;
+}
+function oakHash(x: number, z: number): number {
+  const hv = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
+  return hv - Math.floor(hv);
 }
 
 export const WIND_TIME = { value: 0 };
@@ -141,6 +172,8 @@ export class Scenery {
   private _flipLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private clouds: THREE.Sprite[] = [];
   private grassMeshes: THREE.InstancedMesh[] = [];
+  private cityBlocks: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
+  private _gatePos = new THREE.Vector3();
   private time = 0;
   private rainPos!: Float32Array;
 
@@ -161,15 +194,17 @@ export class Scenery {
     await yieldFrame();
     this.buildBoulders();
     await yieldFrame();
-    this.buildTownAt(2, 24, 200, 808, 78);
+    this.buildTownAt(route.stations.findIndex((s) => s.name === "Riverton"), 24, 200, 808, 78);
     await yieldFrame();
-    this.buildTownAt(1, 13, 150, 909, 66);
+    this.buildTownAt(route.stations.findIndex((s) => s.name === "Oakham"), 13, 150, 909, 66);
     await yieldFrame();
-    this.buildTownAt(3, 11, 140, 1010, 72);
+    this.buildTownAt(route.stations.findIndex((s) => s.name === "Hillcrest"), 11, 140, 1010, 72);
     await yieldFrame();
     this.buildSkyline();
     await yieldFrame();
     this.buildSkylineWest();
+    await yieldFrame();
+    this.buildCityBlocks();
     await yieldFrame();
     this.buildTelegraphPoles();
     await yieldFrame();
@@ -256,6 +291,7 @@ export class Scenery {
       if (near.d < 15) continue;
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
+      if (inOakCut(x, z) && oakHash(x, z) < 0.8) continue;
       const gy = approxGround(x, z);
       const sc = 1.0 + rnd() * 1.25;
       e.set(0, rnd() * Math.PI * 2, 0);
@@ -278,6 +314,7 @@ export class Scenery {
       const z = p.z + side.z * off;
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
+      if (inOakCut(x, z) && oakHash(x, z) < 0.8) continue;
       const gy = approxGround(x, z);
       const sc = 1.0 + rnd() * 1.3;
       e.set(0, rnd() * Math.PI * 2, 0);
@@ -314,6 +351,7 @@ export class Scenery {
       const z = -780 + rnd() * 1560;
       const near = route.nearestTrack(x, z);
       if (near.d < 15 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
+      if (inOakCutWide(x, z)) { pc++; continue; }
       const gy = approxGround(x, z);
       const sc = 0.9 + rnd() * 1.2;
       e.set(0, rnd() * Math.PI * 2, 0);
@@ -344,10 +382,12 @@ export class Scenery {
     const col = new THREE.Color();
     let placed = 0;
     let guard = 0;
-    // Start-viewpoint trim (Phase 2b1): the branch geometry in
-    // view from Sunnybrook/Oakham added ~3.7k tris over budget;
-    // tuft density within 650 m of Sunnybrook station is halved
-    // (hash-based, same placement sequence elsewhere).
+    // Start/Oakham-viewpoint trims (Phase 2b1/3a): branch + city
+    // geometry in view from Sunnybrook/Oakham added calls/tris
+    // over budget; tufts within 650 m of Sunnybrook are cut to
+    // 20% (hash-based) and tufts within 350 m of Oakham station
+    // (approach corridor) are removed, which empties the
+    // corridor tuft buckets that otherwise draw at Oakham.
     const sunnyPos = route.posAt(route.stations[0].s);
     while (placed < COUNT && guard++ < COUNT * 6) {
       const sPos = rnd() * route.length;
@@ -362,8 +402,9 @@ export class Scenery {
       const dz0 = z - sunnyPos.z;
       if (dx0 * dx0 + dz0 * dz0 < 650 * 650) {
         const hv = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
-        if (hv - Math.floor(hv) < 0.5) { placed++; continue; }
+        if (hv - Math.floor(hv) < 0.8) { placed++; continue; }
       }
+      if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
       const sc = 0.55 + rnd() * 0.75;
       e.set(0, rnd() * Math.PI, 0);
@@ -426,6 +467,7 @@ export class Scenery {
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       if (route.distToTrack(x, z) < 13) continue;
+      if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
       const sc = 0.85 + rnd() * 0.9;
       e.set(0, rnd() * Math.PI * 2, 0);
@@ -609,6 +651,53 @@ export class Scenery {
     }
   }
 
+  // Near-terminus city blocks by City Central: two instanced
+  // meshes (24 boxes total) with the skyline texture, on the
+  // skyline side of the station, always >=32 m from any track.
+  private buildCityBlocks(): void {
+    const st = route.stations.find((s) => s.name === "City Central")!;
+    const anchorLoc: TrainLoc = { edge: st.at.edge, s: st.at.s, dir: 1 };
+    const base = route.posAt(anchorLoc, new THREE.Vector3());
+    const sd = route.sideAt(anchorLoc, new THREE.Vector3());
+    const tn = route.tanAtCanon(anchorLoc, new THREE.Vector3());
+    const dirx = sd.x * st.side;
+    const dirz = sd.z * st.side;
+    const rnd = mulberry32(602210);
+    for (const [seed, count] of [[313, 12], [326, 12]] as Array<[number, number]>) {
+      const mat = new THREE.MeshStandardMaterial({
+        map: skylineTexture(seed), color: 0xb9cbdd, roughness: 0.85,
+        emissive: 0x8899aa, emissiveMap: skylineTexture(seed), emissiveIntensity: 0.22,
+      });
+      const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, count);
+      const m4 = new THREE.Matrix4();
+      const q = new THREE.Quaternion();
+      const e = new THREE.Euler();
+      let placed = 0;
+      let guard = 0;
+      while (placed < count && guard++ < 400) {
+        const along = (rnd() - 0.5) * 190;
+        const out = 38 + rnd() * 78;
+        const x = base.x + dirx * out + tn.x * along;
+        const z = base.z + dirz * out + tn.z * along;
+        if (route.distToTrack(x, z) < 32) continue;
+        const w = 16 + rnd() * 16;
+        const h = 22 + rnd() * rnd() * 55;
+        const gy = approxGround(x, z);
+        e.set(0, (rnd() - 0.5) * 0.6, 0);
+        q.setFromEuler(e);
+        m4.compose(new THREE.Vector3(x, gy + h / 2 - 3, z), q, new THREE.Vector3(w, h, w * (0.7 + rnd() * 0.5)));
+        inst.setMatrixAt(placed, m4);
+        placed++;
+      }
+      inst.count = placed;
+      inst.computeBoundingSphere();
+      inst.frustumCulled = true;
+      this.group.add(inst);
+      const bs = inst.boundingSphere;
+      if (bs) this.cityBlocks.push({ o: inst, x: bs.center.x, z: bs.center.z, r: bs.radius });
+    }
+  }
+
   private ringDiff(a: number, b: number): number {
     const fwd = route.distAlongPath(route.locAtS(a), route.locAtS(b), true);
     return Math.min(fwd, route.length - fwd);
@@ -708,6 +797,7 @@ export class Scenery {
       }
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
+      if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
       const sc = 0.7 + rnd() * 1.5;
       e.set(0, rnd() * Math.PI * 2, 0);
@@ -1125,6 +1215,16 @@ export class Scenery {
   update(dt: number, trainLoc: TrainLoc, rainOn: boolean, camPos: THREE.Vector3): boolean {
     this.time += dt;
     WIND_TIME.value = this.time;
+    if (this.cityBlocks.length) {
+      route.posAt(trainLoc, this._gatePos);
+      for (const b of this.cityBlocks) {
+        const dx = this._gatePos.x - b.x;
+        const dz = this._gatePos.z - b.z;
+        const lim = 250 + b.r;
+        const vis = dx * dx + dz * dz < lim * lim;
+        if (b.o.visible !== vis) b.o.visible = vis;
+      }
+    }
     let bellEdge = false;
     for (const cloud of this.clouds) {
       cloud.position.x += dt * 2.2;

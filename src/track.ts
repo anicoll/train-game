@@ -1,12 +1,15 @@
 import * as THREE from "three";
 import { canThrow as canThrowPure } from "./sim";
 
-// Track graph (Phase 2b1): the main loop split into interval edges
-// between station/junction nodes, plus the Eastfield chord branch
-// (J-East -> Rejoin, kind "branch", limit 18) and the Sunnybrook
-// depot spur (Sunnybrook -> Buffer, kind "spur", dead end), each a
-// new CatmullRom curve starting/ending exactly at the node points
-// it joins. Main edges share the master CatmullRom curve, so loop
+// Track graph (Phase 2b1 + 3a City): the main loop split into
+// interval edges between station/junction nodes, plus the Eastfield
+// chord branch (J-East -> Rejoin, kind "branch", limit 18), the
+// City branch (J-City -> Riverton, kind "branch", limit 22, NE
+// detour to City Central merging trailing at Riverton) and the
+// Sunnybrook depot spur (Sunnybrook -> Buffer, kind "spur", dead
+// end), each a new CatmullRom curve starting/ending exactly at the
+// node points it joins. Main edges share the master CatmullRom
+// curve, so loop
 // geometry is bit-identical to the scalar route. Runtime state is
 // TrainLoc {edge, s (edge-local, canonical a->b), dir (+1 in host
 // play; -1 only as a query facing for reverse travel on the spur)}.
@@ -151,10 +154,12 @@ class TrackGraph {
   tunnel: TunnelDef = { s0: 0, s1: 0, len: 0, edge: 0, s0l: 0, s1l: 0, a0: { edge: 0, s: 0 }, a1: { edge: 0, s: 0 } };
   samples: TrackSample[] = [];
   jEastNode: NodeId = -1;
+  jCityNode: NodeId = -1;
   rejoinNode: NodeId = -1;
   sunnybrookNode: NodeId = -1;
   bufferNode: NodeId = -1;
   branchEdge: EdgeId = -1;
+  cityEdge: EdgeId = -1;
   spurEdge: EdgeId = -1;
   private outEdges: EdgeId[][] = [];
   private inEdges: EdgeId[][] = [];
@@ -185,17 +190,24 @@ class TrackGraph {
     const names = ["Sunnybrook", "Oakham", "Riverton", "Hillcrest"];
     const colors = ["#14555a", "#9e2b25", "#2d5a3d", "#7a4a8c"];
     const fracs = [0.02, 0.27, 0.52, 0.785];
-    // Junction mileposts: J-East u~0.34 and the branch rejoin u~0.60.
-    const junctionFracs = [0.34, 0.6];
+    // Junction mileposts: J-City at master s=655 (splits the
+    // Oakham -> J-East main edge), J-East u~0.34, rejoin u~0.60.
+    const junctionSpecs: Array<{ s: number; stationIdx: number }> = [
+      { s: 655, stationIdx: -1 },
+      { s: 0.34 * L, stationIdx: -1 },
+      { s: 0.6 * L, stationIdx: -1 },
+    ];
     const nodeSpecs: Array<{ s: number; stationIdx: number }> = [
       ...fracs.map((frac, i) => ({ s: frac * L, stationIdx: i })),
-      ...junctionFracs.map((frac) => ({ s: frac * L, stationIdx: -1 })),
+      ...junctionSpecs,
     ].sort((a, b) => a.s - b.s);
     this.nodes = nodeSpecs.map((n, id) => ({ id, s: n.s, stationIdx: n.stationIdx }));
     const sunnyNode = this.nodes.find((n) => n.stationIdx === 0)!;
-    const jNode = this.nodes[2];
-    const rejoinNode = this.nodes[4];
+    const jCityNode = this.nodes.find((n) => Math.abs(n.s - 655) < 0.5)!;
+    const jNode = this.nodes.find((n) => Math.abs(n.s - 0.34 * L) < 0.5)!;
+    const rejoinNode = this.nodes.find((n) => Math.abs(n.s - 0.6 * L) < 0.5)!;
     this.sunnybrookNode = sunnyNode.id;
+    this.jCityNode = jCityNode.id;
     this.jEastNode = jNode.id;
     this.rejoinNode = rejoinNode.id;
     this.bufferNode = this.nodes.length;
@@ -246,6 +258,42 @@ class TrackGraph {
       heightAt: branchHeightAt, samples: [],
     });
 
+    // City branch (Phase 3a): J-City -> Riverton node, diverging NE
+    // out of the loop to City Central by the NE skyline and merging
+    // trailing at Riverton (single outgoing edge there, so the
+    // city incoming successor is the next main edge automatically).
+    // Apex control points lie on a circular arc (R~140) so the
+    // heading change stays gradual (numeric probe: max adjacent
+    // tangent change ~16deg per 10 m, grade <=0.02). Height is a
+    // cosine blend of the endpoint master heights plus an 8 m mid
+    // bump decaying to zero at both ends (elevated feel).
+    const pJC = this.posAtMasterS(jCityNode.s, new THREE.Vector3());
+    const hJC = heightAtU(jCityNode.s / L);
+    const pRiv = this.posAtMasterS(rivertonNode.s, new THREE.Vector3());
+    const hRiv = heightAtU(rivertonNode.s / L);
+    const cityCtrl: Array<[number, number]> = [
+      [300, -300], [440, -390], [559, -470], [594, -487], [632, -494],
+      [671, -490], [707, -475], [738, -451], [761, -420], [774, -383],
+      [722, -298], [658, -176], [588, -66], [524, 24], [472, 72],
+      [424, 102], [388, 124],
+    ];
+    const cityCurve = new THREE.CatmullRomCurve3(
+      [[pJC.x, pJC.z], ...cityCtrl, [pRiv.x, pRiv.z]].map(([x, z]) => new THREE.Vector3(x, 0, z)),
+      false, "centripetal",
+    );
+    const cityLen = cityCurve.getLength();
+    const cityHeightAt = (sLocal: number): number => {
+      const t = THREE.MathUtils.clamp(sLocal / cityLen, 0, 1);
+      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
+      return hJC + (hRiv - hJC) * blend + 8 * Math.sin(Math.PI * t);
+    };
+    this.cityEdge = this.edges.length;
+    this.edges.push({
+      id: this.cityEdge, a: jCityNode.id, b: rivertonNode.id, s0: jCityNode.s, length: cityLen,
+      kind: "branch", speedLimit: 22, curve: cityCurve,
+      heightAt: cityHeightAt, samples: [],
+    });
+
     // Depot spur: Sunnybrook point westward to the buffer node.
     const pS = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
     const hS = heightAtU(sunnyNode.s / L);
@@ -269,11 +317,13 @@ class TrackGraph {
     this.graphSpan = this.edges.reduce((acc, e) => acc + e.length, 0);
 
     // Switches: J-East (through = main via Riverton, diverge =
-    // branch) and Sunnybrook (through = next main, diverge = spur).
+    // Eastfield branch), Sunnybrook (through = next main, diverge =
+    // spur) and J-City (through = main toward J-East, diverge =
+    // City branch).
     this.switches = [
       {
         id: 0, node: jNode.id,
-        incoming: mainEdgeByEnds(oakhamNode.id, jNode.id),
+        incoming: mainEdgeByEnds(jCityNode.id, jNode.id),
         through: mainEdgeByEnds(jNode.id, rivertonNode.id),
         diverge: this.branchEdge, selected: "through",
       },
@@ -283,6 +333,12 @@ class TrackGraph {
         through: mainEdgeByEnds(sunnyNode.id, oakhamNode.id),
         diverge: this.spurEdge, selected: "through",
       },
+      {
+        id: 2, node: jCityNode.id,
+        incoming: mainEdgeByEnds(oakhamNode.id, jCityNode.id),
+        through: mainEdgeByEnds(jCityNode.id, jNode.id),
+        diverge: this.cityEdge, selected: "through",
+      },
     ];
 
     // Incident edge lists in edge-id order (main edges first).
@@ -291,16 +347,30 @@ class TrackGraph {
     this.fwdNodeDist = this.computeNodeDist(false);
     this.bwdNodeDist = this.computeNodeDist(true);
 
-    this.stations = names.map((name, i) => {
-      const node = this.nodes.find((n) => n.stationIdx === i)!;
-      const at: Anchor = { edge: node.id, s: 0 };
-      const st: StationDef = { name, color: colors[i], at, side: 1, timetable: true, frac: 0, s: 0 };
+    // Station array order is the timetable itinerary order:
+    // Sunnybrook, Oakham, City Central, Riverton, Hillcrest
+    // (win = serve all five). Eastfield stays freeroam-only, last.
+    const mkStation = (name: string, color: string, at: Anchor, side: 1 | -1, timetable: boolean): StationDef => {
+      const st: StationDef = { name, color, at, side, timetable, frac: 0, s: 0 };
       Object.defineProperties(st, {
         s: { enumerable: true, get: () => this.masterSOf(at) },
         frac: { enumerable: true, get: () => this.masterSOf(at) / L },
       });
       return st;
-    });
+    };
+    // City Central: nearest curve point in the mid range to the
+    // planned apex anchor (620, -520); side -1 puts the platform on
+    // the skyline side of the apex arc.
+    let cityS = cityLen * 0.35;
+    {
+      const tmp = new THREE.Vector3();
+      let bd = Infinity;
+      for (let sPos = cityLen * 0.25; sPos <= cityLen * 0.7; sPos += 2) {
+        const p = this.posAtEdgeS(this.cityEdge, sPos, tmp);
+        const d = (p.x - 620) * (p.x - 620) + (p.z + 520) * (p.z + 520);
+        if (d < bd) { bd = d; cityS = sPos; }
+      }
+    }
     // Eastfield: freeroam-only station mid-branch, nearest curve
     // point in the mid range to the planned anchor (205, 150).
     let eastS = branchLen * 0.5;
@@ -313,15 +383,14 @@ class TrackGraph {
         if (d < bd) { bd = d; eastS = sPos; }
       }
     }
-    {
-      const at: Anchor = { edge: this.branchEdge, s: eastS };
-      const st: StationDef = { name: "Eastfield", color: "#b7791f", at, side: 1, timetable: false, frac: 0, s: 0 };
-      Object.defineProperties(st, {
-        s: { enumerable: true, get: () => this.masterSOf(at) },
-        frac: { enumerable: true, get: () => this.masterSOf(at) / L },
-      });
-      this.stations.push(st);
-    }
+    this.stations = [
+      mkStation(names[0], colors[0], { edge: sunnyNode.id, s: 0 }, 1, true),
+      mkStation(names[1], colors[1], { edge: oakhamNode.id, s: 0 }, 1, true),
+      mkStation("City Central", "#31578f", { edge: this.cityEdge, s: cityS }, -1, true),
+      mkStation(names[2], colors[2], { edge: rivertonNode.id, s: 0 }, 1, true),
+      mkStation(names[3], colors[3], { edge: hillcrestNode.id, s: 0 }, 1, true),
+      mkStation("Eastfield", "#b7791f", { edge: this.branchEdge, s: eastS }, 1, false),
+    ];
     this.crossings = [0.16, 0.4].map((frac) => {
       const at = this.locAtS(frac * L);
       const c: CrossingDef = { frac: 0, s: 0, at };

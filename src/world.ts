@@ -20,6 +20,10 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+// Perf gate (Phase 3a fix): city furniture only draws within
+// 250 m of the train (track ahead of the cab always inside).
+const CITY_GATE_M = 250;
+
 
 interface PassengerAnim {
   fig: THREE.Group;
@@ -44,8 +48,7 @@ interface StationRig {
 
 interface SwitchRig {
   swId: number;
-  bladeA: THREE.Mesh;
-  bladeB: THREE.Mesh;
+  blade: THREE.Mesh;
   lamp: THREE.Mesh;
   lastSel: string;
 }
@@ -104,6 +107,13 @@ export class World {
   private _doorLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private _flipLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private switchRigs: SwitchRig[] = [];
+  // City track chunks, signs and switch rigs distance-gated in
+  // update() (like station rigs): the NE branch is in the start
+  // cab's forward frustum, and ungated city content breaches
+  // the perf budgets at the start/Oakham/J-East viewpoints.
+  private cityGate: Array<{ o: THREE.Object3D; x: number; z: number }> = [];
+  private pierMesh: THREE.InstancedMesh | null = null;
+  private pierPos: Array<{ x: number; z: number }> = [];
   private lampGreenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 2.2, roughness: 0.4 });
   private lampAmberMat = new THREE.MeshStandardMaterial({ color: 0x332200, emissive: 0xffb03a, emissiveIntensity: 2.2, roughness: 0.4 });
 
@@ -217,7 +227,16 @@ export class World {
       + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
       + 12 * smooth(480, 850, Math.hypot(x, z));
     const flat = smooth(13, 42, near.d);
-    return { y: flat * h + (1 - flat) * (near.y - 0.06), d: near.d };
+    let target = near.y - 0.06;
+    if (near.loc.edge === route.cityEdge) {
+      // City viaduct corridor: where the elevated city track runs
+      // well above natural ground, the terrain stays natural under
+      // it (piers bridge the gap) instead of being pulled up to the
+      // rail head. Mirrors scenery.approxGround exactly.
+      const clr = near.y - h;
+      target -= smooth(1.5, 3.5, clr) * clr;
+    }
+    return { y: flat * h + (1 - flat) * target, d: near.d };
   }
 
   private buildTerrain(): void {
@@ -330,11 +349,12 @@ export class World {
       const ballast = new THREE.Mesh(profileStrip(ballastProfile, 0.08, s0, s1, rings, 3), ballastMat);
       ballast.receiveShadow = true;
       this.group.add(ballast);
-      for (const profile of railProfiles) {
-        const rail = new THREE.Mesh(profileStrip(profile, 0, s0, s1, rings), railMat);
-        rail.receiveShadow = true;
-        this.group.add(rail);
-      }
+      const rails = new THREE.Mesh(
+        mergeGeoParts(railProfiles.map((profile) => profileStrip(profile, 0, s0, s1, rings))),
+        railMat,
+      );
+      rails.receiveShadow = true;
+      this.group.add(rails);
     }
     const sleeperGeo = new THREE.BoxGeometry(2.6, 0.14, 0.25);
     const sleeperMat = pbrMaterial("concrete", { rough: 0.95 });
@@ -370,7 +390,7 @@ export class World {
     const locScratch: TrainLoc = { edge: 0, s: 0, dir: 1 };
     const tanScratch = new THREE.Vector3();
     let shadeIdx = count;
-    for (const eid of [route.branchEdge, route.spurEdge]) {
+    for (const eid of [route.branchEdge, route.cityEdge, route.spurEdge]) {
       const edge = route.edges[eid];
       const nChE = Math.max(1, Math.ceil(edge.length / edgeChunk));
       for (let c = 0; c < nChE; c++) {
@@ -380,10 +400,17 @@ export class World {
         const ballast = new THREE.Mesh(this.profileStripEdge(eid, ballastProfile, 0.08, s0, s1, steps, 3), ballastMat);
         ballast.receiveShadow = true;
         this.group.add(ballast);
-        for (const profile of railProfiles) {
-          const rail = new THREE.Mesh(this.profileStripEdge(eid, profile, 0, s0, s1, steps), railMat);
-          rail.receiveShadow = true;
-          this.group.add(rail);
+        const chunkMeshes: THREE.Mesh[] = [ballast];
+        const rails = new THREE.Mesh(
+          mergeGeoParts(railProfiles.map((profile) => this.profileStripEdge(eid, profile, 0, s0, s1, steps))),
+          railMat,
+        );
+        rails.receiveShadow = true;
+        this.group.add(rails);
+        chunkMeshes.push(rails);
+        if (eid === route.cityEdge) {
+          const mid = route.posAtEdgeS(eid, (s0 + s1) / 2, new THREE.Vector3());
+          for (const m of chunkMeshes) this.cityGate.push({ o: m, x: mid.x, z: mid.z });
         }
       }
       const eBuckets: Array<Array<{ m: THREE.Matrix4; c: THREE.Color }>> = [];
@@ -403,15 +430,20 @@ export class World {
         while (eBuckets.length <= b) eBuckets.push([]);
         eBuckets[b].push({ m: m4.clone(), c: new THREE.Color(shadeS, shadeS * 0.97, shadeS * 0.92) });
       }
-      for (const bucket of eBuckets) {
-        if (!bucket.length) continue;
+      eBuckets.forEach((bucket, bi) => {
+        if (!bucket.length) return;
         const inst = new THREE.InstancedMesh(sleeperGeo, sleeperMat, bucket.length);
         bucket.forEach((it, i) => { inst.setMatrixAt(i, it.m); inst.setColorAt(i, it.c); });
         inst.computeBoundingSphere();
         inst.receiveShadow = true;
         this.group.add(inst);
-      }
+        if (eid === route.cityEdge) {
+          const mid = route.posAtEdgeS(eid, Math.min(edge.length, bi * 100 + 50), new THREE.Vector3());
+          this.cityGate.push({ o: inst, x: mid.x, z: mid.z });
+        }
+      });
     }
+    this.buildCityPiers();
     this.buildSwitchVisuals();
     this.buildSpeedSigns();
     this.buildBufferStop();
@@ -459,6 +491,47 @@ export class World {
     return g;
   }
 
+  // Viaduct piers under the elevated city sections: one instanced
+  // box per pier (~30 m spacing, cap 24), only where the city track
+  // runs more than 2.5 m above the (corridor-adjusted) ground.
+  // Ground here is groundBase, the same formula as
+  // scenery.approxGround, so piers sit on the rendered terrain.
+  private buildCityPiers(): void {
+    const edge = route.edges[route.cityEdge];
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mat = std(0x9aa0a3, 0.95, 0.0);
+    const mats: THREE.Matrix4[] = [];
+    const loc: TrainLoc = { edge: route.cityEdge, s: 0, dir: 1 };
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    for (let s = 15; s < edge.length && mats.length < 24; s += 30) {
+      loc.s = s;
+      const p = route.posAtEdgeS(route.cityEdge, s, new THREE.Vector3());
+      const gy = this.groundBase(p.x, p.z).y;
+      if (p.y - gy <= 2.5) continue;
+      const top = p.y - 0.05;
+      const bot = gy - 0.6;
+      const tan = route.tanAtCanon(loc, new THREE.Vector3());
+      e.set(0, Math.atan2(tan.x, tan.z), 0);
+      q.setFromEuler(e);
+      // 7.5 m across (wider than the 5.4 m ballast) so the pier bent
+      // reads from chase/cab angles instead of hiding under it.
+      mats.push(new THREE.Matrix4().compose(
+        new THREE.Vector3(p.x, (top + bot) / 2, p.z), q,
+        new THREE.Vector3(7.5, top - bot, 2.4),
+      ));
+    }
+    if (!mats.length) return;
+    const inst = new THREE.InstancedMesh(geo, mat, mats.length);
+    mats.forEach((m, i) => inst.setMatrixAt(i, m));
+    inst.computeBoundingSphere();
+    inst.castShadow = true;
+    inst.receiveShadow = true;
+    this.group.add(inst);
+    this.pierMesh = inst;
+    this.pierPos = mats.map((m) => ({ x: m.elements[12], z: m.elements[14] }));
+  }
+
   // Points at each switch node: two thin blade boxes rotating
   // +/-0.07 rad by selection, plus a lamp post whose sphere
   // swaps emissive material (green = through, amber = diverge).
@@ -467,6 +540,9 @@ export class World {
     const steel = std(0x8a9099, 0.4, 0.8);
     const poleMat = std(0x39414a, 0.5, 0.6);
     const bladeGeo = new THREE.BoxGeometry(0.1, 0.05, 1.7);
+    const bladeGeoL = bladeGeo.clone(); bladeGeoL.translate(-0.75, 0, 0);
+    const bladeGeoR = bladeGeo.clone(); bladeGeoR.translate(0.75, 0, 0);
+    const mergedBladeGeo = mergeGeoParts([bladeGeoL, bladeGeoR]);
     const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 3.4, 8);
     const lampGeo = new THREE.SphereGeometry(0.22, 12, 10);
     const tmpT = new THREE.Vector3();
@@ -478,13 +554,10 @@ export class World {
       const g = new THREE.Group();
       g.position.copy(p);
       g.rotation.y = Math.atan2(tan.x, tan.z);
-      const bladeA = new THREE.Mesh(bladeGeo, steel);
-      bladeA.position.set(-0.75, 0.34, 2.2);
-      const bladeB = new THREE.Mesh(bladeGeo, steel);
-      bladeB.position.set(0.75, 0.34, 2.2);
-      bladeA.castShadow = true;
-      bladeB.castShadow = true;
-      g.add(bladeA, bladeB);
+      const blade = new THREE.Mesh(mergedBladeGeo, steel);
+      blade.position.set(0, 0.34, 2.2);
+      blade.castShadow = true;
+      g.add(blade);
       const pole = new THREE.Mesh(poleGeo, poleMat);
       pole.position.set(3.4, 1.7, 2.5);
       pole.castShadow = true;
@@ -493,7 +566,8 @@ export class World {
       lamp.position.set(3.4, 3.55, 2.5);
       g.add(lamp);
       this.group.add(g);
-      this.switchRigs.push({ swId: sw.id, bladeA, bladeB, lamp, lastSel: "" });
+      this.switchRigs.push({ swId: sw.id, blade, lamp, lastSel: "" });
+      this.cityGate.push({ o: g, x: p.x, z: p.z });
     }
     this.syncSwitchVisuals();
   }
@@ -528,6 +602,7 @@ export class World {
       board.rotation.y = Math.PI; // face back toward approaching trains
       g.add(board);
       this.group.add(g);
+      this.cityGate.push({ o: g, x: p.x, z: p.z });
     };
     const jEast = route.switches.find((sw) => sw.node === route.jEastNode)!;
     const inEdge = route.edges[jEast.incoming];
@@ -544,6 +619,26 @@ export class World {
     const sdR = route.sideAt(outLoc, new THREE.Vector3());
     const lat30 = ((branchEndP.x - rejoinP.x) * sdR.x + (branchEndP.z - rejoinP.z) * sdR.z >= 0 ? 1 : -1) * 4.4;
     addSign({ edge: mainOut.id, s: 35, dir: 1 }, lat30, mkBoardMat("30"));
+    // City branch (Phase 3a): '22' on the approach to J-City on the
+    // diverge side, '30' just past the Riverton merge on the main
+    // line (city side). J-East 18 / rejoin 30 signs above unchanged.
+    const jCity = route.switches.find((sw) => sw.node === route.jCityNode)!;
+    const cInEdge = route.edges[jCity.incoming];
+    const cNodeLoc: TrainLoc = { edge: jCity.incoming, s: cInEdge.length, dir: 1 };
+    const cNodeP = route.posAtEdgeS(jCity.incoming, cInEdge.length, new THREE.Vector3());
+    const cityP = route.posAtEdgeS(route.cityEdge, 12, new THREE.Vector3());
+    const sdJC = route.sideAt(cNodeLoc, new THREE.Vector3());
+    const lat22 = ((cityP.x - cNodeP.x) * sdJC.x + (cityP.z - cNodeP.z) * sdJC.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: jCity.incoming, s: Math.max(0, cInEdge.length - 45), dir: 1 }, lat22, mkBoardMat("22"));
+    const rivStation = route.stations.find((st) => st.name === "Riverton")!;
+    const rivOut = route.edges[rivStation.at.edge];
+    const rivOutLoc: TrainLoc = { edge: rivOut.id, s: 0, dir: 1 };
+    const rivP = route.posAtEdgeS(rivOut.id, 0, new THREE.Vector3());
+    const cityEdgeLen = route.edges[route.cityEdge].length;
+    const cityEndP = route.posAtEdgeS(route.cityEdge, cityEdgeLen - 12, new THREE.Vector3());
+    const sdRiv = route.sideAt(rivOutLoc, new THREE.Vector3());
+    const lat30Riv = ((cityEndP.x - rivP.x) * sdRiv.x + (cityEndP.z - rivP.z) * sdRiv.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: rivOut.id, s: 35, dir: 1 }, lat30Riv, mkBoardMat("30"));
   }
 
   private syncSwitchVisuals(): void {
@@ -552,8 +647,7 @@ export class World {
       if (sel === rig.lastSel) continue;
       rig.lastSel = sel;
       const ang = sel === "through" ? 0.07 : -0.07;
-      rig.bladeA.rotation.y = ang;
-      rig.bladeB.rotation.y = ang;
+      rig.blade.rotation.y = ang;
       rig.lamp.material = sel === "through" ? this.lampGreenMat : this.lampAmberMat;
     }
   }
@@ -820,10 +914,14 @@ export class World {
     const m4 = new THREE.Matrix4();
     const scratchLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
     const locAt = (ds: number): TrainLoc => route.locAhead(anchorLoc, ds, scratchLoc);
+    // Honour StationDef.side: lat offsets mirror to the platform
+    // side (City Central side -1 faces the NE skyline).
+    const tp = (l: TrainLoc, lat: number, dy: number, out = new THREE.Vector3()): THREE.Vector3 =>
+      this.trackPointLoc(l, lat * st.side, dy, out);
     const segGeo = (ds: number, lat: number, dy: number, w: number, h: number, len: number): THREE.BufferGeometry => {
       const l = locAt(ds);
       this.frameQuatLoc(l, fq);
-      m4.compose(this.trackPointLoc(l, lat, dy, new THREE.Vector3()), fq, one);
+      m4.compose(tp(l, lat, dy, new THREE.Vector3()), fq, one);
       const geo = new THREE.BoxGeometry(w, h, len);
       geo.applyMatrix4(m4);
       return geo;
@@ -851,11 +949,11 @@ export class World {
       const colParts: THREE.BufferGeometry[] = [];
       const lampParts: THREE.BufferGeometry[] = [];
       for (let ds = 10; ds >= -74; ds -= 14) {
-        const cp = this.trackPointLoc(locAt(ds), 5.05, 2.33, new THREE.Vector3());
+        const cp = tp(locAt(ds), 5.05, 2.33, new THREE.Vector3());
         const cg = new THREE.CylinderGeometry(0.09, 0.09, 2.5, 8);
         cg.translate(cp.x, cp.y, cp.z);
         colParts.push(cg);
-        const lp = this.trackPointLoc(locAt(ds), 5.05, 3.32, new THREE.Vector3());
+        const lp = tp(locAt(ds), 5.05, 3.32, new THREE.Vector3());
         const lg = new THREE.SphereGeometry(0.16, 10, 8);
         lg.translate(lp.x, lp.y, lp.z);
         lampParts.push(lg);
@@ -868,19 +966,19 @@ export class World {
     const signMat = new THREE.MeshStandardMaterial({ map: signTexture(st.name, st.color), roughness: 0.6 });
     for (const ds of [-14, -58]) {
       const sign = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
-      sign.position.copy(this.trackPointLoc(locAt(ds), 2.1, 2.9));
-      const lookT = this.trackPointLoc(locAt(ds), -4, 2.9, new THREE.Vector3());
+      sign.position.copy(tp(locAt(ds), 2.1, 2.9));
+      const lookT = tp(locAt(ds), -4, 2.9, new THREE.Vector3());
       sign.lookAt(lookT.x, lookT.y, lookT.z);
       g.add(sign);
       const back = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
-      back.position.copy(this.trackPointLoc(locAt(ds), 4.35, 2.9));
-      const lookB = this.trackPointLoc(locAt(ds), 10, 2.9, new THREE.Vector3());
+      back.position.copy(tp(locAt(ds), 4.35, 2.9));
+      const lookB = tp(locAt(ds), 10, 2.9, new THREE.Vector3());
       back.lookAt(lookB.x, lookB.y, lookB.z);
       g.add(back);
     }
     {
       const bGrp = new THREE.Group();
-      bGrp.position.copy(this.trackPointLoc(locAt(-40), 9.3, 1.8));
+      bGrp.position.copy(tp(locAt(-40), 9.3, 1.8));
       bGrp.quaternion.copy(this.frameQuatLoc(locAt(-40), new THREE.Quaternion()));
       const building = new THREE.Mesh(new RoundedBoxGeometry(4.5, 4.2, 10, 2, 0.08), brick);
       building.castShadow = true; building.receiveShadow = true;
@@ -920,7 +1018,7 @@ export class World {
       g.add(fence);
     }
     const sigGroup = new THREE.Group();
-    sigGroup.position.copy(this.trackPointLoc(locAt(52), -2.7, 0));
+    sigGroup.position.copy(tp(locAt(52), -2.7, 0));
     sigGroup.quaternion.copy(this.frameQuatLoc(locAt(52), new THREE.Quaternion()));
     const sigPole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.9, 8), std(0x8a9099, 0.5, 0.7));
     sigPole.position.y = 1.95;
@@ -945,7 +1043,7 @@ export class World {
       new THREE.RingGeometry(0.95, 1.3, 40),
       new THREE.MeshBasicMaterial({ color: 0x7fe388, transparent: true, opacity: 0.0, side: THREE.DoubleSide }),
     );
-    ring.position.copy(this.trackPointLoc(anchorLoc, 3.55, 1.12));
+    ring.position.copy(tp(anchorLoc, 3.55, 1.12));
     ring.quaternion.copy(this.frameQuatLoc(anchorLoc, new THREE.Quaternion()))
       .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2));
     g.add(ring);
@@ -955,7 +1053,7 @@ export class World {
       const fig = this.figure(rnd);
       const dsPos = -72 + rnd() * 64;
       const l = locAt(dsPos);
-      fig.position.copy(this.trackPointLoc(l, 2.7 + rnd() * 2.1, 1.08));
+      fig.position.copy(tp(l, 2.7 + rnd() * 2.1, 1.08));
       const sdW = route.sideAt(l);
       fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
       fig.userData.s = dsPos;
@@ -970,6 +1068,7 @@ export class World {
 
   serveStation(idx: number, trainLoc: TrainLoc): { boarded: number; alighted: number } {
     const rig = this.stations[idx];
+    const sideSign = route.stations[idx].side;
     const doorLocs: TrainLoc[] = [];
     for (const off of [0, -21, -42, -63]) for (const dz of [-5.4, 5.4]) doorLocs.push(route.locAhead(trainLoc, off + dz));
     let boarded = 0;
@@ -980,7 +1079,7 @@ export class World {
       for (const dl of doorLocs) { const d = Math.abs(route.signedDistTo(dl, fsLoc)); if (d < bd) { bd = d; best = dl; } }
       rig.anims.push({
         fig, from: fig.position.clone(),
-        to: this.trackPointLoc(best, 1.98, 1.08, new THREE.Vector3()),
+        to: this.trackPointLoc(best, 1.98 * sideSign, 1.08, new THREE.Vector3()),
         t: 0, dur: 2.2 + this.rnd() * 1.4, mode: "board", active: true,
       });
       boarded++;
@@ -990,12 +1089,12 @@ export class World {
     for (let i = 0; i < nAlight; i++) {
       const fig = this.figure(this.rnd);
       const dl = doorLocs[(this.rnd() * doorLocs.length) | 0];
-      fig.position.copy(this.trackPointLoc(dl, 1.98, 1.08));
+      fig.position.copy(this.trackPointLoc(dl, 1.98 * sideSign, 1.08));
       fig.userData.baseY = fig.position.y;
       rig.group.add(fig);
       rig.anims.push({
         fig, from: fig.position.clone(),
-        to: this.trackPointLoc(route.locAhead(dl, -6 + this.rnd() * 12, this._doorLoc), 3.4 + this.rnd() * 1.6, 1.08, new THREE.Vector3()),
+        to: this.trackPointLoc(route.locAhead(dl, -6 + this.rnd() * 12, this._doorLoc), (3.4 + this.rnd() * 1.6) * sideSign, 1.08, new THREE.Vector3()),
         t: 0, dur: 2.5 + this.rnd() * 1.5, mode: "alight", active: true,
       });
     }
@@ -1023,7 +1122,7 @@ export class World {
       const fig = this.figure(rnd);
       const dsPos = -72 + rnd() * 64;
       const l = route.locAhead(anchorLoc, dsPos, locScratch);
-      fig.position.copy(this.trackPointLoc(l, 2.7 + rnd() * 2.1, 1.08));
+      fig.position.copy(this.trackPointLoc(l, (2.7 + rnd() * 2.1) * route.stations[idx].side, 1.08));
       const sdW = route.sideAt(l);
       fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
       fig.userData.s = dsPos;
@@ -1252,6 +1351,21 @@ export class World {
   update(dt: number, trainLoc: TrainLoc, targetStation: number, signalGreen = true): void {
     this.time += dt;
     const tp = route.posAt(trainLoc, this._tp);
+    for (const g of this.cityGate) {
+      const dx = tp.x - g.x;
+      const dz = tp.z - g.z;
+      const vis = dx * dx + dz * dz < CITY_GATE_M * CITY_GATE_M;
+      if (g.o.visible !== vis) g.o.visible = vis;
+    }
+    if (this.pierMesh) {
+      let nearPier = false;
+      for (const pp of this.pierPos) {
+        const dx = tp.x - pp.x;
+        const dz = tp.z - pp.z;
+        if (dx * dx + dz * dz < CITY_GATE_M * CITY_GATE_M) { nearPier = true; break; }
+      }
+      if (this.pierMesh.visible !== nearPier) this.pierMesh.visible = nearPier;
+    }
     const snapped = this._snap.set(Math.round(tp.x * 2) / 2, tp.y, Math.round(tp.z * 2) / 2);
     this.sun.position.copy(snapped).addScaledVector(this.sunDir, 260);
     this.sun.target.position.copy(snapped);

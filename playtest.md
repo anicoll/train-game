@@ -284,3 +284,29 @@ the clearance sweep.
   Perf gate: all 11 viewpoints within budgets (start 342 calls/196k tris;
   junctionEast 261; eastfield 216). Phase 2 traversals still owe critic
   waves a real drive (see 2b1 note).
+
+## Phase 3a: City branch (2026-12-30)
+- Topology: J-City switch at master s=655; city edge 1,369 m (limit 22)
+  from J-City to Riverton merge, heights −1.93 → +8.37 → +2.67, grade max
+  0.0191, kink 17.3°/10 m, no self-intersection. City Central at apex
+  (622.9, 6.5, −493.3) side −1 facing skyline, timetable:true (itinerary
+  now 5 stations; win = serve all five). 8 viaduct piers, 2×12 city
+  blocks ≥56 m from track. Minimap auto-includes the edge (10 polylines).
+- Perf journey (budgets never raised): first gate RED — start calls,
+  oakham (370 calls/204k tris), village geoms, junctionEast. Fix round:
+  city distance gate 550→250 m (chunks/signs/switch rigs/piers/blocks),
+  rail+blade merges, Oakham 400 m scatter disc cut + canopy 20% within
+  350 m, Sunnybrook tufts 20%. Lead fix: counted-skip (not redistributed)
+  disc-cut for cones/cards/bushes cured tunnelInterior +166 tris.
+  Harness fix: perf script relaunches Chromium on failed load and bounds
+  every CDP call (long runs lost the GPU/renderer session after
+  startChase; trackside MEASURE needs 60 s under shader compile).
+  Final enforced run PASS all 14 viewpoints (start 302 calls/139,670 tris,
+  oakham 314/147,187, tunnelInterior 313/180,996, startTrackside
+  365/175,357, cityCentral 91/28,364; ladder tier 4). Loadavg at start
+  5.63/4.82/3.57; SwiftShader fps inconclusive. Visual cost: Oakham
+  corridor scatter removed within 400 m.
+- Drives: freeroam J-City throw to diverge proven (panel/banner/state),
+  City Central + viaduct visuals screenshotted. Unverified in-browser:
+  full city traverse + timetable serve chain (numeric walks substitute;
+  SwiftShader dilation). Blood 24/24 (no Blood changes).

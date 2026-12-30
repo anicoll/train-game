@@ -66,8 +66,9 @@ let targetIdx = 1;
 let legStartLoc: TrainLoc = { ...loc };
 const jEastSwitch: SwitchDef = route.switches.find((s) => s.node === route.jEastNode)!;
 const sunnybrookSwitch: SwitchDef = route.switches.find((s) => s.node === route.sunnybrookNode)!;
-// Timetable itinerary: main-line stations only (Eastfield is
-// freeroam-only). Win condition follows this list, not all stations.
+// Timetable itinerary: timetable stations in station-array order
+// (Sunnybrook, Oakham, City Central, Riverton, Hillcrest; Eastfield
+// is freeroam-only). Win condition follows this list, not all stations.
 const itinerary: number[] = route.stations.map((_, i) => i).filter((i) => route.stations[i].timetable);
 let itinPos = 0;
 let reverseMode = false;
@@ -174,7 +175,9 @@ function toast(text: string): void {
 
 const startParam = new URLSearchParams(location.search).get("s");
 const startRaw = startParam !== null ? Number(startParam) : NaN;
-const startLoc: TrainLoc = startParam?.startsWith("branch:")
+const startLoc: TrainLoc = startParam?.startsWith("city:")
+  ? route.edgeLocAt(route.cityEdge, Number(startParam.slice(5)) || 0)
+  : startParam?.startsWith("branch:")
   ? route.edgeLocAt(route.branchEdge, Number(startParam.slice(7)) || 0)
   : startParam?.startsWith("spur:")
     ? route.edgeLocAt(route.spurEdge, Number(startParam.slice(5)) || 0)
@@ -575,14 +578,27 @@ function stepGame(dt: number): void {
     hud.setEmergency(false);
     toast("Emergency released — power restored!");
   }
-  // Timetable auto-route: set through well before arrival (never
-  // while locked over the node).
+  // Timetable auto-route: Blood auto_route stays mode-only
+  // (0 = automatic in timetable); the host picks the arm serving
+  // the next unserved itinerary station by per-arm optimistic
+  // distAlongPath to it, well before arrival and never while
+  // locked over the node. Next-unserved (not current target) so
+  // the J-City points are already set for City Central while the
+  // doors are still open at Oakham — Oakham->J-City is only 86 m
+  // and the current-target flip at 45 m past would land inside
+  // the 84 m lock. (At Sunnybrook the spur arm is unreachable,
+  // so through wins.)
   if (mode === "timetable" && autoRoute(true) === 0) {
     const nj = route.nextJunction(loc);
     if (nj && nj.dist < 600) {
       const sw = route.switchById(nj.switchId);
-      if (sw.selected !== "through" && !route.isSwitchLocked(loc, sw)) {
-        route.setSwitch(sw.id, "through");
+      if (!route.isSwitchLocked(loc, sw)) {
+        const effIdx = itinerary.slice(itinPos).find((i) => !servedSet.has(i)) ?? targetIdx;
+        const tgt = route.stations[effIdx].at;
+        const dThrough = route.distAlongPath({ edge: sw.through, s: 0, dir: 1 }, tgt, true);
+        const dDiverge = route.distAlongPath({ edge: sw.diverge, s: 0, dir: 1 }, tgt, true);
+        const want: SwitchArm = dDiverge < dThrough ? "diverge" : "through";
+        if (sw.selected !== want) route.setSwitch(sw.id, want);
       }
     }
   }
@@ -804,7 +820,7 @@ function animate(): void {
     const sw = actSw.sw;
     hud.setRoutePanel({
       visible: true,
-      title: sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
+      title: sw.node === route.jCityNode ? "City junction" : sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
       divergeLabel: actSw.onSpurCtx ? "Depot" : route.armDestination(sw.id, "diverge"),
       throughLabel: actSw.onSpurCtx ? "Main line" : route.armDestination(sw.id, "through"),
       selected: sw.selected,

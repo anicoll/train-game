@@ -36,6 +36,12 @@ const BUDGETS = {
   eastfield:       { calls: 239, tris: 118070, geoms: 363, texs: 100 },
   junctionEast:    { calls: 293, tris: 160474, geoms: 306, texs: 83 },
   depotSpur:       { calls: 166, tris: 101131, geoms: 256, texs: 62 },
+  // Phase 3a city viewpoints (report-only): budgets = measured
+  // x1.12 from the 3a landing run (147/45862/186/50, 92/27958/184/49,
+  // 372/218499/322/82 before the start-view tuft trim + city gate).
+  cityApproach:    { calls: 164, tris: 51365, geoms: 208, texs: 56 },
+  cityCentral:     { calls: 103, tris: 31313, geoms: 206, texs: 54 },
+  junctionCity:    { calls: 416, tris: 244718, geoms: 360, texs: 91 },
 };
 
 // Dist size budgets (bytes, decimal kB/MB as quoted for the current
@@ -54,6 +60,9 @@ const VIEWPOINTS = [
   { name: "eastfield", frac: "branch:0.804", reportOnly: true },
   { name: "junctionEast", frac: "0.32", reportOnly: true },
   { name: "depotSpur", frac: "spur:0.55", reportOnly: true },
+  { name: "cityApproach", frac: "city:0.20", reportOnly: true },
+  { name: "cityCentral", frac: "city:0.35", reportOnly: true },
+  { name: "junctionCity", frac: "0.254", reportOnly: true },
 ];
 
 function distSizes() {
@@ -108,63 +117,84 @@ const PORT = server.address().port;
 
 const exe = findChromium();
 if (!exe) { console.error("perf-regression: no chromium found (set CHROMIUM_PATH)"); process.exit(2); }
-const DBG = 9333;
-const chrome = spawn(exe, [
-  "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--no-proxy-server",
-  `--remote-debugging-port=${DBG}`, "--user-data-dir=/tmp/perf-regression-profile",
-  "--window-size=1280,800", "--enable-unsafe-swiftshader", "about:blank",
-], { stdio: ["ignore", "pipe", "pipe"] });
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-let targets = null;
-for (let i = 0; i < 40; i++) {
-  try {
-    const res = await fetch(`http://127.0.0.1:${DBG}/json`);
-    targets = await res.json();
-    if (targets?.[0]) break;
-  } catch { /* retry */ }
-  await sleep(500);
-}
-if (!targets?.[0]) { console.error("perf-regression: no CDP targets"); chrome.kill("SIGKILL"); process.exit(2); }
-
-const ws = new WebSocket(targets[0].webSocketDebuggerUrl);
-await new Promise((r) => ws.addEventListener("open", r, { once: true }));
-let nextId = 1;
-const pending = new Map();
 const errors = [];
-ws.addEventListener("message", (ev) => {
-  const msg = JSON.parse(ev.data);
-  if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
-  if (msg.method === "Runtime.exceptionThrown") errors.push("EXC: " + msg.params.exceptionDetails?.text);
-  if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") errors.push("CONSOLE: " + msg.params.args.map((a) => a.value || a.description || "").join(" "));
-  if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error") errors.push("LOG: " + msg.params.entry.text + " " + (msg.params.entry.url || ""));
-});
-function send(method, params = {}) {
-  const id = nextId++;
-  return new Promise((resolve) => {
-    pending.set(id, resolve);
-    ws.send(JSON.stringify({ id, method, params }));
-  });
-}
-const evalJs = async (expr) => {
-  const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
-  return r.result?.result?.value;
-};
-async function key(code, vk) {
-  await send("Input.dispatchKeyEvent", { type: "keyDown", code, key: code.replace("Arrow", ""), windowsVirtualKeyCode: vk });
-  await send("Input.dispatchKeyEvent", { type: "keyUp", code, key: code.replace("Arrow", ""), windowsVirtualKeyCode: vk });
-}
-async function clickSel(sel) {
-  const rect = await evalJs(`(()=>{const e=document.querySelector('${sel}'); if(!e) return null; const r=e.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
-  if (!rect) return false;
-  await send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
-  await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
-  return true;
-}
 
-await send("Page.enable");
-await send("Runtime.enable");
-await send("Log.enable");
+// One Chromium+CDP session. A long gate run can lose its GPU/renderer
+// process mid-run (every later viewpoint then fails to load in the same
+// session), so the viewpoint loop relaunches on a failed load and every
+// CDP call is time-bounded instead of hanging the gate forever.
+let launchSeq = 0;
+async function launch() {
+  const DBG = 9333 + launchSeq;
+  const profile = `/tmp/perf-regression-profile-${launchSeq++}`;
+  const chrome = spawn(exe, [
+    "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--no-proxy-server",
+    `--remote-debugging-port=${DBG}`, `--user-data-dir=${profile}`,
+    "--window-size=1280,800", "--enable-unsafe-swiftshader", "about:blank",
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  let targets = null;
+  for (let i = 0; i < 40; i++) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${DBG}/json`);
+      targets = await res.json();
+      if (targets?.[0]) break;
+    } catch { /* retry */ }
+    await sleep(500);
+  }
+  if (!targets?.[0]) { chrome.kill("SIGKILL"); throw new Error("no CDP targets"); }
+  const ws = new WebSocket(targets[0].webSocketDebuggerUrl);
+  await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+  let nextId = 1;
+  const pending = new Map();
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    if (msg.method === "Runtime.exceptionThrown") errors.push("EXC: " + msg.params.exceptionDetails?.text);
+    if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") errors.push("CONSOLE: " + msg.params.args.map((a) => a.value || a.description || "").join(" "));
+    if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error") errors.push("LOG: " + msg.params.entry.text + " " + (msg.params.entry.url || ""));
+  });
+  const send = (method, params = {}, timeoutMs = 15000) => new Promise((resolve) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); resolve(null); }, timeoutMs);
+    pending.set(id, (m) => { clearTimeout(timer); resolve(m); });
+    try { ws.send(JSON.stringify({ id, method, params })); }
+    catch { clearTimeout(timer); pending.delete(id); resolve(null); }
+  });
+  const evalJs = async (expr, timeoutMs = 15000) => {
+    const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true }, timeoutMs);
+    return r?.result?.result?.value;
+  };
+  async function key(code, vk) {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", code, key: code.replace("Arrow", ""), windowsVirtualKeyCode: vk });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", code, key: code.replace("Arrow", ""), windowsVirtualKeyCode: vk });
+  }
+  async function clickSel(sel) {
+    const rect = await evalJs(`(()=>{const e=document.querySelector('${sel}'); if(!e) return null; const r=e.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2};})()`, 5000);
+    if (!rect) return false;
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+    return true;
+  }
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Log.enable");
+  return {
+    chrome, ws, send, evalJs, key, clickSel,
+    close() { try { ws.close(); } catch {} try { chrome.kill("SIGKILL"); } catch {} },
+  };
+}
+let cur;
+try { cur = await launch(); }
+catch (e) { console.error("perf-regression: no CDP targets"); process.exit(2); }
+const send = (m, p, t) => cur.send(m, p, t);
+const evalJs = (e2, t) => cur.evalJs(e2, t);
+const key = (...a) => cur.key(...a);
+const clickSel = (...a) => cur.clickSel(...a);
+async function relaunch() {
+  cur.close();
+  cur = await launch();
+}
 
 const MEASURE = `new Promise((resolve)=>{
   const g = window.__trainGame;
@@ -194,14 +224,17 @@ let failed = false;
 for (const vp of VIEWPOINTS) {
   const errBefore = errors.length;
   const camQ = vp.cam ? `&cam=${vp.cam}` : "";
-  const navT0 = Date.now();
-  await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=${vp.frac}&perf=off${camQ}` });
   let ready = false;
   let readyMs = null;
-  for (let i = 0; i < 300; i++) {
-    const v = await evalJs(`!!window.__trainGame`);
-    if (v) { ready = true; readyMs = Date.now() - navT0; break; }
-    await sleep(100);
+  for (let attempt = 0; attempt < 2 && !ready; attempt++) {
+    if (attempt > 0) await relaunch();
+    const navT0 = Date.now();
+    await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=${vp.frac}&perf=off${camQ}` });
+    while (Date.now() - navT0 < 30000) {
+      const v = await evalJs(`!!window.__trainGame`, 3000);
+      if (v) { ready = true; readyMs = Date.now() - navT0; break; }
+      await sleep(100);
+    }
   }
   if (!ready) {
     console.log(`FAIL ${vp.name}: game did not load`);
@@ -213,7 +246,7 @@ for (const vp of VIEWPOINTS) {
   await sleep(1500);
   for (let i = 0; i < 2; i++) { await key("ArrowUp", 38); await sleep(200); }
   await sleep(1000);
-  const perf = await evalJs(MEASURE);
+  const perf = await evalJs(MEASURE, 60000);
   const budget = BUDGETS[vp.name];
   const breaches = [];
   if (perf) {
@@ -241,10 +274,22 @@ for (const vp of VIEWPOINTS) {
   const navT0 = Date.now();
   await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=0.02&fps=1` });
   let readyMs = null;
-  for (let i = 0; i < 1200; i++) {
-    const v = await evalJs(`!!window.__trainGame`);
+  while (Date.now() - navT0 < 120000) {
+    const v = await evalJs(`!!window.__trainGame`, 3000);
     if (v) { readyMs = Date.now() - navT0; break; }
     await sleep(100);
+  }
+  if (readyMs === null) {
+    await relaunch();
+    await send("Emulation.enable");
+    await send("Emulation.setCPUThrottlingRate", { rate: 4 });
+    const navT2 = Date.now();
+    await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?s=0.02&fps=1` });
+    while (Date.now() - navT2 < 120000) {
+      const v = await evalJs(`!!window.__trainGame`, 3000);
+      if (v) { readyMs = Date.now() - navT2; break; }
+      await sleep(100);
+    }
   }
   if (readyMs !== null) {
     await sleep(3000);
@@ -252,7 +297,7 @@ for (const vp of VIEWPOINTS) {
     await sleep(1500);
     for (let i = 0; i < 2; i++) { await key("ArrowUp", 38); await sleep(200); }
     await sleep(12000);
-    const perf = await evalJs(MEASURE);
+    const perf = await evalJs(MEASURE, 60000);
     const tierTxt = await evalJs(`document.querySelector("#fpsHud")?.textContent?.split("\\n")[0] || ""`);
     console.log(`LADDER (report-only, CPU 4x, ladder on) start: readyMs=${readyMs} calls=${perf?.calls} tris=${perf?.tris} geoms=${perf?.geoms} texs=${perf?.texs} fps=${perf?.fps} hud="${tierTxt}"`);
   } else {
@@ -263,8 +308,7 @@ for (const vp of VIEWPOINTS) {
   await send("Emulation.setCPUThrottlingRate", { rate: 0 });
 }
 
-ws.close();
-chrome.kill("SIGKILL");
+cur.close();
 server.close();
 if (REPORT_ONLY) { console.log("report-only: budgets not enforced"); process.exit(0); }
 console.log(failed ? "perf-regression: FAILED" : "perf-regression: all viewpoints within budget");
