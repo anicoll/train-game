@@ -8,7 +8,7 @@ import { World } from "./world";
 import { Scenery } from "./scenery";
 import { Train } from "./train";
 import { TrainAudio } from "./audio";
-import { Hud, type PlayMode } from "./hud";
+import { Hud, type MapPoint, type MinimapData, type PlayMode } from "./hud";
 
 const app = document.getElementById("app")!;
 const vignette = document.createElement("div");
@@ -128,6 +128,13 @@ let tutorialStep = -1; // -1 done, 0..3 active
 let tutorialIdleT = 0;
 let clicketyAcc = 0;
 let toastAt = -10;
+// Phase 2b2: junction-warning latch (switch id already dinged for
+// this approach; -1 = re-armed), overspeed rising-edge latch, and
+// the throttled minimap-dot accumulator + reused projection point.
+let warnedSwitchId = -1;
+let wasOver = false;
+let mapDotAcc = 0;
+const mapPt: MapPoint = { nx: 0.5, ny: 0.5 };
 let elapsed = 0;
 let coachKey = "";
 
@@ -222,6 +229,10 @@ function resetRide(): void {
   hud.setPassengers(0);
   hud.showWin(false, 0, 0);
   hud.showPause(false);
+  warnedSwitchId = -1;
+  wasOver = false;
+  hud.setJunctionBanner(null);
+  hud.setOverspeed(false);
   tutorialStep = mode === "timetable" && loc.edge === route.stations[0].at.edge && loc.s === route.stations[0].at.s ? 0 : -1;
   tutorialIdleT = 0;
   coachKey = "";
@@ -389,6 +400,8 @@ function resetToLastStation(): void {
   reverseMode = false;
   prevEdge = loc.edge;
   route.seedHistory(loc);
+  warnedSwitchId = -1;
+  hud.setJunctionBanner(null);
   emergLatched = false;
   hud.setEmergency(false);
   doorsOpen = false;
@@ -802,6 +815,49 @@ function animate(): void {
     hud.setRoutePanel({ visible: false, title: "", divergeLabel: "", throughLabel: "", selected: "through", disabled: false, switchId: -1 });
   }
 
+  // Minimap dot at ~10 Hz (accumulator; reuses mapPt/tmpLoco, no
+  // per-frame allocation beyond numbers).
+  mapDotAcc += rawDt;
+  if (mapDotAcc >= 0.1) {
+    mapDotAcc = 0;
+    route.posAt(loc, tmpLoco);
+    const mp = hud.projectToMap(tmpLoco.x, tmpLoco.z, mapPt);
+    hud.setMapDot(mp.nx, mp.ny);
+  }
+
+  // Junction-ahead warning (Phase 2b2): Blood threshold gate, dinged
+  // once per approach; re-arms after passing the node or when the
+  // next junction is again >300 m away. Banner text follows the
+  // selected arm live, so a throw flips it immediately.
+  let bannerText: string | null = null;
+  if (phase === "playing") {
+    const nj = route.nextJunction(effectiveLoc());
+    if (nj && nj.dist > 300) warnedSwitchId = -1;
+    if (nj && blood.junctionWarn(nj.dist, true)) {
+      const sw = route.switchById(nj.switchId);
+      if (warnedSwitchId !== nj.switchId) {
+        warnedSwitchId = nj.switchId;
+        audio.ding();
+      }
+      const dest = route.armDestination(sw.id, sw.selected);
+      bannerText = mode === "timetable"
+        ? `Points set for ${dest}`
+        : `Junction ahead — ${dest} set ◀ ▶ to change`;
+    }
+  }
+  hud.setJunctionBanner(phase === "playing" ? bannerText : null);
+
+  // Overspeed (Phase 2b2): facing speed |u| vs current edge limit.
+  // Danger readout while over; toast on the rising edge only (the
+  // shared toast throttle still applies), clears automatically.
+  const edgeNow = route.edges[loc.edge];
+  const overNow = phase === "playing" && blood.overspeedBand(speedNow(), edgeNow.speedLimit) === 1;
+  hud.setOverspeed(overNow, edgeNow.speedLimit);
+  if (overNow && !wasOver) {
+    toast(edgeNow.kind === "branch" ? `Branch limit ${edgeNow.speedLimit} — ease off!` : `Limit ${edgeNow.speedLimit} — ease off!`);
+  }
+  wasOver = overNow;
+
   // The cab interior is only visible from the cab or from ahead of the
   // loco (through the windshield); hide it in chase/behind views.
   let cabVis = camMode === 0;
@@ -839,8 +895,33 @@ const nextFrame = (): Promise<void> =>
 // created first and painted before any heavy build step runs; each major
 // step then yields a frame. __trainGame is published only once the world
 // is fully built — the perf gate waits on it — and Play enables with it.
+// Minimap data contract (Phase 2b2): edge sample polylines +
+// station/junction world XZ passed once to hud.setMinimap.
+function buildMinimapData(): MinimapData {
+  const v = new THREE.Vector3();
+  return {
+    edges: route.edges.map((e) => ({
+      kind: e.kind,
+      points: e.samples.map((s): [number, number] => [s.x, s.z]),
+    })),
+    stations: route.stations.map((st) => {
+      route.posAt({ edge: st.at.edge, s: st.at.s, dir: 1 }, v);
+      return {
+        name: st.name,
+        short: st.name === "Sunnybrook" ? "Sunny" : st.name,
+        x: v.x, z: v.z, color: st.color, timetable: st.timetable,
+      };
+    }),
+    junctions: route.switches.map((sw) => {
+      route.posAtEdgeS(sw.incoming, route.edges[sw.incoming].length, v);
+      return { switchId: sw.id, x: v.x, z: v.z, selected: sw.selected };
+    }),
+  };
+}
+
 async function init(): Promise<void> {
   hud = buildHud();
+  hud.setMinimap(buildMinimapData());
   blood.init(`${import.meta.env.BASE_URL}sim.wasm`).then(() => {
     hud.setCoreLabel(`Simulation core: ${blood.label}`);
   });

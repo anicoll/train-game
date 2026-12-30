@@ -162,6 +162,24 @@ export function signTexture(text: string, bg: string): THREE.Texture {
   return tex(c, 1, 1);
 }
 
+// Roundel speed-limit sign face (Phase 2b2): white disc, red ring,
+// bold black number. Transparent corners; plane geometry shows it.
+export function speedSignTexture(text: string): THREE.Texture {
+  const [c, g] = canvas(256, 256);
+  g.clearRect(0, 0, 256, 256);
+  g.beginPath(); g.arc(128, 128, 122, 0, Math.PI * 2);
+  g.fillStyle = "#f4f6f8"; g.fill();
+  g.lineWidth = 26; g.strokeStyle = "#c1271e"; g.stroke();
+  g.fillStyle = "#14171a";
+  g.font = "900 104px system-ui, sans-serif";
+  g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillText(text, 128, 134);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+
 export function glowTexture(): THREE.Texture {
   const [c, g] = canvas(128, 128);
   const grad = g.createRadialGradient(64, 64, 2, 64, 64, 62);

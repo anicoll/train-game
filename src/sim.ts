@@ -153,6 +153,21 @@ export function autoRoute(timetable: boolean): number {
   return timetable ? 0 : -1;
 }
 
+// Junction-ahead warning gate (Phase 2b2): warn inside the 200 m
+// prompt band when a junction is ahead on the facing path.
+// distFacing <= 0 (at/past the node) stays silent.
+// Mirrors Blood junction_warn/tg_jwarn.
+export function junctionWarn(distFacing: number, inRange: boolean): boolean {
+  return inRange && distFacing > 0 && distFacing <= 200;
+}
+
+// Overspeed band (Phase 2b2): 0 = at or under limit + 1 m/s, 1 = over.
+// limit <= 0 means the legacy 30. Mirrors Blood overspeed_band/tg_over.
+export function overspeedBand(speed: number, limit: number): number {
+  const lim = limit > 0 ? limit : 30;
+  return speed > lim + 1 ? 1 : 0;
+}
+
 type WasmExports = {
   memory: WebAssembly.Memory;
   blood_alloc: (len: number, align: number) => number;
@@ -167,6 +182,8 @@ type WasmExports = {
   tg_emerg?: (v: number, brakeCmd: number, powerCmd: number, latched: number) => number;
   tg_switch?: (locked: number, dist_ahead_ok: number) => number;
   tg_rev?: (edge_kind: number, facing_speed: number) => number;
+  tg_jwarn?: (dist_facing: number, in_range: number) => number;
+  tg_over?: (speed: number, limit: number) => number;
   __wasm_call_ctors?: () => void;
   [k: string]: unknown;
 };
@@ -310,6 +327,28 @@ export class BloodSim {
       }
     }
     return canThrow(locked, distAheadOk);
+  }
+
+  junctionWarn(distFacing: number, inRange: boolean): boolean {
+    if (this.ex && typeof this.ex.tg_jwarn === "function") {
+      try {
+        return this.ex.tg_jwarn(distFacing, inRange ? 1 : 0) === 1;
+      } catch {
+        this.faulted();
+      }
+    }
+    return junctionWarn(distFacing, inRange);
+  }
+
+  overspeedBand(speed: number, limit: number): number {
+    if (this.ex && typeof this.ex.tg_over === "function") {
+      try {
+        return this.ex.tg_over(speed, limit);
+      } catch {
+        this.faulted();
+      }
+    }
+    return overspeedBand(speed, limit);
   }
 
   reverseAllowed(edgeKind: number, facingSpeed: number): boolean {

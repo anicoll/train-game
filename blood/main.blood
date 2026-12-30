@@ -236,6 +236,41 @@ pub fn auto_route(mode_timetable: bool) -> i32 {
     }
 }
 
+// Junction-ahead warning gate (Phase 2b2, ABI stays 4, append-only
+// exports): warn once an approach is inside the 200 m prompt band on
+// the facing path. dist_facing is the signed facing distance to the
+// switch node (host: nextJunction dist); in_range says a junction is
+// ahead on the facing path at all. Distances <= 0 (at/past the node)
+// and > 200 stay silent; the host owns the once-per-approach latch.
+pub fn junction_warn(dist_facing: f64, in_range: bool) -> bool {
+    in_range && dist_facing > 0.0 && dist_facing <= 200.0
+}
+
+// Overspeed band (Phase 2b2): 0 = at or under limit + 1 m/s tolerance,
+// 1 = over. limit <= 0 means the legacy 30 m/s main-line limit. Speed
+// is the facing speed magnitude (host passes |u| with dir handled).
+pub fn overspeed_band(speed: f64, limit: f64) -> i32 {
+    let lim: f64 = if limit > 0.0 { limit } else { 30.0 }
+    if speed > lim + 1.0 {
+        1
+    } else {
+        0
+    }
+}
+
+@export("tg_jwarn")
+pub fn tg_jwarn(dist_facing: f32, in_range: i32) -> i32 {
+    if junction_warn(dist_facing.to_f64(), in_range == 1) {
+        return 1
+    }
+    0
+}
+
+@export("tg_over")
+pub fn tg_over(speed: f32, limit: f32) -> i32 {
+    overspeed_band(speed.to_f64(), limit.to_f64())
+}
+
 @export("tg_switch")
 pub fn tg_switch(locked: i32, dist_ahead_ok: i32) -> i32 {
     if can_throw(locked == 1, dist_ahead_ok == 1) {
@@ -451,6 +486,42 @@ test "reverse gate truth table" {
 test "auto route choice" {
     assert auto_route(true) == 0
     assert auto_route(false) == -1
+}
+
+test "junction warn truth table" {
+    assert junction_warn(200.0, true)
+    assert junction_warn(150.0, true)
+    assert junction_warn(0.5, true)
+    assert !junction_warn(200.1, true)
+    assert !junction_warn(300.0, true)
+    assert !junction_warn(0.0, true)
+    assert !junction_warn(-5.0, true)
+    assert !junction_warn(100.0, false)
+    assert !junction_warn(0.0, false)
+    assert tg_jwarn(200.0, 1) == 1
+    assert tg_jwarn(199.0, 1) == 1
+    assert tg_jwarn(200.5, 1) == 0
+    assert tg_jwarn(0.0, 1) == 0
+    assert tg_jwarn(100.0, 0) == 0
+    assert tg_jwarn(100.0, 2) == 0
+}
+
+test "overspeed band" {
+    assert overspeed_band(0.0, 18.0) == 0
+    assert overspeed_band(18.0, 18.0) == 0
+    assert overspeed_band(19.0, 18.0) == 0
+    assert overspeed_band(19.1, 18.0) == 1
+    assert overspeed_band(25.0, 18.0) == 1
+    assert overspeed_band(30.0, 30.0) == 0
+    assert overspeed_band(31.0, 30.0) == 0
+    assert overspeed_band(31.1, 30.0) == 1
+    assert overspeed_band(31.0, 0.0) == 0
+    assert overspeed_band(31.1, 0.0) == 1
+    assert overspeed_band(-3.0, 18.0) == 0
+    assert tg_over(19.0, 18.0) == 0
+    assert tg_over(20.0, 18.0) == 1
+    assert tg_over(31.1, 30.0) == 1
+    assert tg_over(10.0, 30.0) == 0
 }
 
 test "emergency release truth table" {

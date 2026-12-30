@@ -268,3 +268,19 @@ the clearance sweep.
   through stop, locked-throw in motion, timetable auto-through drive,
   spur full cycle) — SwiftShader dilates ~16×; substituted with numeric
   graph-walk + Blood evidence. Critic waves must drive these for real.
+
+## Phase 2b2: minimap, junction warnings, speed signs (2026-12-30)
+- Route minimap HUD: prerendered SVG from edge samples (stations solid =
+  timetable, Eastfield hollow), junction dots green/amber by selection,
+  train dot at 10 Hz. Junction banner at ≤200 m with destination preview
+  following live selection; ding once per approach. Blood junction_warn +
+  overspeed_band truth tables (24/24 total).
+- Speed signs: '18' roundel 45 m before J-East diverge side, '30' at
+  rejoin merge; shared geometry/materials, no new lights. Overspeed:
+  danger speedo + LIMIT badge + rising-edge toast (Blood-pinned;
+  unverified in-browser — SwiftShader reached only 5.8 m/s in 150 s).
+- Chromium drive: minimap visible cab+chase, dot moves, banner flips
+  Riverton→Eastfield on ArrowLeft at ~180 m, signs legible in cab shots.
+  Perf gate: all 11 viewpoints within budgets (start 342 calls/196k tris;
+  junctionEast 261; eastfield 216). Phase 2 traversals still owe critic
+  waves a real drive (see 2b1 note).

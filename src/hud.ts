@@ -18,6 +18,36 @@ export interface HudCallbacks {
   onToggleReverse(): void;
 }
 
+// Minimap data contract (Phase 2b2): main passes world XZ once via
+// setMinimap; hud projects into the SVG viewBox, memoizes the bounds,
+// and afterwards only moves the train dot via setMapDot(nx, ny) with
+// normalized coords from projectToMap (no per-frame allocation when
+// the caller reuses the out object).
+export interface MinimapEdge {
+  points: Array<[number, number]>; // world [x, z] polyline (edge samples)
+  kind: "main" | "branch" | "spur";
+}
+export interface MinimapStation {
+  name: string;
+  short: string;
+  x: number;
+  z: number;
+  color: string;
+  timetable: boolean;
+}
+export interface MinimapJunction {
+  switchId: number;
+  x: number;
+  z: number;
+  selected: "through" | "diverge";
+}
+export interface MinimapData {
+  edges: MinimapEdge[];
+  stations: MinimapStation[];
+  junctions: MinimapJunction[];
+}
+export interface MapPoint { nx: number; ny: number }
+
 export interface RoutePanelState {
   visible: boolean;
   title: string;
@@ -79,6 +109,17 @@ export class Hud {
   private reverseBtn!: HTMLButtonElement;
   private reverseLabel!: HTMLElement;
   private revCache = "";
+  private minimapEl!: HTMLElement;
+  private mapSvg!: SVGSVGElement;
+  private mapDotEl: SVGCircleElement | null = null;
+  private mapJunctionEls = new Map<number, SVGCircleElement>();
+  private mapBounds: { minX: number; maxX: number; minZ: number; maxZ: number; vw: number; vh: number } | null = null;
+  private mapBuilt = false;
+  private bannerEl!: HTMLElement;
+  private bannerCache: string | null = null;
+  private speedoEl!: HTMLElement;
+  private limitEl!: HTMLElement;
+  private overCache = "";
 
   constructor(cb: HudCallbacks) {
     this.cb = cb;
@@ -160,6 +201,17 @@ export class Hud {
 .routeBtn { padding: 12px 18px; font-size: 16px; border-radius: 14px; }
 .routeBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); }
 .routeBtn:disabled { opacity: 0.55; }
+#minimap { position: absolute; left: 12px; top: 88px; z-index: 16; padding: 8px 10px 6px; width: 174px; pointer-events: none; }
+#minimap .mapTitle { font-size: 11px; font-weight: 900; letter-spacing: 1.5px; color: #ffd166; text-align: center; margin-bottom: 4px; }
+#mapSvg { width: 100%; height: auto; display: block; }
+#mapSvg .mapLabel { fill: #eaf2fa; font-size: 7px; font-weight: 800; stroke: rgba(8,14,22,0.85); stroke-width: 2.2; paint-order: stroke; }
+#junctionBanner { position: absolute; top: 174px; left: 50%; transform: translateX(-50%); z-index: 26; padding: 10px 20px; font-size: 17px; font-weight: 900; color: #ffe1a8; border-color: rgba(255,176,58,0.65); background: rgba(58,38,8,0.85); display: none; max-width: 92vw; text-align: center; pointer-events: none; }
+#junctionBanner.show { display: block; }
+#speedo.overspeed #speedNum { color: #ff6b5e; text-shadow: 0 0 12px rgba(255,60,40,0.85), 0 2px 6px rgba(0,0,0,0.6); }
+#speedo.overspeed #speedUnit { color: #ffb0a6; }
+#speedLimit { display: none; margin-top: 2px; font-size: 13px; font-weight: 900; letter-spacing: 1px; color: #ff8a7a; text-shadow: 0 1px 4px rgba(0,0,0,0.65); }
+#speedo.overspeed #speedLimit { display: block; }
+@media (max-width: 640px) { #minimap { width: 128px; top: 76px; left: 8px; } #junctionBanner { top: 158px; font-size: 14px; } }
 #btnReverse.active { box-shadow: 0 0 0 3px rgba(255,176,58,0.7), 0 0 20px rgba(255,176,58,0.6), 0 8px 20px rgba(0,0,0,0.35); background: rgba(120,70,10,0.85); }
 #coach.show { animation: hudCoachIn 0.32s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
 @keyframes hudCoachIn { from { opacity: 0; transform: translate(-50%, -12px) scale(0.94); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
@@ -255,9 +307,11 @@ export class Hud {
         <text x="34" y="148" fill="#fff" font-size="15" font-weight="800">slow</text>
         <text x="232" y="148" fill="#fff" font-size="15" font-weight="800">fast</text>
       </svg>
-      <div id="speedNum">0</div><div id="speedUnit">km/h</div>`;
+      <div id="speedNum">0</div><div id="speedUnit">km/h</div><div id="speedLimit">LIMIT</div>`;
     this.speedArc = speedo.querySelector("#speedArc")!;
     this.speedNum = speedo.querySelector("#speedNum")!;
+    this.speedoEl = speedo;
+    this.limitEl = speedo.querySelector("#speedLimit")!;
     this.gameHud.appendChild(speedo);
 
     this.gameHud.appendChild(this.leverWrap("powerWrap", "", "", "power", "▲ POWER", "▼ BRAKE"));
@@ -300,6 +354,16 @@ export class Hud {
     this.btnRouteDiverge.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "diverge"); });
     this.btnRouteThrough.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "through"); });
     this.gameHud.appendChild(this.routePanel);
+
+    this.minimapEl = el("div", "panel");
+    this.minimapEl.id = "minimap";
+    this.minimapEl.innerHTML = `<div class="mapTitle">ROUTE MAP</div><svg id="mapSvg" viewBox="0 0 200 124" preserveAspectRatio="xMidYMid meet" aria-label="Route minimap"></svg>`;
+    this.mapSvg = this.minimapEl.querySelector("#mapSvg")! as unknown as SVGSVGElement;
+    this.gameHud.appendChild(this.minimapEl);
+
+    this.bannerEl = el("div", "panel");
+    this.bannerEl.id = "junctionBanner";
+    this.gameHud.appendChild(this.bannerEl);
 
     this.buildOverlays(root);
     this.syncLevers();
@@ -468,6 +532,139 @@ export class Hud {
     this.btnRouteThrough.classList.toggle("selected", state.selected === "through");
     this.btnRouteDiverge.disabled = state.disabled;
     this.btnRouteThrough.disabled = state.disabled;
+    if (state.switchId >= 0) this.setJunctionSelected(state.switchId, state.selected);
+  }
+
+  // Minimap (Phase 2b2): build the static SVG once from world XZ
+  // data passed by main. Timetable stations are solid dots, freeroam
+  // stations (Eastfield) hollow; junction markers are green through /
+  // amber diverge, kept in sync from setRoutePanel/setMinimap.
+  setMinimap(data: MinimapData): void {
+    if (this.mapBuilt) return;
+    this.mapBuilt = true;
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    const grow = (x: number, z: number) => {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    };
+    for (const e of data.edges) for (const [x, z] of e.points) grow(x, z);
+    for (const s of data.stations) grow(s.x, s.z);
+    for (const j of data.junctions) grow(j.x, j.z);
+    if (!Number.isFinite(minX)) { minX = -1; maxX = 1; minZ = -1; maxZ = 1; }
+    const padX = Math.max(1, (maxX - minX) * 0.05);
+    const padZ = Math.max(1, (maxZ - minZ) * 0.05);
+    minX -= padX; maxX += padX; minZ -= padZ; maxZ += padZ;
+    const vw = 200;
+    const vh = Math.round(Math.min(190, Math.max(70, vw * ((maxZ - minZ) / Math.max(1, maxX - minX)))));
+    this.mapBounds = { minX, maxX, minZ, maxZ, vw, vh };
+    const svg = this.mapSvg;
+    svg.setAttribute("viewBox", `0 0 ${vw} ${vh}`);
+    const NS = "http://www.w3.org/2000/svg";
+    const edgesG = document.createElementNS(NS, "g");
+    for (const e of data.edges) {
+      const pl = document.createElementNS(NS, "polyline");
+      const pts: string[] = [];
+      for (const [x, z] of e.points) {
+        const px = ((x - minX) / (maxX - minX)) * vw;
+        const py = ((maxZ - z) / (maxZ - minZ)) * vh;
+        pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
+      }
+      pl.setAttribute("points", pts.join(" "));
+      pl.setAttribute("fill", "none");
+      pl.setAttribute("stroke-linejoin", "round");
+      pl.setAttribute("stroke-linecap", "round");
+      if (e.kind === "branch") {
+        pl.setAttribute("stroke", "#ffb03a"); pl.setAttribute("stroke-width", "2.4");
+      } else if (e.kind === "spur") {
+        pl.setAttribute("stroke", "#9fd8ff"); pl.setAttribute("stroke-width", "1.8"); pl.setAttribute("stroke-dasharray", "4 3");
+      } else {
+        pl.setAttribute("stroke", "#dfe9f2"); pl.setAttribute("stroke-width", "2.2");
+      }
+      edgesG.appendChild(pl);
+    }
+    svg.appendChild(edgesG);
+    for (const j of data.junctions) {
+      const c = document.createElementNS(NS, "circle");
+      const px = ((j.x - minX) / (maxX - minX)) * vw;
+      const py = ((maxZ - j.z) / (maxZ - minZ)) * vh;
+      c.setAttribute("cx", px.toFixed(1)); c.setAttribute("cy", py.toFixed(1)); c.setAttribute("r", "4.2");
+      c.setAttribute("stroke", "#0b1620"); c.setAttribute("stroke-width", "1.4");
+      c.setAttribute("fill", j.selected === "through" ? "#7fe388" : "#ffb03a");
+      c.id = `mapJunction-${j.switchId}`;
+      svg.appendChild(c);
+      this.mapJunctionEls.set(j.switchId, c as unknown as SVGCircleElement);
+    }
+    for (const s of data.stations) {
+      const px = ((s.x - minX) / (maxX - minX)) * vw;
+      const py = ((maxZ - s.z) / (maxZ - minZ)) * vh;
+      const c = document.createElementNS(NS, "circle");
+      c.setAttribute("cx", px.toFixed(1)); c.setAttribute("cy", py.toFixed(1)); c.setAttribute("r", "3.4");
+      if (s.timetable) {
+        c.setAttribute("fill", s.color); c.setAttribute("stroke", "#ffffff"); c.setAttribute("stroke-width", "1.1");
+      } else {
+        c.setAttribute("fill", "rgba(16,24,34,0.92)"); c.setAttribute("stroke", s.color); c.setAttribute("stroke-width", "1.8");
+      }
+      svg.appendChild(c);
+      const t = document.createElementNS(NS, "text");
+      // Freeroam (Eastfield) label sits below-left of its dot, clear
+      // of the Hillcrest label cluster at the top of the loop.
+      if (s.timetable) {
+        t.setAttribute("x", (px + 5).toFixed(1)); t.setAttribute("y", (py - 4).toFixed(1));
+      } else {
+        t.setAttribute("x", (px - 5).toFixed(1)); t.setAttribute("y", (py + 11).toFixed(1));
+        t.setAttribute("text-anchor", "end");
+      }
+      t.setAttribute("class", "mapLabel");
+      t.textContent = s.short;
+      svg.appendChild(t);
+    }
+    const dot = document.createElementNS(NS, "circle");
+    dot.setAttribute("cx", "0"); dot.setAttribute("cy", "0"); dot.setAttribute("r", "4");
+    dot.setAttribute("fill", "#ff5347"); dot.setAttribute("stroke", "#ffffff"); dot.setAttribute("stroke-width", "1.6");
+    dot.id = "mapDot";
+    svg.appendChild(dot);
+    this.mapDotEl = dot as unknown as SVGCircleElement;
+  }
+
+  setJunctionSelected(switchId: number, arm: "through" | "diverge"): void {
+    const c = this.mapJunctionEls.get(switchId);
+    if (c) c.setAttribute("fill", arm === "through" ? "#7fe388" : "#ffb03a");
+  }
+
+  // World XZ -> normalized minimap coords (0..1 across the viewBox).
+  projectToMap(x: number, z: number, out: MapPoint): MapPoint {
+    const b = this.mapBounds;
+    if (!b) { out.nx = 0.5; out.ny = 0.5; return out; }
+    out.nx = (x - b.minX) / (b.maxX - b.minX);
+    out.ny = (b.maxZ - z) / (b.maxZ - b.minZ);
+    return out;
+  }
+
+  setMapDot(nx: number, ny: number): void {
+    if (!this.mapDotEl || !this.mapBounds) return;
+    this.mapDotEl.setAttribute("cx", (nx * this.mapBounds.vw).toFixed(1));
+    this.mapDotEl.setAttribute("cy", (ny * this.mapBounds.vh).toFixed(1));
+  }
+
+  setJunctionBanner(text: string | null): void {
+    if (text === this.bannerCache) return;
+    this.bannerCache = text;
+    if (text) {
+      this.bannerEl.textContent = text;
+      this.bannerEl.classList.add("show");
+    } else {
+      this.bannerEl.classList.remove("show");
+    }
+  }
+
+  setOverspeed(on: boolean, limit?: number): void {
+    const key = `${on ? 1 : 0}|${limit ?? ""}`;
+    if (key === this.overCache) return;
+    this.overCache = key;
+    this.speedoEl.classList.toggle("overspeed", on);
+    if (on && limit !== undefined) this.limitEl.textContent = `LIMIT ${Math.round(limit)}`;
   }
 
   setReverseButton(visible: boolean, reverseMode: boolean): void {

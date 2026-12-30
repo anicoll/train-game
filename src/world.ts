@@ -9,7 +9,7 @@ function mergeGeoParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
 }
 import { route } from "./track";
 import type { Anchor, StationDef, TrainLoc } from "./track";
-import { mulberry32, signTexture, glowTexture } from "./textures";
+import { mulberry32, signTexture, glowTexture, speedSignTexture } from "./textures";
 
 function std(color: number, rough = 0.8, metal = 0.05): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
@@ -413,6 +413,7 @@ export class World {
       }
     }
     this.buildSwitchVisuals();
+    this.buildSpeedSigns();
     this.buildBufferStop();
   }
 
@@ -495,6 +496,54 @@ export class World {
       this.switchRigs.push({ swId: sw.id, bladeA, bladeB, lamp, lastSel: "" });
     }
     this.syncSwitchVisuals();
+  }
+
+  // Branch speed-limit signs (Phase 2b2): '18' on the approach to
+  // J-East on the diverge side, '30' just past the rejoin merge on
+  // the main line. Board + post per sign (shared geometries and post
+  // material; one canvas-texture material per number), each mesh
+  // frustum-culled like the switch visuals, so they only draw when
+  // in view. Lat offsets are measured along route.sideAt (local +X
+  // of the yaw-rotated group is -sideAt, hence the negation). No new
+  // lights.
+  private buildSpeedSigns(): void {
+    const postGeo = new THREE.CylinderGeometry(0.06, 0.08, 2.7, 8);
+    const boardGeo = new THREE.PlaneGeometry(1.5, 1.5);
+    const postMat = std(0x8a9099, 0.5, 0.7);
+    const mkBoardMat = (text: string) => new THREE.MeshStandardMaterial({
+      map: speedSignTexture(text), transparent: true, roughness: 0.55, side: THREE.DoubleSide,
+    });
+    const addSign = (loc: TrainLoc, sideLat: number, mat: THREE.Material) => {
+      const p = route.posAtEdgeS(loc.edge, loc.s, new THREE.Vector3());
+      const tan = route.tanAtCanon(loc, new THREE.Vector3());
+      const g = new THREE.Group();
+      g.position.copy(p);
+      g.rotation.y = Math.atan2(tan.x, tan.z);
+      const post = new THREE.Mesh(postGeo, postMat);
+      post.position.set(-sideLat, 1.35, 0);
+      post.castShadow = true;
+      g.add(post);
+      const board = new THREE.Mesh(boardGeo, mat);
+      board.position.set(-sideLat, 2.55, -0.05);
+      board.rotation.y = Math.PI; // face back toward approaching trains
+      g.add(board);
+      this.group.add(g);
+    };
+    const jEast = route.switches.find((sw) => sw.node === route.jEastNode)!;
+    const inEdge = route.edges[jEast.incoming];
+    const nodeLoc: TrainLoc = { edge: jEast.incoming, s: inEdge.length, dir: 1 };
+    const nodeP = route.posAtEdgeS(jEast.incoming, inEdge.length, new THREE.Vector3());
+    const branchP = route.posAtEdgeS(route.branchEdge, 12, new THREE.Vector3());
+    const sdJ = route.sideAt(nodeLoc, new THREE.Vector3());
+    const lat18 = ((branchP.x - nodeP.x) * sdJ.x + (branchP.z - nodeP.z) * sdJ.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: jEast.incoming, s: Math.max(0, inEdge.length - 45), dir: 1 }, lat18, mkBoardMat("18"));
+    const mainOut = route.edges.find((e) => e.a === route.rejoinNode && e.kind === "main")!;
+    const outLoc: TrainLoc = { edge: mainOut.id, s: 0, dir: 1 };
+    const rejoinP = route.posAtEdgeS(mainOut.id, 0, new THREE.Vector3());
+    const branchEndP = route.posAtEdgeS(route.branchEdge, route.edges[route.branchEdge].length - 12, new THREE.Vector3());
+    const sdR = route.sideAt(outLoc, new THREE.Vector3());
+    const lat30 = ((branchEndP.x - rejoinP.x) * sdR.x + (branchEndP.z - rejoinP.z) * sdR.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: mainOut.id, s: 35, dir: 1 }, lat30, mkBoardMat("30"));
   }
 
   private syncSwitchVisuals(): void {
