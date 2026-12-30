@@ -228,3 +228,20 @@ the clearance sweep.
   8 viewpoints, counts identical to foundation (337 calls / 201,024 tris
   at start). Ladder-on 4× CPU sample reached tier 4 (SwiftShader fps
   inconclusive for real GPU). ReadyMs 8.0–11.5 s under SwiftShader.
+
+## Phase 2a: track graph migration + ABI 4 physics bridge (2026-12-30)
+- Loop re-expressed as 6 interval edges / 6 nodes (4 stations + J-East and
+  rejoin placeholders) over the same curve; runtime state TrainLoc
+  {edge,s,dir} + signed u; substep clamps to edge remainder and transfers
+  inside the 1/120 loop. Scalar route.* survives only as build-time shim.
+- Blood ABI 4: tg_step slots 12=reverse, 13=speedLimit (length-checked,
+  56 B buffer); signed-v physics with reverse cap 2.5 m/s and per-edge
+  limit headroom; legacy equivalence pinned (101.09 m stop from 30 m/s).
+  Blood tests 19/19. Host gates tg_step ≥4, tg_emerg ≥3, others ≥2.
+- heightAtU seam fixed (2π-integer frequencies): seam jump 1.3e-15,
+  max |grade| 0.0375 (was 0.348 spike). Perf gate: all 8 viewpoints OK,
+  start −1 call / −40 tris vs Phase 1 (seam scatter delta), budgets untouched.
+- Chromium drive: Oakham approach → brake-to-stop in green zone → doors
+  serve ★+1, 5 passengers; marker visible in chase; zero page errors.
+  Unverified: ABI4 WASM in-browser (mirror path; CI rebuilds), green
+  marker colour row, real-GPU timing.

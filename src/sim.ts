@@ -2,14 +2,19 @@
 // (blood/main.blood, compiled to WASM). stepPhysicsTs is an identical-math
 // fallback used only until/where the WASM module is unavailable; the two
 // are kept in sync by blood/main.blood tests and the checks in playtest.md.
-// Buffer layout (f32 x 12): 0 dt, 1 power, 2 brake, 3 s, 4 v, 5 grade,
-// 6 doors01, 7 trackLen, 8 out s, 9 out v, 10 out accel, 11 version.
-// ABI gate: tg_step is only used when tg_abi() >= 2. An older sim.wasm
-// (tg_step with the pre-2.8 decel and no tg_abi) must fall back to the
-// TS mirror below, which carries the current constants. tg_emerg is
-// only used when tg_abi() >= 3: the ABI-3 tg_emerg takes a power_cmd
-// argument the ABI-2 export did not have, so ABI 2 falls back to the
-// TS mirror for the release rule.
+// Buffer layout (f32 x 14, ABI 4): 0 dt, 1 power, 2 brake, 3 s, 4 v
+// (signed canonical velocity u), 5 grade (canonical), 6 doors01,
+// 7 trackLen (0 in graph mode: the host owns wrap/edge transfer),
+// 8 out s, 9 out v, 10 out accel, 11 version, 12 reverse01,
+// 13 speedLimit (0 = legacy 30). ABI 3 buffers were 12 slots; the
+// Blood side length-checks slots 12/13, so short buffers read as
+// reverse off + legacy limit.
+// ABI gates: tg_step is only used when tg_abi() >= 4 (signed-velocity
+// physics). An older sim.wasm falls back to the TS mirror below,
+// which implements identical signed behaviour. tg_assist/tg_stop stay
+// per-export feature-detects (present since ABI 3, buffer-frozen);
+// tg_emerg is only used when tg_abi() >= 3 (its power_cmd argument
+// did not exist in ABI 2).
 
 export const BRAKE_DECEL = 2.8;
 
@@ -19,6 +24,8 @@ export interface SimInput {
   brake: number;
   doors: boolean;
   grade: number;
+  reverse?: boolean;
+  speedLimit?: number;
 }
 export interface SimState {
   s: number;
@@ -27,17 +34,31 @@ export interface SimState {
 }
 
 export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number, out?: SimState): SimState {
+  const limit = inp.speedLimit && inp.speedLimit > 0 ? inp.speedLimit : 30;
+  const reverse = inp.reverse === true;
   const effPower = inp.brake > 0.02 || inp.doors ? 0 : inp.power;
-  const headroom = st.v >= 30 ? 0 : 1 - st.v / 30;
-  const tractive = effPower * 1.15 * headroom;
-  const drag = 0.0035 * st.v * st.v + 0.015 * st.v;
+  let tractive: number;
+  if (reverse) {
+    const rm = st.v < 0 ? -st.v : 0;
+    const rh = rm >= 2.5 ? 0 : 1 - rm / 2.5;
+    tractive = -effPower * 1.15 * rh;
+  } else {
+    const headroom = st.v >= limit ? 0 : 1 - st.v / limit;
+    tractive = effPower * 1.15 * headroom;
+  }
+  const drag = st.v >= 0 ? 0.0035 * st.v * st.v + 0.015 * st.v : -0.0035 * st.v * st.v + 0.015 * st.v;
   let accel = tractive - drag - 9.81 * inp.grade;
   if (st.v > 0) accel -= inp.brake * BRAKE_DECEL;
+  else if (st.v < 0) accel += inp.brake * BRAKE_DECEL;
   let v2 = st.v + accel * inp.dt;
-  if (inp.brake > 0.05 && st.v > 0 && v2 < 0) v2 = 0;
-  if (v2 < 0) v2 = 0;
+  if (inp.brake > 0.05 && st.v !== 0 && ((st.v > 0 && v2 < 0) || (st.v < 0 && v2 > 0))) v2 = 0;
+  if (reverse) { if (v2 < -2.5) v2 = -2.5; }
+  else if (v2 < 0) v2 = 0;
   let s2 = st.s + v2 * inp.dt;
-  if (trackLen > 0 && s2 >= trackLen) s2 -= trackLen;
+  if (trackLen > 0) {
+    if (s2 >= trackLen) s2 -= trackLen;
+    else if (s2 < 0) s2 += trackLen;
+  }
   const o = out ?? { s: 0, v: 0, accel: 0 };
   o.s = s2; o.v = v2; o.accel = accel;
   return o;
@@ -144,19 +165,22 @@ export class BloodSim {
       if (ex.tg_version() !== 26) return false;
       const abi = typeof ex.tg_abi === "function" ? ex.tg_abi() : 0;
       this.abi = abi;
-      if (abi < 2) {
-        // Stale sim.wasm predates ABI 2 (its tg_step still uses the old
-        // decel): keep the bundle for per-export feature detects, but
-        // never call tg_step through it — the TS mirror runs instead.
-        this.ex = ex;
-        this.ptr = ex.blood_alloc(48, 4) >>> 0;
-        this.ready = false;
-        this.label = "TypeScript mirror sim (Blood WASM predates ABI 2)";
-        return true;
-      }
-      this.ptr = ex.blood_alloc(48, 4) >>> 0;
+      // 14 f32 slots (ABI 4 buffer). Allocating the larger buffer
+      // against an older WASM is harmless; short buffers are handled
+      // by the Blood-side length check.
+      this.ptr = ex.blood_alloc(56, 4) >>> 0;
       if (this.ptr === 0) return false;
       this.ex = ex;
+      if (abi < 4) {
+        // tg_step is gated on ABI >= 4 (signed velocity): keep the
+        // bundle for the tg_assist/tg_stop/tg_emerg feature-detects,
+        // but the TS mirror runs the physics step.
+        this.ready = false;
+        this.label = abi < 2
+          ? "TypeScript mirror sim (Blood WASM predates ABI 2)"
+          : `TypeScript mirror sim (Blood WASM ABI ${abi} predates ABI 4)`;
+        return true;
+      }
       this.ready = true;
       this.label = `Blood/WASM sim core v0.0.26 (ABI ${abi})`;
       return true;
@@ -180,7 +204,7 @@ export class BloodSim {
   private bufView(): Float32Array | null {
     if (!this.ex || this.ptr === 0) return null;
     if (!this.buf || this.buf.buffer !== this.ex.memory.buffer) {
-      this.buf = new Float32Array(this.ex.memory.buffer, this.ptr, 12);
+      this.buf = new Float32Array(this.ex.memory.buffer, this.ptr, 14);
     }
     return this.buf;
   }
@@ -252,18 +276,20 @@ export class BloodSim {
   }
 
   step(inp: SimInput, st: SimState, trackLen: number, out?: SimState): SimState {
-    if (!this.ready || !this.ex || this.abi < 2) return stepPhysicsTs(inp, st, trackLen, out);
+    if (!this.ready || !this.ex || this.abi < 4) return stepPhysicsTs(inp, st, trackLen, out);
     try {
       // Reuse the buffer view across calls; recreate only if the WASM
       // memory buffer object changed (memory growth detaches the old one).
       if (!this.buf || this.buf.buffer !== this.ex.memory.buffer) {
-        this.buf = new Float32Array(this.ex.memory.buffer, this.ptr, 12);
+        this.buf = new Float32Array(this.ex.memory.buffer, this.ptr, 14);
       }
       const buf = this.buf;
       buf[0] = inp.dt; buf[1] = inp.power; buf[2] = inp.brake;
       buf[3] = st.s; buf[4] = st.v; buf[5] = inp.grade;
       buf[6] = inp.doors ? 1 : 0; buf[7] = trackLen;
-      const rc = this.ex.tg_step(this.ptr, 12);
+      buf[12] = inp.reverse ? 1 : 0;
+      buf[13] = inp.speedLimit && inp.speedLimit > 0 ? inp.speedLimit : 0;
+      const rc = this.ex.tg_step(this.ptr, 14);
       if (rc !== 1) throw new Error("tg_step rc=" + rc);
       const o = out ?? { s: 0, v: 0, accel: 0 };
       o.s = buf[8]; o.v = buf[9]; o.accel = buf[10];

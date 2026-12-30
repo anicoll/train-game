@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { route } from "./track";
+import type { Anchor, TrainLoc } from "./track";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture, leafCardTexture, crossingMarkingTexture } from "./textures";
@@ -118,6 +119,7 @@ interface CarRig {
 
 interface CrossingRig {
   s: number;
+  at: Anchor;
   group: THREE.Group;
   px: number;
   py: number;
@@ -135,6 +137,7 @@ export class Scenery {
   group = new THREE.Group();
   rain!: THREE.Points;
   private crossings: CrossingRig[] = [];
+  private _tailLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private clouds: THREE.Sprite[] = [];
   private grassMeshes: THREE.InstancedMesh[] = [];
   private time = 0;
@@ -595,8 +598,8 @@ export class Scenery {
   }
 
   private ringDiff(a: number, b: number): number {
-    const d = route.wrap(a - b);
-    return Math.min(d, route.length - d);
+    const fwd = route.distAlongPath(route.locAtS(a), route.locAtS(b));
+    return Math.min(fwd, route.length - fwd);
   }
 
   private linesideClear(s: number): boolean {
@@ -985,7 +988,7 @@ export class Scenery {
       g.add(new THREE.Mesh(mergeGeometries(markParts)!, new THREE.MeshStandardMaterial({ color: 0xe0dbc6, roughness: 0.82 })));
     }
     const rig: CrossingRig = {
-      s, group: g, px: p.x, py: p.y, pz: p.z, sideX: side.x, sideZ: side.z,
+      s, at: route.locAtS(s), group: g, px: p.x, py: p.y, pz: p.z, sideX: side.x, sideZ: side.z,
       barriers: [], lightMats: [], cars: [], active: false, angle: 0,
     };
     const postStaticMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45 });
@@ -1074,9 +1077,9 @@ export class Scenery {
     this.group.add(this.rain);
   }
 
-  waveAtCrossingNear(trainS: number): boolean {
+  waveAtCrossingNear(trainLoc: TrainLoc): boolean {
     for (const rig of this.crossings) {
-      const ahead = route.distAhead(trainS, rig.s);
+      const ahead = route.distAlongPath(trainLoc, rig.at);
       if (ahead < 90) {
         for (const car of rig.cars) car.hop = 0.7;
         return true;
@@ -1085,10 +1088,10 @@ export class Scenery {
     return false;
   }
 
-  nearbyMotion(trainS: number): boolean {
+  nearbyMotion(trainLoc: TrainLoc): boolean {
     for (const rig of this.crossings) {
-      const rdRaw = route.wrap(trainS - rig.s);
-      if (Math.min(rdRaw, route.length - rdRaw) > 260) continue;
+      const fwdX = route.distAlongPath(trainLoc, rig.at);
+      if (Math.min(fwdX, route.length - fwdX) > 260) continue;
       if (rig.active) return true;
       const target = rig.active ? 0.06 : 1.35;
       if (Math.abs(rig.angle - target) > 0.01) return true;
@@ -1097,13 +1100,13 @@ export class Scenery {
     return false;
   }
 
-  crossingAheadDist(trainS: number): number {
+  crossingAheadDist(trainLoc: TrainLoc): number {
     let best = Infinity;
-    for (const c of route.crossings) best = Math.min(best, route.distAhead(trainS, c.s));
+    for (const c of route.crossings) best = Math.min(best, route.distAlongPath(trainLoc, c.at));
     return best;
   }
 
-  update(dt: number, trainS: number, rainOn: boolean, camPos: THREE.Vector3): boolean {
+  update(dt: number, trainLoc: TrainLoc, rainOn: boolean, camPos: THREE.Vector3): boolean {
     this.time += dt;
     WIND_TIME.value = this.time;
     let bellEdge = false;
@@ -1112,12 +1115,12 @@ export class Scenery {
       if (cloud.position.x > 1000) cloud.position.x = -1000;
     }
     for (const rig of this.crossings) {
-      const rdRaw = route.wrap(trainS - rig.s);
-      const rd = Math.min(rdRaw, route.length - rdRaw);
+      const fwdX = route.distAlongPath(trainLoc, rig.at);
+      const rd = Math.min(fwdX, route.length - fwdX);
       const xvis = rd < 550;
       if (rig.group.visible !== xvis) rig.group.visible = xvis;
-      const ahead = route.distAhead(trainS, rig.s);
-      const tailAhead = route.distAhead(trainS - 74, rig.s);
+      const ahead = fwdX;
+      const tailAhead = route.distAlongPath(route.locBehind(trainLoc, 74, this._tailLoc), rig.at);
       const nowActive = ahead < 175 || tailAhead < 92;
       if (nowActive && !rig.active) bellEdge = true;
       rig.active = nowActive;

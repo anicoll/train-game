@@ -9,30 +9,45 @@ pub struct StepOut {
     accel: f64
 }
 
-pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
+// Signed canonical velocity physics (ABI 4). u is velocity along the
+// edge canonical direction (a->b); grade is the canonical grade (rise
+// per metre a->b), so gravity acts on the canonical axis regardless of
+// motion sign. reverse01 > 0.5 selects reverse mode: lever-up power
+// drives u negative, capped at -2.5 m/s. speed_limit 0 means the
+// legacy 30 m/s forward headroom. With reverse off this is identical
+// to the Phase 1 physics (u >= 0 clamp, forward headroom vs limit).
+pub fn physics_signed(dt: f64, power: f64, brake: f64, doors: f64, s: f64, u: f64, grade: f64, track_len: f64, reverse01: f64, speed_limit: f64) -> StepOut {
+    let limit: f64 = if speed_limit > 0.0 { speed_limit } else { 30.0 }
+    let reverse: bool = reverse01 > 0.5
     let eff_power: f64 = if brake > 0.02 || doors > 0.5 { 0.0 } else { power }
-    let headroom: f64 = if v >= 30.0 { 0.0 } else { 1.0 - v / 30.0 }
-    let tractive: f64 = eff_power * 1.15 * headroom
-    let drag: f64 = 0.0035 * v * v + 0.015 * v
+    let tractive: f64 = if reverse {
+        let rm: f64 = if u < 0.0 { -u } else { 0.0 }
+        let rh: f64 = if rm >= 2.5 { 0.0 } else { 1.0 - rm / 2.5 }
+        -eff_power * 1.15 * rh
+    } else {
+        let headroom: f64 = if u >= limit { 0.0 } else { 1.0 - u / limit }
+        eff_power * 1.15 * headroom
+    }
+    let drag: f64 = if u >= 0.0 { 0.0035 * u * u + 0.015 * u } else { -0.0035 * u * u + 0.015 * u }
     let grade_accel: f64 = -9.81 * grade
-    let accel: f64 = tractive - drag + grade_accel
-    if v > 0.0 {
-        accel -= brake * BRAKE_DECEL
+    let brake_accel: f64 = if u > 0.0 { -brake * BRAKE_DECEL } else { if u < 0.0 { brake * BRAKE_DECEL } else { 0.0 } }
+    let accel: f64 = tractive - drag + grade_accel + brake_accel
+    let u2raw: f64 = u + accel * dt
+    let u2a: f64 = if brake > 0.05 && u != 0.0 && ((u > 0.0 && u2raw < 0.0) || (u < 0.0 && u2raw > 0.0)) { 0.0 } else { u2raw }
+    let u2: f64 = if reverse {
+        if u2a < -2.5 { -2.5 } else { u2a }
+    } else {
+        if u2a < 0.0 { 0.0 } else { u2a }
     }
-    let v2: f64 = v + accel * dt
-    if brake > 0.05 && v > 0.0 && v2 < 0.0 {
-        v2 = 0.0
-    }
-    if v2 < 0.0 {
-        v2 = 0.0
-    }
-    let s2: f64 = s + v2 * dt
-    if track_len > 0.0 {
-        if s2 >= track_len {
-            s2 -= track_len
-        }
-    }
-    StepOut { s: s2, v: v2, accel: accel }
+    let s2raw: f64 = s + u2 * dt
+    let s2: f64 = if track_len > 0.0 {
+        if s2raw >= track_len { s2raw - track_len } else { if s2raw < 0.0 { s2raw + track_len } else { s2raw } }
+    } else { s2raw }
+    StepOut { s: s2, v: u2, accel: accel }
+}
+
+pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
+    physics_signed(dt, power, brake, doors, s, v, grade, track_len, 0.0, 0.0)
 }
 
 pub fn stopping_distance(v: f64, grade: f64, brake_level: f64) -> f64 {
@@ -124,12 +139,32 @@ pub fn tg_version() -> i32 {
 
 @export("tg_abi")
 pub fn tg_abi() -> i32 {
-    3
+    4
+}
+
+@derive(Copy)
+pub struct RevLimit {
+    reverse01: f64
+    speed_limit: f64
+}
+
+// ABI 4 append-only tg_step inputs: slot 12 = reverse01, slot 13 =
+// speedLimit (0 = legacy 30). Length-checked before indexing: a
+// 12-slot (ABI 3) buffer still works and reads as reverse off,
+// limit 0 (legacy). A 13-slot buffer reads reverse but limit 0.
+pub fn reverse_limit(buf: [f32]) -> RevLimit {
+    let reverse01: f64 = if buf.len() >= 13 { buf[12].to_f64() } else { 0.0 }
+    let speed_limit: f64 = if buf.len() >= 14 { buf[13].to_f64() } else { 0.0 }
+    RevLimit { reverse01: reverse01, speed_limit: speed_limit }
 }
 
 @export("tg_step")
 pub fn tg_step(mut buf: [f32]) -> i32 {
-    let out: StepOut = physics(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[6].to_f64(), buf[3].to_f64(), buf[4].to_f64(), buf[5].to_f64(), buf[7].to_f64())
+    if buf.len() < 12 {
+        return 0
+    }
+    let rl: RevLimit = reverse_limit(buf)
+    let out: StepOut = physics_signed(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[6].to_f64(), buf[3].to_f64(), buf[4].to_f64(), buf[5].to_f64(), buf[7].to_f64(), rl.reverse01, rl.speed_limit)
     buf[8] = out.s.to_f32()
     buf[9] = out.v.to_f32()
     buf[10] = out.accel.to_f32()
@@ -215,7 +250,72 @@ test "station stars" {
 
 test "abi and version pins" {
     assert tg_version() == 26
-    assert tg_abi() == 3
+    assert tg_abi() == 4
+}
+
+test "signed legacy stop band from 30" {
+    let landed: f64 = loop (i: u64 = 0, sv: f64 = 0.0, uu: f64 = 30.0) {
+        if uu == 0.0 && i > 0 {
+            break sv
+        }
+        if i >= 4000 {
+            break sv
+        }
+        let out: StepOut = physics_signed(0.05, 0.0, 1.0, 0.0, sv, uu, 0.0, 0.0, 0.0, 0.0)
+        continue(i + 1, out.s, out.v)
+    }
+    assert landed > 90.0 && landed < 112.0
+    let legacy: StepOut = physics(0.5, 0.7, 0.0, 0.0, 100.0, 12.0, 0.01, 2000.0)
+    let signed: StepOut = physics_signed(0.5, 0.7, 0.0, 0.0, 100.0, 12.0, 0.01, 2000.0, 0.0, 0.0)
+    assert legacy.v == signed.v && legacy.s == signed.s && legacy.accel == signed.accel
+}
+
+test "reverse accelerates and caps at 2.5" {
+    let one: StepOut = physics_signed(1.0, 1.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    assert one.v < -0.8
+    let fin: f64 = loop (i: u64 = 0, uu: f64 = 0.0) {
+        if i >= 1000 {
+            break uu
+        }
+        let out: StepOut = physics_signed(0.05, 1.0, 0.0, 0.0, 0.0, uu, 0.0, 0.0, 1.0, 0.0)
+        continue(i + 1, out.v)
+    }
+    assert fin >= -2.5 && fin < -2.2
+    let steep: f64 = loop (i: u64 = 0, uu: f64 = 0.0) {
+        if i >= 1000 {
+            break uu
+        }
+        let out: StepOut = physics_signed(0.05, 1.0, 0.0, 0.0, 0.0, uu, 0.1, 0.0, 1.0, 0.0)
+        continue(i + 1, out.v)
+    }
+    assert steep == -2.5
+}
+
+test "reverse brake stops without creep" {
+    let b1: StepOut = physics_signed(1.0, 0.0, 1.0, 0.0, 500.0, -1.0, 0.0, 0.0, 1.0, 0.0)
+    assert b1.v == 0.0
+    let b2: StepOut = physics_signed(0.05, 0.0, 1.0, 0.0, b1.s, b1.v, 0.0, 0.0, 1.0, 0.0)
+    assert b2.v == 0.0 && b2.s == b1.s
+    let f1: StepOut = physics_signed(1.0, 0.0, 1.0, 0.0, 500.0, 1.0, 0.0, 0.0, 1.0, 0.0)
+    assert f1.v == 0.0
+}
+
+test "forward limit headroom at 18" {
+    let atlim: StepOut = physics_signed(0.1, 1.0, 0.0, 0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 18.0)
+    assert atlim.v > 17.8 && atlim.v < 17.92
+    let lim30: StepOut = physics_signed(0.1, 1.0, 0.0, 0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 0.0)
+    assert lim30.v > atlim.v
+    let expl30: StepOut = physics_signed(0.1, 1.0, 0.0, 0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 30.0)
+    assert expl30.v == lim30.v
+}
+
+test "step buffer length guard" {
+    let rl12: RevLimit = reverse_limit([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert rl12.reverse01 == 0.0 && rl12.speed_limit == 0.0
+    let rl13: RevLimit = reverse_limit([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    assert rl13.reverse01 == 1.0 && rl13.speed_limit == 0.0
+    let rl14: RevLimit = reverse_limit([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 18.0])
+    assert rl14.reverse01 == 1.0 && rl14.speed_limit == 18.0
 }
 
 test "stopping distance bands" {

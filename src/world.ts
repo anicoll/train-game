@@ -8,6 +8,7 @@ function mergeGeoParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return mergeGeometries(parts)!;
 }
 import { route } from "./track";
+import type { Anchor, TrainLoc } from "./track";
 import { mulberry32, signTexture, glowTexture } from "./textures";
 
 function std(color: number, rough = 0.8, metal = 0.05): THREE.MeshStandardMaterial {
@@ -19,10 +20,6 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
-function ringDist(a: number, b: number): number {
-  const d = route.wrap(a - b);
-  return Math.min(d, route.length - d);
-}
 
 interface PassengerAnim {
   fig: THREE.Group;
@@ -36,6 +33,7 @@ interface PassengerAnim {
 
 interface StationRig {
   s: number;
+  at: Anchor;
   group: THREE.Group;
   ring: THREE.Mesh;
   waiting: THREE.Group[];
@@ -94,6 +92,8 @@ export class World {
   private tunnelGroup = new THREE.Group();
   private _tp = new THREE.Vector3();
   private _snap = new THREE.Vector3();
+  private _sd = new THREE.Vector3();
+  private _doorLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
 
   private scene: THREE.Scene;
   private renderer: THREE.WebGLRenderer;
@@ -397,6 +397,14 @@ export class World {
     return out;
   }
 
+  // Loc form of trackPoint for runtime paths (station serving).
+  private trackPointLoc(loc: TrainLoc, lat: number, dy: number, out = new THREE.Vector3()): THREE.Vector3 {
+    const p = route.posAt(loc, out);
+    const sd = route.sideAt(loc, this._sd);
+    out.set(p.x + sd.x * lat, p.y + dy, p.z + sd.z * lat);
+    return out;
+  }
+
   private buildStation(name: string, s: number, color: string): void {
     const rnd = mulberry32(1000 + ((s * 10) | 0));
     // Station furniture is built in world space, segmented along the route
@@ -548,27 +556,28 @@ export class World {
       const sdW = route.sideAt(sPos);
       fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
       fig.userData.s = sPos;
+      fig.userData.loc = route.locAtS(sPos);
       fig.userData.baseY = fig.position.y;
       g.add(fig);
       waiting.push(fig);
     }
     this.group.add(g);
-    this.stations.push({ s, group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
+    this.stations.push({ s, at: route.locAtS(s), group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
   }
 
-  serveStation(idx: number, trainS: number): { boarded: number; alighted: number } {
+  serveStation(idx: number, trainLoc: TrainLoc): { boarded: number; alighted: number } {
     const rig = this.stations[idx];
-    const doorSs: number[] = [];
-    for (const off of [0, -21, -42, -63]) for (const dz of [-5.4, 5.4]) doorSs.push(trainS + off + dz);
+    const doorLocs: TrainLoc[] = [];
+    for (const off of [0, -21, -42, -63]) for (const dz of [-5.4, 5.4]) doorLocs.push(route.locAhead(trainLoc, off + dz));
     let boarded = 0;
     for (const fig of rig.waiting) {
-      const fs = fig.userData.s as number;
-      let best = doorSs[0];
+      const fsLoc = (fig.userData.loc as Anchor) ?? route.locAtS(fig.userData.s as number);
+      let best = doorLocs[0];
       let bd = Infinity;
-      for (const ds of doorSs) { const d = Math.abs(ds - fs); if (d < bd) { bd = d; best = ds; } }
+      for (const dl of doorLocs) { const d = Math.abs(route.signedDistTo(dl, fsLoc)); if (d < bd) { bd = d; best = dl; } }
       rig.anims.push({
         fig, from: fig.position.clone(),
-        to: this.trackPoint(best, 1.98, 1.08, new THREE.Vector3()),
+        to: this.trackPointLoc(best, 1.98, 1.08, new THREE.Vector3()),
         t: 0, dur: 2.2 + this.rnd() * 1.4, mode: "board", active: true,
       });
       boarded++;
@@ -577,13 +586,13 @@ export class World {
     const nAlight = 3 + ((this.rnd() * 4) | 0);
     for (let i = 0; i < nAlight; i++) {
       const fig = this.figure(this.rnd);
-      const ds = doorSs[(this.rnd() * doorSs.length) | 0];
-      fig.position.copy(this.trackPoint(ds, 1.98, 1.08));
+      const dl = doorLocs[(this.rnd() * doorLocs.length) | 0];
+      fig.position.copy(this.trackPointLoc(dl, 1.98, 1.08));
       fig.userData.baseY = fig.position.y;
       rig.group.add(fig);
       rig.anims.push({
         fig, from: fig.position.clone(),
-        to: this.trackPoint(ds - 6 + this.rnd() * 12, 3.4 + this.rnd() * 1.6, 1.08, new THREE.Vector3()),
+        to: this.trackPointLoc(route.locAhead(dl, -6 + this.rnd() * 12, this._doorLoc), 3.4 + this.rnd() * 1.6, 1.08, new THREE.Vector3()),
         t: 0, dur: 2.5 + this.rnd() * 1.5, mode: "alight", active: true,
       });
     }
@@ -612,6 +621,7 @@ export class World {
       const sdW = route.sideAt(sPos);
       fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
       fig.userData.s = sPos;
+      fig.userData.loc = route.locAtS(sPos);
       fig.userData.baseY = fig.position.y;
       rig.group.add(fig);
       rig.waiting.push(fig);
@@ -833,13 +843,13 @@ export class World {
     for (const m of this.wetMaterials) m.userData.dry = m.roughness;
   }
 
-  update(dt: number, trainS: number, targetStation: number, signalGreen = true): void {
+  update(dt: number, trainLoc: TrainLoc, targetStation: number, signalGreen = true): void {
     this.time += dt;
-    const tp = route.posAt(trainS, this._tp);
+    const tp = route.posAt(trainLoc, this._tp);
     const snapped = this._snap.set(Math.round(tp.x * 2) / 2, tp.y, Math.round(tp.z * 2) / 2);
     this.sun.position.copy(snapped).addScaledVector(this.sunDir, 260);
     this.sun.target.position.copy(snapped);
-    const inT = route.inTunnel(trainS) ? 1 : 0;
+    const inT = route.inTunnel(trainLoc) ? 1 : 0;
     this.tunnelDark += (inT - this.tunnelDark) * Math.min(1, dt * 3);
     // tunnelGroup (hill, headwalls, tube) stays visible: the hill is part
     // of the skyline from anywhere on the loop and distance-gating it
@@ -847,7 +857,8 @@ export class World {
     this.passengersAnimating = false;
     for (let i = 0; i < this.stations.length; i++) {
       const rig = this.stations[i];
-      const vis = ringDist(trainS, rig.s) < 650;
+      const fwdSt = route.distAlongPath(trainLoc, rig.at);
+      const vis = Math.min(fwdSt, route.length - fwdSt) < 650;
       if (rig.group.visible !== vis) rig.group.visible = vis;
       if (rig.anims.length > 0) this.passengersAnimating = true;
       rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 : 0.08;

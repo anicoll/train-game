@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
+import type { TrainLoc } from "./track";
 import { BloodSim, BRAKE_DECEL } from "./sim";
 import { gameCamera, type CamMode } from "./cameras";
 import { World } from "./world";
@@ -58,11 +59,15 @@ let hornHud = false;
 let hornKey = false;
 let hornSounding = false;
 
-let s = route.stations[0].s;
-let v = 0;
+let loc: TrainLoc = { ...route.stations[0].at, dir: 1 };
+let u = 0;
 let accel = 0;
 let targetIdx = 1;
-let legStartS = s;
+let legStartLoc: TrainLoc = { ...loc };
+
+function speedNow(): number {
+  return Math.abs(u);
+}
 let stars = 0;
 let passengers = 0;
 let bestStars = Number(localStorage.getItem("tg_best_stars") || 0);
@@ -83,15 +88,8 @@ let toastAt = -10;
 let elapsed = 0;
 let coachKey = "";
 
-function wrapSigned(d: number): number {
-  const L = route.length;
-  let w = ((d % L) + L) % L;
-  if (w > L / 2) w -= L;
-  return w;
-}
-
 function stationErr(idx: number): number {
-  return wrapSigned(s - route.stations[idx].s);
+  return -route.signedDistTo(loc, route.stations[idx].at);
 }
 
 function inZone(idx: number): boolean {
@@ -113,7 +111,7 @@ function nearestStationIdx(): number {
 const doorsAvail = { ok: false, idx: 0 };
 function doorsAvailable(): { ok: boolean; idx: number } {
   const idx = nearestStationIdx();
-  doorsAvail.ok = v < 0.35 && inZone(idx);
+  doorsAvail.ok = speedNow() < 0.35 && inZone(idx);
   doorsAvail.idx = idx;
   return doorsAvail;
 }
@@ -126,21 +124,23 @@ function toast(text: string): void {
 
 const startParam = new URLSearchParams(location.search).get("s");
 const startRaw = startParam !== null ? Number(startParam) : NaN;
-const startS = Number.isFinite(startRaw) ? route.wrap(startRaw < 2 ? startRaw * route.length : startRaw) : route.stations[0].s;
-if (startParam !== null) s = startS;
+const startLoc: TrainLoc = Number.isFinite(startRaw)
+  ? route.locAtS(startRaw < 2 ? startRaw * route.length : startRaw)
+  : { ...route.stations[0].at, dir: 1 };
+if (startParam !== null) loc = { ...startLoc };
 
 function resetRide(): void {
-  s = startS;
-  v = 0;
+  loc = { ...startLoc };
+  u = 0;
   accel = 0;
   {
     let bd = Infinity;
     route.stations.forEach((stn, i) => {
-      const d = route.distAhead(s, stn.s);
+      const d = route.distAlongPath(loc, stn.at);
       if (d > 5 && d < bd) { bd = d; targetIdx = i; }
     });
   }
-  legStartS = s;
+  legStartLoc = { ...loc };
   stars = 0;
   passengers = 0;
   servedSet.clear();
@@ -162,11 +162,11 @@ function resetRide(): void {
   hud.setPassengers(0);
   hud.showWin(false, 0, 0);
   hud.showPause(false);
-  tutorialStep = mode === "timetable" && startS === route.stations[0].s ? 0 : -1;
+  tutorialStep = mode === "timetable" && loc.edge === route.stations[0].at.edge && loc.s === route.stations[0].at.s ? 0 : -1;
   tutorialIdleT = 0;
   coachKey = "";
   world.resetStations();
-  train.pose(s);
+  train.pose(loc);
 }
 
 function startRide(m: PlayMode): void {
@@ -184,9 +184,9 @@ function setHorn(down: boolean): void {
   hornSounding = down;
   if (down && !was) {
     audio.hornStart();
-    if (scenery.crossingAheadDist(s) < 120) {
+    if (scenery.crossingAheadDist(loc) < 120) {
       hornedThisLeg = true;
-      if (scenery.waveAtCrossingNear(s)) toast("Honk! The waiting cars waved back!");
+      if (scenery.waveAtCrossingNear(loc)) toast("Honk! The waiting cars waved back!");
     }
   }
   if (!down && was) audio.hornStop();
@@ -196,7 +196,7 @@ function setHorn(down: boolean): void {
 function toggleLights(): void {
   lightsOn = !lightsOn;
   hud.setLightsOn(lightsOn);
-  if (lightsOn && route.inTunnel(s)) lightsUsedThisLeg = true;
+  if (lightsOn && route.inTunnel(loc)) lightsUsedThisLeg = true;
   audio.ensure();
 }
 
@@ -233,7 +233,7 @@ function serveAt(idx: number): void {
   const contextual = hornedThisLeg || lightsUsedThisLeg;
   const got = blood.stars(gentle, contextual);
   stars += got;
-  const counts = world.serveStation(idx, s);
+  const counts = world.serveStation(idx, loc);
   passengers += counts.boarded;
   servedSet.add(idx);
   hud.setStars(stars);
@@ -245,7 +245,7 @@ function serveAt(idx: number): void {
 
 function advanceTarget(fromIdx: number): void {
   targetIdx = (fromIdx + 1) % route.stations.length;
-  legStartS = s;
+  legStartLoc = { ...loc };
   hornedThisLeg = false;
   lightsUsedThisLeg = false;
   approachSpeed = 99;
@@ -273,8 +273,8 @@ function toggleRain(): void {
 
 function resetToLastStation(): void {
   const idx = servedSet.size ? [...servedSet][servedSet.size - 1] : 0;
-  s = route.stations[idx].s;
-  v = 0;
+  loc = { ...route.stations[idx].at, dir: 1 };
+  u = 0;
   emergLatched = false;
   hud.setEmergency(false);
   doorsOpen = false;
@@ -293,7 +293,7 @@ function buildHud(): Hud {
   onPlay: (m) => { audio.ensure(); startRide(m); },
   onResume: () => togglePause(),
   onRestart: () => { audio.ensure(); resetRide(); phase = "playing"; hud.showPause(false); },
-  onKeepDriving: () => { phase = "playing"; hud.showWin(false, 0, 0); servedSet.clear(); legStartS = s; hornedThisLeg = false; lightsUsedThisLeg = false; approachSpeed = 99; peakBrakeDecel = 0; },
+  onKeepDriving: () => { phase = "playing"; hud.showWin(false, 0, 0); servedSet.clear(); legStartLoc = { ...loc }; hornedThisLeg = false; lightsUsedThisLeg = false; approachSpeed = 99; peakBrakeDecel = 0; },
   onCamera: () => { camMode = (camMode + 1) % 3; toast(["Cab view", "Chase view", "Trackside view"][camMode]); },
   onRain: () => toggleRain(),
   onSound: () => {
@@ -345,6 +345,8 @@ window.addEventListener("resize", () => {
 const tmpLoco = new THREE.Vector3();
 const tmpTan = new THREE.Vector3();
 const tmpMark = new THREE.Vector3();
+const markLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
+const tailLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
 
 // Stopping marker: full-brake predicted stop point, one ring mesh.
 // Hidden at standstill and off-play, so standstill viewpoints pay nothing.
@@ -356,21 +358,21 @@ marker.visible = false;
 scene.add(marker);
 
 function updateMarker(): void {
-  const show = phase === "playing" && v >= 1;
+  const show = phase === "playing" && speedNow() >= 1;
   marker.visible = show;
   if (!show) return;
-  const stopDist = blood.stoppingDistance(v, route.gradeAt(s), 1.0);
-  const stopS = route.wrap(s + stopDist);
-  const distT = route.distAhead(s, route.stations[targetIdx].s);
+  const stopDist = blood.stoppingDistance(speedNow(), route.gradeAt(loc) * loc.dir, 1.0);
+  const stopLoc = route.locAhead(loc, stopDist, markLoc);
+  const distT = route.distAlongPath(loc, route.stations[targetIdx].at);
   const err = stopDist - distT;
   markerMat.color.setHex(Math.abs(err) <= 34 ? 0x53e06a : 0xffb03a);
-  route.posAt(stopS, tmpMark);
+  route.posAt(stopLoc, tmpMark);
   marker.position.set(tmpMark.x, tmpMark.y + 0.63, tmpMark.z);
 }
 
 function updateCamera(dt: number): void {
   gameCamera(camera, dt, {
-    s, v, elapsed,
+    loc, v: speedNow(), elapsed,
     title: phase === "title",
     mode: camMode,
     cabWorld: (out) => train.cabWorld(out),
@@ -381,8 +383,9 @@ function updateCoach(dt: number): void {
   let text: string | null = null;
   let target: "power" | "brake" | "doors" | "horn" | "lights" | null = null;
   let key = "none";
+  const v = speedNow();
   const st = route.stations[targetIdx];
-  const distT = route.distAhead(s, st.s);
+  const distT = route.distAlongPath(loc, st.at);
   if (tutorialStep >= 0) {
     tutorialIdleT += dt;
     if (tutorialStep === 0) { text = "Push the lever UP to go!"; target = "power"; key = "t0"; }
@@ -393,9 +396,9 @@ function updateCoach(dt: number): void {
     text = "Push POWER gently to creep into the station!"; target = "power"; key = "creep";
   } else if (v > 3 && distT > 2 && distT < (v * v) / (2 * 2.2) * 1.15 + 10 && hud.brake < 0.05) {
     text = "Brake now — your station is ahead!"; target = "brake"; key = "brakenow";
-  } else if (lightsOn === false && route.nearTunnelAhead(s, 110)) {
+  } else if (lightsOn === false && route.nearTunnelAhead(loc, 110)) {
     text = "Tunnel ahead — switch the LIGHTS on!"; target = "lights"; key = "tunnel";
-  } else if (!hornedThisLeg && scenery.crossingAheadDist(s) < 150) {
+  } else if (!hornedThisLeg && scenery.crossingAheadDist(loc) < 150) {
     text = "Crossing ahead — sound the HORN!"; target = "horn"; key = "crossing";
   } else if (doorsOpen && hud.power > 0.05) {
     text = "Close the doors to drive away!"; target = "doors"; key = "doorsclose";
@@ -413,7 +416,7 @@ function updateCoach(dt: number): void {
   void distT;
 }
 
-const simInp = { dt: 0, power: 0, brake: 0, doors: false, grade: 0 };
+const simInp = { dt: 0, power: 0, brake: 0, doors: false, grade: 0, reverse: false, speedLimit: 0 };
 const simState = { s: 0, v: 0, accel: 0 };
 const simOut = { s: 0, v: 0, accel: 0 };
 
@@ -421,7 +424,7 @@ const assistInp = { brake: 0, power: 0, v: 0, signedDist: 0, grade: 0 };
 const assistOut = { brake: 0, power: 0 };
 
 function stepGame(dt: number): void {
-  if (emergLatched && blood.emergencyRelease(v, hud.brake, hud.power, true)) {
+  if (emergLatched && blood.emergencyRelease(speedNow(), hud.brake, hud.power, true)) {
     emergLatched = false;
     hud.setEmergency(false);
     toast("Emergency released — power restored!");
@@ -434,43 +437,63 @@ function stepGame(dt: number): void {
   } else {
     assistInp.brake = hud.brake;
     assistInp.power = hud.power;
-    assistInp.v = v;
-    assistInp.signedDist = -wrapSigned(s - route.stations[targetIdx].s);
-    assistInp.grade = route.gradeAt(s);
+    assistInp.v = speedNow();
+    assistInp.signedDist = route.signedDistTo(loc, route.stations[targetIdx].at);
+    assistInp.grade = route.gradeAt(loc) * loc.dir;
     const a = blood.assist(assistInp, assistOut);
     brakeCmd = a.brake;
     powerCmd = a.power;
   }
   effBrake = brakeCmd;
   effPower = powerCmd;
-  if (v > 0) peakBrakeDecel = Math.max(peakBrakeDecel, brakeCmd * BRAKE_DECEL);
+  if (u !== 0) peakBrakeDecel = Math.max(peakBrakeDecel, brakeCmd * BRAKE_DECEL);
   let remaining = dt;
   while (remaining > 0) {
     const h = Math.min(remaining, 1 / 120);
     remaining -= h;
     let power = powerCmd;
     if (tutorialStep === 0 && hud.power > 0.15) { tutorialStep = 1; tutorialIdleT = 0; }
-    if (tutorialStep === 1 && v > 6) { tutorialStep = 2; tutorialIdleT = 0; }
+    if (tutorialStep === 1 && speedNow() > 6) { tutorialStep = 2; tutorialIdleT = 0; }
     if (tutorialStep === 0) power = Math.min(power, 0.45);
     if (tutorialStep === 1) power = Math.min(power, 0.75);
-    simInp.dt = h;
-    simInp.power = power;
-    simInp.brake = brakeCmd;
-    simInp.doors = doorsOpen;
-    simInp.grade = route.gradeAt(s);
-    simState.s = s; simState.v = v; simState.accel = accel;
-    blood.step(simInp, simState, route.length, simOut);
-    s = simOut.s;
-    v = simOut.v;
-    accel = simOut.accel;
+    // Graph substep: clamp the step to the distance remaining on the
+    // current edge (at the current speed), step the signed physics
+    // with trackLen=0 (the host owns edge transfer), then walk the
+    // canonical displacement with locAhead so a node crossing
+    // transfers edges inside this same 1/120 substep. Acceleration
+    // overshoot within a clamped step is carried by the walk.
+    let tLeft = h;
+    let guard = 0;
+    while (tLeft > 0 && guard++ < 4) {
+      const edge = route.edges[loc.edge];
+      const remMotion = u > 0 ? edge.length - loc.s : u < 0 ? loc.s : Infinity;
+      const dtStep = Math.abs(u) > 0 ? Math.min(tLeft, remMotion / Math.abs(u)) : tLeft;
+      if (dtStep <= 0) {
+        route.locAhead(loc, (u < 0 ? -1 : 1) * loc.dir * 1e-9, loc);
+        continue;
+      }
+      simInp.dt = dtStep;
+      simInp.power = power;
+      simInp.brake = brakeCmd;
+      simInp.doors = doorsOpen;
+      simInp.grade = route.gradeAt(loc);
+      simInp.reverse = false;
+      simInp.speedLimit = edge.speedLimit;
+      simState.s = loc.s; simState.v = u; simState.accel = accel;
+      blood.step(simInp, simState, 0, simOut);
+      u = simOut.v;
+      accel = simOut.accel;
+      tLeft -= dtStep;
+      route.locAhead(loc, u * dtStep * loc.dir, loc);
+    }
   }
 
-  const distT = route.distAhead(s, route.stations[targetIdx].s);
-  if (distT < 55) approachSpeed = Math.min(approachSpeed, v);
-  if (route.inTunnel(s) && lightsOn) lightsUsedThisLeg = true;
+  const distT = route.distAlongPath(loc, route.stations[targetIdx].at);
+  if (distT < 55) approachSpeed = Math.min(approachSpeed, speedNow());
+  if (route.inTunnel(loc) && lightsOn) lightsUsedThisLeg = true;
 
   const near = nearestStationIdx();
-  if (tutorialStep === 2 && v < 0.35 && inZone(targetIdx)) { tutorialStep = 3; tutorialIdleT = 0; }
+  if (tutorialStep === 2 && speedNow() < 0.35 && inZone(targetIdx)) { tutorialStep = 3; tutorialIdleT = 0; }
   if (servedAtStation >= 0 && !inZone(servedAtStation) && Math.abs(stationErr(servedAtStation)) > 60) {
     servedAtStation = -1;
   }
@@ -496,20 +519,20 @@ function stepGame(dt: number): void {
   } else {
     let bd = Infinity;
     route.stations.forEach((stn, i) => {
-      const d = route.distAhead(s, stn.s);
+      const d = route.distAlongPath(loc, stn.at);
       if (d < bd) { bd = d; targetIdx = i; }
     });
     void near;
   }
 
-  clicketyAcc += v * dt;
-  if (clicketyAcc > 25 && v > 3) {
+  clicketyAcc += speedNow() * dt;
+  if (clicketyAcc > 25 && speedNow() > 3) {
     clicketyAcc = 0;
     audio.clickety();
   }
-  audio.setDriving(hud.power, v);
-  audio.setBraking(brakeCmd, v);
-  audio.setWind(v);
+  audio.setDriving(hud.power, speedNow());
+  audio.setBraking(brakeCmd, speedNow());
+  audio.setWind(speedNow());
 }
 
 const clock = new THREE.Clock();
@@ -575,12 +598,12 @@ function animate(): void {
     updateCoach(rawDt);
   }
   if (phase !== "paused") {
-    train.pose(s);
-    train.update(rawDt, phase === "playing" ? v : 0, effPower, effBrake, lightsOn, doorsOpen, rainOn);
-    world.update(rawDt, s, targetIdx, !doorsOpen);
-    const bell = scenery.update(rawDt, s, rainOn, camera.position);
+    train.pose(loc);
+    train.update(rawDt, phase === "playing" ? speedNow() : 0, effPower, effBrake, lightsOn, doorsOpen, rainOn);
+    world.update(rawDt, loc, targetIdx, !doorsOpen);
+    const bell = scenery.update(rawDt, loc, rainOn, camera.position);
     if (bell && phase === "playing") audio.bell();
-    const bellNear = phase === "playing" && route.crossings.some((c) => route.distAhead(s, c.s) < 175 || route.distAhead(s - 74, c.s) < 92);
+    const bellNear = phase === "playing" && route.crossings.some((c) => route.distAlongPath(loc, c.at) < 175 || route.distAlongPath(route.locBehind(loc, 74, tailLoc), c.at) < 92);
     audio.setCrossingBell(bellNear);
   }
 
@@ -595,11 +618,11 @@ function animate(): void {
   updateMarker();
   updateCamera(rawDt);
 
-  const kmh = v * 3.6;
+  const kmh = speedNow() * 3.6;
   hud.setSpeed(kmh);
   const st = route.stations[targetIdx];
-  const legLen = Math.max(1, route.distAhead(legStartS, st.s));
-  const distNow = route.distAhead(s, st.s);
+  const legLen = Math.max(1, route.distAlongPath(legStartLoc, st.at));
+  const distNow = route.distAlongPath(loc, st.at);
   const progress = mode === "free" ? 1 - Math.min(1, distNow / 500) : 1 - Math.min(1, distNow / legLen);
   const av = doorsAvailable();
   hud.setStation(st.name, progress, distNow, inZone(targetIdx), mode);
@@ -610,8 +633,8 @@ function animate(): void {
   // loco (through the windshield); hide it in chase/behind views.
   let cabVis = camMode === 0;
   if (!cabVis) {
-    route.posAt(s, tmpLoco);
-    route.tanAt(s, tmpTan);
+    route.posAt(loc, tmpLoco);
+    route.tanAt(loc, tmpTan);
     cabVis = (camera.position.x - tmpLoco.x) * tmpTan.x + (camera.position.z - tmpLoco.z) * tmpTan.z > 0;
   }
   train.setCabVisible(cabVis);
@@ -619,7 +642,7 @@ function animate(): void {
   // The shadow camera is snapped to the train and the world is static, so
   // the shadow map only needs re-rendering while something inside it moves.
   shadowDirtyNow = shadowDirtyNow
-    || (phase !== "paused" && (v > 0.005 || train.doorsMoving || world.passengersAnimating || scenery.nearbyMotion(s)))
+    || (phase !== "paused" && (speedNow() > 0.005 || train.doorsMoving || world.passengersAnimating || scenery.nearbyMotion(loc)))
     || totalFrames < 3;
   renderer.shadowMap.needsUpdate = shadowDirtyNow;
   shadowDirtyNow = false;
@@ -666,7 +689,7 @@ async function init(): Promise<void> {
   scene.add(train.group);
   await nextFrame();
 
-  train.pose(s);
+  train.pose(loc);
   updateCamera(0.016);
   hud.setPlayEnabled(true);
   (window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene, camera };

@@ -3,6 +3,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { trainDecalTexture, dashTexture, awsTexture, cctvTexture, glowTexture } from "./textures";
 import { route } from "./track";
+import type { TrainLoc } from "./track";
 import { BRAKE_DECEL } from "./sim";
 
 const LEN = 20.2;
@@ -605,11 +606,13 @@ export class Train {
     car.add(cabLight);
   }
 
-  pose(sLoco: number): void {
+  private _poseLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
+
+  pose(loc: TrainLoc): void {
     for (let i = 0; i < this.vehicles.length; i++) {
-      const s = route.wrap(sLoco + this.offsets[i]);
-      const p = route.posAt(s, this._poseP);
-      const t = route.tanAt(s, this._poseT);
+      const vLoc = route.locAhead(loc, this.offsets[i], this._poseLoc);
+      const p = route.posAt(vLoc, this._poseP);
+      const t = route.tanAt(vLoc, this._poseT);
       const v = this.vehicles[i];
       v.position.set(p.x, p.y + 0.45, p.z);
       v.rotation.order = "YXZ";
