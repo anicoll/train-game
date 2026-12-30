@@ -939,6 +939,9 @@ class TrackGraph {
     let best = this.graphSpan;
     let name = "Depot";
     for (const st of this.stations) {
+      // Straight on never names a branch station: reaching it takes
+      // another diverge further along.
+      if (arm === "through" && this.edges[st.at.edge].kind !== "main") continue;
       const d = this.distAlongPath(fromLoc, st.at, true);
       if (d > 1 && d < best) { best = d; name = st.name; }
     }
