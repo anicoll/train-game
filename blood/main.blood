@@ -46,7 +46,7 @@ pub fn physics_signed(dt: f64, power: f64, brake: f64, doors: f64, s: f64, u: f6
     StepOut { s: s2, v: u2, accel: accel }
 }
 
-pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
+priv fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
     physics_signed(dt, power, brake, doors, s, v, grade, track_len, 0.0, 0.0)
 }
 
@@ -211,7 +211,7 @@ pub fn tg_emerg(v: f32, brake_cmd: f32, power_cmd: f32, latched: i32) -> i32 {
 // and the junction is actionable (within 300 m ahead in the facing
 // direction, or the spur-entry switch while on the spur — the host
 // folds that exception into dist_ahead_ok).
-pub fn can_throw(locked: bool, dist_ahead_ok: bool) -> bool {
+priv fn can_throw(locked: bool, dist_ahead_ok: bool) -> bool {
     !locked && dist_ahead_ok
 }
 
@@ -228,7 +228,7 @@ pub fn reverse_allowed(edge_kind: i32, facing_speed: f64) -> bool {
 // Automatic routing choice: returns 0 = set through, -1 = manual.
 // Timetable mode auto-sets through well before arrival; freeroam is
 // manual only.
-pub fn auto_route(mode_timetable: bool) -> i32 {
+priv fn auto_route(mode_timetable: bool) -> i32 {
     if mode_timetable {
         0
     } else {
