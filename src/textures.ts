@@ -300,16 +300,18 @@ export function grassBladeTexture(): THREE.Texture {
 
 // 2048x512 transparent livery decal: cream window band, waist stripe, panel
 // seams, door outlines, grime. Real glass geometry sits over the band.
-export function trainDecalTexture(): THREE.Texture {
+// body/stripe default to the Classic Teal colours so a default call draws
+// exactly the original texture.
+export function trainDecalTexture(body = "#14555a", stripe = "#e8b33a"): THREE.Texture {
   const [c, g] = canvas(2048, 512);
   const rnd = mulberry32(515);
   g.clearRect(0, 0, 2048, 512);
   // cream band behind windows (canvas y 90..300 of 512 -> side plane middle-upper)
   g.fillStyle = "#e8e2d2";
   g.fillRect(0, 92, 2048, 208);
-  g.fillStyle = "#14555a";
+  g.fillStyle = body;
   g.fillRect(0, 300, 2048, 26);
-  g.fillStyle = "#e8b33a";
+  g.fillStyle = stripe;
   g.fillRect(0, 326, 2048, 7);
   // panel seams every ~2.5 m (128 px)
   g.fillStyle = "rgba(10,14,18,0.35)";

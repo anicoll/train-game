@@ -6,7 +6,7 @@ import { BloodSim, BRAKE_DECEL, autoRoute } from "./sim";
 import { gameCamera, type CamMode } from "./cameras";
 import { World } from "./world";
 import { Scenery } from "./scenery";
-import { Train } from "./train";
+import { Train, LIVERIES } from "./train";
 import { TrainAudio } from "./audio";
 import { Hud, type MapPoint, type MinimapData, type PlayMode } from "./hud";
 
@@ -117,6 +117,17 @@ let stars = 0;
 let passengers = 0;
 let bestStars = Number(localStorage.getItem("tg_best_stars") || 0);
 let bestPax = Number(localStorage.getItem("tg_best_pax") || 0);
+// Depot livery (Phase 3d): persisted palette index, loaded at
+// startup and applied in init() before the first render.
+const liveryRaw = Number(localStorage.getItem("tg_livery") || 0);
+let liveryIndex = Number.isInteger(liveryRaw) && liveryRaw >= 0 && liveryRaw < LIVERIES.length ? liveryRaw : 0;
+let depotToastShown = false;
+function liveryCss(n: number): string {
+  return "#" + n.toString(16).padStart(6, "0");
+}
+function liveryPanelVisibleNow(): boolean {
+  return phase === "playing" && onSpurEdge() && speedNow() < 0.35;
+}
 const servedSet = new Set<number>();
 let servedAtStation = -1;
 let hornedThisLeg = false;
@@ -239,6 +250,7 @@ function resetRide(): void {
   hud.showPause(false);
   warnedSwitchId = -1;
   wasOver = false;
+  depotToastShown = false;
   hud.setJunctionBanner(null);
   hud.setOverspeed(false);
   tutorialStep = mode === "timetable" && loc.edge === route.stations[0].at.edge && loc.s === route.stations[0].at.s ? 0 : -1;
@@ -368,6 +380,26 @@ function requestThrow(id: number, arm: SwitchArm): void {
   }
 }
 
+// Depot livery change: only while stopped on the spur (the
+// panel is hidden otherwise, so this guard is belt-and-braces
+// for the 1-5 keys). Applies immediately, persists tg_livery.
+function setLivery(index: number, announce: boolean): void {
+  const p = train.applyLivery(index);
+  liveryIndex = train.liveryIndex;
+  localStorage.setItem("tg_livery", String(liveryIndex));
+  hud.setLiveryName(p.name);
+  hud.setLiveryPanel(liveryPanelVisibleNow(), liveryIndex);
+  if (announce) {
+    audio.ding();
+    toast(`Livery changed — ${p.name}!`);
+  }
+}
+
+function requestLivery(index: number): void {
+  if (!liveryPanelVisibleNow()) return;
+  setLivery(index, true);
+}
+
 // Spur reverse toggle: Blood-gated to standstill on the spur.
 // While active, lever-up power drives canonical-backward at the
 // 2.5 m/s reverse cap; the brake lever is unchanged.
@@ -461,6 +493,7 @@ function buildHud(): Hud {
   },
   onThrowSwitch: (id, arm) => requestThrow(id, arm),
   onToggleReverse: () => toggleReverseMode(),
+  onLivery: (i) => requestLivery(i),
   });
 }
 
@@ -477,6 +510,11 @@ window.addEventListener("keydown", (e) => {
     case "Space": if (!e.repeat) { hornKey = true; setHorn(true); } break;
     case "KeyL": if (!e.repeat) toggleLights(); break;
     case "Enter": case "KeyD": if (!e.repeat) toggleDoors(); break;
+    case "Digit1": requestLivery(0); break;
+    case "Digit2": requestLivery(1); break;
+    case "Digit3": requestLivery(2); break;
+    case "Digit4": requestLivery(3); break;
+    case "Digit5": requestLivery(4); break;
     case "KeyC": if (!e.repeat) { camMode = (camMode + 1) % 3; toast(["Cab view", "Chase view", "Trackside view"][camMode]); } break;
     case "KeyW": if (!e.repeat) toggleRain(); break;
     case "KeyM": if (!e.repeat) { soundOn = !soundOn; audio.setMuted(!soundOn); hud.setSoundOn(soundOn); } break;
@@ -820,6 +858,17 @@ function animate(): void {
   hud.setDoors(doorsOpen, tutorialStep === 3 || (av.ok && servedAtStation !== av.idx), !av.ok && !doorsOpen);
   hud.setRainGlass(rainOn && camMode === 0 && phase !== "title");
   hud.setReverseButton(phase === "playing" && onSpurEdge(), reverseMode);
+  // Depot livery panel: shown only while stopped on the spur;
+  // the toast hint fires once per spur stop (re-armed when the
+  // panel hides), deferring past the shared toast throttle so
+  // the start-of-ride toast cannot swallow it.
+  const liveryVis = liveryPanelVisibleNow();
+  hud.setLiveryPanel(liveryVis, liveryIndex);
+  if (liveryVis && !depotToastShown && elapsed - toastAt >= 1.2) {
+    toast("Depot! Pick a livery.");
+    depotToastShown = true;
+  }
+  if (!liveryVis) depotToastShown = false;
   const actSw = phase === "playing" ? actionableSwitch() : null;
   if (actSw) {
     const sw = actSw.sw;
@@ -942,6 +991,11 @@ function buildMinimapData(): MinimapData {
 
 async function init(): Promise<void> {
   hud = buildHud();
+  hud.setLiveryOptions(
+    LIVERIES.map((p) => ({ name: p.name, body: liveryCss(p.body), accent: liveryCss(p.accent) })),
+    liveryIndex,
+  );
+  hud.setLiveryName(LIVERIES[liveryIndex].name);
   hud.setMinimap(buildMinimapData());
   blood.init(`${import.meta.env.BASE_URL}sim.wasm`).then(() => {
     hud.setCoreLabel(`Simulation core: ${blood.label}`);
@@ -961,6 +1015,11 @@ async function init(): Promise<void> {
 
   train = new Train(scene.environment as THREE.Texture);
   await train.build(nextFrame);
+  // Apply the persisted livery before the first render (animate
+  // starts below, after __trainGame is published).
+  train.applyLivery(liveryIndex);
+  liveryIndex = train.liveryIndex;
+  hud.setLiveryName(LIVERIES[liveryIndex].name);
   scene.add(train.group);
   await nextFrame();
 
@@ -970,7 +1029,7 @@ async function init(): Promise<void> {
   (window as unknown as { __trainGame?: unknown }).__trainGame = {
     renderer, scene, camera, route,
     getState: () => ({
-      edge: loc.edge, s: loc.s, dir: loc.dir, u, reverseMode, targetIdx,
+      edge: loc.edge, s: loc.s, dir: loc.dir, u, reverseMode, targetIdx, livery: liveryIndex,
       switches: route.switches.map((s) => s.selected),
     }),
   };

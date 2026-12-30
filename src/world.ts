@@ -491,6 +491,7 @@ export class World {
     this.buildSwitchVisuals();
     this.buildSpeedSigns();
     this.buildBufferStop();
+    this.buildDepotShed();
   }
 
   // Edge-local profile strip (branch/spur ribbons): same profile
@@ -1049,6 +1050,106 @@ export class World {
       g.add(strut);
     }
     this.group.add(g);
+  }
+
+  // Depot shed beside the spur end (Phase 3d, #32 completion): a
+  // brick walls box, a pitched-roof prism, a dark door inset on the
+  // track-facing wall and a DEPOT sign plane, plus a merged crate
+  // stack and barrel cluster at the far gable end (6 meshes total).
+  // Placement is derived from the spur itself: anchor 20 m before
+  // the buffer, centre offset 24 m along sideAt (the right-hand
+  // side of the arriving train, away from the main loop — numeric
+  // probe: ~85 m clear of the main curve there), so with a 9 m
+  // deep shed the track-facing wall sits ~19.5 m from the spur
+  // centreline (>= 15 m clear). Local frame: +Z along the spur
+  // tangent toward the buffer, +X toward the track. The whole
+  // group gates at 250 m via branchGate like the branch furniture
+  // (at the Sunnybrook start viewpoint it is inside 250 m but
+  // behind the cab view, so start draw calls are unchanged).
+  private buildDepotShed(): void {
+    const spur = route.edges[route.spurEdge];
+    const anchorLoc: TrainLoc = { edge: route.spurEdge, s: Math.max(0, spur.length - 20), dir: 1 };
+    const p = route.posAt(anchorLoc, new THREE.Vector3());
+    const tan = route.tanAtCanon(anchorLoc, new THREE.Vector3());
+    const side = route.sideAt(anchorLoc, new THREE.Vector3());
+    const centre = p.clone().addScaledVector(side, 24);
+    const gy = this.groundBase(centre.x, centre.z).y;
+    const g = new THREE.Group();
+    g.name = "depotShed";
+    g.position.set(centre.x, gy - 1.0, centre.z);
+    g.rotation.y = Math.atan2(tan.x, tan.z);
+    const W = 9; // depth across (local X, toward track)
+    const L = 15; // length along the spur (local Z)
+    const wallH = 4.2;
+    const walls = new THREE.Mesh(
+      new THREE.BoxGeometry(W, wallH, L),
+      pbrMaterial("brick_4", { rx: 3, ry: 1.6, withRoughMap: false, rough: 0.92 }),
+    );
+    walls.position.y = wallH / 2;
+    walls.castShadow = true;
+    walls.receiveShadow = true;
+    g.add(walls);
+    // Pitched roof: closed triangular prism (two slopes + two
+    // gables), non-indexed so computeVertexNormals gives flat facets.
+    {
+      const hw = (W + 1.2) / 2;
+      const hl = (L + 1.2) / 2;
+      const hh = 2.3;
+      const A: [number, number, number] = [-hw, 0, -hl];
+      const B: [number, number, number] = [hw, 0, -hl];
+      const C: [number, number, number] = [0, hh, -hl];
+      const D2: [number, number, number] = [-hw, 0, hl];
+      const E: [number, number, number] = [hw, 0, hl];
+      const F: [number, number, number] = [0, hh, hl];
+      const tris: Array<[number, number, number]> = [
+        A, C, F, A, F, D2, // left slope
+        B, E, F, B, F, C, // right slope
+        A, B, C, // front gable
+        E, D2, F, // back gable
+      ];
+      const pos: number[] = [];
+      for (const t of tris) pos.push(t[0], t[1], t[2]);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+      geo.computeVertexNormals();
+      const roofMat = std(0x6e4a3a, 0.9, 0.0);
+      roofMat.side = THREE.DoubleSide;
+      const roof = new THREE.Mesh(geo, roofMat);
+      roof.position.y = wallH;
+      roof.castShadow = true;
+      roof.receiveShadow = true;
+      g.add(roof);
+    }
+    const door = new THREE.Mesh(new THREE.BoxGeometry(0.25, 3.2, 3.8), std(0x1c1a17, 0.95, 0.0));
+    door.position.set(W / 2 + 0.03, 1.6, 0);
+    door.castShadow = true;
+    g.add(door);
+    const sign = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.4, 1.35),
+      new THREE.MeshStandardMaterial({ map: signTexture("DEPOT", "#14555a"), roughness: 0.6 }),
+    );
+    sign.position.set(W / 2 + 0.18, 3.62, 0);
+    sign.rotation.y = Math.PI / 2;
+    g.add(sign);
+    {
+      const crateParts: THREE.BufferGeometry[] = [];
+      const crateAt = (x: number, y: number, z: number, s: number) => {
+        const cg = new THREE.BoxGeometry(s, s, s);
+        cg.translate(x, y, z);
+        crateParts.push(cg);
+      };
+      crateAt(1.4, 0.65, L / 2 + 1.7, 1.3);
+      crateAt(1.5, 0.55, L / 2 + 3.1, 1.1);
+      crateAt(1.45, 1.85, L / 2 + 2.1, 1.1);
+      const crates = new THREE.Mesh(mergeGeoParts(crateParts), std(0x8a6a48, 0.9, 0.0));
+      crates.castShadow = true;
+      crates.receiveShadow = true;
+      g.add(crates);
+      // Barrels dropped (Phase 3d perf fix): startTrackside geometry
+      // budget had exactly one geometry of headroom after the shed.
+    }
+    this.group.add(g);
+    this.branchGate.push({ o: g, x: centre.x, z: centre.z, r: BRANCH_GATE_M });
   }
 
   private figure(rnd: () => number, beach = false): THREE.Group {

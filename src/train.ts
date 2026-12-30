@@ -109,6 +109,44 @@ function xformGeo(geo: THREE.BufferGeometry, px: number, py: number, pz: number,
   return geo;
 }
 
+// Depot liveries (Phase 3d, #36): preset palettes applied to the
+// train's existing materials only — no new geometry or draw calls.
+// Material ownership map (verified in this file):
+// - `paint` (Train field): ONE shared MeshPhysicalMaterial instance
+//   used by every car's body loft, doors and cab header.
+// - `roofMat` (Train field): ONE shared material for the roof pods
+//   merged into each car.
+// - Accent cab-front panels: buildDrivingFront creates a fresh
+//   material per call (front car + rear car = 2 clones); both are
+//   tracked in accentMats and recoloured together.
+// - Side decals: buildCar creates one decal material per car (4),
+//   each mapped from trainDecalTexture(). All four now share ONE
+//   texture regenerated from the palette (the old per-car textures
+//   were identical draws); the decal meshes/materials stay as they
+//   were, so draw calls do not change.
+// Palette 0 is today's look exactly: body 0x14555a, cab panel
+// 0xd9a441, roof 0x9aa3a1, and decalStripe 0xe8b33a (the thin gold
+// line baked into the decal canvas, distinct from the cab panel).
+export interface LiveryPalette {
+  name: string;
+  body: number;
+  accent: number;
+  roof: number;
+  decalStripe?: number;
+}
+
+export const LIVERIES: LiveryPalette[] = [
+  { name: "Classic Teal", body: 0x14555a, accent: 0xd9a441, roof: 0x9aa3a1, decalStripe: 0xe8b33a },
+  { name: "Violet", body: 0x7430a3, accent: 0xf2c14e, roof: 0xd8d3c8 },
+  { name: "Crimson", body: 0xa12723, accent: 0xe8e2d2, roof: 0x8f9296 },
+  { name: "Sunset Orange", body: 0xc75f1f, accent: 0xf5e6c8, roof: 0xe0d6c4 },
+  { name: "Racing Green", body: 0x1f6b3a, accent: 0xd9a441, roof: 0xb9b3a4 },
+];
+
+function cssHex(n: number): string {
+  return "#" + n.toString(16).padStart(6, "0");
+}
+
 export class Train {
   group = new THREE.Group();
   vehicles: THREE.Group[] = [];
@@ -142,6 +180,10 @@ export class Train {
   private _poseT = new THREE.Vector3();
   private paint = paintMat(0x14555a);
   private roofMat = std(0x9aa3a1, 0.62, 0.15);
+  liveryIndex = 0;
+  private accentMats: THREE.MeshStandardMaterial[] = [];
+  private decalMats: THREE.MeshStandardMaterial[] = [];
+  private decalTex: THREE.Texture | null = null;
   private darkMetal = std(0x24282e, 0.7, 0.55);
   private underMat = std(0x23262b, 0.85, 0.3);
   private rubber = std(0x15171a, 0.95, 0);
@@ -156,6 +198,35 @@ export class Train {
     this.screenTex.colorSpace = THREE.SRGBColorSpace;
     this.group.name = "train";
     this.drawScreen(0, 0, 0);
+  }
+
+  private sharedDecalTexture(): THREE.Texture {
+    if (!this.decalTex) {
+      const p = LIVERIES[this.liveryIndex];
+      this.decalTex = trainDecalTexture(cssHex(p.body), cssHex(p.decalStripe ?? p.accent));
+    }
+    return this.decalTex;
+  }
+
+  // Apply a depot livery palette to the existing shared/cloned
+  // materials (see the ownership map above LiveryPalette). Safe to
+  // call before build() (decal material list is still empty; the
+  // regenerated texture is picked up by buildCar) or after it.
+  applyLivery(index: number): LiveryPalette {
+    const i = Math.min(LIVERIES.length - 1, Math.max(0, Math.floor(index) || 0));
+    this.liveryIndex = i;
+    const p = LIVERIES[i];
+    this.paint.color.setHex(p.body);
+    this.roofMat.color.setHex(p.roof);
+    for (const m of this.accentMats) m.color.setHex(p.accent);
+    const old = this.decalTex;
+    this.decalTex = trainDecalTexture(cssHex(p.body), cssHex(p.decalStripe ?? p.accent));
+    for (const m of this.decalMats) {
+      m.map = this.decalTex;
+      m.needsUpdate = true;
+    }
+    old?.dispose();
+    return p;
   }
 
   // Chunked build: yields between cars so init stays responsive.
@@ -251,11 +322,11 @@ export class Train {
     car.add(this.buildBogie(-6.8));
     car.add(this.buildBogie(6.8));
     car.add(this.buildUnderframe());
-    const decalTex = trainDecalTexture();
     const decalMat = new THREE.MeshStandardMaterial({
-      map: decalTex, transparent: true, roughness: 0.42, metalness: 0,
+      map: this.sharedDecalTexture(), transparent: true, roughness: 0.42, metalness: 0,
       polygonOffset: true, polygonOffsetFactor: -1,
     });
+    this.decalMats.push(decalMat);
     const decalParts: THREE.BufferGeometry[] = [];
     for (const side of [1, -1]) {
       decalParts.push(xformGeo(new THREE.PlaneGeometry(LEN - 0.3, 3.4), side * 1.425, 2.3, 0, 0, side > 0 ? Math.PI / 2 : -Math.PI / 2, 0));
@@ -334,7 +405,8 @@ export class Train {
   private buildDrivingFront(car: THREE.Group, dir: 1 | -1): void {
     const isFront = dir === 1;
     const g = new THREE.Group();
-    const yellow = new THREE.MeshStandardMaterial({ color: 0xd9a441, roughness: 0.5, metalness: 0 });
+    const yellow = new THREE.MeshStandardMaterial({ color: LIVERIES[this.liveryIndex].accent, roughness: 0.5, metalness: 0 });
+    this.accentMats.push(yellow);
     const panel = new THREE.Mesh(new RoundedBoxGeometry(2.25, 1.2, 0.14, 2, 0.04), yellow);
     panel.position.set(0, 1.62, dir * (HALF - 0.06));
     panel.rotation.y = isFront ? 0 : Math.PI;

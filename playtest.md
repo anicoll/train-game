@@ -355,3 +355,25 @@ the clearance sweep.
   mountain line on minimap). Unverified in-browser: diverge throw +
   traverse (drive started inside lock extent), tunnel2/lake/waterfall/
   Falls visuals, lights-star in tunnel 2. Blood 24/24, build ok.
+
+## Phase 3d: Depot shed + liveries (2026-12-30)
+- Shed at spur end (24 m side offset, ≈19.5 m from centreline): walls,
+  pitched roof, door inset, DEPOT sign, merged crates; gated 250 m with
+  spur group. 5 liveries (Classic Teal = exact default colours, Violet,
+  Crimson, Sunset Orange, Racing Green) applied to existing shared
+  materials (paint/roofMat/accent clones/decal texture regenerated from
+  palette — no new meshes/materials on apply, tex count drops by 3).
+  Persisted tg_livery, applied at startup; panel shows only stopped on
+  spur (keys 1–5 too); pause menu always shows current livery.
+  Real bug fixed: invisible toast box swallowed centre-button clicks
+  (CSS pointer-events override).
+- Drive (zero errors): fresh profile default teal; stop on spur → panel;
+  click Violet → tg_livery=1, violet confirmed; reload persists; pause
+  menu shows 'Livery: Violet'. Unverified: reverse-off-spur exit row +
+  depot toast firing (SwiftShader dilation/throttle).
+- Perf: implementer run failed startTrackside geoms 298>297 (shed uploads);
+  lead dropped the optional barrels mesh (−1 geometry) → rerun PASS all
+  enforced viewpoints (startTrackside 387 calls/184,749 tris/297 geoms,
+  at budget). depotSpur report-only 171>166 calls (shed in view there,
+  informational). Dist gzip headroom now only ~300 bytes of 220kB —
+  remaining units must be JS-frugal. Blood 24/24, build ok.

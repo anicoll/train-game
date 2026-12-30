@@ -16,6 +16,15 @@ export interface HudCallbacks {
   onLever(kind: "power" | "brake", value: number): void;
   onThrowSwitch(id: number, arm: "through" | "diverge"): void;
   onToggleReverse(): void;
+  onLivery(index: number): void;
+}
+
+// Depot livery swatch data (Phase 3d): main supplies the palette
+// names/colours from train.ts; hud only renders chips + names.
+export interface LiveryOption {
+  name: string;
+  body: string;
+  accent: string;
 }
 
 // Minimap data contract (Phase 2b2): main passes world XZ once via
@@ -109,6 +118,10 @@ export class Hud {
   private reverseBtn!: HTMLButtonElement;
   private reverseLabel!: HTMLElement;
   private revCache = "";
+  private liveryPanel!: HTMLElement;
+  private liveryBtns: HTMLButtonElement[] = [];
+  private liveryCache = "";
+  private pauseLiveryEl: HTMLElement | null = null;
   private minimapEl!: HTMLElement;
   private mapSvg!: SVGSVGElement;
   private mapDotEl: SVGCircleElement | null = null;
@@ -213,6 +226,14 @@ export class Hud {
 #speedo.overspeed #speedLimit { display: block; }
 @media (max-width: 640px) { #minimap { width: 128px; top: 76px; left: 8px; } #junctionBanner { top: 158px; font-size: 14px; } }
 #btnReverse.active { box-shadow: 0 0 0 3px rgba(255,176,58,0.7), 0 0 20px rgba(255,176,58,0.6), 0 8px 20px rgba(0,0,0,0.35); background: rgba(120,70,10,0.85); }
+#liveryPanel { position: absolute; top: 168px; left: 50%; transform: translateX(-50%); z-index: 17; text-align: center; padding: 10px 14px; max-width: 94vw; }
+#liveryPanel .liveryTitle { font-weight: 900; font-size: 13px; letter-spacing: 0.6px; margin-bottom: 8px; }
+#liveryPanel .liveryBtns { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.liveryBtn { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 92px; min-height: 52px; padding: 8px 10px; font-size: 14px; font-weight: 900; border-radius: 14px; background: rgba(255,255,255,0.10); border: 2px solid rgba(255,255,255,0.22); color: #fff; }
+.liveryBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); border-color: #ffd166; }
+.liveryBtn .liveryChip { display: block; width: 34px; height: 18px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.55); }
+.liveryBtn .liveryKey { font-size: 11px; font-weight: 800; color: #9fd8ff; }
+@media (max-width: 640px) { #liveryPanel { top: 150px; } .liveryBtn { min-width: 76px; font-size: 12px; } }
 #coach.show { animation: hudCoachIn 0.32s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
 @keyframes hudCoachIn { from { opacity: 0; transform: translate(-50%, -12px) scale(0.94); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
 #winScreen.show .card { animation: hudWinPop 0.5s cubic-bezier(0.2, 1.35, 0.4, 1) both; }
@@ -348,6 +369,11 @@ export class Hud {
     this.routePanel.id = "routePanel";
     this.routePanel.innerHTML = `<div class="routeTitle" id="routeTitle">Junction</div><div class="routeBtns"><button class="bigbtn routeBtn" id="btnRouteDiverge">◀</button><button class="bigbtn routeBtn" id="btnRouteThrough">▶</button></div>`;
     this.routePanel.style.display = "none";
+    this.liveryPanel = el("div", "panel");
+    this.liveryPanel.id = "liveryPanel";
+    this.liveryPanel.innerHTML = `<div class="liveryTitle">DEPOT — PICK A LIVERY</div><div class="liveryBtns" id="liveryBtns"></div>`;
+    this.liveryPanel.style.display = "none";
+    this.gameHud.appendChild(this.liveryPanel);
     this.routeTitle = this.routePanel.querySelector("#routeTitle")!;
     this.btnRouteDiverge = this.routePanel.querySelector("#btnRouteDiverge")! as HTMLButtonElement;
     this.btnRouteThrough = this.routePanel.querySelector("#btnRouteThrough")! as HTMLButtonElement;
@@ -408,12 +434,14 @@ export class Hud {
           <b>C</b> camera &nbsp; <b>W</b> rain on/off &nbsp; <b>M</b> sound<br/>
           <b>R</b> back to last station &nbsp; <b>P</b>/<b>Esc</b> resume
         </div>
+        <p class="credit" id="pauseLivery">Livery: Classic Teal</p>
         <p class="credit" id="pauseCore">Simulation core: starting…</p>
         <div>
           <button class="bigbtn" id="resumeBtn">▶ Keep driving</button>
           <button class="bigbtn alt" id="restartBtn">Restart ride</button>
         </div>
       </div>`;
+    this.pauseLiveryEl = this.pauseEl.querySelector("#pauseLivery");
     this.pauseEl.querySelector("#resumeBtn")!.addEventListener("click", () => this.cb.onResume());
     this.pauseEl.querySelector("#restartBtn")!.addEventListener("click", () => this.cb.onRestart());
     root.appendChild(this.pauseEl);
@@ -674,6 +702,38 @@ export class Hud {
     this.reverseBtn.style.display = visible ? "" : "none";
     this.reverseBtn.classList.toggle("active", reverseMode);
     this.reverseLabel.textContent = reverseMode ? "FORWARD" : "REVERSE";
+  }
+
+  // Depot livery panel (Phase 3d): swatch buttons are built once
+  // from main's palette list; visibility/selected state is driven
+  // per frame by main (stopped on the spur only), cached like the
+  // route panel so steady state costs one string compare.
+  setLiveryOptions(options: LiveryOption[], current: number): void {
+    const wrap = this.liveryPanel.querySelector("#liveryBtns")!;
+    wrap.innerHTML = "";
+    this.liveryBtns = options.map((opt, i) => {
+      const b = el("button", "liveryBtn") as HTMLButtonElement;
+      b.type = "button";
+      b.innerHTML = `<span class="liveryChip" style="background: linear-gradient(90deg, ${opt.body} 62%, ${opt.accent} 62%)"></span><span>${opt.name}</span><span class="liveryKey">${i + 1}</span>`;
+      b.setAttribute("aria-label", `Livery ${opt.name}`);
+      b.addEventListener("click", () => this.cb.onLivery(i));
+      wrap.appendChild(b);
+      b.classList.toggle("selected", i === current);
+      return b;
+    });
+    this.liveryCache = "";
+  }
+
+  setLiveryPanel(visible: boolean, current: number): void {
+    const key = `${visible ? 1 : 0}|${current}`;
+    if (key === this.liveryCache) return;
+    this.liveryCache = key;
+    this.liveryPanel.style.display = visible ? "" : "none";
+    this.liveryBtns.forEach((b, i) => b.classList.toggle("selected", i === current));
+  }
+
+  setLiveryName(name: string): void {
+    if (this.pauseLiveryEl) this.pauseLiveryEl.textContent = `Livery: ${name}`;
   }
 
   setRainOn(on: boolean): void { this.rainBtn.classList.toggle("on", on); }
