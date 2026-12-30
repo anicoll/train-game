@@ -616,8 +616,12 @@ window.addEventListener("keydown", (e) => {
   switch (e.code) {
     case "ArrowUp": hud.setLeverValue(hud.lever + 0.2); break;
     case "ArrowDown": hud.setLeverValue(hud.lever - 0.2); break;
-    case "ArrowLeft": { const a = actionableSwitch(); if (a) requestThrow(a.sw.id, "diverge"); break; }
-    case "ArrowRight": { const a = actionableSwitch(); if (a) requestThrow(a.sw.id, "through"); break; }
+    case "ArrowLeft":
+    case "ArrowRight": {
+      const a = actionableSwitch();
+      if (a) requestThrow(a.sw.id, (e.code === "ArrowLeft") === (route.divergeSide(a.sw.id) === "left") ? "diverge" : "through");
+      break;
+    }
     case "Space": if (!e.repeat) { hornKey = true; setHorn(true); } break;
     case "KeyL": if (!e.repeat) toggleLights(); break;
     case "Enter": case "KeyD": if (!e.repeat) toggleDoors(); break;
@@ -1027,6 +1031,7 @@ function animate(): void {
       selected: sw.selected,
       disabled: mode === "timetable",
       switchId: sw.id,
+      divergeSide: route.divergeSide(sw.id),
     });
   } else {
     hud.setRoutePanel({ visible: false, title: "", divergeLabel: "", throughLabel: "", selected: "through", disabled: false, switchId: -1 });
