@@ -1,10 +1,10 @@
 import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
-import type { SwitchArm, SwitchDef, TrainLoc } from "./track";
+import type { Anchor, SwitchArm, SwitchDef, TrainLoc } from "./track";
 import { BloodSim, BRAKE_DECEL, autoRoute } from "./sim";
 import { gameCamera, type CamMode } from "./cameras";
-import { World } from "./world";
+import { POSTCARDS, World } from "./world";
 import { Scenery } from "./scenery";
 import { Train, LIVERIES } from "./train";
 import { TrainAudio } from "./audio";
@@ -136,6 +136,33 @@ const jobResult = { off: false, dst: -1, ld: -1, od: -1, done: false };
 const JOB_NOUN: Record<string, string> = { Eastfield: "milk crates", "City Central": "parcels", "Pier Head": "beach boxes", "Falls Halt": "hiking packs" };
 function jobNoun(idx: number): string {
   return JOB_NOUN[route.stations[idx].name] ?? "crates";
+}
+// Postcards + stamp book (Phase 3f): persisted bitmasks in
+// localStorage (tg_postcards bits 0..4, tg_stamps bits 0..7 by
+// station index); Blood coll() decides picks. Reset ride never
+// clears either mask. Photo spots are session-only (photoMask),
+// toast-only with no mesh.
+const PK = "tg_postcards", SK = "tg_stamps";
+let postMask = Number(localStorage.getItem(PK) || 0) | 0;
+let stampMask = Number(localStorage.getItem(SK) || 0) | 0;
+const stampNames = route.stations.map((s) => s.name);
+// Photo spots as [name, anchor]; Lake view sits on the mountain
+// viaduct just past the tunnel-2 exit portal (lakeS-21 leaves a
+// 31 m entry gap to the Waterfall postcard at lakeS).
+const PHOTOS: Array<[string, Anchor]> = [
+  ["Lake view", { edge: route.mountainEdge, s: route.mountainLakeS - 21 }],
+  ["Lighthouse", POSTCARDS[1][1]],
+  ["Tunnel exit", { edge: route.mountainEdge, s: route.tunnels[1].s1l }],
+];
+let photoMask = 0;
+// Collect/photo checks use optimistic distAlongPath (shortest
+// graph path, ignoring switch selections): host play always faces
+// canonical +1, so the forward optimistic distance is the
+// drive-through distance for every loop/branch anchor.
+function pop(m: number): number {
+  let n = 0;
+  while (m) m &= m - 1, n++;
+  return n;
 }
 function answerJob(accept: boolean): void {
   if (phase !== "playing" || jobState.od < 0) return;
@@ -377,6 +404,16 @@ function serveAt(idx: number): void {
   hud.setPassengers(passengers);
   audio.celebrate();
   toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!${jobSuffix}${harsh === 2 ? " Bit harsh — ease off the brake next time!" : ""}`);
+  // Stamp book: first serve at a station stamps it (persisted
+  // bitmask). Direct hud.toast bypasses the shared 1.2 s throttle
+  // that the station toast above just consumed.
+  const sn = blood.coll(1, stampMask, idx);
+  if (sn) {
+    stampMask = sn;
+    localStorage.setItem(SK, String(sn));
+    hud.setStamps(sn, stampNames);
+    hud.toast(`Stamped ${stampNames[idx]}! (${pop(sn)}/8)`);
+  }
   if (tutorialStep === 3) tutorialStep = -1;
 }
 
@@ -767,6 +804,31 @@ function stepGame(dt: number): void {
     if (mode === "free") recomputeFreeroamTarget();
   }
 
+  // Photo spots first (once per session, toast only), then
+  // postcards: forward optimistic distance, so a plain
+  // drive-through at any speed collects. Direct hud.toast bypasses
+  // the shared throttle so a same-frame pair never swallows one.
+  for (let i = 0; i < PHOTOS.length; i++) {
+    if (!(photoMask >> i & 1) && route.distAlongPath(loc, PHOTOS[i][1], true) <= 40) {
+      photoMask |= 1 << i;
+      hud.toast(`📸 Photo spot — ${PHOTOS[i][0]}!`);
+    }
+  }
+  for (let i = 0; i < POSTCARDS.length; i++) {
+    if (postMask >> i & 1) continue;
+    const d = route.distAlongPath(loc, POSTCARDS[i][1], true);
+    if (d <= 30) {
+      const nm = blood.coll(0, postMask, i, d);
+      if (nm) {
+        postMask = nm;
+        localStorage.setItem(PK, String(nm));
+        world.setCards(nm);
+        audio.ding();
+        hud.toast(`Postcard! ${POSTCARDS[i][0]} (${pop(nm)}/5)`);
+      }
+    }
+  }
+
   const distT = route.distAlongPath(loc, route.stations[targetIdx].at);
   if (distT < 55) approachSpeed = Math.min(approachSpeed, speedNow());
   if (route.inTunnel(loc) && lightsOn) lightsUsedThisLeg = true;
@@ -1044,6 +1106,7 @@ async function init(): Promise<void> {
   );
   hud.setLiveryName(LIVERIES[liveryIndex].name);
   hud.setMinimap(buildMinimapData());
+  hud.setStamps(stampMask, stampNames);
   blood.init(`${import.meta.env.BASE_URL}sim.wasm`).then(() => {
     hud.setCoreLabel(`Simulation core: ${blood.label}`);
   });
@@ -1052,6 +1115,7 @@ async function init(): Promise<void> {
   world = new World(scene, renderer);
   await world.build(nextFrame);
   scene.add(world.group);
+  world.setCards(postMask);
   world.rememberDry();
   await nextFrame();
 

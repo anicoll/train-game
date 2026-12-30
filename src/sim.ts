@@ -195,6 +195,12 @@ export function jobTransition(ld: number, od: number, ev: number, at: boolean): 
   if (ev === 3) return { ld, od: -1, done: false };
   return { ld, od, done: false };
 }
+// Postcard/stamp bitmask pick (Phase 3f): collect (mode 0) adds bit
+// idx (0..4) only within 30 m inclusive; stamp (mode 1) adds bit idx
+// (0..7). Already-picked and out-of-range return 0. Mirrors Blood
+// collect_pick/stamp_pick/tg_coll.
+const collPick = (mask: number, idx: number, max: number, ok: boolean): number =>
+  idx >= 0 && idx <= max && ok && !(mask >> idx & 1) ? mask | (1 << idx) : 0;
 export interface JobIn { op: number; ev?: number; sc?: number; org?: number; prev?: number; n?: number; at?: boolean; ld: number; od: number }
 export interface JobResult { off: boolean; dst: number; ld: number; od: number; done: boolean }
 
@@ -215,6 +221,7 @@ type WasmExports = {
   tg_jwarn?: (dist_facing: number, in_range: number) => number;
   tg_over?: (speed: number, limit: number) => number;
   tg_job?: (ptr: number, len: number) => number;
+  tg_coll?: (ptr: number, len: number) => number;
   __wasm_call_ctors?: () => void;
   [k: string]: unknown;
 };
@@ -409,6 +416,21 @@ export class BloodSim {
     o.off = inp.op === 0 && jobOffer(inp.ld >= 0, inp.od >= 0, inp.sc ?? 0);
     o.dst = o.off ? jobDestIndex(inp.sc ?? 0, inp.org ?? -1, inp.prev ?? -1, inp.n ?? 0) : -1;
     return o;
+  }
+
+  coll(mode: number, mask: number, idx: number, dist = 0): number {
+    if (this.ex && typeof this.ex.tg_coll === "function") {
+      try {
+        const buf = this.bufView();
+        if (buf) {
+          buf[0] = mode; buf[1] = idx; buf[2] = dist; buf[3] = mask;
+          if (this.ex.tg_coll(this.ptr, 4) === 1) return buf[0] | 0;
+        }
+      } catch {
+        this.faulted();
+      }
+    }
+    return collPick(mask, idx, mode ? 7 : 4, mode ? true : dist >= 0 && dist <= 30);
   }
 
   reverseAllowed(edgeKind: number, facingSpeed: number): boolean {

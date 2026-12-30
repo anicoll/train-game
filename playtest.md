@@ -396,3 +396,20 @@ the clearance sweep.
   219,316 gzip, ALL 21 viewpoints OK (depotSpur now 166 calls at its
   report-only budget), placements identical bar tangent-yaw ≤0.01 rad
   within 2 m of nodes. Remaining units still need JS frugality.
+
+## Phase 3f: Postcards, photo spots, stamp book (2026-12-30)
+- 5 postcards (City Central, Pier Head deck end, Waterfall, Eastfield,
+  Falls Halt): one shared geometry/texture (speed-sign star face),
+  250 m gated, drive-through collect ≤30 m via Blood collect_pick
+  (tg_coll, abi 4/pin 27), tg_postcards persisted. Photo spots x3
+  toast-only once per session. Stamps: serve-to-stamp any of 8 stations,
+  tg_stamps bitmask, pause-menu stamp book (✓/○).
+- Drive (zero errors): Eastfield collect toast + persistence across
+  reload, Eastfield stamp + pause book after reload, all 3 photo toasts
+  fired; screenshots inspected. Other 4 card collects share the proven
+  loop (not each driven). Card spin uncorroborated at ~1 fps.
+- Bundle: landed +213B over gzip limit; lead trim moved the
+  injectPolishStyles string verbatim from hud.ts into style.css (same
+  cascade tail position) → jsGzip 218,258, HUD screenshot verified
+  unchanged. Blood 29/29. Enforced perf gate PASS all 21 viewpoints
+  (lead run after trim; startTrackside 386 calls/297 geoms at budget).

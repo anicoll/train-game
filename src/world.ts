@@ -31,6 +31,22 @@ const smooth = (a: number, b: number, x: number) => {
 // buildTunnelSpan).
 const BRANCH_GATE_M = 250;
 
+// Postcards (Phase 3f): five landmarks, mask bits 0..4 in order,
+// as [name, collect anchor, signed lateral offset along sideAt].
+// Station cards sit 2.4 m to the platform side at 2.4 m height,
+// Pier Head's card floats at the pier deck end (35 m out over the
+// water, deck local +X), and the Waterfall card sits on the
+// lake-viaduct section (mountainLakeS, the track point nearest the
+// lake centre) on the falls side (negative lateral there faces
+// the falls at (-555,-385)).
+export const POSTCARDS: Array<[string, Anchor, number]> = [
+  ["City Central", route.stations[2].at, -2.4],
+  ["Pier Head", route.stations[6].at, -35],
+  ["Waterfall", { edge: route.mountainEdge, s: route.mountainLakeS }, -2.4],
+  ["Eastfield", route.stations[5].at, 2.4],
+  ["Falls Halt", route.stations[7].at, -2.4],
+];
+
 
 interface PassengerAnim {
   fig: THREE.Group;
@@ -123,6 +139,7 @@ export class World {
   // cab's forward frustum, and ungated branch content breaches
   // the perf budgets at the start/Oakham/J-East viewpoints.
   private branchGate: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
+  private cards: THREE.Mesh[] = [];
   private pierMesh: THREE.InstancedMesh | null = null;
   private pierPos: Array<{ x: number; z: number }> = [];
   private waterMat: THREE.MeshStandardMaterial | null = null;
@@ -509,6 +526,33 @@ export class World {
     this.buildSpeedSigns();
     this.buildBufferStop();
     this.buildDepotShed();
+    this.buildPostcards();
+  }
+
+  // Postcard cards (Phase 3f): one shared thin box geometry and one
+  // shared star-badge canvas texture (the speed-sign face) for all
+  // five cards, double-sided basic material. Each card gates at
+  // 250 m via branchGate like branch furniture, so no card uploads
+  // at the start viewpoints; collected cards carry userData.done
+  // and stay hidden forever (the gate honours it in update).
+  private buildPostcards(): void {
+    const geo = new THREE.BoxGeometry(1.6, 1.1, 0.08);
+    const mat = new THREE.MeshBasicMaterial({ map: speedSignTexture("★"), side: THREE.DoubleSide });
+    for (const [, at, lat] of POSTCARDS) {
+      const m = new THREE.Mesh(geo, mat);
+      this.trackPointLoc({ edge: at.edge, s: at.s, dir: 1 }, lat, 2.4, m.position);
+      this.cards.push(m);
+      this.group.add(m);
+      this.branchGate.push({ o: m, x: m.position.x, z: m.position.z, r: BRANCH_GATE_M });
+    }
+  }
+
+  // Hide every card whose bit is set in the mask (startup restore
+  // and per-collect refresh; idempotent).
+  setCards(mask: number): void {
+    this.cards.forEach((c, i) => {
+      if (mask >> i & 1) c.userData.done = true, c.visible = false;
+    });
   }
 
   // Viaduct/causeway piers: one instanced box per pier along an
@@ -1596,9 +1640,12 @@ export class World {
     for (const g of this.branchGate) {
       const dx = tp.x - g.x;
       const dz = tp.z - g.z;
-      const vis = dx * dx + dz * dz < g.r * g.r;
+      const vis = !g.o.userData.done && dx * dx + dz * dz < g.r * g.r;
       if (g.o.visible !== vis) g.o.visible = vis;
     }
+    // Postcards spin slowly, only while gate-visible (collected
+    // cards are done-hidden and never reach this).
+    for (const c of this.cards) if (c.visible) c.rotation.y += dt * 1.2;
     if (this.pierMesh) {
       let nearPier = false;
       for (const pp of this.pierPos) {
