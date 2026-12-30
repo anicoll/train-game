@@ -329,7 +329,6 @@ export class Scenery {
       const blob = (r: number, ox: number, oy: number, oz: number, seed: number) => {
         const geo = new THREE.IcosahedronGeometry(r, 1);
         const pp = geo.attributes.position as THREE.BufferAttribute;
-        const r2 = mulberry32(seed);
         for (let i = 0; i < pp.count; i++) {
           const vx = pp.getX(i); const vy = pp.getY(i); const vz = pp.getZ(i);
           const len = Math.hypot(vx, vy, vz) || 1;
@@ -338,7 +337,6 @@ export class Scenery {
             + 0.1 * Math.sin(dx * 23.1 - dz * 17.3 + seed * 2.0);
           pp.setXYZ(i, vx * f, vy * f * 0.85, vz * f);
         }
-        void r2;
         geo.translate(ox, oy, oz);
         parts.push(geo);
       };
@@ -406,8 +404,8 @@ export class Scenery {
       canopyBuckets[b].push({ m: m4.clone(), c: col.clone() });
       placed++;
     }
-    for (const im of instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat)) this.group.add(im);
-    for (const im of instancedFromBuckets(canopyBuckets, canopyGeo, canopyMat)) this.group.add(im);
+    this.addAll(instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat));
+    this.addAll(instancedFromBuckets(canopyBuckets, canopyGeo, canopyMat));
     const coneGeo = (() => {
       const tiers: THREE.BufferGeometry[] = [];
       const tier = (r: number, h: number, y: number) => {
@@ -440,7 +438,7 @@ export class Scenery {
       coneBuckets[chunkOfXZ(x, z)].push({ m: m4.clone() });
       pc++;
     }
-    for (const im of instancedFromBuckets(coneBuckets, coneGeo, coneMat)) this.group.add(im);
+    this.addAll(instancedFromBuckets(coneBuckets, coneGeo, coneMat));
   }
 
   private buildGrassTufts(): void {
@@ -498,10 +496,7 @@ export class Scenery {
       placed++;
     }
     this.grassMeshes = instancedFromBuckets(buckets, tuftGeo, tuftMat);
-    for (const im of this.grassMeshes) {
-      im.receiveShadow = true;
-      this.group.add(im);
-    }
+    this.addAll(this.grassMeshes, true);
   }
 
   private buildCardTrees(): void {
@@ -563,8 +558,8 @@ export class Scenery {
       trunkBuckets[b].push({ m: m4.clone() });
       placed++;
     }
-    for (const im of instancedFromBuckets(cardBuckets, cardGeo, cardMat)) this.group.add(im);
-    for (const im of instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat, true)) { this.smallMeshes.push(im); this.group.add(im); }
+    this.addAll(instancedFromBuckets(cardBuckets, cardGeo, cardMat));
+    this.addAll(instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat, true), false, true);
   }
 
   private buildBoulders(): void {
@@ -602,6 +597,12 @@ export class Scenery {
         placed++;
       }
     }, undefined, () => { /* boulders are dressing; absence is fine */ });
+  }
+
+  private addAll(meshes: THREE.InstancedMesh[], shadow = false, small = false): void {
+    for (const im of meshes) im.receiveShadow = shadow;
+    if (small) this.smallMeshes.push(...meshes);
+    this.group.add(...meshes);
   }
 
   setGrassVisible(v: boolean): void {
@@ -905,11 +906,7 @@ export class Scenery {
       buckets[chunkOfXZ(x, z)].push({ m: m4.clone(), c: col.clone() });
       placed++;
     }
-    for (const im of instancedFromBuckets(buckets, geo, mat)) {
-      this.smallMeshes.push(im);
-      im.receiveShadow = true;
-      this.group.add(im);
-    }
+    this.addAll(instancedFromBuckets(buckets, geo, mat), true, true);
   }
 
   private buildSkylineWest(): void {
@@ -976,7 +973,7 @@ export class Scenery {
       }
       tops.push({ s, ends });
     }
-    for (const im of instancedFromBuckets(buckets, poleGeo, mat, true)) this.group.add(im);
+    this.addAll(instancedFromBuckets(buckets, poleGeo, mat, true));
     const pts: number[] = [];
     for (let i = 1; i < tops.length; i++) {
       const a = tops[i - 1];
@@ -1045,8 +1042,8 @@ export class Scenery {
         prev = { s, x, y, z };
       }
     }
-    for (const im of instancedFromBuckets(postBuckets, postGeo, mat)) { this.smallMeshes.push(im); im.receiveShadow = true; this.group.add(im); }
-    for (const im of instancedFromBuckets(railBuckets, railGeo, mat)) { this.smallMeshes.push(im); im.receiveShadow = true; this.group.add(im); }
+    this.addAll(instancedFromBuckets(postBuckets, postGeo, mat), true, true);
+    this.addAll(instancedFromBuckets(railBuckets, railGeo, mat), true, true);
   }
 
   private buildSignals(): void {
