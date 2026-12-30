@@ -43,7 +43,6 @@ interface PassengerAnim {
 }
 
 interface StationRig {
-  s: number;
   at: Anchor;
   group: THREE.Group;
   ring: THREE.Mesh;
@@ -67,16 +66,20 @@ function profileStrip(
   s1: number,
   steps: number,
   uvLen = 10,
+  edgeId = -1,
 ): THREE.BufferGeometry {
   const pos: number[] = [];
   const uv: number[] = [];
   const idx: number[] = [];
+  const p = new THREE.Vector3();
+  const sd = new THREE.Vector3();
   for (let i = 0; i <= steps; i++) {
     const s = s0 + (i / steps) * (s1 - s0);
-    const p = route.posAt(s);
-    const side = route.sideAt(s);
+    const l: TrainLoc = edgeId >= 0 ? { edge: edgeId, s, dir: 1 } : route.locAtS(s);
+    route.posAtEdgeS(l.edge, l.s, p);
+    route.sideAt(l, sd);
     for (const [off, dy] of offsets) {
-      pos.push(p.x + side.x * off, p.y + yBase + dy, p.z + side.z * off);
+      pos.push(p.x + sd.x * off, p.y + yBase + dy, p.z + sd.z * off);
       uv.push(s / uvLen, off / uvLen);
     }
     if (i < steps) {
@@ -154,8 +157,7 @@ export class World {
     this.buildTrack();
     await yieldFrame();
     for (const st of route.stations) {
-      if (route.edges[st.at.edge].kind === "main") this.buildStation(st.name, st.s, st.color);
-      else this.buildStationLoc(st);
+      this.buildStationLoc(st);
       await yieldFrame();
     }
     this.buildTunnel();
@@ -407,8 +409,9 @@ export class World {
     const e = new THREE.Euler();
     for (let i = 0; i < count; i++) {
       const s = i * spacing;
-      const p = route.posAt(s);
-      const t = route.tanAt(s);
+      const l = route.locAtS(s);
+      const p = route.posAtLoc(l);
+      const t = route.tanAtCanon(l);
       e.set(0, Math.atan2(t.x, t.z), 0);
       q.setFromEuler(e);
       m4.compose(new THREE.Vector3(p.x, p.y + 0.22, p.z), q, new THREE.Vector3(1, 1, 1));
@@ -437,12 +440,12 @@ export class World {
         const s0 = c * edgeChunk;
         const s1 = Math.min(edge.length, (c + 1) * edgeChunk);
         const steps = Math.max(4, Math.round((s1 - s0) / 4));
-        const ballast = new THREE.Mesh(this.profileStripEdge(eid, ballastProfile, 0.08, s0, s1, steps, 3), ballastMat);
+        const ballast = new THREE.Mesh(profileStrip(ballastProfile, 0.08, s0, s1, steps, 3, eid), ballastMat);
         ballast.receiveShadow = true;
         this.group.add(ballast);
         const chunkMeshes: THREE.Mesh[] = [ballast];
         const rails = new THREE.Mesh(
-          mergeGeoParts(railProfiles.map((profile) => this.profileStripEdge(eid, profile, 0, s0, s1, steps))),
+          mergeGeoParts(railProfiles.map((profile) => profileStrip(profile, 0, s0, s1, steps, 10, eid))),
           railMat,
         );
         rails.receiveShadow = true;
@@ -483,9 +486,23 @@ export class World {
         }
       });
     }
-    this.buildCityPiers();
-    this.buildSeasidePiers();
-    this.buildMountainPiers();
+    // City piers (~30 m spacing, cap 24, >2.5 m clear, 7.5 m across
+    // so the bent reads from chase/cab angles); seaside causeway
+    // piers (~14 m, cap 48, >1.4 m); lake viaduct piers from just
+    // past the tunnel-2 exit portal across the lake basin
+    // (~30 m, cap 20, >2.5 m over the dipped ground).
+    const cityPiers = this.buildPiers(route.cityEdge, 15, route.edges[route.cityEdge].length, 30, 24, 2.5, 7.5, 2.4, false);
+    if (cityPiers) {
+      this.pierMesh = cityPiers;
+      const m4 = new THREE.Matrix4();
+      this.pierPos = [];
+      for (let i = 0; i < cityPiers.count; i++) {
+        cityPiers.getMatrixAt(i, m4);
+        this.pierPos.push({ x: m4.elements[12], z: m4.elements[14] });
+      }
+    }
+    this.buildPiers(route.seasideEdge, 10, route.edges[route.seasideEdge].length, 14, 48, 1.4, 5.6, 1.8, true);
+    this.buildPiers(route.mountainEdge, this.mtnS1l + 12, route.mountainLakeS + 95, 30, 20, 2.5, 6.5, 2.2, true);
     this.buildSeaside();
     this.buildMountainDressing();
     this.buildSwitchVisuals();
@@ -494,107 +511,25 @@ export class World {
     this.buildDepotShed();
   }
 
-  // Edge-local profile strip (branch/spur ribbons): same profile
-  // construction as profileStrip but sampled along one edge.
-  private profileStripEdge(
-    edgeId: number,
-    offsets: Array<[number, number]>,
-    yBase: number,
-    s0: number,
-    s1: number,
-    steps: number,
-    uvLen = 10,
-  ): THREE.BufferGeometry {
-    const pos: number[] = [];
-    const uv: number[] = [];
-    const idx: number[] = [];
-    const loc: TrainLoc = { edge: edgeId, s: 0, dir: 1 };
-    const p = new THREE.Vector3();
-    const sd = new THREE.Vector3();
-    for (let i = 0; i <= steps; i++) {
-      const s = s0 + (i / steps) * (s1 - s0);
-      loc.s = s;
-      route.posAtEdgeS(edgeId, s, p);
-      route.sideAt(loc, sd);
-      for (const [off, dy] of offsets) {
-        pos.push(p.x + sd.x * off, p.y + yBase + dy, p.z + sd.z * off);
-        uv.push(s / uvLen, off / uvLen);
-      }
-      if (i < steps) {
-        const a = i * offsets.length;
-        const b = a + offsets.length;
-        for (let j = 0; j < offsets.length - 1; j++) {
-          idx.push(a + j, b + j, a + j + 1, b + j, b + j + 1, a + j + 1);
-        }
-      }
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
-    g.setIndex(idx);
-    g.computeVertexNormals();
-    return g;
-  }
-
-  // Viaduct piers under the elevated city sections: one instanced
-  // box per pier (~30 m spacing, cap 24), only where the city track
-  // runs more than 2.5 m above the (corridor-adjusted) ground.
-  // Ground here is groundBase, the same formula as
-  // scenery.approxGround, so piers sit on the rendered terrain.
-  private buildCityPiers(): void {
-    const edge = route.edges[route.cityEdge];
+  // Viaduct/causeway piers: one instanced box per pier along an
+  // edge span, only where the track runs more than minClear above
+  // the (corridor-adjusted) ground. Ground here is groundBase,
+  // the same formula as scenery.approxGround, so piers sit on the
+  // rendered terrain. Gate pushes the instanced mesh into
+  // branchGate (city piers gate via pierPos in update instead).
+  private buildPiers(eid: number, sStart: number, sEnd: number, step: number, cap: number, minClear: number, w: number, d: number, gate: boolean): THREE.InstancedMesh | null {
+    const edge = route.edges[eid];
     const geo = new THREE.BoxGeometry(1, 1, 1);
     const mat = std(0x9aa0a3, 0.95, 0.0);
     const mats: THREE.Matrix4[] = [];
-    const loc: TrainLoc = { edge: route.cityEdge, s: 0, dir: 1 };
+    const loc: TrainLoc = { edge: eid, s: 0, dir: 1 };
     const q = new THREE.Quaternion();
     const e = new THREE.Euler();
-    for (let s = 15; s < edge.length && mats.length < 24; s += 30) {
+    for (let s = sStart; s < Math.min(edge.length, sEnd) && mats.length < cap; s += step) {
       loc.s = s;
-      const p = route.posAtEdgeS(route.cityEdge, s, new THREE.Vector3());
+      const p = route.posAtEdgeS(eid, s, new THREE.Vector3());
       const gy = this.groundBase(p.x, p.z).y;
-      if (p.y - gy <= 2.5) continue;
-      const top = p.y - 0.05;
-      const bot = gy - 0.6;
-      const tan = route.tanAtCanon(loc, new THREE.Vector3());
-      e.set(0, Math.atan2(tan.x, tan.z), 0);
-      q.setFromEuler(e);
-      // 7.5 m across (wider than the 5.4 m ballast) so the pier bent
-      // reads from chase/cab angles instead of hiding under it.
-      mats.push(new THREE.Matrix4().compose(
-        new THREE.Vector3(p.x, (top + bot) / 2, p.z), q,
-        new THREE.Vector3(7.5, top - bot, 2.4),
-      ));
-    }
-    if (!mats.length) return;
-    const inst = new THREE.InstancedMesh(geo, mat, mats.length);
-    mats.forEach((m, i) => inst.setMatrixAt(i, m));
-    inst.computeBoundingSphere();
-    inst.castShadow = true;
-    inst.receiveShadow = true;
-    this.group.add(inst);
-    this.pierMesh = inst;
-    this.pierPos = mats.map((m) => ({ x: m.elements[12], z: m.elements[14] }));
-  }
-
-  // Causeway piers under the elevated seaside shore sections:
-  // one instanced box per pier (~14 m spacing, cap 48), only
-  // where the seaside track runs more than 1.4 m above the
-  // (corridor-adjusted) ground. Same groundBase formula as
-  // scenery.approxGround, so piers sit on the rendered terrain.
-  private buildSeasidePiers(): void {
-    const edge = route.edges[route.seasideEdge];
-    const geo = new THREE.BoxGeometry(1, 1, 1);
-    const mat = std(0x9aa0a3, 0.95, 0.0);
-    const mats: THREE.Matrix4[] = [];
-    const loc: TrainLoc = { edge: route.seasideEdge, s: 0, dir: 1 };
-    const q = new THREE.Quaternion();
-    const e = new THREE.Euler();
-    for (let s = 10; s < edge.length && mats.length < 48; s += 14) {
-      loc.s = s;
-      const p = route.posAtEdgeS(route.seasideEdge, s, new THREE.Vector3());
-      const gy = this.groundBase(p.x, p.z).y;
-      if (p.y - gy <= 1.4) continue;
+      if (p.y - gy <= minClear) continue;
       const top = p.y - 0.05;
       const bot = gy - 0.6;
       const tan = route.tanAtCanon(loc, new THREE.Vector3());
@@ -602,64 +537,23 @@ export class World {
       q.setFromEuler(e);
       mats.push(new THREE.Matrix4().compose(
         new THREE.Vector3(p.x, (top + bot) / 2, p.z), q,
-        new THREE.Vector3(5.6, top - bot, 1.8),
+        new THREE.Vector3(w, top - bot, d),
       ));
     }
-    if (!mats.length) return;
+    if (!mats.length) return null;
     const inst = new THREE.InstancedMesh(geo, mat, mats.length);
     mats.forEach((m, i) => inst.setMatrixAt(i, m));
     inst.computeBoundingSphere();
     inst.castShadow = true;
     inst.receiveShadow = true;
     this.group.add(inst);
-    const bs = inst.boundingSphere;
-    if (bs) this.branchGate.push({
-      o: inst, x: bs.center.x, z: bs.center.z, r: BRANCH_GATE_M + bs.radius,
-    });
-  }
-
-  // Lake viaduct piers (Phase 3c): one instanced box per pier
-  // (~30 m spacing, cap 20) on the mountain outbound leg from
-  // just past the tunnel-2 exit portal across the lake basin,
-  // only where the track runs more than 2.5 m above the
-  // (corridor-adjusted) dipped ground. Same groundBase formula
-  // as scenery.approxGround, so piers sit on the rendered
-  // terrain. Gated like the seaside piers.
-  private buildMountainPiers(): void {
-    const edge = route.edges[route.mountainEdge];
-    const geo = new THREE.BoxGeometry(1, 1, 1);
-    const mat = std(0x9aa0a3, 0.95, 0.0);
-    const mats: THREE.Matrix4[] = [];
-    const loc: TrainLoc = { edge: route.mountainEdge, s: 0, dir: 1 };
-    const q = new THREE.Quaternion();
-    const e = new THREE.Euler();
-    const sEnd = route.mountainLakeS + 95;
-    for (let s = this.mtnS1l + 12; s < Math.min(edge.length, sEnd) && mats.length < 20; s += 30) {
-      loc.s = s;
-      const p = route.posAtEdgeS(route.mountainEdge, s, new THREE.Vector3());
-      const gy = this.groundBase(p.x, p.z).y;
-      if (p.y - gy <= 2.5) continue;
-      const top = p.y - 0.05;
-      const bot = gy - 0.6;
-      const tan = route.tanAtCanon(loc, new THREE.Vector3());
-      e.set(0, Math.atan2(tan.x, tan.z), 0);
-      q.setFromEuler(e);
-      mats.push(new THREE.Matrix4().compose(
-        new THREE.Vector3(p.x, (top + bot) / 2, p.z), q,
-        new THREE.Vector3(6.5, top - bot, 2.2),
-      ));
+    if (gate) {
+      const bs = inst.boundingSphere;
+      if (bs) this.branchGate.push({
+        o: inst, x: bs.center.x, z: bs.center.z, r: BRANCH_GATE_M + bs.radius,
+      });
     }
-    if (!mats.length) return;
-    const inst = new THREE.InstancedMesh(geo, mat, mats.length);
-    mats.forEach((m, i) => inst.setMatrixAt(i, m));
-    inst.computeBoundingSphere();
-    inst.castShadow = true;
-    inst.receiveShadow = true;
-    this.group.add(inst);
-    const bs = inst.boundingSphere;
-    if (bs) this.branchGate.push({
-      o: inst, x: bs.center.x, z: bs.center.z, r: BRANCH_GATE_M + bs.radius,
-    });
+    return inst;
   }
 
   // Mountain lake + waterfall dressing (Phase 3c): one water
@@ -1028,7 +922,7 @@ export class World {
   private buildBufferStop(): void {
     const spur = route.edges[route.spurEdge];
     const p = route.posAtEdgeS(route.spurEdge, spur.length, new THREE.Vector3());
-    const tan = route.tanAtCanon({ edge: route.spurEdge, s: spur.length, dir: 1 }, new THREE.Vector3());
+    const tan = route.tanAtCanon({ edge: route.spurEdge, s: spur.length }, new THREE.Vector3());
     const g = new THREE.Group();
     g.position.copy(p);
     g.rotation.y = Math.atan2(tan.x, tan.z);
@@ -1216,26 +1110,9 @@ export class World {
     return out.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, t));
   }
 
-  // Track frame at s: local +Z = tangent (incl. grade), +X = up x tangent,
-  // +Y completes the basis. Platform side is local -X == route.sideAt.
-  private frameQuat(s: number, out = new THREE.Quaternion()): THREE.Quaternion {
-    const t = route.tanAt(s);
-    const x = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), t).normalize();
-    const y = new THREE.Vector3().crossVectors(t, x).normalize();
-    return out.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, t));
-  }
-
-  // World point at route position s, lateral offset along sideAt (platform
+  // World point at a loc, lateral offset along sideAt (platform
   // side positive), dy above the track point. Lateral stays horizontal so
   // distances to the train are constant on grades.
-  private trackPoint(s: number, lat: number, dy: number, out = new THREE.Vector3()): THREE.Vector3 {
-    const p = route.posAt(s, out);
-    const sd = route.sideAt(s);
-    out.set(p.x + sd.x * lat, p.y + dy, p.z + sd.z * lat);
-    return out;
-  }
-
-  // Loc form of trackPoint for runtime paths (station serving).
   private trackPointLoc(loc: TrainLoc, lat: number, dy: number, out = new THREE.Vector3()): THREE.Vector3 {
     const p = route.posAt(loc, out);
     const sd = route.sideAt(loc, this._sd);
@@ -1243,172 +1120,12 @@ export class World {
     return out;
   }
 
-  private buildStation(name: string, s: number, color: string): void {
-    const rnd = mulberry32(1000 + ((s * 10) | 0));
-    // Station furniture is built in world space, segmented along the route
-    // curve: a single rigid group diverges from curved track by metres
-    // (Riverton: 14 m at the train's rear), sending the train through the
-    // platform. Station point s is where the loco centre stops; the train
-    // then spans s+10 .. s-73, and the platform covers the stop zone.
-    const g = new THREE.Group();
-    const brick = pbrMaterial("brick_4", { rx: 3, ry: 1.6, withRoughMap: false, rough: 0.92 });
-    const fq = new THREE.Quaternion();
-    const one = new THREE.Vector3(1, 1, 1);
-    const m4 = new THREE.Matrix4();
-    const segGeo = (sPos: number, lat: number, dy: number, w: number, h: number, len: number): THREE.BufferGeometry => {
-      this.frameQuat(sPos, fq);
-      m4.compose(this.trackPoint(sPos, lat, dy, new THREE.Vector3()), fq, one);
-      const geo = new THREE.BoxGeometry(w, h, len);
-      geo.applyMatrix4(m4);
-      return geo;
-    };
-    const platParts: THREE.BufferGeometry[] = [];
-    const edgeParts: THREE.BufferGeometry[] = [];
-    for (let ds = 44; ds >= -108; ds -= 4) {
-      platParts.push(segGeo(s + ds, 3.6, 0.49, 3.4, 1.18, 4.15));
-      edgeParts.push(segGeo(s + ds, 2.06, 1.11, 0.3, 0.05, 4.15));
-    }
-    const platform = new THREE.Mesh(mergeGeoParts(platParts), pbrMaterial("concrete", { rx: 6, ry: 1 }));
-    platform.receiveShadow = true; platform.castShadow = true;
-    g.add(platform);
-    g.add(new THREE.Mesh(mergeGeoParts(edgeParts), std(0xe8b33a, 0.7)));
-    const roofMat = std(0x4c5560, 0.6, 0.3);
-    this.wetMaterials.push(roofMat);
-    const roofParts: THREE.BufferGeometry[] = [];
-    for (let ds = 10; ds >= -74; ds -= 8) {
-      roofParts.push(segGeo(s + ds, 4.15, 3.55, 3.8, 0.14, 8.2));
-    }
-    const roof = new THREE.Mesh(mergeGeoParts(roofParts), roofMat);
-    roof.castShadow = true;
-    g.add(roof);
-    {
-      const colParts: THREE.BufferGeometry[] = [];
-      const lampParts: THREE.BufferGeometry[] = [];
-      for (let ds = 10; ds >= -74; ds -= 14) {
-        const cp = this.trackPoint(s + ds, 5.05, 2.33, new THREE.Vector3());
-        const cg = new THREE.CylinderGeometry(0.09, 0.09, 2.5, 8);
-        cg.translate(cp.x, cp.y, cp.z);
-        colParts.push(cg);
-        const lp = this.trackPoint(s + ds, 5.05, 3.32, new THREE.Vector3());
-        const lg = new THREE.SphereGeometry(0.16, 10, 8);
-        lg.translate(lp.x, lp.y, lp.z);
-        lampParts.push(lg);
-      }
-      const cols = new THREE.Mesh(mergeGeoParts(colParts), std(0x39414a, 0.5, 0.6));
-      cols.castShadow = true;
-      g.add(cols);
-      g.add(new THREE.Mesh(mergeGeoParts(lampParts), new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffca7a, emissiveIntensity: 0.7 })));
-    }
-    const signMat = new THREE.MeshStandardMaterial({ map: signTexture(name, color), roughness: 0.6 });
-    for (const ds of [-14, -58]) {
-      const sPos = s + ds;
-      const sign = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
-      sign.position.copy(this.trackPoint(sPos, 2.1, 2.9));
-      const lookT = this.trackPoint(sPos, -4, 2.9, new THREE.Vector3());
-      sign.lookAt(lookT.x, lookT.y, lookT.z);
-      g.add(sign);
-      const back = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
-      back.position.copy(this.trackPoint(sPos, 4.35, 2.9));
-      const lookB = this.trackPoint(sPos, 10, 2.9, new THREE.Vector3());
-      back.lookAt(lookB.x, lookB.y, lookB.z);
-      g.add(back);
-    }
-    {
-      const sB = s - 40;
-      const bGrp = new THREE.Group();
-      bGrp.position.copy(this.trackPoint(sB, 9.3, 1.8));
-      bGrp.quaternion.copy(this.frameQuat(sB, new THREE.Quaternion()));
-      const building = new THREE.Mesh(new RoundedBoxGeometry(4.5, 4.2, 10, 2, 0.08), brick);
-      building.castShadow = true; building.receiveShadow = true;
-      bGrp.add(building);
-      const broof = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 3.4, 1.7, 4, 1), pbrMaterial("clay_roof_tiles", { rx: 4, ry: 2 }));
-      broof.rotation.y = Math.PI / 4;
-      broof.scale.set(1, 1, 1.9);
-      broof.position.set(0, 2.9, 0);
-      broof.castShadow = true;
-      bGrp.add(broof);
-      g.add(bGrp);
-    }
-    {
-      const benchParts: THREE.BufferGeometry[] = [];
-      for (let i = 0; i < 5; i++) {
-        benchParts.push(segGeo(s - 64 + i * 13, 4.7, 1.5, 0.55, 0.12, 2.2));
-      }
-      const benches = new THREE.Mesh(mergeGeoParts(benchParts), std(0x5a4632, 0.85));
-      benches.castShadow = true;
-      g.add(benches);
-    }
-    {
-      const fenceMat = std(0x5a4632, 0.9);
-      const fenceParts: THREE.BufferGeometry[] = [];
-      for (let ds = 44; ds >= -106; ds -= 3) {
-        const pp = this.trackPoint(s + ds, 5.85, 1.5, new THREE.Vector3());
-        const post = new THREE.BoxGeometry(0.09, 1.15, 0.09);
-        post.translate(pp.x, pp.y, pp.z);
-        fenceParts.push(post);
-      }
-      for (let ds = 41; ds >= -103; ds -= 6) {
-        fenceParts.push(segGeo(s + ds, 5.85, 1.45, 0.05, 0.09, 6.1));
-        fenceParts.push(segGeo(s + ds, 5.85, 1.85, 0.05, 0.09, 6.1));
-      }
-      const fence = new THREE.Mesh(mergeGeoParts(fenceParts), fenceMat);
-      fence.castShadow = true;
-      g.add(fence);
-    }
-    const sigGroup = new THREE.Group();
-    sigGroup.position.copy(this.trackPoint(s + 52, -2.7, 0));
-    sigGroup.quaternion.copy(this.frameQuat(s + 52, new THREE.Quaternion()));
-    const sigPole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.9, 8), std(0x8a9099, 0.5, 0.7));
-    sigPole.position.y = 1.95;
-    sigPole.castShadow = true;
-    sigGroup.add(sigPole);
-    const sigHead = new THREE.Mesh(new THREE.BoxGeometry(0.44, 1.0, 0.3), std(0x14171a, 0.6, 0.3));
-    sigHead.position.y = 3.45;
-    sigHead.castShadow = true;
-    sigGroup.add(sigHead);
-    const mkLamp = (y: number, color: number) => {
-      const m = new THREE.MeshStandardMaterial({ color: 0x20181a, emissive: color, emissiveIntensity: 0.08, roughness: 0.4 });
-      const lampMesh = new THREE.Mesh(new THREE.CircleGeometry(0.115, 18), m);
-      lampMesh.position.set(0, y, -0.16);
-      lampMesh.rotation.y = Math.PI;
-      sigGroup.add(lampMesh);
-      return m;
-    };
-    const sigGreenMat = mkLamp(3.68, 0x2aff66);
-    const sigRedMat = mkLamp(3.24, 0xff2a1a);
-    g.add(sigGroup);
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.95, 1.3, 40),
-      new THREE.MeshBasicMaterial({ color: 0x7fe388, transparent: true, opacity: 0.0, side: THREE.DoubleSide }),
-    );
-    ring.position.copy(this.trackPoint(s, 3.55, 1.12));
-    ring.quaternion.copy(this.frameQuat(s, new THREE.Quaternion()))
-      .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2));
-    g.add(ring);
-    const waiting: THREE.Group[] = [];
-    const nWait = 4 + ((rnd() * 4) | 0);
-    for (let i = 0; i < nWait; i++) {
-      const fig = this.figure(rnd);
-      const sPos = s - 72 + rnd() * 64;
-      fig.position.copy(this.trackPoint(sPos, 2.7 + rnd() * 2.1, 1.08));
-      const sdW = route.sideAt(sPos);
-      fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
-      fig.userData.s = sPos;
-      fig.userData.loc = route.locAtS(sPos);
-      fig.userData.baseY = fig.position.y;
-      g.add(fig);
-      waiting.push(fig);
-    }
-    this.group.add(g);
-    this.stations.push({ s, at: route.locAtS(s), group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
-  }
 
-  // Loc-anchored twin of buildStation for off-loop stations
-  // (Eastfield on the branch): identical furniture laid out by
-  // facing-distance offsets from the station anchor.
+  // Station builder: furniture laid out by facing-distance
+  // offsets from the station anchor.
   private buildStationLoc(st: StationDef): void {
     const anchorLoc: TrainLoc = { edge: st.at.edge, s: st.at.s, dir: 1 };
-    const rnd = mulberry32(1000 + ((st.s * 10) | 0));
+    const rnd = mulberry32(1000 + ((((route.edges[st.at.edge].s0 + st.at.s) % route.length) * 10) | 0));
     const g = new THREE.Group();
     const brick = pbrMaterial("brick_4", { rx: 3, ry: 1.6, withRoughMap: false, rough: 0.92 });
     const fq = new THREE.Quaternion();
@@ -1558,14 +1275,13 @@ export class World {
       fig.position.copy(tp(l, 2.7 + rnd() * 2.1, 1.08));
       const sdW = route.sideAt(l);
       fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
-      fig.userData.s = dsPos;
       fig.userData.loc = { ...l };
       fig.userData.baseY = fig.position.y;
       g.add(fig);
       waiting.push(fig);
     }
     this.group.add(g);
-    this.stations.push({ s: st.s, at: st.at, group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
+    this.stations.push({ at: st.at, group: g, ring, waiting, anims: [], sigRed: sigRedMat, sigGreen: sigGreenMat });
   }
 
   serveStation(idx: number, trainLoc: TrainLoc): { boarded: number; alighted: number } {
@@ -1575,7 +1291,7 @@ export class World {
     for (const off of [0, -21, -42, -63]) for (const dz of [-5.4, 5.4]) doorLocs.push(route.locAhead(trainLoc, off + dz));
     let boarded = 0;
     for (const fig of rig.waiting) {
-      const fsLoc = (fig.userData.loc as Anchor) ?? route.locAtS(fig.userData.s as number);
+      const fsLoc = fig.userData.loc as Anchor;
       let best = doorLocs[0];
       let bd = Infinity;
       for (const dl of doorLocs) { const d = Math.abs(route.signedDistTo(dl, fsLoc)); if (d < bd) { bd = d; best = dl; } }
@@ -1627,7 +1343,6 @@ export class World {
       fig.position.copy(this.trackPointLoc(l, (2.7 + rnd() * 2.1) * route.stations[idx].side, 1.08));
       const sdW = route.sideAt(l);
       fig.rotation.y = Math.atan2(-sdW.x, -sdW.z);
-      fig.userData.s = dsPos;
       fig.userData.loc = { ...l };
       fig.userData.baseY = fig.position.y;
       rig.group.add(fig);
@@ -1681,7 +1396,7 @@ export class World {
       const ringParts: THREE.BufferGeometry[] = [];
       for (let sPos = s0 + 8; sPos < s1 - 4; sPos += 11) {
         const pp = route.posAtEdgeS(span.edge, sPos, new THREE.Vector3());
-        const tt = route.tanAtCanon({ edge: span.edge, s: sPos, dir: 1 }, new THREE.Vector3());
+        const tt = route.tanAtCanon({ edge: span.edge, s: sPos }, new THREE.Vector3());
         const ringGeo = new THREE.TorusGeometry(5.56, 0.09, 6, 22, Math.PI);
         const m4 = new THREE.Matrix4().compose(
           new THREE.Vector3(pp.x, pp.y + 0.1, pp.z),
@@ -1726,7 +1441,7 @@ export class World {
     const lats = [-70, -58, -48, -39, -31, -24, -18, -13, -9, -6, -3, 0, 3, 6, 9, 13, 18, 24, 31, 39, 48, 58, 70];
     const hillPoint = (sPos: number, lat: number, out: THREE.Vector3): THREE.Vector3 => {
       const p = route.posAtEdgeS(span.edge, sPos, out);
-      const sd = route.sideAt({ edge: span.edge, s: sPos, dir: 1 });
+      const sd = route.sideAt({ edge: span.edge, s: sPos });
       const x = p.x + sd.x * lat;
       const z = p.z + sd.z * lat;
       let y = this.groundBase(x, z).y + domeAt(sPos, lat);
@@ -1745,7 +1460,7 @@ export class World {
         for (const lat of lats) {
           hillPoint(sPos, lat, tmp);
           hPos.push(tmp.x, tmp.y, tmp.z);
-          hUv.push((span.s0 + (sPos - s0)) / 2.2, lat / 2.2);
+          hUv.push((route.edges[span.edge].s0 + sPos) / 2.2, lat / 2.2);
         }
         if (i > 0) {
           const a = (i - 1) * lats.length;
@@ -1905,24 +1620,18 @@ export class World {
     this.syncSwitchVisuals();
     for (let i = 0; i < this.stations.length; i++) {
       const rig = this.stations[i];
-      let vis: boolean;
-      if (route.edges[rig.at.edge].kind === "main") {
-        const fwdSt = route.wrap(rig.s - route.masterSOf(trainLoc));
-        vis = Math.min(fwdSt, route.length - fwdSt) < 650;
-      } else {
-        // Off-loop station (Eastfield/Pier Head): shortest graph
-        // distance either facing, tighter radius so it never
-        // draws from the start viewpoint. 400 m keeps Pier Head
-        // (441 m flipped from Sunnybrook, with its beach figures)
-        // out of the start trackside frustum while Eastfield
-        // (~230 m flipped) is unaffected.
-        this._flipLoc.edge = trainLoc.edge;
-        this._flipLoc.s = trainLoc.s;
-        this._flipLoc.dir = trainLoc.dir === 1 ? -1 : 1;
-        const d1 = route.distAlongPath(trainLoc, rig.at, true);
-        const d2 = route.distAlongPath(this._flipLoc, rig.at, true);
-        vis = Math.min(d1, d2) < 400;
-      }
+      // Station range gate: shortest graph distance either
+      // facing. Main-loop rigs use 650 m; off-loop rigs
+      // (Eastfield/Pier Head) 400 m, tighter so Pier Head
+      // (441 m flipped from Sunnybrook, with its beach figures)
+      // stays out of the start trackside frustum while Eastfield
+      // (~230 m flipped) is unaffected.
+      this._flipLoc.edge = trainLoc.edge;
+      this._flipLoc.s = trainLoc.s;
+      this._flipLoc.dir = trainLoc.dir === 1 ? -1 : 1;
+      const d1 = route.distAlongPath(trainLoc, rig.at, true);
+      const d2 = route.distAlongPath(this._flipLoc, rig.at, true);
+      const vis = Math.min(d1, d2) < (route.edges[rig.at.edge].kind === "main" ? 650 : 400);
       if (rig.group.visible !== vis) rig.group.visible = vis;
       if (rig.anims.length > 0) this.passengersAnimating = true;
       rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 : 0.08;

@@ -377,3 +377,22 @@ the clearance sweep.
   at budget). depotSpur report-only 171>166 calls (shed in view there,
   informational). Dist gzip headroom now only ~300 bytes of 220kB —
   remaining units must be JS-frugal. Blood 24/24, build ok.
+
+## Phase 3e: Freeroam jobs + legacy shim removal (2026-12-30)
+- Jobs (freeroam only): doors-serve offers (alternating) a carry job —
+  origin-flavoured noun (milk crates/parcels/beach boxes/hiking packs/
+  crates) to a Blood-chosen destination (never origin/previous, swept
+  −20..40 in tests). Accept shows merged crate stack on last carriage
+  roof; serve at destination delivers (toast + ding). Blood tg_job
+  (abi stays 4, pin 27, priv helpers), 27/27 tests. Browser: offer card,
+  accept→crates visible, decline clears, timetable inert — all PASS;
+  deliver-in-browser unverified (SwiftShader starves the leg; Blood
+  truth table substitutes). Crate mesh hidden unless loaded (perf
+  viewpoints upload nothing).
+- Bundle: jobs landed at jsGzip 220,798 (+798 over). Lead fix (not a
+  budget raise): deleted the legacy scalar route shim — callers migrated
+  to loc/edge APIs (locAtS kept slim for ?s=), scalar overloads/getters/
+  nearestTrack().s removed, plus pier/profileStrip dedups. Result
+  219,316 gzip, ALL 21 viewpoints OK (depotSpur now 166 calls at its
+  report-only budget), placements identical bar tangent-yaw ≤0.01 rad
+  within 2 m of nodes. Remaining units still need JS frugality.

@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { route, MOUNTAIN_LAKE } from "./track";
-import type { Anchor, TrainLoc } from "./track";
+import type { Anchor, CrossingDef, TrainLoc } from "./track";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture, leafCardTexture, crossingMarkingTexture } from "./textures";
@@ -67,10 +67,19 @@ const _tunSpans = route.tunnels.map((span, i) => {
     mid: route.posAtLoc(midLoc, new THREE.Vector3()),
     tan: route.tanAtCanon(midLoc, new THREE.Vector3()),
     side: route.sideAt(midLoc, new THREE.Vector3()),
-    along0: i === 0 ? 132 : span.len / 2 + 48,
+    along0: i === 0 ? 132 : (span.s1l - span.s0l) / 2 + 48,
     perp0: 80,
   };
 });
+
+// Master-ring positions (edge.s0 + edge-local s, wrapped) used by
+// the lineside-clearance ring checks below.
+const _ringS = (at: Anchor) => (route.edges[at.edge].s0 + at.s) % route.length;
+const _stRing = route.stations.map((st) => _ringS(st.at));
+const _crRing = route.crossings.map((c) => _ringS(c.at));
+const _tunR0 = _ringS(route.tunnels[0].a0);
+const _tunR1 = _ringS(route.tunnels[0].a1);
+const _d2t = (x: number, z: number) => route.nearestTrack(x, z).d;
 // True inside any tunnel hill footprint (+margin) or the lake
 // water area: scatter must stay out, or trees/boulders bury
 // into the hill shells or stand in the lake.
@@ -96,7 +105,7 @@ export function inTunnelHill(x: number, z: number, alongSemi = 132, perpSemi = 8
 // to 20%, so the corridor's instanced buckets empty and stop
 // drawing at the Oakham/J-East viewpoints. Hash-based where
 // partial, like the Sunnybrook tuft trim.
-const _oakPos = route.posAt(route.stations.find((s) => s.name === "Oakham")!.s);
+const _oakPos = route.posAtLoc(route.stations.find((s) => s.name === "Oakham")!.at);
 const OAK_CUT_R2 = 350 * 350;
 const OAK_CUT_R2_WIDE = 400 * 400;
 function inOakCut(x: number, z: number): boolean {
@@ -198,7 +207,6 @@ interface CarRig {
 }
 
 interface CrossingRig {
-  s: number;
   at: Anchor;
   group: THREE.Group;
   px: number;
@@ -262,7 +270,7 @@ export class Scenery {
     this.buildSignals();
     await yieldFrame();
     for (const c of route.crossings) {
-      this.buildCrossing(c.s);
+      this.buildCrossing(c);
       await yieldFrame();
     }
     this.buildRain();
@@ -282,8 +290,8 @@ export class Scenery {
 
   private onRoad(x: number, z: number): boolean {
     for (const c of route.crossings) {
-      const p = route.posAt(c.s);
-      const side = route.sideAt(c.s);
+      const p = route.posAtLoc(c.at);
+      const side = route.sideAt(c.at);
       const dx = x - p.x;
       const dz = z - p.z;
       const along = dx * side.x + dz * side.z;
@@ -357,8 +365,9 @@ export class Scenery {
     }
     while (placed < N) {
       const sPos = rnd() * route.length;
-      const p = route.posAt(sPos);
-      const side = route.sideAt(sPos);
+      const l = route.locAtS(sPos);
+      const p = route.posAtLoc(l);
+      const side = route.sideAt(l);
       const off = (10 + rnd() * 20) * (rnd() > 0.5 ? 1 : -1);
       const x = p.x + side.x * off;
       const z = p.z + side.z * off;
@@ -440,15 +449,16 @@ export class Scenery {
     // 20% (hash-based) and tufts within 350 m of Oakham station
     // (approach corridor) are removed, which empties the
     // corridor tuft buckets that otherwise draw at Oakham.
-    const sunnyPos = route.posAt(route.stations[0].s);
+    const sunnyPos = route.posAtLoc(route.stations[0].at);
     while (placed < COUNT && guard++ < COUNT * 6) {
       const sPos = rnd() * route.length;
-      const pp = route.posAt(sPos);
-      const side = route.sideAt(sPos);
+      const l = route.locAtS(sPos);
+      const pp = route.posAtLoc(l);
+      const side = route.sideAt(l);
       const off = (2.5 + 30 * Math.pow(rnd(), 1.9)) * (rnd() > 0.5 ? 1 : -1);
       const x = pp.x + side.x * off;
       const z = pp.z + side.z * off;
-      if (route.inTunnel(sPos) || inTunnelHill(x, z)) continue;
+      if (route.inTunnel(l) || inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       const dx0 = x - sunnyPos.x;
       const dz0 = z - sunnyPos.z;
@@ -506,20 +516,21 @@ export class Scenery {
       let z: number;
       if (rnd() < 0.7) {
         const sPos = rnd() * route.length;
-        const pp = route.posAt(sPos);
-        const side = route.sideAt(sPos);
+        const l = route.locAtS(sPos);
+        const pp = route.posAtLoc(l);
+        const side = route.sideAt(l);
         const off = (12 + 52 * Math.pow(rnd(), 1.4)) * (rnd() > 0.5 ? 1 : -1);
         x = pp.x + side.x * off;
         z = pp.z + side.z * off;
-        if (route.inTunnel(sPos) || route.nearTunnelAhead(sPos, 30)) continue;
+        if (route.inTunnel(l) || route.nearTunnelAhead(l, 30)) continue;
       } else {
         x = -760 + rnd() * 1520;
         z = -760 + rnd() * 1520;
-        if (route.distToTrack(x, z) < 24) continue;
+        if (_d2t(x, z) < 24) continue;
       }
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
-      if (route.distToTrack(x, z) < 13) continue;
+      if (_d2t(x, z) < 13) continue;
       if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
       if (inSea(x, gy)) { placed++; continue; }
@@ -555,8 +566,9 @@ export class Scenery {
       let guard = 0;
       while (placed < 7 && guard++ < 300) {
         const sPos = rnd() * route.length;
-        const pp = route.posAt(sPos);
-        const side = route.sideAt(sPos);
+        const l = route.locAtS(sPos);
+        const pp = route.posAtLoc(l);
+        const side = route.sideAt(l);
         const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
         const x = pp.x + side.x * off;
         const z = pp.z + side.z * off;
@@ -584,8 +596,8 @@ export class Scenery {
   private buildTownAt(stIdx: number, houseCount: number, spread: number, seed: number, dist: number): void {
     const rnd = mulberry32(seed);
     const st2 = route.stations[stIdx];
-    const sp = route.posAt(st2.s);
-    const side = route.sideAt(st2.s);
+    const sp = route.posAtLoc(st2.at);
+    const side = route.sideAt(st2.at);
     const outward = (sp.x * side.x + sp.z * side.z >= 0 ? 1 : -1);
     const cx = sp.x + side.x * outward * dist;
     const cz = sp.z + side.z * outward * dist;
@@ -607,7 +619,7 @@ export class Scenery {
     while (houses < houseCount && guard++ < 1200) {
       const x = cx + (rnd() - 0.5) * spread;
       const z = cz + (rnd() - 0.5) * spread;
-      if (route.distToTrack(x, z) < 26 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
+      if (_d2t(x, z) < 26 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
       const gy = approxGround(x, z);
       const w = 6 + rnd() * 4;
       const h = 3 + rnd() * 2.4;
@@ -733,7 +745,7 @@ export class Scenery {
         const out = 38 + rnd() * 78;
         const x = base.x + dirx * out + tn.x * along;
         const z = base.z + dirz * out + tn.z * along;
-        if (route.distToTrack(x, z) < 32) continue;
+        if (_d2t(x, z) < 32) continue;
         const w = 16 + rnd() * 16;
         const h = 22 + rnd() * rnd() * 55;
         const gy = approxGround(x, z);
@@ -753,14 +765,15 @@ export class Scenery {
   }
 
   private ringDiff(a: number, b: number): number {
-    const fwd = route.distAlongPath(route.locAtS(a), route.locAtS(b), true);
+    let fwd = (b - a) % route.length;
+    if (fwd < 0) fwd += route.length;
     return Math.min(fwd, route.length - fwd);
   }
 
   private linesideClear(s: number): boolean {
-    for (const st of route.stations) if (this.ringDiff(s, st.s) < 55) return false;
-    for (const c of route.crossings) if (this.ringDiff(s, c.s) < 13) return false;
-    if (s > route.tunnel.s0 - 6 && s < route.tunnel.s1 + 6) return false;
+    for (const r of _stRing) if (this.ringDiff(s, r) < 55) return false;
+    for (const r of _crRing) if (this.ringDiff(s, r) < 13) return false;
+    if (s > _tunR0 - 6 && s < _tunR1 + 6) return false;
     return true;
   }
 
@@ -774,7 +787,7 @@ export class Scenery {
     while (accepted < 44 && guard++ < 700) {
       const x = -720 + rnd() * 1440;
       const z = -720 + rnd() * 1440;
-      if (route.distToTrack(x, z) < 42) continue;
+      if (_d2t(x, z) < 42) continue;
       if (inTunnelHill(x, z, 175, 120)) continue;
       if (this.onRoad(x, z)) continue;
       if (Math.hypot(x - 820, z + 740) < 230 || Math.hypot(x + 780, z + 560) < 210) continue;
@@ -836,19 +849,20 @@ export class Scenery {
       let z: number;
       if (rnd() < 0.72) {
         const sPos = rnd() * route.length;
-        const p = route.posAt(sPos);
-        const side = route.sideAt(sPos);
+        const l = route.locAtS(sPos);
+        const p = route.posAtLoc(l);
+        const side = route.sideAt(l);
         const off = (6 + 36 * Math.pow(rnd(), 1.5)) * (rnd() > 0.5 ? 1 : -1);
         x = p.x + side.x * off;
         z = p.z + side.z * off;
-        if (route.inTunnel(sPos) && Math.abs(off) < 18) continue;
+        if (route.inTunnel(l) && Math.abs(off) < 18) continue;
         let nearStation = false;
-        for (const st of route.stations) if (this.ringDiff(sPos, st.s) < 26) { nearStation = true; break; }
+        for (const r of _stRing) if (this.ringDiff(sPos, r) < 26) { nearStation = true; break; }
         if (nearStation) continue;
       } else {
         x = -760 + rnd() * 1520;
         z = -760 + rnd() * 1520;
-        if (route.distToTrack(x, z) < 14) continue;
+        if (_d2t(x, z) < 14) continue;
       }
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
@@ -916,8 +930,9 @@ export class Scenery {
     const tops: Array<{ s: number; ends: THREE.Vector3[] }> = [];
     for (let s = 2; s < route.length; s += 47) {
       if (!this.linesideClear(s)) continue;
-      const p = route.posAt(s);
-      const sd = route.sideAt(s);
+      const l = route.locAtS(s);
+      const p = route.posAtLoc(l);
+      const sd = route.sideAt(l);
       const x = p.x - sd.x * 7.4;
       const z = p.z - sd.z * 7.4;
       const gy = approxGround(x, z);
@@ -978,9 +993,10 @@ export class Scenery {
       let prev: { s: number; x: number; y: number; z: number } | null = null;
       for (let s = 0; s < route.length; s += step) {
         if (!this.linesideClear(s)) { prev = null; continue; }
-        const p = route.posAt(s);
-        const sd = route.sideAt(s);
-        const tn = route.tanAt(s);
+        const l = route.locAtS(s);
+        const p = route.posAtLoc(l);
+        const sd = route.sideAt(l);
+        const tn = route.tanAtCanon(l);
         const x = p.x + sd.x * 5.4 * sign;
         const z = p.z + sd.z * 5.4 * sign;
         const y = approxGround(x, z);
@@ -1041,13 +1057,14 @@ export class Scenery {
     template.add(lampB);
     for (let i = 0; i < 8; i++) {
       const s = (0.075 + i * 0.117) * route.length;
-      if (route.inTunnel(s)) continue;
+      const l = route.locAtS(s);
+      if (route.inTunnel(l)) continue;
       let nearStation = false;
-      for (const st of route.stations) if (this.ringDiff(s, st.s) < 70) { nearStation = true; break; }
+      for (const r of _stRing) if (this.ringDiff(s, r) < 70) { nearStation = true; break; }
       if (nearStation) continue;
-      const p = route.posAt(s);
-      const sd = route.sideAt(s);
-      const tn = route.tanAt(s);
+      const p = route.posAtLoc(l);
+      const sd = route.sideAt(l);
+      const tn = route.tanAtCanon(l);
       const x = p.x + sd.x * 4.7;
       const z = p.z + sd.z * 4.7;
       const sig = template.clone(true);
@@ -1095,11 +1112,12 @@ export class Scenery {
     return g;
   }
 
-  private buildCrossing(s: number): void {
+  private buildCrossing(c: CrossingDef): void {
+    const s = (route.edges[c.at.edge].s0 + c.at.s) % route.length;
     const rnd = mulberry32(3000 + ((s * 7) | 0));
-    const p = route.posAt(s);
-    const t = route.tanAt(s);
-    const side = route.sideAt(s);
+    const p = route.posAtLoc(c.at);
+    const t = route.tanAtCanon(c.at);
+    const side = route.sideAt(c.at);
     const g = new THREE.Group();
     g.position.set(p.x, p.y, p.z);
     g.rotation.order = "YXZ";
@@ -1146,7 +1164,7 @@ export class Scenery {
       g.add(new THREE.Mesh(mergeGeometries(markParts)!, new THREE.MeshStandardMaterial({ color: 0xe0dbc6, roughness: 0.82 })));
     }
     const rig: CrossingRig = {
-      s, at: route.locAtS(s), group: g, px: p.x, py: p.y, pz: p.z, sideX: side.x, sideZ: side.z,
+      at: c.at, group: g, px: p.x, py: p.y, pz: p.z, sideX: side.x, sideZ: side.z,
       barriers: [], lightMats: [], cars: [], active: false, angle: 0,
     };
     const postStaticMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45 });
