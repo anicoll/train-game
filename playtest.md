@@ -426,3 +426,20 @@ the clearance sweep.
   UI + hint, tg_tod pref preserved); freeroam reload restores pref.
   No Blood changes (29/29). Perf gate green (day counts unchanged);
   jsGzip 219,866 (134B headroom — bundle is now tight by design).
+
+## Critic wave 1 (2026-12-31, frozen build 0b230a6)
+Fresh critics played with real input (Chromium/SwiftShader, reports in
+critics/wave1-expansion-{timetable,freeroam}.md, screenshots inspected):
+- Timetable critic Overall 4/10 (visual 4, play 5, env 3, motion 3, UI 4;
+  perf 2 as-observed-SwiftShader only, real-GPU unverified). Loop works
+  (Oakham serve +2 stars/+5 pax real-input), zero page errors.
+- Freeroam critic Overall 4/10 capped by a BLOCKER: Eastfield branch
+  unreachable by driving — J-City→J-East gap 62 m < 84 m lock extent and
+  only nearest junction actionable (8 locked refusals). Spur reverse/
+  livery, job offer/accept, stamps, night readability all worked.
+- Shared majors: pause menu overflows 800×500; timetable junction panels
+  block view + banner names Eastfield while target is Oakham; missed stop
+  silent; coach brake prompt sticks from 500 m; stopping marker unseen in
+  cab; toast throttle swallows action confirmations; speed readout
+  hidden/duplicated at small viewport; serve payoff framing poor.
+Fix wave dispatched (J-City move + lock semantics + ranked majors).

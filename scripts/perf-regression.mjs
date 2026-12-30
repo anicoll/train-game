@@ -75,7 +75,7 @@ const VIEWPOINTS = [
   { name: "depotSpur", frac: "spur:0.55", reportOnly: true },
   { name: "cityApproach", frac: "city:0.20", reportOnly: true },
   { name: "cityCentral", frac: "city:0.35", reportOnly: true },
-  { name: "junctionCity", frac: "0.254", reportOnly: true },
+  { name: "junctionCity", frac: "0.230", reportOnly: true },
   { name: "seasideApproach", frac: "seaside:0.18", reportOnly: true },
   { name: "pierHead", frac: "seaside:0.45", reportOnly: true },
   { name: "junctionSea", frac: "0.854", reportOnly: true },

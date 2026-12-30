@@ -266,8 +266,6 @@ export class Hud {
         <text class="speedTickLabel" x="88" y="93" text-anchor="middle">25</text>
         <text class="speedTickLabel" x="150" y="67" text-anchor="middle">50</text>
         <text class="speedTickLabel" x="212" y="93" text-anchor="middle">75</text>
-        <text x="34" y="148" fill="#fff" font-size="15" font-weight="800">slow</text>
-        <text x="232" y="148" fill="#fff" font-size="15" font-weight="800">fast</text>
       </svg>
       <div id="speedNum">0</div><div id="speedUnit">km/h</div><div id="speedLimit">LIMIT</div>`;
     this.speedArc = speedo.querySelector("#speedArc")!;
@@ -430,14 +428,6 @@ export class Hud {
     this.syncLevers();
   }
 
-  setPower(v: number): void {
-    this.setLeverValue(THREEClamp(v));
-  }
-
-  setBrake(v: number): void {
-    this.setLeverValue(-THREEClamp(v));
-  }
-
   resetLevers(): void {
     this.lever = 0;
     this.power = 0;
@@ -478,7 +468,7 @@ export class Hud {
     if (next !== c.next) { c.next = next; this.stNextEl.textContent = next; }
     const pct = Math.round(progress * 100);
     if (pct !== c.pct) { c.pct = pct; this.stBar.style.width = `${pct}%`; }
-    const meta = inZone ? "You are in the green zone — stop here!" : `${Math.max(0, Math.round(metres))} m to go`;
+    const meta = inZone ? "You are in the green zone — stop here!" : metres < 0 ? "No station here!" : `${Math.max(0, Math.round(metres))} m to go`;
     if (meta !== c.meta) { c.meta = meta; this.stMeta.textContent = meta; }
     if (inZone !== c.zone) { c.zone = inZone; this.stCard.classList.toggle("inzone", inZone); }
   }
@@ -514,7 +504,10 @@ export class Hud {
     this.routeCache = key;
     this.routeSwitchId = state.switchId;
     this.routePanel.style.display = state.visible ? "" : "none";
-    if (!state.visible) return;
+    if (!state.visible) {
+      if (state.switchId >= 0) this.setJunctionSelected(state.switchId, state.selected);
+      return;
+    }
     this.routeTitle.textContent = state.title;
     this.btnRouteDiverge.textContent = `◀ ${state.divergeLabel}`;
     this.btnRouteThrough.textContent = `${state.throughLabel} ▶`;
@@ -777,6 +770,3 @@ export class Hud {
   }
 }
 
-function THREEClamp(v: number): number {
-  return Math.min(1, Math.max(0, v));
-}

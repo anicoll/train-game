@@ -207,15 +207,17 @@ class TrackGraph {
     const names = ["Sunnybrook", "Oakham", "Riverton", "Hillcrest"];
     const colors = ["#14555a", "#9e2b25", "#2d5a3d", "#7a4a8c"];
     const fracs = [0.02, 0.27, 0.52, 0.785];
-    // Junction mileposts: J-City at master s=655 (splits the
-    // Oakham -> J-East main edge), J-East u~0.34, rejoin u~0.60,
+    // Junction mileposts: J-City at master s=605 (splits the
+    // Oakham -> J-East main edge, 112 m before J-East so the
+    // Eastfield panel window opens after passing J-City),
+    // J-East u~0.34, rejoin u~0.60,
     // J-Sea at master s=1900 (splits the Hillcrest -> Sunnybrook
     // main edge; probed position (-379, -2.88, 124)), J-Mtn at
     // master s=250 (splits the Sunnybrook -> Oakham main edge;
     // probed position (-159, 2.81, -224), 87 m before crossing 1
     // at s=337 on the through arm).
     const junctionSpecs: Array<{ s: number; stationIdx: number }> = [
-      { s: 655, stationIdx: -1 },
+      { s: 605, stationIdx: -1 },
       { s: 0.34 * L, stationIdx: -1 },
       { s: 0.6 * L, stationIdx: -1 },
       { s: 1900, stationIdx: -1 },
@@ -227,7 +229,7 @@ class TrackGraph {
     ].sort((a, b) => a.s - b.s);
     this.nodes = nodeSpecs.map((n, id) => ({ id, s: n.s, stationIdx: n.stationIdx }));
     const sunnyNode = this.nodes.find((n) => n.stationIdx === 0)!;
-    const jCityNode = this.nodes.find((n) => Math.abs(n.s - 655) < 0.5)!;
+    const jCityNode = this.nodes.find((n) => Math.abs(n.s - 605) < 0.5)!;
     const jNode = this.nodes.find((n) => Math.abs(n.s - 0.34 * L) < 0.5)!;
     const rejoinNode = this.nodes.find((n) => Math.abs(n.s - 0.6 * L) < 0.5)!;
     const jSeaNode = this.nodes.find((n) => Math.abs(n.s - 1900) < 0.5)!;
@@ -1000,11 +1002,13 @@ class TrackGraph {
     return this.distAlongPath(fromNode, { edge: loc.edge, s: loc.s });
   }
 
-  // Locked over the node: the node lies within the 84 m train
-  // extent ahead of or behind the loco along the facing path.
+  // Locked only while physically over the node: the loco has
+  // passed it and the tail is still within the 84 m train extent
+  // behind (distPast in [0, 84]). Throwing any time before the
+  // loco reaches the node is allowed, however close.
   isSwitchLocked(loc: TrainLoc, sw: SwitchDef): boolean {
-    if (this.distToSwitchAhead(loc, sw) < SWITCH_LOCK_EXTENT) return true;
-    return this.distPastSwitch(loc, sw) < SWITCH_LOCK_EXTENT;
+    const past = this.distPastSwitch(loc, sw);
+    return past >= 0 && past < SWITCH_LOCK_EXTENT;
   }
 
   // Throw gate primitives + mirror decision (the host prefers the

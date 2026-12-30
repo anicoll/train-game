@@ -522,13 +522,8 @@ export class Train {
     g.fillRect(0, 0, 256, 192);
     g.strokeStyle = "rgba(140,190,230,0.35)";
     g.strokeRect(6, 6, 244, 180);
-    g.fillStyle = "#e8f4ff";
-    g.font = "900 72px system-ui";
     g.textAlign = "center";
-    g.fillText(String(Math.round(kmh)), 128, 92);
-    g.font = "700 17px system-ui";
-    g.fillStyle = "#9fd8ff";
-    g.fillText("km/h", 128, 118);
+    void kmh;
     g.fillStyle = "rgba(255,255,255,0.18)";
     g.fillRect(24, 134, 208, 14);
     g.fillStyle = "#57c46a";
@@ -593,10 +588,6 @@ export class Train {
     tft.rotation.y = Math.PI;
     tft.rotation.x = 0.32;
     cab.add(tft);
-    const speedo = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 0.05, 24), deskMat);
-    speedo.rotation.x = Math.PI / 2;
-    speedo.position.set(-0.38, 2.3, HALF - 1.45);
-    cab.add(speedo);
     const aws = new THREE.Mesh(
       new THREE.CircleGeometry(0.062, 24),
       new THREE.MeshStandardMaterial({ map: awsTexture(), emissive: 0xffffff, emissiveMap: awsTexture(), emissiveIntensity: 0.35, roughness: 0.5 }),
