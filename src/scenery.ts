@@ -198,6 +198,16 @@ function instancedFromBuckets(buckets: Placed[][], geo: THREE.BufferGeometry, ma
   return out;
 }
 
+// Hides meshes further than limit metres from the viewer, for things
+// that are only a pixel or two tall by then.
+export function hideFar(meshes: THREE.InstancedMesh[], limit: number, eye: THREE.Vector3): void {
+  for (const im of meshes) {
+    if (!im.boundingSphere) im.computeBoundingSphere();
+    const b = im.boundingSphere!;
+    im.visible = b.center.distanceTo(eye) - b.radius < limit;
+  }
+}
+
 interface CarRig {
   group: THREE.Group;
   dir: number;
@@ -230,6 +240,8 @@ export class Scenery {
   private _flipLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private clouds: THREE.Sprite[] = [];
   private grassMeshes: THREE.InstancedMesh[] = [];
+  private smallMeshes: THREE.InstancedMesh[] = []; // bushes, fences, thin trunks
+  private grassLimit = 300;
   private cityBlocks: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
   private _gatePos = new THREE.Vector3();
   private todLamps: Array<[THREE.MeshStandardMaterial, number]> = [];
@@ -552,7 +564,7 @@ export class Scenery {
       placed++;
     }
     for (const im of instancedFromBuckets(cardBuckets, cardGeo, cardMat)) this.group.add(im);
-    for (const im of instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat, true)) this.group.add(im);
+    for (const im of instancedFromBuckets(trunkBuckets, trunkGeo, trunkMat, true)) { this.smallMeshes.push(im); this.group.add(im); }
   }
 
   private buildBoulders(): void {
@@ -593,7 +605,7 @@ export class Scenery {
   }
 
   setGrassVisible(v: boolean): void {
-    for (const im of this.grassMeshes) im.visible = v;
+    this.grassLimit = v ? 300 : -Infinity;
   }
 
   setCloudsVisible(v: boolean): void {
@@ -894,6 +906,7 @@ export class Scenery {
       placed++;
     }
     for (const im of instancedFromBuckets(buckets, geo, mat)) {
+      this.smallMeshes.push(im);
       im.receiveShadow = true;
       this.group.add(im);
     }
@@ -1032,8 +1045,8 @@ export class Scenery {
         prev = { s, x, y, z };
       }
     }
-    for (const im of instancedFromBuckets(postBuckets, postGeo, mat)) { im.receiveShadow = true; this.group.add(im); }
-    for (const im of instancedFromBuckets(railBuckets, railGeo, mat)) { im.receiveShadow = true; this.group.add(im); }
+    for (const im of instancedFromBuckets(postBuckets, postGeo, mat)) { this.smallMeshes.push(im); im.receiveShadow = true; this.group.add(im); }
+    for (const im of instancedFromBuckets(railBuckets, railGeo, mat)) { this.smallMeshes.push(im); im.receiveShadow = true; this.group.add(im); }
   }
 
   private buildSignals(): void {
@@ -1317,6 +1330,8 @@ export class Scenery {
         if (b.o.visible !== vis) b.o.visible = vis;
       }
     }
+    hideFar(this.grassMeshes, this.grassLimit, camPos);
+    hideFar(this.smallMeshes, 450, camPos);
     let bellEdge = false;
     for (const cloud of this.clouds) {
       cloud.position.x += dt * 2.2;
