@@ -67,6 +67,20 @@ export interface RoutePanelState {
   selected: "through" | "diverge";
   disabled: boolean;
   switchId: number;
+  // Which side the diverge button (and its arrow) appears on; the
+  // through button takes the other side with an up arrow. Default left.
+  divergeSide?: "left" | "right";
+}
+
+const ICON_CAM = `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2.5" y="7" width="19" height="13" rx="3"/><circle cx="12" cy="13.5" r="3.5"/><path d="M9 7l1.5-2.5h3L15 7"/></svg>`;
+const ICON_PAX = `<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c1.2-4.2 4-6.5 7.5-6.5s6.3 2.3 7.5 6.5z"/></svg>`;
+const ICON_HORN = `<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M3 9.5v5h3.5L12 19V5L6.5 9.5H3z"/><path d="M15.5 8.5a5 5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2"/></svg>`;
+
+function svgEl(parent: Element, tag: string, attrs: Record<string, string | number>): SVGElement {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) e.setAttribute(k, String(attrs[k]));
+  parent.appendChild(e);
+  return e as SVGElement;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, html?: string): HTMLElementTagNameMap[K] {
@@ -81,8 +95,8 @@ export class Hud {
   brake = 0;
   lever = 0; // single reverser: -1 full brake .. +1 full power
   private cb: HudCallbacks;
-  private brakeHandle!: HTMLElement;
   private powerHandle!: HTMLElement;
+  private leverWrapEl!: HTMLElement;
   private speedArc!: SVGPathElement;
   private speedNum!: HTMLElement;
   private stName!: HTMLElement;
@@ -102,7 +116,6 @@ export class Hud {
   private pauseEl!: HTMLElement;
   private winEl!: HTMLElement;
   private winStats!: HTMLElement;
-  private coreEl!: HTMLElement;
   private starsEl!: HTMLElement;
   private paxEl!: HTMLElement;
   private rainBtn!: HTMLButtonElement;
@@ -131,14 +144,20 @@ export class Hud {
   private todHint!: HTMLElement;
   private todCache = "";
   private stampsEl!: HTMLElement;
-  private minimapEl!: HTMLElement;
   private mapSvg!: SVGSVGElement;
-  private mapDotEl: SVGCircleElement | null = null;
-  private mapJunctionEls = new Map<number, SVGCircleElement>();
-  private mapBounds: { minX: number; maxX: number; minZ: number; maxZ: number; vw: number; vh: number } | null = null;
+  private mapDotEl: SVGElement | null = null;
+  private mapJunctionEls = new Map<number, SVGElement>();
+  private mapBounds: { minX: number; maxX: number; minZ: number; maxZ: number; vw: number; vh: number; pl: number; pt: number; pw: number; ph: number } | null = null;
   private mapBuilt = false;
   private bannerEl!: HTMLElement;
-  private bannerCache: string | null = null;
+  private bannerStored: string | null = null;
+  private toastEl!: HTMLElement;
+  private routeVisible = false;
+  private coachText: string | null = null;
+  private coachTarget: "power" | "brake" | "doors" | "horn" | "lights" | null = null;
+  private toastText: string | null = null;
+  private minimapNext = "";
+  private stationDots = new Map<string, SVGElement>();
   private speedoEl!: HTMLElement;
   private limitEl!: HTMLElement;
   private overCache = "";
@@ -148,20 +167,19 @@ export class Hud {
     this.build();
   }
 
-  private leverWrap(id: string, tag: string, tagCls: string, kind: "power" | "brake", topLabel: string, botLabel: string): HTMLElement {
+  private leverWrap(): HTMLElement {
     const wrap = el("div", "leverWrap", "");
-    wrap.id = id;
-    const tagEl = el("div", "tag", tag);
-    void tagCls;
-    if (!tag) tagEl.style.display = "none";
-    const topBtn = el("button", "leverEnd leverUp", topLabel);
+    wrap.id = "powerWrap";
+    wrap.dataset.state = "neutral";
+    this.leverWrapEl = wrap;
+    const topBtn = el("button", "leverEnd leverUp", "▲ POWER");
     const lever = el("div", "lever");
     lever.innerHTML = `<div class="slot"></div><div class="centerNotch" aria-hidden="true"></div><div class="ticks"><i></i><i></i><i></i><i></i><i></i></div>`;
     const handle = el("div", "handle");
     lever.appendChild(handle);
-    const botBtn = el("button", "leverEnd leverDown", botLabel);
-    wrap.append(tagEl, topBtn, lever, botBtn);
-    if (kind === "brake") this.brakeHandle = handle; else this.powerHandle = handle;
+    this.powerHandle = handle;
+    const botBtn = el("button", "leverEnd leverDown", "▼ BRAKE");
+    wrap.append(topBtn, lever, botBtn);
     const apply = (clientY: number) => {
       const r = lever.getBoundingClientRect();
       const ratio = (clientY - r.top) / r.height;
@@ -182,15 +200,13 @@ export class Hud {
     });
     topBtn.addEventListener("click", () => this.setLeverValue(this.lever + 0.2));
     botBtn.addEventListener("click", () => this.setLeverValue(this.lever - 0.2));
-    topBtn.setAttribute("aria-label", kind + " increase");
-    botBtn.setAttribute("aria-label", kind + " decrease");
     return wrap;
   }
 
   private gameHud!: HTMLElement;
 
   setGameHudVisible(on: boolean): void {
-    this.gameHud?.classList.toggle("hudHidden", !on);
+    this.gameHud.classList.toggle("hudHidden", !on);
   }
 
 
@@ -206,7 +222,6 @@ export class Hud {
     const topLeft = el("div", "panel");
     topLeft.id = "topLeft";
     topLeft.innerHTML = `<div class="logo">Little Conductor Line</div>`;
-    this.coreEl = document.createElement("div");
     this.gameHud.appendChild(topLeft);
 
     const card = el("div", "panel");
@@ -222,17 +237,21 @@ export class Hud {
     const topRight = el("div");
     topRight.id = "topRight";
     const stars = el("div", "panel chip", `<span class="star">★</span><span id="starsN">0</span>`);
-    const pax = el("div", "panel chip", `<span>●</span><span id="paxN">0</span>`);
+    const pax = el("div", "panel chip paxChip", `${ICON_PAX}<span id="paxN">0</span>`);
+    pax.setAttribute("role", "img");
+    pax.setAttribute("aria-label", "Passengers");
     this.starsEl = stars.querySelector("#starsN")!;
     this.paxEl = pax.querySelector("#paxN")!;
     this.rainBtn = el("button", "iconbtn", "☂") as HTMLButtonElement;
     this.rainBtn.title = "Toggle rain (weather)";
     this.soundBtn = el("button", "iconbtn on", "♪") as HTMLButtonElement;
     this.soundBtn.title = "Sound on/off (M)";
-    const camBtn = el("button", "iconbtn", "▣") as HTMLButtonElement;
+    const camBtn = el("button", "iconbtn", ICON_CAM) as HTMLButtonElement;
     camBtn.title = "Change camera (C)";
+    camBtn.setAttribute("aria-label", "Change camera");
     const pauseBtn = el("button", "iconbtn", "❚❚") as HTMLButtonElement;
     pauseBtn.title = "Pause / help (P)";
+    pauseBtn.setAttribute("aria-label", "Pause");
     this.rainBtn.addEventListener("click", () => this.cb.onRain());
     this.soundBtn.addEventListener("click", () => this.cb.onSound());
     camBtn.addEventListener("click", () => this.cb.onCamera());
@@ -246,25 +265,26 @@ export class Hud {
 
     const toastEl = el("div", "panel");
     toastEl.id = "toast";
+    this.toastEl = toastEl;
     this.gameHud.appendChild(toastEl);
+
+    this.bannerEl = el("div", "panel");
+    this.bannerEl.id = "junctionBanner";
+    this.gameHud.appendChild(this.bannerEl);
+
+    const bottomBar = el("div");
+    bottomBar.id = "bottomBar";
+    this.gameHud.appendChild(bottomBar);
 
     const speedo = el("div");
     speedo.id = "speedo";
     speedo.innerHTML = `
       <svg viewBox="0 0 300 165">
         <path d="M 30 155 A 125 125 0 0 1 270 155" fill="none" stroke="rgba(10,16,24,0.55)" stroke-width="26" stroke-linecap="round"/>
+        <path d="M 30 155 A 125 125 0 0 1 270 155" fill="none" stroke="#fff" stroke-opacity=".8" stroke-width="30" pathLength="8.06" stroke-dasharray=".06 .94"/>
         <path id="speedArc" d="M 30 155 A 125 125 0 0 1 270 155" fill="none" stroke="#7fe388" stroke-width="16" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/>
-        <line class="speedTick" x1="40" y1="155" x2="12" y2="155"/>
-        <line class="speedTickMinor" x1="41" y1="110" x2="28" y2="104"/>
-        <line class="speedTick" x1="72" y1="77" x2="52" y2="57"/>
-        <line class="speedTickMinor" x1="105" y1="46" x2="100" y2="33"/>
-        <line class="speedTick" x1="150" y1="45" x2="150" y2="17"/>
-        <line class="speedTickMinor" x1="195" y1="46" x2="200" y2="33"/>
-        <line class="speedTick" x1="228" y1="77" x2="248" y2="57"/>
-        <line class="speedTickMinor" x1="259" y1="110" x2="272" y2="104"/>
-        <line class="speedTick" x1="260" y1="155" x2="288" y2="155"/>
         <text class="speedTickLabel" x="88" y="93" text-anchor="middle">25</text>
-        <text class="speedTickLabel" x="150" y="67" text-anchor="middle">50</text>
+        <text class="speedTickLabel" x="150" y="78" text-anchor="middle">50</text>
         <text class="speedTickLabel" x="212" y="93" text-anchor="middle">75</text>
       </svg>
       <div id="speedNum">0</div><div id="speedUnit">km/h</div><div id="speedLimit">LIMIT</div>`;
@@ -272,12 +292,12 @@ export class Hud {
     this.speedNum = speedo.querySelector("#speedNum")!;
     this.speedoEl = speedo;
     this.limitEl = speedo.querySelector("#speedLimit")!;
-    this.gameHud.appendChild(speedo);
+    bottomBar.appendChild(speedo);
 
-    this.gameHud.appendChild(this.leverWrap("powerWrap", "", "", "power", "▲ POWER", "▼ BRAKE"));
+    this.gameHud.appendChild(this.leverWrap());
 
     const verbs = el("div", "verblabels");
-    this.hornBtn = el("button", "verb", `<span class="glyph">♪</span><span>HORN</span>`) as HTMLButtonElement;
+    this.hornBtn = el("button", "verb", `<span class="glyph">${ICON_HORN}</span><span>HORN</span>`) as HTMLButtonElement;
     this.hornBtn.id = "btnHorn";
     this.lightsBtn = el("button", "verb", `<span class="glyph">☀</span><span>LIGHTS</span>`) as HTMLButtonElement;
     this.lightsBtn.id = "btnLights";
@@ -302,11 +322,11 @@ export class Hud {
     this.reverseLabel = this.reverseBtn.querySelector(".vlabel")!;
     this.reverseBtn.addEventListener("click", () => this.cb.onToggleReverse());
     verbs.append(this.hornBtn, this.lightsBtn, this.doorsBtn, this.emergBtn, this.reverseBtn);
-    this.gameHud.appendChild(verbs);
+    bottomBar.appendChild(verbs);
 
     this.routePanel = el("div", "panel");
     this.routePanel.id = "routePanel";
-    this.routePanel.innerHTML = `<div class="routeTitle" id="routeTitle">Junction</div><div class="routeBtns"><button class="bigbtn routeBtn" id="btnRouteDiverge">◀</button><button class="bigbtn routeBtn" id="btnRouteThrough">▶</button></div>`;
+    this.routePanel.innerHTML = `<div class="routeTitle" id="routeTitle">Junction</div><div class="routeBtns"><button class="bigbtn routeBtn" id="btnRouteDiverge"></button><button class="bigbtn routeBtn" id="btnRouteThrough"></button></div>`;
     this.routePanel.style.display = "none";
     this.liveryPanel = el("div", "panel");
     this.liveryPanel.id = "liveryPanel";
@@ -321,25 +341,22 @@ export class Hud {
     this.gameHud.appendChild(this.routePanel);
     this.jobPanel = el("div", "panel");
     this.jobPanel.id = "jobPanel";
-    this.jobPanel.innerHTML = `<div class="jobText" id="jobText"></div><div class="jobBtns"><button class="bigbtn routeBtn" id="btnJobYes">Accept</button><button class="bigbtn routeBtn" id="btnJobNo">Not now</button></div>`;
+    this.jobPanel.innerHTML = `<div class="jobText" id="jobText"></div><div class="jobBtns"><button class="bigbtn" id="btnJobYes">Accept</button><button class="bigbtn alt" id="btnJobNo">Not now</button></div>`;
     this.jobPanel.style.display = "none";
     this.jobText = this.jobPanel.querySelector("#jobText")!;
     this.jobPanel.querySelector("#btnJobYes")!.addEventListener("click", () => this.cb.onJob(true));
     this.jobPanel.querySelector("#btnJobNo")!.addEventListener("click", () => this.cb.onJob(false));
-    this.gameHud.appendChild(this.jobPanel);
+    bottomBar.appendChild(this.jobPanel);
 
-    this.minimapEl = el("div", "panel");
-    this.minimapEl.id = "minimap";
-    this.minimapEl.innerHTML = `<div class="mapTitle">ROUTE MAP</div><svg id="mapSvg" viewBox="0 0 200 124" preserveAspectRatio="xMidYMid meet" aria-label="Route minimap"></svg>`;
-    this.mapSvg = this.minimapEl.querySelector("#mapSvg")! as unknown as SVGSVGElement;
-    this.gameHud.appendChild(this.minimapEl);
-
-    this.bannerEl = el("div", "panel");
-    this.bannerEl.id = "junctionBanner";
-    this.gameHud.appendChild(this.bannerEl);
+    const minimapEl = el("div", "panel");
+    minimapEl.id = "minimap";
+    minimapEl.innerHTML = `<div class="mapTitle">ROUTE MAP</div><svg id="mapSvg" viewBox="0 0 200 124" preserveAspectRatio="xMidYMid meet" aria-label="Route minimap"></svg>`;
+    this.mapSvg = minimapEl.querySelector("#mapSvg")! as unknown as SVGSVGElement;
+    this.gameHud.appendChild(minimapEl);
 
     this.buildOverlays(root);
     this.syncLevers();
+    this.refreshSlot();
   }
 
   private buildOverlays(root: HTMLElement): void {
@@ -374,6 +391,10 @@ export class Hud {
     this.pauseEl.innerHTML = `
       <div class="panel card">
         <h2>Paused</h2>
+        <div class="pauseBtns">
+          <button class="bigbtn" id="resumeBtn">▶ Keep driving</button>
+          <button class="bigbtn alt" id="restartBtn">Restart ride</button>
+        </div>
         <div class="keys">
           <b>↑</b> push lever up — faster &nbsp; <b>↓</b> push lever back — brake<br/>
           <b>Space</b> hold to sound the horn<br/>
@@ -381,14 +402,10 @@ export class Hud {
           <b>C</b> camera &nbsp; <b>W</b> rain on/off &nbsp; <b>M</b> sound<br/>
           <b>R</b> back to last station &nbsp; <b>P</b>/<b>Esc</b> resume
         </div>
-        <div class="todWrap"><div class="todTitle">TIME OF DAY</div><div class="todBtns"><button class="todBtn" id="tod0">☀ Day</button><button class="todBtn" id="tod1">🌇 Golden</button><button class="todBtn" id="tod2">🌙 Night</button></div><p class="todHint" id="todHint"></p></div>
+        <div class="todWrap"><div class="todTitle">TIME OF DAY</div><div class="todBtns"><button class="todBtn" id="tod0">Day</button><button class="todBtn" id="tod1">Golden hour</button><button class="todBtn" id="tod2">Night</button></div><p class="todHint" id="todHint"></p></div>
         <p class="credit" id="pauseLivery">Livery: Classic Teal</p>
         <div class="stamps" id="stampBook"></div>
         <p class="credit" id="pauseCore">Simulation core: starting…</p>
-        <div>
-          <button class="bigbtn" id="resumeBtn">▶ Keep driving</button>
-          <button class="bigbtn alt" id="restartBtn">Restart ride</button>
-        </div>
       </div>`;
     this.pauseLiveryEl = this.pauseEl.querySelector("#pauseLivery");
     this.todBtns = ["#tod0", "#tod1", "#tod2"].map((s) => this.pauseEl.querySelector(s)! as HTMLButtonElement);
@@ -403,7 +420,7 @@ export class Hud {
     this.winEl.id = "winScreen";
     this.winEl.innerHTML = `
       <div class="panel card">
-        <h2>Route complete! 🎉</h2>
+        <h2>Route complete!</h2>
         <p id="winStats">All stations visited.</p>
         <button class="bigbtn" id="keepBtn">▶ Keep driving</button>
       </div>`;
@@ -413,7 +430,9 @@ export class Hud {
   }
 
   private syncLevers(): void {
-    if (this.powerHandle) this.powerHandle.style.bottom = `${48 + this.lever * 36}%`;
+    this.powerHandle.style.bottom = `${48 + this.lever * 36}%`;
+    const st = this.lever > 0.05 ? "power" : this.lever < -0.05 ? "brake" : "neutral";
+    if (this.leverWrapEl.dataset.state !== st) this.leverWrapEl.dataset.state = st;
   }
 
   setLeverValue(v: number): void {
@@ -463,7 +482,14 @@ export class Hud {
 
   setStation(name: string, progress: number, metres: number, inZone: boolean, mode: PlayMode, aboard: boolean): void {
     const c = this.hudCache;
-    if (name !== c.name) { c.name = name; this.stName.textContent = name; }
+    if (name !== c.name) {
+      c.name = name; this.stName.textContent = name;
+      if (name !== this.minimapNext) {
+        this.stationDots.get(this.minimapNext)?.classList.remove("next");
+        this.minimapNext = name;
+        this.stationDots.get(name)?.classList.add("next");
+      }
+    }
     const next = mode === "free" ? "STATION AHEAD" : "NEXT STATION";
     if (next !== c.next) { c.next = next; this.stNextEl.textContent = next; }
     const pct = Math.round(progress * 100);
@@ -475,13 +501,9 @@ export class Hud {
 
   setStars(n: number): void { this.starsEl.textContent = String(n); }
   setPassengers(n: number): void { this.paxEl.textContent = String(n); }
-  setCoreLabel(s: string): void {
-    const el2 = document.querySelector("#pauseCore");
-    if (el2) el2.textContent = s;
-    this.coreEl.textContent = s;
-  }
+  setCoreLabel(s: string): void { document.querySelector("#pauseCore")!.textContent = s; }
   setLightsOn(on: boolean): void { this.lightsBtn.classList.toggle("active", on); }
-  setEmergency(on: boolean): void { this.emergBtn?.classList.toggle("active", on); }
+  setEmergency(on: boolean): void { this.emergBtn.classList.toggle("active", on); }
   setHornActive(on: boolean): void { this.hornBtn.classList.toggle("active", on); }
   setDoors(open: boolean, needed: boolean, locked: boolean): void {
     const key = `${open ? 1 : 0}|${needed && !open ? 1 : 0}|${locked ? 1 : 0}`;
@@ -494,28 +516,32 @@ export class Hud {
   setJobCard(text: string | null): void {
     if (text === this.jobCache) return;
     this.jobCache = text;
-    this.jobPanel.style.display = text ? "" : "none";
-    if (text) this.jobText.textContent = text;
+    this.refreshSlot();
   }
 
   setRoutePanel(state: RoutePanelState): void {
-    const key = [state.visible ? 1 : 0, state.title, state.divergeLabel, state.throughLabel, state.selected, state.disabled ? 1 : 0, state.switchId].join("|");
+    const side = state.divergeSide ?? "left";
+    const key = [state.visible ? 1 : 0, state.title, state.divergeLabel, state.throughLabel, state.selected, state.disabled ? 1 : 0, state.switchId, side].join("|");
     if (key === this.routeCache) return;
     this.routeCache = key;
     this.routeSwitchId = state.switchId;
+    this.routeVisible = state.visible;
     this.routePanel.style.display = state.visible ? "" : "none";
     if (!state.visible) {
-      if (state.switchId >= 0) this.setJunctionSelected(state.switchId, state.selected);
+      if (state.switchId >= 0) this.mapJunctionEls.get(state.switchId)?.classList.toggle("div", state.selected === "diverge");
+      this.refreshSlot();
       return;
     }
+    this.routePanel.dataset.side = side;
     this.routeTitle.textContent = state.title;
-    this.btnRouteDiverge.textContent = `◀ ${state.divergeLabel}`;
-    this.btnRouteThrough.textContent = `${state.throughLabel} ▶`;
+    this.btnRouteDiverge.textContent = state.divergeLabel;
+    this.btnRouteThrough.textContent = state.throughLabel;
     this.btnRouteDiverge.classList.toggle("selected", state.selected === "diverge");
     this.btnRouteThrough.classList.toggle("selected", state.selected === "through");
     this.btnRouteDiverge.disabled = state.disabled;
     this.btnRouteThrough.disabled = state.disabled;
-    if (state.switchId >= 0) this.setJunctionSelected(state.switchId, state.selected);
+    if (state.switchId >= 0) this.mapJunctionEls.get(state.switchId)?.classList.toggle("div", state.selected === "diverge");
+    this.refreshSlot();
   }
 
   // Minimap (Phase 2b2): build the static SVG once from world XZ
@@ -540,88 +566,71 @@ export class Hud {
     const padZ = Math.max(1, (maxZ - minZ) * 0.05);
     minX -= padX; maxX += padX; minZ -= padZ; maxZ += padZ;
     const vw = 200;
-    const vh = Math.round(Math.min(190, Math.max(70, vw * ((maxZ - minZ) / Math.max(1, maxX - minX)))));
-    this.mapBounds = { minX, maxX, minZ, maxZ, vw, vh };
+    const vh = Math.round(Math.min(190, Math.max(92, 24 + (vw - 32) * ((maxZ - minZ) / Math.max(1, maxX - minX)))));
+    // Inset plot area leaves room for labels around the edges. The
+    // world is y-up with x right, so from above -z is up: small z
+    // maps to small py (top of the viewBox) via (z - minZ).
+    const pl = 16, pt = 12, pw = vw - 32, ph = vh - 24;
+    this.mapBounds = { minX, maxX, minZ, maxZ, vw, vh, pl, pt, pw, ph };
     const svg = this.mapSvg;
     svg.setAttribute("viewBox", `0 0 ${vw} ${vh}`);
-    const NS = "http://www.w3.org/2000/svg";
-    const edgesG = document.createElementNS(NS, "g");
     for (const e of data.edges) {
-      const pl = document.createElementNS(NS, "polyline");
       const pts: string[] = [];
       for (const [x, z] of e.points) {
-        const px = ((x - minX) / (maxX - minX)) * vw;
-        const py = ((maxZ - z) / (maxZ - minZ)) * vh;
+        const [px, py] = this.mapXY(x, z);
         pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
       }
-      pl.setAttribute("points", pts.join(" "));
-      pl.setAttribute("fill", "none");
-      pl.setAttribute("stroke-linejoin", "round");
-      pl.setAttribute("stroke-linecap", "round");
-      if (e.kind === "branch") {
-        pl.setAttribute("stroke", "#ffb03a"); pl.setAttribute("stroke-width", "2.4");
-      } else if (e.kind === "spur") {
-        pl.setAttribute("stroke", "#9fd8ff"); pl.setAttribute("stroke-width", "1.8"); pl.setAttribute("stroke-dasharray", "4 3");
-      } else {
-        pl.setAttribute("stroke", "#dfe9f2"); pl.setAttribute("stroke-width", "2.2");
-      }
-      edgesG.appendChild(pl);
+      svgEl(svg, "polyline", { class: `mapEdge ${e.kind}`, points: pts.join(" ") });
     }
-    svg.appendChild(edgesG);
     for (const j of data.junctions) {
-      const c = document.createElementNS(NS, "circle");
-      const px = ((j.x - minX) / (maxX - minX)) * vw;
-      const py = ((maxZ - j.z) / (maxZ - minZ)) * vh;
-      c.setAttribute("cx", px.toFixed(1)); c.setAttribute("cy", py.toFixed(1)); c.setAttribute("r", "4.2");
-      c.setAttribute("stroke", "#0b1620"); c.setAttribute("stroke-width", "1.4");
-      c.setAttribute("fill", j.selected === "through" ? "#7fe388" : "#ffb03a");
-      c.id = `mapJunction-${j.switchId}`;
-      svg.appendChild(c);
-      this.mapJunctionEls.set(j.switchId, c as unknown as SVGCircleElement);
+      const [px, py] = this.mapXY(j.x, j.z);
+      const c = svgEl(svg, "circle", { class: j.selected === "diverge" ? "mapJn div" : "mapJn", cx: px.toFixed(1), cy: py.toFixed(1), r: "4.2", id: `mapJunction-${j.switchId}` });
+      this.mapJunctionEls.set(j.switchId, c);
     }
+    const placed: Array<[number, number, number, number]> = [];
     for (const s of data.stations) {
-      const px = ((s.x - minX) / (maxX - minX)) * vw;
-      const py = ((maxZ - s.z) / (maxZ - minZ)) * vh;
-      const c = document.createElementNS(NS, "circle");
-      c.setAttribute("cx", px.toFixed(1)); c.setAttribute("cy", py.toFixed(1)); c.setAttribute("r", "3.4");
-      if (s.timetable) {
-        c.setAttribute("fill", s.color); c.setAttribute("stroke", "#ffffff"); c.setAttribute("stroke-width", "1.1");
-      } else {
-        c.setAttribute("fill", "rgba(16,24,34,0.92)"); c.setAttribute("stroke", s.color); c.setAttribute("stroke-width", "1.8");
+      const [px, py] = this.mapXY(s.x, s.z);
+      const c = svgEl(svg, "circle", { class: s.timetable ? "mapSt" : "mapSt free", cx: px.toFixed(1), cy: py.toFixed(1), r: "3.6", style: `--c:${s.color}` });
+      this.stationDots.set(s.name, c);
+      // Label side is computed from the dot position: stations near
+      // the left/right edge label inward, near the top/bottom label
+      // away from the edge. The first candidate that stays inside
+      // the viewBox and clear of labels already placed wins; if
+      // none fits the station keeps its dot without a label.
+      const w = s.short.length * 6.6;
+      const cs: Array<[number, number, string, number, number]> = [
+        [px + 6, py + 3.5, "start", px + 6, px + 6 + w],
+        [px - 6, py + 3.5, "end", px - 6 - w, px - 6],
+        [px, py - 6, "middle", px - w / 2, px + w / 2],
+        [px, py + 13, "middle", px - w / 2, px + w / 2],
+      ];
+      const order = px < vw * 0.36 ? [0, 2, 3, 1] : px > vw * 0.64 ? [1, 2, 3, 0] : [2, 3, 0, 1];
+      for (const i of order) {
+        const [x, y, anchor, l, r] = cs[i];
+        const t = y - 8.5, b = y + 2.5;
+        if (l < 1.5 || r > vw - 1.5 || t < 1.5 || b > vh - 1.5) continue;
+        if (placed.some(([l2, t2, r2, b2]) => l < r2 + 2 && r > l2 - 2 && t < b2 + 2 && b > t2 - 2)) continue;
+        placed.push([l, t, r, b]);
+        const tEl = svgEl(svg, "text", { class: "mapLabel", x: x.toFixed(1), y: y.toFixed(1), "text-anchor": anchor });
+        tEl.textContent = s.short;
+        break;
       }
-      svg.appendChild(c);
-      const t = document.createElementNS(NS, "text");
-      // Freeroam (Eastfield) label sits below-left of its dot, clear
-      // of the Hillcrest label cluster at the top of the loop.
-      if (s.timetable) {
-        t.setAttribute("x", (px + 5).toFixed(1)); t.setAttribute("y", (py - 4).toFixed(1));
-      } else {
-        t.setAttribute("x", (px - 5).toFixed(1)); t.setAttribute("y", (py + 11).toFixed(1));
-        t.setAttribute("text-anchor", "end");
-      }
-      t.setAttribute("class", "mapLabel");
-      t.textContent = s.short;
-      svg.appendChild(t);
     }
-    const dot = document.createElementNS(NS, "circle");
-    dot.setAttribute("cx", "0"); dot.setAttribute("cy", "0"); dot.setAttribute("r", "4");
-    dot.setAttribute("fill", "#ff5347"); dot.setAttribute("stroke", "#ffffff"); dot.setAttribute("stroke-width", "1.6");
-    dot.id = "mapDot";
-    svg.appendChild(dot);
-    this.mapDotEl = dot as unknown as SVGCircleElement;
+    this.mapDotEl = svgEl(svg, "circle", { cx: "-50", cy: "-50", r: "4.8", id: "mapDot" });
   }
 
-  setJunctionSelected(switchId: number, arm: "through" | "diverge"): void {
-    const c = this.mapJunctionEls.get(switchId);
-    if (c) c.setAttribute("fill", arm === "through" ? "#7fe388" : "#ffb03a");
+  // World XZ -> viewBox coords (small z at the top: -z is up from above).
+  private mapXY(x: number, z: number): [number, number] {
+    const b = this.mapBounds!;
+    return [b.pl + ((x - b.minX) / (b.maxX - b.minX)) * b.pw, b.pt + ((z - b.minZ) / (b.maxZ - b.minZ)) * b.ph];
   }
 
   // World XZ -> normalized minimap coords (0..1 across the viewBox).
   projectToMap(x: number, z: number, out: MapPoint): MapPoint {
-    const b = this.mapBounds;
-    if (!b) { out.nx = 0.5; out.ny = 0.5; return out; }
-    out.nx = (x - b.minX) / (b.maxX - b.minX);
-    out.ny = (b.maxZ - z) / (b.maxZ - b.minZ);
+    if (!this.mapBounds) { out.nx = 0.5; out.ny = 0.5; return out; }
+    const [px, py] = this.mapXY(x, z);
+    out.nx = px / this.mapBounds.vw;
+    out.ny = py / this.mapBounds.vh;
     return out;
   }
 
@@ -632,14 +641,9 @@ export class Hud {
   }
 
   setJunctionBanner(text: string | null): void {
-    if (text === this.bannerCache) return;
-    this.bannerCache = text;
-    if (text) {
-      this.bannerEl.textContent = text;
-      this.bannerEl.classList.add("show");
-    } else {
-      this.bannerEl.classList.remove("show");
-    }
+    if (text === this.bannerStored) return;
+    this.bannerStored = text;
+    this.refreshSlot();
   }
 
   setOverspeed(on: boolean, limit?: number): void {
@@ -715,29 +719,53 @@ export class Hud {
   }
 
   coach(text: string | null, target: "power" | "brake" | "doors" | "horn" | "lights" | null): void {
-    if (!text) {
-      this.coachEl.classList.remove("show");
-      this.coachEl.innerHTML = "";
-    } else {
-      this.coachEl.classList.remove("show");
-      this.coachEl.innerHTML = `<span class="dot"></span><span>${text}</span>`;
-      void this.coachEl.offsetWidth;
-      this.coachEl.classList.add("show");
-    }
-    document.querySelectorAll(".highlight").forEach((e) => e.classList.remove("highlight"));
-    if (target) {
-      const sel = target === "power" || target === "brake" ? "#powerWrap .lever"
-        : target === "doors" ? "#btnDoors" : target === "horn" ? "#btnHorn" : "#btnLights";
-      document.querySelector(sel)?.classList.add("highlight");
-    }
+    this.coachText = text;
+    this.coachTarget = target;
+    this.refreshSlot();
   }
 
   toast(text: string): void {
-    const t = document.querySelector("#toast")!;
-    t.textContent = text;
-    t.classList.add("show");
-    window.clearTimeout(this.toastTimer);
-    this.toastTimer = window.setTimeout(() => t.classList.remove("show"), 2600);
+    this.toastText = text;
+    this.refreshSlot();
+  }
+
+  // One message at a time in the slot under the station card, by
+  // priority: safety coach > junction banner > toast > job card.
+  // The banner is suppressed while the junction choice panel is
+  // visible (the panel already says it). A suppressed toast waits
+  // for the slot to free up. Called only when a message source
+  // changes, never per frame.
+  private refreshSlot(): void {
+    const occ = this.coachText ? "coach"
+      : this.bannerStored && !this.routeVisible ? "banner"
+      : this.toastText ? "toast"
+      : this.jobCache ? "job" : "none";
+    if (occ === "coach" && this.coachEl.lastElementChild?.textContent !== this.coachText)
+      this.coachEl.innerHTML = `<span class="dot"></span><span>${this.coachText}</span>`;
+    this.coachEl.classList.toggle("show", occ === "coach");
+    document.querySelector(".highlight")?.classList.remove("highlight");
+    if (occ === "coach" && this.coachTarget) {
+      const sel = this.coachTarget === "power" || this.coachTarget === "brake" ? "#powerWrap .lever"
+        : this.coachTarget === "doors" ? "#btnDoors" : this.coachTarget === "horn" ? "#btnHorn" : "#btnLights";
+      document.querySelector(sel)?.classList.add("highlight");
+    }
+    if (occ === "banner" && this.bannerStored && this.bannerEl.textContent !== this.bannerStored) this.bannerEl.textContent = this.bannerStored;
+    this.bannerEl.classList.toggle("show", occ === "banner");
+    if (occ === "toast" && this.toastText) {
+      if (this.toastEl.textContent !== this.toastText) this.toastEl.textContent = this.toastText;
+      this.toastEl.classList.add("show");
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = window.setTimeout(() => { this.toastText = null; this.refreshSlot(); }, 2600);
+    } else {
+      this.toastEl.classList.remove("show");
+      window.clearTimeout(this.toastTimer);
+    }
+    if (occ === "job" && this.jobCache) {
+      if (this.jobText.textContent !== this.jobCache) this.jobText.textContent = this.jobCache;
+      this.jobPanel.style.display = "";
+    } else {
+      this.jobPanel.style.display = "none";
+    }
   }
 
   // Play buttons stay disabled (with the loading label showing) until the
