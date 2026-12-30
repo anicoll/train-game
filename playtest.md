@@ -488,3 +488,30 @@ cheap minors, city apron if perf allows). Wave 3 (final) after fixes.
   density remains impossible under perf budgets (documented waiver).
 - Gates: blood 30/30 + lint 0; perf ALL OK (lead rerun); jsGzip 219,967
   (+99, 33B headroom — any wave-3 fix needs a compensating trim).
+
+## Critic wave 3 — FINAL (2026-12-31, frozen build 34a3295, exact shipped build)
+Fresh critics, real input only (critics/wave3-{timetable,freeroam}.md):
+- Timetable Overall 6/10 (wave1 4 → wave2 5 → wave3 6). Brakes FIXED by
+  driving: endpoint fits 2.82–2.99 m/s², ~21 m stop from 40 km/h; serve
+  driven end-to-end (stars 0→2, pax 0→5, "All aboard!", chase shows
+  platform+canopy). Toast/banner separation and 1500 m guard verified.
+- Freeroam Overall 6/10 (4 → 5 → 6). Eastfield entry re-verified from the
+  loop first-try; marker-on-roof FIXED (ground ellipse in chase);
+  speedo-with-panel FIXED; pause fits 800×500 and mouse-resumes.
+- NO BLOCKER open in either slice. Wave cap (3) reached; shipped build is
+  the exact build wave 3 played (dist JS sha256 e24c05f6…86ae6).
+- Remaining majors WAIVED (documented): branch routes are mostly empty
+  grass and City Central arrival dressing is rough. Density is bounded by
+  the weak-hardware perf contract (21-viewpoint budgets never raised);
+  raising density would breach gates. Timetable majors also remaining at
+  minor level: marker ring not readable from cab at ≥190 m (visible
+  trackside/chase), passenger figures not discernible in served stills
+  despite HUD counts, sun sprite behind station card, clipped minimap
+  labels. Brake-coach cue timing UNVERIFIED this wave (train stopped at
+  76 m before the cue window; brakes no longer need the early cue).
+- UNVERIFIED overall: real-GPU frame rate/motion (SwiftShader 1–2 fps
+  only; ladder tier-4 engagement proven), all audio, driven serves at
+  Pier Head/Falls Halt/City Central full-traverse, J-Sea/J-Mtn throws by
+  driving (panels DOM-verified), door/passenger animation quality.
+- Gates on shipped build: blood 30/30 + lint 0; perf ALL 21 viewpoints
+  OK (lead rerun); jsGzip 219,967 / 220,000.
