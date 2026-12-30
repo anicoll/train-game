@@ -191,6 +191,37 @@ export function glowTexture(): THREE.Texture {
   return t;
 }
 
+// Waterfall face (Phase 3c): transparent canvas of vertical
+// white/blue streaks over a soft blue wash, faded at the edges.
+export function waterfallTexture(): THREE.Texture {
+  const [c, g] = canvas(128, 256);
+  const rnd = mulberry32(555385);
+  g.clearRect(0, 0, 128, 256);
+  const wash = g.createLinearGradient(0, 0, 0, 256);
+  wash.addColorStop(0, "rgba(190,220,245,0.55)");
+  wash.addColorStop(0.7, "rgba(220,240,252,0.75)");
+  wash.addColorStop(1, "rgba(245,252,255,0.9)");
+  g.fillStyle = wash;
+  g.fillRect(14, 0, 100, 256);
+  for (let i = 0; i < 110; i++) {
+    const x = 14 + rnd() * 100;
+    const w = 0.8 + rnd() * 2.6;
+    const a = 0.25 + rnd() * 0.65;
+    const blue = rnd() > 0.45;
+    g.strokeStyle = blue ? `rgba(130,185,235,${a.toFixed(2)})` : `rgba(255,255,255,${a.toFixed(2)})`;
+    g.lineWidth = w;
+    g.beginPath();
+    g.moveTo(x, -4);
+    g.lineTo(x + (rnd() - 0.5) * 5, 130 + rnd() * 60);
+    g.lineTo(x + (rnd() - 0.5) * 7, 260);
+    g.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+
 export function cloudTexture(seed: number): THREE.Texture {
   const [c, g] = canvas(256, 128);
   const rnd = mulberry32(seed);
@@ -269,16 +300,18 @@ export function grassBladeTexture(): THREE.Texture {
 
 // 2048x512 transparent livery decal: cream window band, waist stripe, panel
 // seams, door outlines, grime. Real glass geometry sits over the band.
-export function trainDecalTexture(): THREE.Texture {
+// body/stripe default to the Classic Teal colours so a default call draws
+// exactly the original texture.
+export function trainDecalTexture(body = "#14555a", stripe = "#e8b33a"): THREE.Texture {
   const [c, g] = canvas(2048, 512);
   const rnd = mulberry32(515);
   g.clearRect(0, 0, 2048, 512);
   // cream band behind windows (canvas y 90..300 of 512 -> side plane middle-upper)
   g.fillStyle = "#e8e2d2";
   g.fillRect(0, 92, 2048, 208);
-  g.fillStyle = "#14555a";
+  g.fillStyle = body;
   g.fillRect(0, 300, 2048, 26);
-  g.fillStyle = "#e8b33a";
+  g.fillStyle = stripe;
   g.fillRect(0, 326, 2048, 7);
   // panel seams every ~2.5 m (128 px)
   g.fillStyle = "rgba(10,14,18,0.35)";

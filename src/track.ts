@@ -8,7 +8,12 @@ import { canThrow as canThrowPure } from "./sim";
 // limit 22, NE detour to City Central merging trailing at
 // Riverton), the Seaside branch (J-Sea -> Sunnybrook, kind
 // "branch", limit 16, west detour to Pier Head merging trailing
-// at Sunnybrook) and the Sunnybrook depot spur (Sunnybrook ->
+// at Sunnybrook), the Mountain branch (J-Mtn at master s=250 ->
+// Oakham node, kind "branch", limit 18, NW detour through tunnel
+// 2, the lake viaduct and Falls Halt, merging trailing at
+// Oakham; outbound is the near leg and the return the far-north
+// leg, the only simple non-crossing hairpin) and the Sunnybrook
+// depot spur (Sunnybrook ->
 // Buffer, kind "spur", dead end), each a new CatmullRom curve
 // starting/ending exactly at the
 // node points it joins. Main edges share the master CatmullRom
@@ -27,10 +32,9 @@ import { canThrow as canThrowPure } from "./sim";
 // train string along the path actually travelled), falling back to
 // the stateless inverse walk when the query loc is not the history
 // head. The host records motion via advanceWithHistory and calls
-// seedHistory on teleports/resets. The legacy scalar route.* API
-// (posAt(s), stations[].s, wrap, distAhead, ...) remains a main-loop
-// shim for build-time callers only (world ribbons, scenery scatter,
-// station construction, ?s= master mapping).
+// seedHistory on teleports/resets. Build-time callers compose
+// locAtS (master milepost -> main-loop loc, also the ?s= start
+// mapping) with the loc/edge APIs.
 
 export type NodeId = number;
 export type EdgeId = number;
@@ -58,7 +62,6 @@ export interface TrackSample {
   x: number;
   y: number;
   z: number;
-  s: number;
   loc: TrainLoc;
 }
 
@@ -95,26 +98,32 @@ export interface StationDef {
   at: Anchor;
   side: 1 | -1;
   timetable: boolean;
-  frac: number;
-  s: number;
 }
 
 export interface CrossingDef {
-  frac: number;
-  s: number;
   at: Anchor;
 }
 
-export interface TunnelDef {
-  s0: number;
-  s1: number;
-  len: number;
+// One tunnel bore span on one edge (edge-local s0l..s1l).
+// route.tunnels[0] is the main-line tunnel.
+export interface TunnelSpan {
   edge: EdgeId;
   s0l: number;
   s1l: number;
   a0: Anchor;
   a1: Anchor;
 }
+export type TunnelDef = TunnelSpan;
+
+// Mountain lake basin (Phase 3c): gaussian-cosine dip in the
+// terrain functions (world.groundBase + scenery.approxGround)
+// centred here; the water disc sits at waterY. Tuned by numeric
+// probe: the basin centre sits 25 m south of the outbound leg
+// just after the tunnel-2 exit portal, so the leg crosses the
+// lake on a viaduct. (The kickoff sketch centred it at
+// (-480,-380); that point lies inside the tunnel-2 bore span
+// for every straight bore through the (-420,-420) hill.)
+export const MOUNTAIN_LAKE = { x: -500, z: -430, radius: 130, depth: 9.5, waterY: -2.5 };
 
 export interface JunctionAhead {
   node: NodeId;
@@ -147,24 +156,27 @@ const SWITCH_THROW_RANGE = 300; // actionable window ahead (facing)
 
 class TrackGraph {
   curve: THREE.CatmullRomCurve3;
-  length: number; // master (main-loop) length; scalar shim datum
+  length: number; // master (main-loop) length
   graphSpan: number = 0; // sum of all edge lengths; unreachable sentinel
   nodes: TrackNode[] = [];
   edges: TrackEdge[] = [];
   stations: StationDef[] = [];
   crossings: CrossingDef[] = [];
   switches: SwitchDef[] = [];
-  tunnel: TunnelDef = { s0: 0, s1: 0, len: 0, edge: 0, s0l: 0, s1l: 0, a0: { edge: 0, s: 0 }, a1: { edge: 0, s: 0 } };
+  tunnels: TunnelSpan[] = [];
+  mountainLakeS = 0; // edge-local s of the mountain-edge point nearest the lake centre
   samples: TrackSample[] = [];
   jEastNode: NodeId = -1;
   jCityNode: NodeId = -1;
   jSeaNode: NodeId = -1;
+  jMtnNode: NodeId = -1;
   rejoinNode: NodeId = -1;
   sunnybrookNode: NodeId = -1;
   bufferNode: NodeId = -1;
   branchEdge: EdgeId = -1;
   cityEdge: EdgeId = -1;
   seasideEdge: EdgeId = -1;
+  mountainEdge: EdgeId = -1;
   spurEdge: EdgeId = -1;
   private outEdges: EdgeId[][] = [];
   private inEdges: EdgeId[][] = [];
@@ -195,15 +207,21 @@ class TrackGraph {
     const names = ["Sunnybrook", "Oakham", "Riverton", "Hillcrest"];
     const colors = ["#14555a", "#9e2b25", "#2d5a3d", "#7a4a8c"];
     const fracs = [0.02, 0.27, 0.52, 0.785];
-    // Junction mileposts: J-City at master s=655 (splits the
-    // Oakham -> J-East main edge), J-East u~0.34, rejoin u~0.60,
+    // Junction mileposts: J-City at master s=605 (splits the
+    // Oakham -> J-East main edge, 112 m before J-East so the
+    // Eastfield panel window opens after passing J-City),
+    // J-East u~0.34, rejoin u~0.60,
     // J-Sea at master s=1900 (splits the Hillcrest -> Sunnybrook
-    // main edge; probed position (-379, -2.88, 124)).
+    // main edge; probed position (-379, -2.88, 124)), J-Mtn at
+    // master s=250 (splits the Sunnybrook -> Oakham main edge;
+    // probed position (-159, 2.81, -224), 87 m before crossing 1
+    // at s=337 on the through arm).
     const junctionSpecs: Array<{ s: number; stationIdx: number }> = [
-      { s: 655, stationIdx: -1 },
+      { s: 605, stationIdx: -1 },
       { s: 0.34 * L, stationIdx: -1 },
       { s: 0.6 * L, stationIdx: -1 },
       { s: 1900, stationIdx: -1 },
+      { s: 250, stationIdx: -1 },
     ];
     const nodeSpecs: Array<{ s: number; stationIdx: number }> = [
       ...fracs.map((frac, i) => ({ s: frac * L, stationIdx: i })),
@@ -211,14 +229,16 @@ class TrackGraph {
     ].sort((a, b) => a.s - b.s);
     this.nodes = nodeSpecs.map((n, id) => ({ id, s: n.s, stationIdx: n.stationIdx }));
     const sunnyNode = this.nodes.find((n) => n.stationIdx === 0)!;
-    const jCityNode = this.nodes.find((n) => Math.abs(n.s - 655) < 0.5)!;
+    const jCityNode = this.nodes.find((n) => Math.abs(n.s - 605) < 0.5)!;
     const jNode = this.nodes.find((n) => Math.abs(n.s - 0.34 * L) < 0.5)!;
     const rejoinNode = this.nodes.find((n) => Math.abs(n.s - 0.6 * L) < 0.5)!;
     const jSeaNode = this.nodes.find((n) => Math.abs(n.s - 1900) < 0.5)!;
+    const jMtnNode = this.nodes.find((n) => Math.abs(n.s - 250) < 0.5)!;
     this.sunnybrookNode = sunnyNode.id;
     this.jCityNode = jCityNode.id;
     this.jEastNode = jNode.id;
     this.jSeaNode = jSeaNode.id;
+    this.jMtnNode = jMtnNode.id;
     this.rejoinNode = rejoinNode.id;
     this.bufferNode = this.nodes.length;
     this.nodes.push({ id: this.bufferNode, s: sunnyNode.s, stationIdx: -1 });
@@ -229,7 +249,7 @@ class TrackGraph {
       const edge: TrackEdge = {
         id, a: node.id, b: b.id, s0: node.s, length: len,
         kind: "main", speedLimit: 30, curve: this.curve,
-        heightAt: (sLocal: number) => heightAtU(this.wrap(node.s + sLocal) / L),
+        heightAt: (sLocal: number) => heightAtU(((node.s + sLocal) % L) / L),
         samples: [],
       };
       return edge;
@@ -339,6 +359,73 @@ class TrackGraph {
       heightAt: seaHeightAt, samples: [],
     });
 
+    // Mountain branch (Phase 3c): J-Mtn -> Oakham node, diverging
+    // NW to tunnel 2 through the hill mound at ~(-420,-420), the
+    // lake viaduct just past the exit portal, Falls Halt on the
+    // outbound leg after the lake, a west-end hairpin bend and a
+    // far-north return leg merging trailing at Oakham (single
+    // outgoing main edge there). Topology note (numeric probe):
+    // a hairpin whose return leg passes south of J-Mtn or north
+    // of it must cross either the outbound leg or the main loop
+    // (Jordan-curve argument); the simple form is outbound = near
+    // leg heading WNW, return = far-north leg, as built here.
+    // Probe: length 1377 m, max kink 19deg/10m, grade <=0.011,
+    // min self-distance 35 m (hairpin), bounds within +-840,
+    // tunnel section straight (max deviation 0.5 m over the
+    // 120 m bore), >=38 m clear of the NW skyline boxes. Height
+    // is a cosine blend of the endpoint master heights plus a
+    // 4 m sine bump, so the bore sits near the hill shoulder
+    // height (~4.8 m vs ~4.0 m natural at the hill centre).
+    const pJM = this.posAtMasterS(jMtnNode.s, new THREE.Vector3());
+    const hJM = heightAtU(jMtnNode.s / L);
+    const pOak2 = this.posAtMasterS(oakhamNode.s, new THREE.Vector3());
+    const hOak2 = heightAtU(oakhamNode.s / L);
+    const mtnCtrl: Array<[number, number]> = [
+      [-225, -265], [-290, -322], [-340, -372], [-388, -398], [-436, -424],
+      [-484, -450], [-532, -476], [-585, -486], [-603, -505], [-585, -540],
+      [-528, -535], [-460, -512], [-380, -492], [-295, -455], [-210, -415],
+      [-120, -372], [-30, -330], [55, -292], [110, -265],
+    ];
+    const mtnCurve = new THREE.CatmullRomCurve3(
+      [[pJM.x, pJM.z], ...mtnCtrl, [pOak2.x, pOak2.z]].map(([x, z]) => new THREE.Vector3(x, 0, z)),
+      false, "centripetal",
+    );
+    const mtnLen = mtnCurve.getLength();
+    const mtnHeightAt = (sLocal: number): number => {
+      const t = THREE.MathUtils.clamp(sLocal / mtnLen, 0, 1);
+      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
+      return hJM + (hOak2 - hJM) * blend + 4 * Math.sin(Math.PI * t);
+    };
+    this.mountainEdge = this.edges.length;
+    this.edges.push({
+      id: this.mountainEdge, a: jMtnNode.id, b: oakhamNode.id, s0: jMtnNode.s, length: mtnLen,
+      kind: "branch", speedLimit: 18, curve: mtnCurve,
+      heightAt: mtnHeightAt, samples: [],
+    });
+    // Nearest edge-local s in [lo, hi] (2 m steps) to (tx, tz).
+    const nearestS = (edge: EdgeId, lo: number, hi: number, tx: number, tz: number, init: number): number => {
+      const tmp = new THREE.Vector3();
+      let best = init;
+      let bd = Infinity;
+      for (let sPos = lo; sPos <= hi; sPos += 2) {
+        const p = this.posAtEdgeS(edge, sPos, tmp);
+        const d = (p.x - tx) * (p.x - tx) + (p.z - tz) * (p.z - tz);
+        if (d < bd) { bd = d; best = sPos; }
+      }
+      return best;
+    };
+    // Tunnel-2 bore: 120 m span whose centre is shifted 25 m
+    // east of the hill-centre point (nearest curve point to
+    // (-420,-420)), so the exit portal clears the lake crossing
+    // (nearest point to MOUNTAIN_LAKE centre) by ~40 m of runs.
+    let mtnS1l = 0;
+    {
+      const sHill = nearestS(this.mountainEdge, 0, mtnLen, -420, -420, mtnLen * 0.25);
+      const s0l = Math.max(30, sHill - 85);
+      mtnS1l = s0l + 120;
+      this.mountainLakeS = nearestS(this.mountainEdge, 0, mtnLen, MOUNTAIN_LAKE.x, MOUNTAIN_LAKE.z, 0);
+    }
+
     // Depot spur: Sunnybrook point westward to the buffer node.
     const pS = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
     const hS = heightAtU(sunnyNode.s / L);
@@ -364,8 +451,9 @@ class TrackGraph {
     // Switches: J-East (through = main via Riverton, diverge =
     // Eastfield branch), Sunnybrook (through = next main, diverge =
     // spur), J-City (through = main toward J-East, diverge = City
-    // branch) and J-Sea (through = main toward Sunnybrook, diverge
-    // = Seaside branch).
+    // branch), J-Sea (through = main toward Sunnybrook, diverge
+    // = Seaside branch) and J-Mtn (through = main toward Oakham,
+    // diverge = Mountain branch).
     this.switches = [
       {
         id: 0, node: jNode.id,
@@ -376,7 +464,7 @@ class TrackGraph {
       {
         id: 1, node: sunnyNode.id,
         incoming: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
-        through: mainEdgeByEnds(sunnyNode.id, oakhamNode.id),
+        through: mainEdgeByEnds(sunnyNode.id, jMtnNode.id),
         diverge: this.spurEdge, selected: "through",
       },
       {
@@ -391,6 +479,12 @@ class TrackGraph {
         through: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
         diverge: this.seasideEdge, selected: "through",
       },
+      {
+        id: 4, node: jMtnNode.id,
+        incoming: mainEdgeByEnds(sunnyNode.id, jMtnNode.id),
+        through: mainEdgeByEnds(jMtnNode.id, oakhamNode.id),
+        diverge: this.mountainEdge, selected: "through",
+      },
     ];
 
     // Incident edge lists in edge-id order (main edges first).
@@ -403,52 +497,29 @@ class TrackGraph {
     // Sunnybrook, Oakham, City Central, Riverton, Hillcrest
     // (win = serve all five). Eastfield stays freeroam-only, last.
     const mkStation = (name: string, color: string, at: Anchor, side: 1 | -1, timetable: boolean): StationDef => {
-      const st: StationDef = { name, color, at, side, timetable, frac: 0, s: 0 };
-      Object.defineProperties(st, {
-        s: { enumerable: true, get: () => this.masterSOf(at) },
-        frac: { enumerable: true, get: () => this.masterSOf(at) / L },
-      });
-      return st;
+      return { name, color, at, side, timetable };
     };
     // City Central: nearest curve point in the mid range to the
     // planned apex anchor (620, -520); side -1 puts the platform on
     // the skyline side of the apex arc.
-    let cityS = cityLen * 0.35;
-    {
-      const tmp = new THREE.Vector3();
-      let bd = Infinity;
-      for (let sPos = cityLen * 0.25; sPos <= cityLen * 0.7; sPos += 2) {
-        const p = this.posAtEdgeS(this.cityEdge, sPos, tmp);
-        const d = (p.x - 620) * (p.x - 620) + (p.z + 520) * (p.z + 520);
-        if (d < bd) { bd = d; cityS = sPos; }
-      }
-    }
+    const cityS = nearestS(this.cityEdge, cityLen * 0.25, cityLen * 0.7, 620, -520, cityLen * 0.35);
     // Eastfield: freeroam-only station mid-branch, nearest curve
     // point in the mid range to the planned anchor (205, 150).
-    let eastS = branchLen * 0.5;
-    {
-      const tmp = new THREE.Vector3();
-      let bd = Infinity;
-      for (let sPos = branchLen * 0.35; sPos <= branchLen * 0.85; sPos += 2) {
-        const p = this.posAtEdgeS(this.branchEdge, sPos, tmp);
-        const d = (p.x - 205) * (p.x - 205) + (p.z - 150) * (p.z - 150);
-        if (d < bd) { bd = d; eastS = sPos; }
-      }
-    }
+    const eastS = nearestS(this.branchEdge, branchLen * 0.35, branchLen * 0.85, 205, 150, branchLen * 0.5);
     // Pier Head: freeroam-only station at the seaside apex
     // (~45% along, nearest curve point to (-695, -5) in the mid
     // range; tangent there runs south so side -1 puts the
     // platform due west, facing the water).
-    let pierS = seaLen * 0.45;
-    {
-      const tmp = new THREE.Vector3();
-      let bd = Infinity;
-      for (let sPos = seaLen * 0.35; sPos <= seaLen * 0.6; sPos += 2) {
-        const p = this.posAtEdgeS(this.seasideEdge, sPos, tmp);
-        const d = (p.x + 695) * (p.x + 695) + (p.z + 5) * (p.z + 5);
-        if (d < bd) { bd = d; pierS = sPos; }
-      }
-    }
+    const pierS = nearestS(this.seasideEdge, seaLen * 0.35, seaLen * 0.6, -695, -5, seaLen * 0.45);
+    // Falls Halt: freeroam-only station on the mountain outbound
+    // leg after tunnel 2 and the lake viaduct (search starts
+    // 125 m past the exit portal so the platform, laid back
+    // 108 m from the anchor, clears the bore), nearest curve
+    // point in that range to the planned anchor (-520,-330) —
+    // the simple-topology curve passes ~135 m north of that
+    // sketch point (see the mountain-edge note). Tangent there
+    // runs WNW, so side -1 puts the platform on the lake side.
+    const fallsS = nearestS(this.mountainEdge, mtnS1l + 125, Math.min(mtnLen, mtnS1l + 340), -520, -330, Math.min(mtnLen, mtnS1l + 160));
     this.stations = [
       mkStation(names[0], colors[0], { edge: sunnyNode.id, s: 0 }, 1, true),
       mkStation(names[1], colors[1], { edge: oakhamNode.id, s: 0 }, 1, true),
@@ -457,33 +528,32 @@ class TrackGraph {
       mkStation(names[3], colors[3], { edge: hillcrestNode.id, s: 0 }, 1, true),
       mkStation("Eastfield", "#b7791f", { edge: this.branchEdge, s: eastS }, 1, false),
       mkStation("Pier Head", "#1b7f8e", { edge: this.seasideEdge, s: pierS }, -1, false),
+      mkStation("Falls Halt", "#4a7d8c", { edge: this.mountainEdge, s: fallsS }, -1, false),
     ];
-    this.crossings = [0.16, 0.4].map((frac) => {
-      const at = this.locAtS(frac * L);
-      const c: CrossingDef = { frac: 0, s: 0, at };
-      Object.defineProperties(c, {
-        s: { enumerable: true, get: () => this.masterSOf(at) },
-        frac: { enumerable: true, get: () => this.masterSOf(at) / L },
-      });
-      return c;
-    });
+    this.crossings = [0.16, 0.4].map((frac) => ({ at: this.locAtS(frac * L) }));
     {
       const s0m = 0.635 * L;
       const s1m = 0.715 * L;
       const a0 = this.locAtS(s0m);
       const a1 = this.locAtS(s1m);
-      this.tunnel = {
-        s0: s0m, s1: s1m, len: s1m - s0m,
+      const mainSpan: TunnelSpan = {
         edge: a0.edge, s0l: a0.s, s1l: a1.s,
         a0: { edge: a0.edge, s: a0.s }, a1: { edge: a1.edge, s: a1.s },
       };
+      const mtnS0l = mtnS1l - 120;
+      const mtnSpan: TunnelSpan = {
+        edge: this.mountainEdge, s0l: mtnS0l, s1l: mtnS1l,
+        a0: { edge: this.mountainEdge, s: mtnS0l },
+        a1: { edge: this.mountainEdge, s: mtnS1l },
+      };
+      this.tunnels = [mainSpan, mtnSpan];
     }
 
     const n = 460;
     for (let i = 0; i < n; i++) {
       const loc = this.locAtS((i / n) * L);
       const p = this.posAtLoc(loc, new THREE.Vector3());
-      const sample: TrackSample = { x: p.x, y: p.y, z: p.z, s: loc.s, loc };
+      const sample: TrackSample = { x: p.x, y: p.y, z: p.z, loc };
       this.samples.push(sample);
       this.edges[loc.edge].samples.push(sample);
     }
@@ -493,7 +563,7 @@ class TrackGraph {
       for (let i = 0; i < cnt; i++) {
         const loc: TrainLoc = { edge: e.id, s: (i / cnt) * e.length, dir: 1 };
         const p = this.posAtLoc(loc, new THREE.Vector3());
-        const sample: TrackSample = { x: p.x, y: p.y, z: p.z, s: loc.s, loc };
+        const sample: TrackSample = { x: p.x, y: p.y, z: p.z, loc };
         this.samples.push(sample);
         e.samples.push(sample);
       }
@@ -543,33 +613,18 @@ class TrackGraph {
     return dist;
   }
 
-  wrap(s: number): number {
-    const L = this.length;
-    return ((s % L) + L) % L;
-  }
-
-  uAt(s: number): number {
-    return this.wrap(s) / this.length;
-  }
-
-  // Master (main-loop) milepost of a location. Exact for main
-  // edges; for branch/spur edges it interpolates from the a-node
-  // milepost (scalar shim only — runtime paths use locs).
-  masterSOf(loc: Anchor): number {
-    return this.wrap(this.edges[loc.edge].s0 + loc.s);
-  }
-
-  // Location at a master milepost on the main loop (scalar shim /
-  // ?s= mapping). Main edges only.
+  // Location at a master milepost on the main loop (the ?s= start
+  // mapping and build-time master stepping). Main edges only.
   locAtS(masterS: number, dir: 1 | -1 = 1): TrainLoc {
-    const m = this.wrap(masterS);
+    const L = this.length;
+    const m = ((masterS % L) + L) % L;
     for (const e of this.edges) {
       if (e.kind !== "main") continue;
-      const d = this.wrap(m - e.s0);
+      let d = m - e.s0;
+      if (d < 0) d += L;
       if (d < e.length) return { edge: e.id, s: d, dir };
     }
-    const e0 = this.edges[0];
-    return { edge: e0.id, s: 0, dir };
+    return { edge: 0, s: 0, dir };
   }
 
   edgeLocAt(edge: EdgeId, frac: number, dir: 1 | -1 = 1): TrainLoc {
@@ -947,11 +1002,13 @@ class TrackGraph {
     return this.distAlongPath(fromNode, { edge: loc.edge, s: loc.s });
   }
 
-  // Locked over the node: the node lies within the 84 m train
-  // extent ahead of or behind the loco along the facing path.
+  // Locked only while physically over the node: the loco has
+  // passed it and the tail is still within the 84 m train extent
+  // behind (distPast in [0, 84]). Throwing any time before the
+  // loco reaches the node is allowed, however close.
   isSwitchLocked(loc: TrainLoc, sw: SwitchDef): boolean {
-    if (this.distToSwitchAhead(loc, sw) < SWITCH_LOCK_EXTENT) return true;
-    return this.distPastSwitch(loc, sw) < SWITCH_LOCK_EXTENT;
+    const past = this.distPastSwitch(loc, sw);
+    return past >= 0 && past < SWITCH_LOCK_EXTENT;
   }
 
   // Throw gate primitives + mirror decision (the host prefers the
@@ -988,7 +1045,7 @@ class TrackGraph {
   }
 
   private posAtMasterS(m: number, out?: THREE.Vector3): THREE.Vector3 {
-    const u = this.uAt(m);
+    const u = (m % this.length) / this.length;
     const p = this.curve.getPointAt(u, out);
     p.y = heightAtU(u);
     return p;
@@ -1006,18 +1063,16 @@ class TrackGraph {
     return p;
   }
 
-  posAtLoc(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3 {
+  posAtLoc(loc: Anchor, out?: THREE.Vector3): THREE.Vector3 {
     return this.posAtEdgeS(loc.edge, loc.s, out);
   }
 
-  posAt(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3;
-  posAt(s: number, out?: THREE.Vector3): THREE.Vector3;
-  posAt(x: TrainLoc | number, out?: THREE.Vector3): THREE.Vector3 {
-    return typeof x === "number" ? this.posAtMasterS(x, out) : this.posAtLoc(x, out);
+  posAt(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3 {
+    return this.posAtLoc(loc, out);
   }
 
   // Canonical (a->b) tangent, independent of facing dir.
-  tanAtCanon(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3 {
+  tanAtCanon(loc: Anchor, out?: THREE.Vector3): THREE.Vector3 {
     const e = this.edges[loc.edge];
     const sA = Math.max(0, loc.s - 2);
     const sB = Math.min(e.length, loc.s + 2);
@@ -1030,79 +1085,47 @@ class TrackGraph {
     return r.copy(b).sub(a).normalize();
   }
 
-  // Facing tangent (dir x canonical). Scalar form is the legacy shim.
-  tanAt(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3;
-  tanAt(s: number, out?: THREE.Vector3): THREE.Vector3;
-  tanAt(x: TrainLoc | number, out?: THREE.Vector3): THREE.Vector3 {
-    if (typeof x === "number") {
-      const a = this.posAtMasterS(x - 2, this._ta);
-      const b = this.posAtMasterS(x + 2, this._tb);
-      const r = out ?? new THREE.Vector3();
-      return r.copy(b).sub(a).normalize();
-    }
-    const t = this.tanAtCanon(x, out ?? new THREE.Vector3());
-    if (x.dir < 0) t.multiplyScalar(-1);
+  // Facing tangent (dir x canonical).
+  tanAt(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3 {
+    const t = this.tanAtCanon(loc, out ?? new THREE.Vector3());
+    if (loc.dir < 0) t.multiplyScalar(-1);
     return t;
   }
 
-  sideAt(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3;
-  sideAt(s: number, out?: THREE.Vector3): THREE.Vector3;
-  sideAt(x: TrainLoc | number, out?: THREE.Vector3): THREE.Vector3 {
-    const t = this.tanAtCanon(typeof x === "number" ? this.locAtS(x) : x, this._tt);
+  sideAt(loc: Anchor, out?: THREE.Vector3): THREE.Vector3 {
+    const t = this.tanAtCanon(loc, this._tt);
     const r = out ?? new THREE.Vector3();
     r.set(-t.z, 0, t.x);
     return r.normalize();
   }
 
-  gradeAt(loc: TrainLoc): number;
-  gradeAt(s: number): number;
-  gradeAt(x: TrainLoc | number): number {
-    if (typeof x === "number") {
-      // posAt(m).y is heightAtU(uAt(m)) by construction, so the grade
-      // needs no curve evaluations or allocations (physics substeps).
-      return (heightAtU(this.uAt(x + 3)) - heightAtU(this.uAt(x - 3))) / 6;
-    }
+  gradeAt(x: TrainLoc): number {
     const e = this.edges[x.edge];
     const sA = Math.max(0, x.s - 3);
     const sB = Math.min(e.length, x.s + 3);
     return (e.heightAt(sB) - e.heightAt(sA)) / Math.max(1e-6, sB - sA);
   }
 
-  // Legacy scalar shim (build-time / ?s= only; runtime uses loc forms).
-  distAhead(from: number, to: number): number {
-    return this.wrap(to - from);
-  }
-
-  inTunnel(loc: TrainLoc): boolean;
-  inTunnel(s: number): boolean;
-  inTunnel(x: TrainLoc | number): boolean {
-    if (typeof x === "number") {
-      const w = this.wrap(x);
-      return w >= this.tunnel.s0 && w <= this.tunnel.s1;
+  inTunnel(x: TrainLoc): boolean {
+    for (const span of this.tunnels) {
+      if (x.edge === span.edge && x.s >= span.s0l && x.s <= span.s1l) return true;
     }
-    return x.edge === this.tunnel.edge && x.s >= this.tunnel.s0l && x.s <= this.tunnel.s1l;
+    return false;
   }
 
-  nearTunnelAhead(loc: TrainLoc, within?: number): boolean;
-  nearTunnelAhead(s: number, within?: number): boolean;
-  nearTunnelAhead(x: TrainLoc | number, within = 90): boolean {
-    if (typeof x === "number") {
-      const d = this.distAhead(x, this.tunnel.s0);
-      return d < within || this.inTunnel(x);
+  nearTunnelAhead(x: TrainLoc, within = 90): boolean {
+    if (this.inTunnel(x)) return true;
+    for (const span of this.tunnels) {
+      if (this.distAlongPath(x, span.a0) < within) return true;
     }
-    return this.distAlongPath(x, this.tunnel.a0) < within || this.inTunnel(x);
+    return false;
   }
 
-  distToTrack(x: number, z: number): number {
-    return this.nearestTrack(x, z).d;
-  }
-
-  nearestTrack(x: number, z: number): { d: number; y: number; s: number; loc: TrainLoc } {
+  nearestTrack(x: number, z: number): { d: number; y: number; loc: TrainLoc } {
     // Exact nearest sample via expanding grid rings (samples now
     // cover main + branch + spur edges). Ties keep the lowest
     // sample index, matching a brute-force scan that only
-    // replaces on `<`. The returned `s` is the scalar-shim
-    // milepost (masterSOf of the winning loc); `loc` is exact.
+    // replaces on `<`. `loc` is exact.
     const cell = TrackGraph.CELL;
     const samples = this.samples;
     const cx = Math.floor(x / cell);
@@ -1150,7 +1173,7 @@ class TrackGraph {
       }
       if (settled) {
         const bp = samples[bi];
-        return { d: Math.sqrt(best), y: bp.y, s: this.masterSOf(bp.loc), loc: { ...bp.loc } };
+        return { d: Math.sqrt(best), y: bp.y, loc: { ...bp.loc } };
       }
     }
     for (let i = 0; i < samples.length; i++) {
@@ -1161,7 +1184,7 @@ class TrackGraph {
       if (d < best || (d === best && i < bi)) { best = d; bi = i; }
     }
     const bp = samples[bi];
-    return { d: Math.sqrt(best), y: bp.y, s: this.masterSOf(bp.loc), loc: { ...bp.loc } };
+    return { d: Math.sqrt(best), y: bp.y, loc: { ...bp.loc } };
   }
 }
 

@@ -1,12 +1,12 @@
 import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
-import type { SwitchArm, SwitchDef, TrainLoc } from "./track";
+import type { Anchor, SwitchArm, SwitchDef, TrainLoc } from "./track";
 import { BloodSim, BRAKE_DECEL, autoRoute } from "./sim";
 import { gameCamera, type CamMode } from "./cameras";
-import { World } from "./world";
+import { POSTCARDS, World } from "./world";
 import { Scenery } from "./scenery";
-import { Train } from "./train";
+import { Train, LIVERIES } from "./train";
 import { TrainAudio } from "./audio";
 import { Hud, type MapPoint, type MinimapData, type PlayMode } from "./hud";
 
@@ -67,8 +67,9 @@ let legStartLoc: TrainLoc = { ...loc };
 const jEastSwitch: SwitchDef = route.switches.find((s) => s.node === route.jEastNode)!;
 const sunnybrookSwitch: SwitchDef = route.switches.find((s) => s.node === route.sunnybrookNode)!;
 // Timetable itinerary: timetable stations in station-array order
-// (Sunnybrook, Oakham, City Central, Riverton, Hillcrest; Eastfield
-// is freeroam-only). Win condition follows this list, not all stations.
+// (Sunnybrook, Oakham, City Central, Riverton, Hillcrest;
+// Eastfield/Pier Head/Falls Halt are freeroam-only). Win condition
+// follows this list, not all stations.
 const itinerary: number[] = route.stations.map((_, i) => i).filter((i) => route.stations[i].timetable);
 let itinPos = 0;
 let reverseMode = false;
@@ -90,6 +91,7 @@ function onSpurEdge(): boolean {
 }
 
 function resetLegFlags(): void {
+  missedWarn = -1;
   legStartLoc = { ...loc };
   hornedThisLeg = false;
   lightsUsedThisLeg = false;
@@ -116,6 +118,76 @@ let stars = 0;
 let passengers = 0;
 let bestStars = Number(localStorage.getItem("tg_best_stars") || 0);
 let bestPax = Number(localStorage.getItem("tg_best_pax") || 0);
+// Depot livery (Phase 3d): persisted palette index, loaded at
+// startup and applied in init() before the first render.
+const liveryRaw = Number(localStorage.getItem("tg_livery") || 0);
+let liveryIndex = Number.isInteger(liveryRaw) && liveryRaw >= 0 && liveryRaw < LIVERIES.length ? liveryRaw : 0;
+// Time of day (Phase 3g): freeroam preference tg_tod (0 Day, 1
+// Golden, 2 Night); timetable forces Day without overwriting it.
+const todRaw = Number(localStorage.getItem("tg_tod") || 0);
+let todPref = Number.isInteger(todRaw) && todRaw >= 0 && todRaw < 3 ? todRaw : 0;
+let lastTodMul = -1;
+const TODTEXT = ["Daytime", "Golden hour!", "Night driving — mind the dark!"];
+function applyTodMode(): void {
+  const free = mode === "free";
+  world.setTod(free ? todPref : 0, true);
+  hud.setTod(free ? todPref : 0, !free);
+  lastTodMul = -1;
+}
+let depotToastShown = false;
+function liveryCss(n: number): string {
+  return "#" + n.toString(16).padStart(6, "0");
+}
+function liveryPanelVisibleNow(): boolean {
+  return phase === "playing" && onSpurEdge() && speedNow() < 0.35;
+}
+// Freeroam jobs (Phase 3e): host state is plain numbers; Blood
+// (BloodSim.job) decides offers/destinations and transitions.
+// Timetable: inert, no offers. sc counts freeroam serves.
+const jobState = { ld: -1, od: -1, sc: 0, prev: -1, org: -1 };
+const jobResult = { off: false, dst: -1, ld: -1, od: -1, done: false };
+const JOB_NOUN: Record<string, string> = { Eastfield: "milk crates", "City Central": "parcels", "Pier Head": "beach boxes", "Falls Halt": "hiking packs" };
+function jobNoun(idx: number): string {
+  return JOB_NOUN[route.stations[idx].name] ?? "crates";
+}
+// Postcards + stamp book (Phase 3f): persisted bitmasks in
+// localStorage (tg_postcards bits 0..4, tg_stamps bits 0..7 by
+// station index); Blood coll() decides picks. Reset ride never
+// clears either mask. Photo spots are session-only (photoMask),
+// toast-only with no mesh.
+const PK = "tg_postcards", SK = "tg_stamps";
+let postMask = Number(localStorage.getItem(PK) || 0) | 0;
+let stampMask = Number(localStorage.getItem(SK) || 0) | 0;
+const stampNames = route.stations.map((s) => s.name);
+// Photo spots as [name, anchor]; Lake view sits on the mountain
+// viaduct just past the tunnel-2 exit portal (lakeS-21 leaves a
+// 31 m entry gap to the Waterfall postcard at lakeS).
+const PHOTOS: Array<[string, Anchor]> = [
+  ["Lake view", { edge: route.mountainEdge, s: route.mountainLakeS - 21 }],
+  ["Lighthouse", POSTCARDS[1][1]],
+  ["Tunnel exit", { edge: route.mountainEdge, s: route.tunnels[1].s1l }],
+];
+let photoMask = 0;
+// Collect/photo checks use optimistic distAlongPath (shortest
+// graph path, ignoring switch selections): host play always faces
+// canonical +1, so the forward optimistic distance is the
+// drive-through distance for every loop/branch anchor.
+function pop(m: number): number {
+  let n = 0;
+  while (m) m &= m - 1, n++;
+  return n;
+}
+function answerJob(accept: boolean): void {
+  if (phase !== "playing" || jobState.od < 0) return;
+  const r = blood.job({ op: 1, ev: accept ? 1 : 3, ld: jobState.ld, od: jobState.od }, jobResult);
+  jobState.ld = r.ld;
+  jobState.od = r.od;
+  hud.setJobCard(null);
+  if (accept && jobState.ld >= 0) {
+    train.setCrates(true);
+    audio.ding();
+  }
+}
 const servedSet = new Set<number>();
 let servedAtStation = -1;
 let hornedThisLeg = false;
@@ -133,6 +205,7 @@ let toastAt = -10;
 // this approach; -1 = re-armed), overspeed rising-edge latch, and
 // the throttled minimap-dot accumulator + reused projection point.
 let warnedSwitchId = -1;
+let missedWarn = -1;
 let wasOver = false;
 let mapDotAcc = 0;
 const mapPt: MapPoint = { nx: 0.5, ny: 0.5 };
@@ -167,8 +240,8 @@ function doorsAvailable(): { ok: boolean; idx: number } {
   return doorsAvail;
 }
 
-function toast(text: string): void {
-  if (elapsed - toastAt < 1.2) return;
+function toast(text: string, now = false): void {
+  if (!now && elapsed - toastAt < 1.2) return;
   toastAt = elapsed;
   hud.toast(text);
 }
@@ -181,7 +254,9 @@ const startLoc: TrainLoc = startParam?.startsWith("city:")
   ? route.edgeLocAt(route.branchEdge, Number(startParam.slice(7)) || 0)
   : startParam?.startsWith("seaside:")
   ? route.edgeLocAt(route.seasideEdge, Number(startParam.slice(8)) || 0)
-  : startParam?.startsWith("spur:")
+  : startParam?.startsWith("mtn:")
+    ? route.edgeLocAt(route.mountainEdge, Number(startParam.slice(4)) || 0)
+    : startParam?.startsWith("spur:")
     ? route.edgeLocAt(route.spurEdge, Number(startParam.slice(5)) || 0)
     : Number.isFinite(startRaw)
       ? route.locAtS(startRaw < 2 ? startRaw * route.length : startRaw)
@@ -216,6 +291,9 @@ function resetRide(): void {
   stars = 0;
   passengers = 0;
   servedSet.clear();
+  jobState.ld = -1; jobState.od = -1; jobState.sc = 0; jobState.prev = -1; jobState.org = -1;
+  train.setCrates(false);
+  hud.setJobCard(null);
   servedAtStation = -1;
   hornedThisLeg = false;
   lightsUsedThisLeg = false;
@@ -236,11 +314,13 @@ function resetRide(): void {
   hud.showPause(false);
   warnedSwitchId = -1;
   wasOver = false;
+  depotToastShown = false;
   hud.setJunctionBanner(null);
   hud.setOverspeed(false);
   tutorialStep = mode === "timetable" && loc.edge === route.stations[0].at.edge && loc.s === route.stations[0].at.s ? 0 : -1;
   tutorialIdleT = 0;
   coachKey = "";
+  applyTodMode();
   world.resetStations();
   train.pose(loc);
 }
@@ -304,6 +384,7 @@ function triggerEmergency(): void {
 function serveAt(idx: number): void {
   if (servedAtStation === idx) return;
   servedAtStation = idx;
+  missedWarn = idx;
   const harsh = blood.harshBand(peakBrakeDecel);
   const gentle = approachSpeed < 9 && harsh === 0;
   const contextual = hornedThisLeg || lightsUsedThisLeg;
@@ -311,11 +392,44 @@ function serveAt(idx: number): void {
   stars += got;
   const counts = world.serveStation(idx, loc);
   passengers += counts.boarded;
+  let jobSuffix = "";
+  if (mode === "free") {
+    if (jobState.ld === idx) {
+      const r = blood.job({ op: 1, ev: 2, at: true, ld: jobState.ld, od: jobState.od }, jobResult);
+      jobState.ld = r.ld;
+      jobState.od = r.od;
+      if (r.done) {
+        jobState.prev = idx;
+        passengers += 1;
+        train.setCrates(false);
+        audio.ding();
+        jobSuffix = ` Job done — ${jobNoun(jobState.org)} done!`;
+      }
+    } else if (jobState.ld < 0 && jobState.od < 0) {
+      const r = blood.job({ op: 0, sc: jobState.sc, org: idx, prev: jobState.prev, n: route.stations.length, ld: -1, od: -1 }, jobResult);
+      if (r.off && r.dst >= 0) {
+        jobState.od = r.dst;
+        jobState.org = idx;
+        hud.setJobCard(`${jobNoun(idx)} for ${route.stations[r.dst].name}!`);
+      }
+    }
+    jobState.sc++;
+  }
   servedSet.add(idx);
   hud.setStars(stars);
   hud.setPassengers(passengers);
   audio.celebrate();
-  toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!${harsh === 2 ? " Bit harsh — ease off the brake next time!" : ""}`);
+  toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!${jobSuffix}${harsh === 2 ? " Bit harsh — ease off the brake next time!" : ""}`);
+  // Stamp book: first serve at a station stamps it (persisted
+  // bitmask). Direct hud.toast bypasses the shared 1.2 s throttle
+  // that the station toast above just consumed.
+  const sn = blood.coll(1, stampMask, idx);
+  if (sn) {
+    stampMask = sn;
+    localStorage.setItem(SK, String(sn));
+    hud.setStamps(sn, stampNames);
+    hud.toast(`Stamped ${stampNames[idx]}! (${pop(sn)}/8)`);
+  }
   if (tutorialStep === 3) tutorialStep = -1;
 }
 
@@ -357,12 +471,32 @@ function requestThrow(id: number, arm: SwitchArm): void {
   if (blood.canThrow(locked, aheadOk)) {
     route.setSwitch(id, arm);
     audio.ding();
-    toast(arm === "through" ? "Points set — main line." : `Points set — ${route.armDestination(id, arm)}.`);
+    toast(arm === "through" ? "Points set — main line." : `Points set — ${route.armDestination(id, arm)}.`, true);
   } else if (locked) {
-    toast("Points locked — the train is over the junction!");
+    toast("Points locked — the train is over the junction!", true);
   } else {
-    toast("Too far from the junction to change the points.");
+    toast("Too far from the junction to change the points.", true);
   }
+}
+
+// Depot livery change: only while stopped on the spur (the
+// panel is hidden otherwise, so this guard is belt-and-braces
+// for the 1-5 keys). Applies immediately, persists tg_livery.
+function setLivery(index: number, announce: boolean): void {
+  const p = train.applyLivery(index);
+  liveryIndex = train.liveryIndex;
+  localStorage.setItem("tg_livery", String(liveryIndex));
+  hud.setLiveryName(p.name);
+  hud.setLiveryPanel(liveryPanelVisibleNow(), liveryIndex);
+  if (announce) {
+    audio.ding();
+    toast(`Livery changed — ${p.name}!`, true);
+  }
+}
+
+function requestLivery(index: number): void {
+  if (!liveryPanelVisibleNow()) return;
+  setLivery(index, true);
 }
 
 // Spur reverse toggle: Blood-gated to standstill on the spur.
@@ -373,9 +507,9 @@ function toggleReverseMode(): void {
   if (blood.reverseAllowed(2, u * loc.dir)) {
     reverseMode = !reverseMode;
     audio.notch();
-    toast(reverseMode ? "Reverse drive — lever up goes backwards. Brake to stop." : "Forward drive.");
+    toast(reverseMode ? "Reverse drive — lever up goes backwards. Brake to stop." : "Forward drive.", true);
   } else {
-    toast("Stop the train first, then toggle REVERSE!");
+    toast("Stop the train first, then toggle REVERSE!", true);
   }
 }
 
@@ -393,6 +527,7 @@ function togglePause(): void {
 
 function toggleRain(): void {
   rainOn = !rainOn;
+  toast(rainOn ? "Rain on!" : "Rain off!");
   hud.setRainOn(rainOn);
   world.setWet(rainOn);
   audio.setRain(rainOn);
@@ -458,6 +593,18 @@ function buildHud(): Hud {
   },
   onThrowSwitch: (id, arm) => requestThrow(id, arm),
   onToggleReverse: () => toggleReverseMode(),
+  onLivery: (i) => requestLivery(i),
+  onJob: (accept) => answerJob(accept),
+  onTod: (i) => {
+    if (mode !== "free") return;
+    todPref = i;
+    localStorage.setItem("tg_tod", String(i));
+    world.setTod(i, false);
+    hud.setTod(i, false);
+    audio.ensure();
+    audio.ding();
+    hud.toast(TODTEXT[i]);
+  },
   });
 }
 
@@ -474,6 +621,11 @@ window.addEventListener("keydown", (e) => {
     case "Space": if (!e.repeat) { hornKey = true; setHorn(true); } break;
     case "KeyL": if (!e.repeat) toggleLights(); break;
     case "Enter": case "KeyD": if (!e.repeat) toggleDoors(); break;
+    case "Digit1": requestLivery(0); break;
+    case "Digit2": requestLivery(1); break;
+    case "Digit3": requestLivery(2); break;
+    case "Digit4": requestLivery(3); break;
+    case "Digit5": requestLivery(4); break;
     case "KeyC": if (!e.repeat) { camMode = (camMode + 1) % 3; toast(["Cab view", "Chase view", "Trackside view"][camMode]); } break;
     case "KeyW": if (!e.repeat) toggleRain(); break;
     case "KeyM": if (!e.repeat) { soundOn = !soundOn; audio.setMuted(!soundOn); hud.setSoundOn(soundOn); } break;
@@ -500,8 +652,8 @@ const tailLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
 
 // Stopping marker: full-brake predicted stop point, one ring mesh.
 // Hidden at standstill and off-play, so standstill viewpoints pay nothing.
-const markerMat = new THREE.MeshBasicMaterial({ color: 0xffb03a, transparent: true, opacity: 0.85, depthWrite: false });
-const marker = new THREE.Mesh(new THREE.RingGeometry(1.6, 2.3, 32), markerMat);
+const markerMat = new THREE.MeshBasicMaterial({ color: 0xffb03a, transparent: true, opacity: 0.98, depthWrite: false });
+const marker = new THREE.Mesh(new THREE.RingGeometry(0.9, 3.2, 40), markerMat);
 marker.rotation.x = -Math.PI / 2;
 marker.renderOrder = 5;
 marker.visible = false;
@@ -518,14 +670,16 @@ function updateMarker(): void {
   const err = stopDist - distT;
   markerMat.color.setHex(Math.abs(err) <= 34 ? 0x53e06a : 0xffb03a);
   route.posAt(stopLoc, tmpMark);
-  marker.position.set(tmpMark.x, tmpMark.y + 0.63, tmpMark.z);
+  marker.position.set(tmpMark.x, tmpMark.y + 1.35, tmpMark.z);
 }
 
-function updateCamera(dt: number): void {
+function updateCamera(dt: number, docked = false): void {
   gameCamera(camera, dt, {
     loc, v: speedNow(), elapsed,
     title: phase === "title",
     mode: camMode,
+    docked,
+    dockSide: route.stations[targetIdx].side,
     cabWorld: (out) => train.cabWorld(out),
   });
 }
@@ -537,15 +691,16 @@ function updateCoach(dt: number): void {
   const v = speedNow();
   const st = route.stations[targetIdx];
   const distT = onSpurEdge() ? Infinity : route.distAlongPath(loc, st.at);
+  const sd = blood.stoppingDistance(v, route.gradeAt(loc) * loc.dir, 1);
   if (tutorialStep >= 0) {
     tutorialIdleT += dt;
     if (tutorialStep === 0) { text = "Push the lever UP to go!"; target = "power"; key = "t0"; }
     else if (tutorialStep === 1) { text = "Push the lever up again — feel the speed!"; target = "power"; key = "t1"; }
-    else if (tutorialStep === 2) { text = "Nearly there — push the lever DOWN (back) to brake gently!"; target = "brake"; key = "t2"; }
+    else if (tutorialStep === 2 && distT <= sd * 2 + 80) { text = "Nearly there — push the lever DOWN (back) to brake gently!"; target = "brake"; key = "t2"; }
     else if (tutorialStep === 3) { text = "You stopped! Open the DOORS — passengers are waiting!"; target = "doors"; key = "t3"; }
   } else if (v < 0.35 && distT > 34 && distT < 170) {
     text = "Push POWER gently to creep into the station!"; target = "power"; key = "creep";
-  } else if (v > 3 && distT > 2 && distT < (v * v) / (2 * 2.2) * 1.15 + 10 && hud.brake < 0.05) {
+  } else if (v > 3 && distT > 2 && distT <= sd * 1.3 + 40 && hud.brake < 0.05) {
     text = "Brake now — your station is ahead!"; target = "brake"; key = "brakenow";
   } else if (lightsOn === false && route.nearTunnelAhead(loc, 110)) {
     text = "Tunnel ahead — switch the LIGHTS on!"; target = "lights"; key = "tunnel";
@@ -564,7 +719,6 @@ function updateCoach(dt: number): void {
     tutorialIdleT = 0;
   }
   if (!text) coachKey = "none|";
-  void distT;
 }
 
 const simInp = { dt: 0, power: 0, brake: 0, doors: false, grade: 0, reverse: false, speedLimit: 0 };
@@ -679,18 +833,52 @@ function stepGame(dt: number): void {
     if (mode === "free") recomputeFreeroamTarget();
   }
 
+  // Photo spots first (once per session, toast only), then
+  // postcards: forward optimistic distance, so a plain
+  // drive-through at any speed collects. Direct hud.toast bypasses
+  // the shared throttle so a same-frame pair never swallows one.
+  for (let i = 0; i < PHOTOS.length; i++) {
+    if (!(photoMask >> i & 1) && route.distAlongPath(loc, PHOTOS[i][1], true) <= 40) {
+      photoMask |= 1 << i;
+      hud.toast(`📸 Photo spot — ${PHOTOS[i][0]}!`);
+    }
+  }
+  for (let i = 0; i < POSTCARDS.length; i++) {
+    if (postMask >> i & 1) continue;
+    const d = route.distAlongPath(loc, POSTCARDS[i][1], true);
+    if (d <= 30) {
+      const nm = blood.coll(0, postMask, i, d);
+      if (nm) {
+        postMask = nm;
+        localStorage.setItem(PK, String(nm));
+        world.setCards(nm);
+        audio.ding();
+        hud.toast(`Postcard! ${POSTCARDS[i][0]} (${pop(nm)}/5)`);
+      }
+    }
+  }
+
   const distT = route.distAlongPath(loc, route.stations[targetIdx].at);
   if (distT < 55) approachSpeed = Math.min(approachSpeed, speedNow());
   if (route.inTunnel(loc) && lightsOn) lightsUsedThisLeg = true;
 
-  const near = nearestStationIdx();
   if (tutorialStep === 2 && speedNow() < 0.35 && inZone(targetIdx)) { tutorialStep = 3; tutorialIdleT = 0; }
   if (servedAtStation >= 0 && !inZone(servedAtStation) && Math.abs(stationErr(servedAtStation)) > 60) {
     servedAtStation = -1;
   }
+  // Missed-stop feedback: target passed beyond the zone without a
+  // serve this pass — say so once (re-armed once back ahead of it).
+  if (!onSpurEdge()) {
+    const eMiss = stationErr(targetIdx);
+    if (eMiss < 0) missedWarn = -1;
+    else if (eMiss > 34 && eMiss < 300 && missedWarn !== targetIdx && servedAtStation !== targetIdx) {
+      missedWarn = targetIdx;
+      hud.toast(`You missed ${route.stations[targetIdx].name}! Press R to ride back.`);
+    }
+  }
   if (mode === "timetable") {
     const err = stationErr(targetIdx);
-    if (servedSet.has(targetIdx) && !doorsOpen && err > 45) {
+    if (servedSet.has(targetIdx) && !doorsOpen) {
       const done = itinerary.every((i) => servedSet.has(i));
       advanceTarget(targetIdx);
       if (done && phase === "playing") {
@@ -704,13 +892,8 @@ function stepGame(dt: number): void {
         setHorn(false);
       }
     } else if (!servedSet.has(targetIdx) && err > 55) {
-      toast("Keep going! You'll catch the next station.");
       advanceTarget(targetIdx);
     }
-  } else {
-    // Freeroam destination fixes at edge changes (see above);
-    // no per-frame argmin.
-    void near;
   }
 
   clicketyAcc += speedNow() * dt;
@@ -793,18 +976,23 @@ function animate(): void {
     if (bell && phase === "playing") audio.bell();
     const bellNear = phase === "playing" && route.crossings.some((c) => route.distAlongPath(loc, c.at) < 175 || route.distAlongPath(route.locBehind(loc, 74, tailLoc), c.at) < 92);
     audio.setCrossingBell(bellNear);
+  } else {
+    world.updateTod(rawDt);
   }
 
   rainAmt += ((rainOn ? 1 : 0) - rainAmt) * Math.min(1, rawDt * 1.5);
   const dry = world.tunnelDark;
-  world.sun.intensity = THREE.MathUtils.lerp(3.35, 1.15, rainAmt) * (1 - dry * 0.88);
-  world.hemi.intensity = THREE.MathUtils.lerp(0.34, 0.22, rainAmt) * (1 - dry * 0.72);
-  scene.environmentIntensity = 0.55 * (1 - dry * 0.85);
-  (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(0.0006, 0.0019, rainAmt);
+  world.sun.intensity = THREE.MathUtils.lerp(world.todSunI, world.todSunWet, rainAmt) * (1 - dry * 0.88);
+  world.hemi.intensity = THREE.MathUtils.lerp(world.todHemiI, world.todHemiWet, rainAmt) * (1 - dry * 0.72);
+  scene.environmentIntensity = world.todEnv * (1 - dry * 0.85);
+  (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(world.todFogD, world.todFogWet, rainAmt);
+  if (world.todActive()) shadowDirtyNow = true;
+  if (Math.abs(world.todLamp - lastTodMul) > 0.002) { lastTodMul = world.todLamp; scenery.applyTod(lastTodMul); }
   world.rainSky.value = rainAmt;
 
   updateMarker();
-  updateCamera(rawDt);
+  const av = doorsAvailable();
+  updateCamera(rawDt, speedNow() < 0.35 && av.ok && doorsOpen);
 
   const kmh = speedNow() * 3.6;
   hud.setSpeed(kmh);
@@ -812,17 +1000,28 @@ function animate(): void {
   const legLen = Math.max(1, route.distAlongPath(legStartLoc, st.at));
   const distNow = route.distAlongPath(effectiveLoc(), st.at);
   const progress = mode === "free" ? 1 - Math.min(1, distNow / 500) : 1 - Math.min(1, distNow / legLen);
-  const av = doorsAvailable();
-  hud.setStation(st.name, progress, distNow, inZone(targetIdx), mode);
+  const spurNow = onSpurEdge();
+  hud.setStation(spurNow ? "Depot spur" : st.name, spurNow ? 0 : progress, spurNow ? -1 : distNow, inZone(targetIdx), mode, doorsOpen && servedAtStation === targetIdx);
   hud.setDoors(doorsOpen, tutorialStep === 3 || (av.ok && servedAtStation !== av.idx), !av.ok && !doorsOpen);
   hud.setRainGlass(rainOn && camMode === 0 && phase !== "title");
-  hud.setReverseButton(phase === "playing" && onSpurEdge(), reverseMode);
+  hud.setReverseButton(phase === "playing" && spurNow, reverseMode);
+  // Depot livery panel: shown only while stopped on the spur;
+  // the toast hint fires once per spur stop (re-armed when the
+  // panel hides), deferring past the shared toast throttle so
+  // the start-of-ride toast cannot swallow it.
+  const liveryVis = liveryPanelVisibleNow();
+  hud.setLiveryPanel(liveryVis, liveryIndex);
+  if (liveryVis && !depotToastShown && elapsed - toastAt >= 1.2) {
+    toast("Depot! Pick a livery.");
+    depotToastShown = true;
+  }
+  if (!liveryVis) depotToastShown = false;
   const actSw = phase === "playing" ? actionableSwitch() : null;
   if (actSw) {
     const sw = actSw.sw;
     hud.setRoutePanel({
-      visible: true,
-      title: sw.node === route.jCityNode ? "City junction" : sw.node === route.jSeaNode ? "Seaside junction" : sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
+      visible: mode !== "timetable",
+      title: sw.node === route.jCityNode ? "City junction" : sw.node === route.jSeaNode ? "Seaside junction" : sw.node === route.jMtnNode ? "Mountain junction" : sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
       divergeLabel: actSw.onSpurCtx ? "Depot" : route.armDestination(sw.id, "diverge"),
       throughLabel: actSw.onSpurCtx ? "Main line" : route.armDestination(sw.id, "through"),
       selected: sw.selected,
@@ -857,10 +1056,10 @@ function animate(): void {
         warnedSwitchId = nj.switchId;
         audio.ding();
       }
-      const dest = route.armDestination(sw.id, sw.selected);
-      bannerText = mode === "timetable"
-        ? `Points set for ${dest}`
-        : `Junction ahead — ${dest} set ◀ ▶ to change`;
+      const dest = mode === "timetable"
+        ? route.stations[itinerary.slice(itinPos).find((i) => !servedSet.has(i)) ?? targetIdx].name
+        : route.armDestination(sw.id, sw.selected);
+      bannerText = mode === "timetable" ? `Points set for ${dest}` : `Junction ahead — ${dest} set ◀ ▶ to change`;
     }
   }
   hud.setJunctionBanner(phase === "playing" ? bannerText : null);
@@ -939,7 +1138,13 @@ function buildMinimapData(): MinimapData {
 
 async function init(): Promise<void> {
   hud = buildHud();
+  hud.setLiveryOptions(
+    LIVERIES.map((p) => ({ name: p.name, body: liveryCss(p.body), accent: liveryCss(p.accent) })),
+    liveryIndex,
+  );
+  hud.setLiveryName(LIVERIES[liveryIndex].name);
   hud.setMinimap(buildMinimapData());
+  hud.setStamps(stampMask, stampNames);
   blood.init(`${import.meta.env.BASE_URL}sim.wasm`).then(() => {
     hud.setCoreLabel(`Simulation core: ${blood.label}`);
   });
@@ -948,6 +1153,7 @@ async function init(): Promise<void> {
   world = new World(scene, renderer);
   await world.build(nextFrame);
   scene.add(world.group);
+  world.setCards(postMask);
   world.rememberDry();
   await nextFrame();
 
@@ -958,6 +1164,11 @@ async function init(): Promise<void> {
 
   train = new Train(scene.environment as THREE.Texture);
   await train.build(nextFrame);
+  // Apply the persisted livery before the first render (animate
+  // starts below, after __trainGame is published).
+  train.applyLivery(liveryIndex);
+  liveryIndex = train.liveryIndex;
+  hud.setLiveryName(LIVERIES[liveryIndex].name);
   scene.add(train.group);
   await nextFrame();
 
@@ -967,7 +1178,7 @@ async function init(): Promise<void> {
   (window as unknown as { __trainGame?: unknown }).__trainGame = {
     renderer, scene, camera, route,
     getState: () => ({
-      edge: loc.edge, s: loc.s, dir: loc.dir, u, reverseMode, targetIdx,
+      edge: loc.edge, s: loc.s, dir: loc.dir, u, reverseMode, targetIdx, livery: liveryIndex,
       switches: route.switches.map((s) => s.selected),
     }),
   };

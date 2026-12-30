@@ -36,7 +36,12 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 .highlight { animation: ringpulse 0.7s infinite alternate !important; }
 @keyframes ringpulse { from { box-shadow: 0 0 0 0 rgba(255,209,102,0.9); } to { box-shadow: 0 0 0 12px rgba(255,209,102,0); } }
 
-#toast { position: absolute; top: 34%; left: 50%; transform: translate(-50%,-50%); z-index: 30; padding: 16px 30px; font-size: clamp(20px, 4vw, 34px); font-weight: 900; text-align: center; opacity: 0; pointer-events: none; transition: opacity 0.35s; max-width: 90vw; }
+#toast { position: absolute; top: 190px; left: 50%; transform: translate(-50%,-50%); z-index: 30; padding: 16px 30px; font-size: clamp(20px, 4vw, 34px); font-weight: 900; text-align: center; opacity: 0; pointer-events: none; transition: opacity 0.35s; max-width: 90vw; }
+/* #gameHud > * grants pointer-events:auto with equal specificity to
+   #toast above and wins on order, so the (invisible, opacity 0) toast
+   box silently swallowed clicks on HUD panels beneath it (e.g. the
+   depot livery buttons). The #gameHud #toast rule at the end of this
+   file keeps the toast click-through like the speedo/verblabels. */
 #toast.show { opacity: 1; }
 
 #speedo { position: absolute; left: 50%; bottom: 128px; transform: translateX(-50%); z-index: 15; width: 200px; text-align: center; pointer-events: none; }
@@ -82,12 +87,31 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 .howrow b { background: rgba(255,255,255,0.16); border-radius: 8px; padding: 2px 8px; color: #fff; }
 .credit { margin-top: 22px; font-size: 12px; font-weight: 700; color: #9fc4d8; }
 #pauseScreen, #winScreen { background: rgba(8, 14, 22, 0.66); backdrop-filter: blur(4px); }
+#pauseScreen { overflow-y: auto; }
 .card { padding: 26px 34px; max-width: 92vw; }
+#pauseScreen .card { max-height: 94vh; overflow-y: auto; padding: 10px 22px; }
 .card h2 { margin: 0 0 10px; font-size: 32px; font-weight: 900; }
+#pauseScreen .card h2 { margin: 0 0 2px; font-size: 22px; }
+#pauseScreen .keys { line-height: 1.35; font-size: 12.5px; margin: 2px auto; }
+#pauseScreen .stamps { display: block; columns: 2; column-gap: 28px; width: fit-content; font-size: 13px; line-height: 1.3; margin: 2px auto 6px; }
+#pauseScreen .credit { margin: 4px 0; font-size: 11px; }
+#pauseScreen .todWrap { margin-top: 6px; }
+#pauseScreen .todBtn { padding: 7px 12px; font-size: 14px; }
+#pauseScreen .todHint { margin: 4px 0 0; min-height: 12px; font-size: 11px; }
+#pauseScreen .bigbtn { padding: 10px 22px; font-size: 17px; margin: 3px; }
 .card p { font-weight: 700; color: #d7e6f5; }
 .card .bigbtn { margin: 6px; }
 .keys { text-align: left; font-weight: 700; font-size: 14px; line-height: 1.9; margin: 10px auto; display: inline-block; }
 .keys b { background: rgba(255,255,255,0.16); border-radius: 6px; padding: 1px 7px; }
+.stamps { text-align: left; font-weight: 800; font-size: 15px; line-height: 1.55; white-space: pre-line; display: inline-block; margin: 4px auto 16px; color: #d7e6f5; }
+.stamps::before { content: "Stamp book"; display: block; font-weight: 900; letter-spacing: 1px; color: #ffd166; margin-bottom: 4px; }
+.todWrap { margin-top: 14px; }
+.todTitle { font-weight: 900; font-size: 13px; letter-spacing: 0.6px; margin-bottom: 8px; }
+.todBtns { display: flex; gap: 8px; justify-content: center; }
+.todBtn { padding: 10px 16px; border-radius: 14px; background: rgba(255,255,255,0.10); border: 2px solid rgba(255,255,255,0.22); color: #fff; font-weight: 900; font-size: 15px; }
+.todBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); border-color: #ffd166; }
+.todBtn:disabled { opacity: 0.55; }
+.todHint { margin: 8px 0 0; font-size: 12px; font-weight: 700; color: #9fc4d8; min-height: 14px; }
 
 #rainGlass { position: absolute; inset: 0; z-index: 10; pointer-events: none; opacity: 0; transition: opacity 0.6s;
   background-image:
@@ -119,4 +143,83 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 #gameHud { position: absolute; inset: 0; z-index: 20; pointer-events: none; }
 #gameHud > * { pointer-events: auto; }
 #gameHud.hudHidden > * { display: none !important; }
-#gameHud #speedo, #gameHud .verblabels { pointer-events: none; }
+#gameHud #speedo, #gameHud .verblabels, #gameHud #toast { pointer-events: none; }
+
+/* HUD polish styles (moved from hud.ts injectPolishStyles; same rules, stylesheet now owns them) */
+#speedArc { transition: filter 0.2s ease; }
+.speedTick { stroke: rgba(255,255,255,0.92); stroke-width: 3; stroke-linecap: round; }
+.speedTickMinor { stroke: rgba(255,255,255,0.5); stroke-width: 2; stroke-linecap: round; }
+.speedTickLabel { fill: rgba(255,255,255,0.9); font-size: 12px; font-weight: 800; }
+#stationCard.inzone { animation: hudZonePulse 0.9s ease-in-out infinite alternate; }
+@keyframes hudZonePulse { from { box-shadow: 0 8px 24px rgba(0,0,0,0.35), 0 0 0 2px rgba(127,227,136,0.35); } to { box-shadow: 0 8px 24px rgba(0,0,0,0.35), 0 0 18px 4px rgba(127,227,136,0.55); } }
+#stationCard.inzone #stBar { animation: hudBarPulse 0.9s ease-in-out infinite alternate; }
+@keyframes hudBarPulse { from { filter: brightness(1); } to { filter: brightness(1.45) drop-shadow(0 0 5px rgba(127,227,136,0.9)); } }
+#stationCard.inzone .meta { color: #c2f7cb; animation: hudMetaPulse 0.9s ease-in-out infinite alternate; }
+@keyframes hudMetaPulse { from { opacity: 0.8; } to { opacity: 1; } }
+.verb, .iconbtn, .bigbtn, .leverEnd { transition: transform 0.08s ease, box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease; }
+.verb:active, .iconbtn:active, .bigbtn:active, .leverEnd:active { transform: scale(0.92) translateY(2px); }
+#btnHorn.active { box-shadow: 0 0 0 3px rgba(255,180,107,0.55), 0 0 20px rgba(255,180,107,0.65), 0 8px 20px rgba(0,0,0,0.35); }
+#btnEmergency { border-color: rgba(255,90,80,0.75); background: linear-gradient(180deg, rgba(150,30,24,0.85), rgba(96,16,12,0.85)); color: #ffd9d4; }
+#btnEmergency.active { box-shadow: 0 0 0 3px rgba(255,60,50,0.7), 0 0 22px rgba(255,60,50,0.8), 0 8px 20px rgba(0,0,0,0.35); animation: hudEmergPulse 0.7s ease-in-out infinite alternate; }
+@keyframes hudEmergPulse { from { filter: brightness(1); } to { filter: brightness(1.5); } }
+#btnLights.active, #btnDoors.active { box-shadow: 0 0 0 3px rgba(127,227,136,0.5), 0 0 20px rgba(127,227,136,0.6), 0 8px 20px rgba(0,0,0,0.35); }
+#btnDoors.needed { animation: hudNeededPulse 0.8s ease-in-out infinite alternate; }
+@keyframes hudNeededPulse { from { box-shadow: 0 0 0 0 rgba(255,209,102,0.5); } to { box-shadow: 0 0 0 6px rgba(255,209,102,0.12); } }
+#routePanel { position: absolute; top: 118px; right: 12px; z-index: 17; text-align: center; padding: 10px 14px; }
+#routePanel .routeTitle { font-weight: 900; font-size: 13px; letter-spacing: 0.6px; margin-bottom: 8px; }
+#routePanel .routeBtns { display: flex; gap: 10px; }
+.routeBtn { padding: 12px 18px; font-size: 16px; border-radius: 14px; }
+.routeBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); }
+.routeBtn:disabled { opacity: 0.55; }
+#jobPanel { position: absolute; bottom: 196px; left: 50%; transform: translateX(-50%); z-index: 18; text-align: center; padding: 10px 14px; max-width: 94vw; }
+#jobPanel .jobText { font-weight: 900; font-size: 16px; margin-bottom: 8px; }
+#jobPanel .jobBtns { display: flex; gap: 10px; justify-content: center; }
+#minimap { position: absolute; left: 12px; top: 88px; z-index: 16; padding: 8px 10px 6px; width: 174px; pointer-events: none; }
+#minimap .mapTitle { font-size: 11px; font-weight: 900; letter-spacing: 1.5px; color: #ffd166; text-align: center; margin-bottom: 4px; }
+#mapSvg { width: 100%; height: auto; display: block; }
+#mapSvg .mapLabel { fill: #eaf2fa; font-size: 8.5px; font-weight: 800; stroke: rgba(8,14,22,0.85); stroke-width: 2.2; paint-order: stroke; }
+#junctionBanner { position: absolute; top: 252px; left: 50%; transform: translateX(-50%); z-index: 26; padding: 10px 20px; font-size: 17px; font-weight: 900; color: #ffe1a8; border-color: rgba(255,176,58,0.65); background: rgba(58,38,8,0.85); display: none; max-width: 92vw; text-align: center; pointer-events: none; }
+#junctionBanner.show { display: block; }
+#speedo.overspeed #speedNum { color: #ff6b5e; text-shadow: 0 0 12px rgba(255,60,40,0.85), 0 2px 6px rgba(0,0,0,0.6); }
+#speedo.overspeed #speedUnit { color: #ffb0a6; }
+#speedLimit { display: none; margin-top: 2px; font-size: 13px; font-weight: 900; letter-spacing: 1px; color: #ff8a7a; text-shadow: 0 1px 4px rgba(0,0,0,0.65); }
+#speedo.overspeed #speedLimit { display: block; }
+@media (max-width: 640px) { #minimap { width: 128px; top: 76px; left: 8px; } #junctionBanner { top: 252px; font-size: 14px; } }
+#btnReverse.active { box-shadow: 0 0 0 3px rgba(255,176,58,0.7), 0 0 20px rgba(255,176,58,0.6), 0 8px 20px rgba(0,0,0,0.35); background: rgba(120,70,10,0.85); }
+#liveryPanel { position: absolute; top: 168px; left: 50%; transform: translateX(-50%); z-index: 17; text-align: center; padding: 10px 14px; max-width: 94vw; }
+#liveryPanel .liveryTitle { font-weight: 900; font-size: 13px; letter-spacing: 0.6px; margin-bottom: 8px; }
+#liveryPanel .liveryBtns { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.liveryBtn { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 92px; min-height: 52px; padding: 8px 10px; font-size: 14px; font-weight: 900; border-radius: 14px; background: rgba(255,255,255,0.10); border: 2px solid rgba(255,255,255,0.22); color: #fff; }
+.liveryBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); border-color: #ffd166; }
+.liveryBtn .liveryChip { display: block; width: 34px; height: 18px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.55); }
+.liveryBtn .liveryKey { font-size: 11px; font-weight: 800; color: #9fd8ff; }
+@media (max-width: 640px) { #liveryPanel { top: 150px; } .liveryBtn { min-width: 76px; font-size: 12px; } }
+#coach.show { animation: hudCoachIn 0.32s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
+@keyframes hudCoachIn { from { opacity: 0; transform: translate(-50%, -12px) scale(0.94); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
+#winScreen.show .card { animation: hudWinPop 0.5s cubic-bezier(0.2, 1.35, 0.4, 1) both; }
+@keyframes hudWinPop { from { opacity: 0; transform: scale(0.82) translateY(16px); } to { opacity: 1; transform: scale(1) translateY(0); } }
+.winStarCount { display: inline-block; color: #ffd166; font-weight: 900; }
+.winPaxCount { display: inline-block; color: #9fd8ff; font-weight: 900; }
+.lever .centerNotch { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 34px; height: 5px; border-radius: 3px; background: #ffd166; box-shadow: 0 0 8px rgba(255,209,102,0.85), 0 0 0 2px rgba(10,16,24,0.35); pointer-events: none; }
+.lever .centerNotch::before, .lever .centerNotch::after { content: ""; position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 50%; background: #ffd166; transform: translateY(-50%); }
+.lever .centerNotch::before { left: -12px; }
+.lever .centerNotch::after { right: -12px; }
+#powerWrap .leverEnd { min-width: 92px; letter-spacing: 0.6px; }
+#powerWrap .leverUp { border-color: #7fe388; color: #c8f7cf; background: rgba(28,110,52,0.55); }
+#powerWrap .leverDown { border-color: #ff9a8a; color: #ffd2c9; background: rgba(158,43,37,0.5); }
+@media (max-width: 900px) {
+  #topLeft { max-width: 178px; padding: 8px 10px; }
+  #topLeft .logo { font-size: 15px; }
+  #topLeft .core { display: none; }
+  #stationCard { width: 40vw; }
+  #stationCard .next { font-size: 10px; letter-spacing: 1px; }
+  .chip { padding: 6px 9px; font-size: 14px; }
+  .iconbtn { width: 38px; height: 38px; }
+}
+@media (max-height: 620px) {
+  #speedo { bottom: 196px; width: 150px; }
+  #speedNum { font-size: 24px; margin-top: -26px; }
+  #routePanel { top: 118px; }
+  #jobPanel { bottom: 176px; }
+}
+@media (prefers-reduced-motion: reduce) { #stationCard.inzone, #stationCard.inzone #stBar, #stationCard.inzone .meta, #btnDoors.needed, #coach.show, #winScreen.show .card { animation: none !important; } }

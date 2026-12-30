@@ -331,3 +331,187 @@ the clearance sweep.
   389/297; seasideApproach 156, pierHead 166, junctionSea 195 calls).
   depotSpur report-only prints 169>166 calls (informational only, does
   not fail gate). Blood 24/24, build ok.
+
+## Phase 3c: Mountain branch (2026-12-30)
+- Topology: J-Mtn switch at master s=250 (crossing1 87 m past on through
+  arm); mountain edge 1,377 m (limit 18) J-Mtn→Oakham merge, grade max
+  0.0111, kink 19.4°, endpoints exact, min self-distance 35.2 m. Outbound
+  is the near WNW leg (far-north return; hairpin sketch would cross
+  itself/main loop — Jordan argument, verified numerically).
+- Tunnel handling generalised to route.tunnels span list (main span
+  geometry identical; scatter-exclusion invariance probe 0 disagreements
+  on 1.7 m grid). Span 2: 120 m bore, chord deviation 0.53 m. Lake dip
+  (−500,−430) mirrored in both height functions; water disc + instanced
+  viaduct piers; waterfall rock face + streak plane + foam + mist sprite
+  at (−555,−385), 92 m from track. Falls Halt (timetable:false) at
+  (−566,−481). Signs 18/30. inTunnel(span2)=true numerically.
+- Perf: run 1 red on start viewpoints (tunnel-2 uploads in start frustum
+  fringe + lake disc); span-2 complex gated 300 m, disc frustum-culled →
+  run 2 green all viewpoints (mountainApproach 174, tunnel2Interior 147,
+  fallsHalt 83, junctionMtn 304 calls). Budgets untouched. One string-only
+  panel-title fix followed the green run (counts unaffected).
+- Drive: timetable through-arm + panel/banner/minimap proven at J-Mtn
+  (screenshots inspected by lead: 18 sign, Falls Halt/Oakham buttons,
+  mountain line on minimap). Unverified in-browser: diverge throw +
+  traverse (drive started inside lock extent), tunnel2/lake/waterfall/
+  Falls visuals, lights-star in tunnel 2. Blood 24/24, build ok.
+
+## Phase 3d: Depot shed + liveries (2026-12-30)
+- Shed at spur end (24 m side offset, ≈19.5 m from centreline): walls,
+  pitched roof, door inset, DEPOT sign, merged crates; gated 250 m with
+  spur group. 5 liveries (Classic Teal = exact default colours, Violet,
+  Crimson, Sunset Orange, Racing Green) applied to existing shared
+  materials (paint/roofMat/accent clones/decal texture regenerated from
+  palette — no new meshes/materials on apply, tex count drops by 3).
+  Persisted tg_livery, applied at startup; panel shows only stopped on
+  spur (keys 1–5 too); pause menu always shows current livery.
+  Real bug fixed: invisible toast box swallowed centre-button clicks
+  (CSS pointer-events override).
+- Drive (zero errors): fresh profile default teal; stop on spur → panel;
+  click Violet → tg_livery=1, violet confirmed; reload persists; pause
+  menu shows 'Livery: Violet'. Unverified: reverse-off-spur exit row +
+  depot toast firing (SwiftShader dilation/throttle).
+- Perf: implementer run failed startTrackside geoms 298>297 (shed uploads);
+  lead dropped the optional barrels mesh (−1 geometry) → rerun PASS all
+  enforced viewpoints (startTrackside 387 calls/184,749 tris/297 geoms,
+  at budget). depotSpur report-only 171>166 calls (shed in view there,
+  informational). Dist gzip headroom now only ~300 bytes of 220kB —
+  remaining units must be JS-frugal. Blood 24/24, build ok.
+
+## Phase 3e: Freeroam jobs + legacy shim removal (2026-12-30)
+- Jobs (freeroam only): doors-serve offers (alternating) a carry job —
+  origin-flavoured noun (milk crates/parcels/beach boxes/hiking packs/
+  crates) to a Blood-chosen destination (never origin/previous, swept
+  −20..40 in tests). Accept shows merged crate stack on last carriage
+  roof; serve at destination delivers (toast + ding). Blood tg_job
+  (abi stays 4, pin 27, priv helpers), 27/27 tests. Browser: offer card,
+  accept→crates visible, decline clears, timetable inert — all PASS;
+  deliver-in-browser unverified (SwiftShader starves the leg; Blood
+  truth table substitutes). Crate mesh hidden unless loaded (perf
+  viewpoints upload nothing).
+- Bundle: jobs landed at jsGzip 220,798 (+798 over). Lead fix (not a
+  budget raise): deleted the legacy scalar route shim — callers migrated
+  to loc/edge APIs (locAtS kept slim for ?s=), scalar overloads/getters/
+  nearestTrack().s removed, plus pier/profileStrip dedups. Result
+  219,316 gzip, ALL 21 viewpoints OK (depotSpur now 166 calls at its
+  report-only budget), placements identical bar tangent-yaw ≤0.01 rad
+  within 2 m of nodes. Remaining units still need JS frugality.
+
+## Phase 3f: Postcards, photo spots, stamp book (2026-12-30)
+- 5 postcards (City Central, Pier Head deck end, Waterfall, Eastfield,
+  Falls Halt): one shared geometry/texture (speed-sign star face),
+  250 m gated, drive-through collect ≤30 m via Blood collect_pick
+  (tg_coll, abi 4/pin 27), tg_postcards persisted. Photo spots x3
+  toast-only once per session. Stamps: serve-to-stamp any of 8 stations,
+  tg_stamps bitmask, pause-menu stamp book (✓/○).
+- Drive (zero errors): Eastfield collect toast + persistence across
+  reload, Eastfield stamp + pause book after reload, all 3 photo toasts
+  fired; screenshots inspected. Other 4 card collects share the proven
+  loop (not each driven). Card spin uncorroborated at ~1 fps.
+- Bundle: landed +213B over gzip limit; lead trim moved the
+  injectPolishStyles string verbatim from hud.ts into style.css (same
+  cascade tail position) → jsGzip 218,258, HUD screenshot verified
+  unchanged. Blood 29/29. Enforced perf gate PASS all 21 viewpoints
+  (lead run after trim; startTrackside 386 calls/297 geoms at budget).
+
+## Phase 3g: Time-of-day (2026-12-30)
+- Freeroam Day/Golden/Night presets lerping sun/hemi/fog/sky/exposure/
+  env + lamp/window emissives over 1.5 s in world.updateTod (reused
+  temps, no new lights/geometries). Day values captured from the
+  pre-change rig and reproduced bit-for-bit (settled values sampled
+  live in drive: sun #ffdfae 3.35, hemi 0.34, fog #d9dfd0, exposure
+  0.74); Golden and Night endpoints sampled likewise. Night remains
+  readable in lead-inspected screenshot (track/platform/lamps visible).
+- Pause segmented control freeroam-only; timetable forces Day (locked
+  UI + hint, tg_tod pref preserved); freeroam reload restores pref.
+  No Blood changes (29/29). Perf gate green (day counts unchanged);
+  jsGzip 219,866 (134B headroom — bundle is now tight by design).
+
+## Critic wave 1 (2026-12-31, frozen build 0b230a6)
+Fresh critics played with real input (Chromium/SwiftShader, reports in
+critics/wave1-expansion-{timetable,freeroam}.md, screenshots inspected):
+- Timetable critic Overall 4/10 (visual 4, play 5, env 3, motion 3, UI 4;
+  perf 2 as-observed-SwiftShader only, real-GPU unverified). Loop works
+  (Oakham serve +2 stars/+5 pax real-input), zero page errors.
+- Freeroam critic Overall 4/10 capped by a BLOCKER: Eastfield branch
+  unreachable by driving — J-City→J-East gap 62 m < 84 m lock extent and
+  only nearest junction actionable (8 locked refusals). Spur reverse/
+  livery, job offer/accept, stamps, night readability all worked.
+- Shared majors: pause menu overflows 800×500; timetable junction panels
+  block view + banner names Eastfield while target is Oakham; missed stop
+  silent; coach brake prompt sticks from 500 m; stopping marker unseen in
+  cab; toast throttle swallows action confirmations; speed readout
+  hidden/duplicated at small viewport; serve payoff framing poor.
+Fix wave dispatched (J-City move + lock semantics + ranked majors).
+
+## Wave-1 fix gate (build aed093f, lead-run)
+- Eastfield BLOCKER fixed and proven by driving (lead + critic): J-City
+  655→605 (gap 111.6 m), lock only while over node; throw succeeds first try.
+- Pause fits 800×500 (buttons bottom 442 < 500, mouse click verified).
+- Timetable banner names next unserved station; route panel hidden in
+  timetable (minimap kept). Missed-stop toast fires once. Marker visible
+  in cab but see wave-2 regression note below.
+- Lead gate on final build: perf ALL 21 viewpoints OK (jsGzip 219,868),
+  blood 29/29.
+
+## Critic wave 2 (2026-12-31, frozen build aed093f)
+Fresh critics, real input only (reports critics/wave2-{timetable,freeroam}.md):
+- Timetable Overall 5/10 (was 4). V1–V4 wave-1 fixes verified by driving;
+  marker V5 PARTIAL — depthTest:false disc draws over cab dash.
+  Majors: marker occludes; brake guidance too late (measured decel
+  ≈0.3 m/s² vs design 2.8 — stale-WASM vs code root cause under
+  investigation); serve payoff text-only from cab/chase.
+- Freeroam Overall 5/10 (was 4). BLOCKER closed (Eastfield entered,
+  served/stamped/postcard/job on supplementary leg). Majors: branch
+  routes cross empty grass plain; City Central close-range faceted
+  terrain/slab towers. Minors: transient bogus distances ("6254 m"),
+  branch limits advisory under assist, speedo occluded by panel in cab,
+  clipped minimap labels, marker through loco roof.
+Fix wave 2 dispatched (decel root cause, marker depth, serve framing,
+cheap minors, city apron if perf allows). Wave 3 (final) after fixes.
+
+## Wave-2 fix gate (lead-run on final build)
+- Brake root cause: station_assist replaced driver brake with profile
+  brake (≈0.30 m/s² at full lever). Floored at driver command in Blood +
+  TS mirror (power help only under brake ≤0.35); new Blood test
+  "assist never reduces the driver's brake" (30/30, lint 0). Driven:
+  decel 3.11 m/s², stops ~19 m from 38 km/h. WASM is gitignored; CI
+  rebuilds it (pages.yml) — staleness disproved by byte-identical rebuild.
+- Marker depthTest restored (opacity .98, +1.35 m): cab screenshots show
+  ground ellipse, no disc over dash/roof; occluded below nose sightline
+  at long range/in-zone creep (honest limit).
+- Serve chase reframed low on platform side under canopy: platform,
+  doors side and passenger figure visible in served screenshot.
+- Minors: toast/banner separated (measured rects), >1500 m shows no
+  metres, rain toast, route panel top-right clear of speedo, served
+  card "All aboard!". City Central asphalt apron added; full branch
+  density remains impossible under perf budgets (documented waiver).
+- Gates: blood 30/30 + lint 0; perf ALL OK (lead rerun); jsGzip 219,967
+  (+99, 33B headroom — any wave-3 fix needs a compensating trim).
+
+## Critic wave 3 — FINAL (2026-12-31, frozen build 34a3295, exact shipped build)
+Fresh critics, real input only (critics/wave3-{timetable,freeroam}.md):
+- Timetable Overall 6/10 (wave1 4 → wave2 5 → wave3 6). Brakes FIXED by
+  driving: endpoint fits 2.82–2.99 m/s², ~21 m stop from 40 km/h; serve
+  driven end-to-end (stars 0→2, pax 0→5, "All aboard!", chase shows
+  platform+canopy). Toast/banner separation and 1500 m guard verified.
+- Freeroam Overall 6/10 (4 → 5 → 6). Eastfield entry re-verified from the
+  loop first-try; marker-on-roof FIXED (ground ellipse in chase);
+  speedo-with-panel FIXED; pause fits 800×500 and mouse-resumes.
+- NO BLOCKER open in either slice. Wave cap (3) reached; shipped build is
+  the exact build wave 3 played (dist JS sha256 e24c05f6…86ae6).
+- Remaining majors WAIVED (documented): branch routes are mostly empty
+  grass and City Central arrival dressing is rough. Density is bounded by
+  the weak-hardware perf contract (21-viewpoint budgets never raised);
+  raising density would breach gates. Timetable majors also remaining at
+  minor level: marker ring not readable from cab at ≥190 m (visible
+  trackside/chase), passenger figures not discernible in served stills
+  despite HUD counts, sun sprite behind station card, clipped minimap
+  labels. Brake-coach cue timing UNVERIFIED this wave (train stopped at
+  76 m before the cue window; brakes no longer need the early cue).
+- UNVERIFIED overall: real-GPU frame rate/motion (SwiftShader 1–2 fps
+  only; ladder tier-4 engagement proven), all audio, driven serves at
+  Pier Head/Falls Halt/City Central full-traverse, J-Sea/J-Mtn throws by
+  driving (panels DOM-verified), door/passenger animation quality.
+- Gates on shipped build: blood 30/30 + lint 0; perf ALL 21 viewpoints
+  OK (lead rerun); jsGzip 219,967 / 220,000.

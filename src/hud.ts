@@ -16,6 +16,17 @@ export interface HudCallbacks {
   onLever(kind: "power" | "brake", value: number): void;
   onThrowSwitch(id: number, arm: "through" | "diverge"): void;
   onToggleReverse(): void;
+  onLivery(index: number): void;
+  onJob(accept: boolean): void;
+  onTod(index: number): void;
+}
+
+// Depot livery swatch data (Phase 3d): main supplies the palette
+// names/colours from train.ts; hud only renders chips + names.
+export interface LiveryOption {
+  name: string;
+  body: string;
+  accent: string;
 }
 
 // Minimap data contract (Phase 2b2): main passes world XZ once via
@@ -106,9 +117,20 @@ export class Hud {
   private btnRouteThrough!: HTMLButtonElement;
   private routeSwitchId = -1;
   private routeCache = "";
+  private jobPanel!: HTMLElement;
+  private jobText!: HTMLElement;
+  private jobCache: string | null = null;
   private reverseBtn!: HTMLButtonElement;
   private reverseLabel!: HTMLElement;
   private revCache = "";
+  private liveryPanel!: HTMLElement;
+  private liveryBtns: HTMLButtonElement[] = [];
+  private liveryCache = "";
+  private pauseLiveryEl: HTMLElement | null = null;
+  private todBtns: HTMLButtonElement[] = [];
+  private todHint!: HTMLElement;
+  private todCache = "";
+  private stampsEl!: HTMLElement;
   private minimapEl!: HTMLElement;
   private mapSvg!: SVGSVGElement;
   private mapDotEl: SVGCircleElement | null = null;
@@ -171,69 +193,9 @@ export class Hud {
     this.gameHud?.classList.toggle("hudHidden", !on);
   }
 
-  private injectPolishStyles(): void {
-    if (document.getElementById("hudPolishStyles")) return;
-    const style = document.createElement("style");
-    style.id = "hudPolishStyles";
-    style.textContent = `
-#speedArc { transition: filter 0.2s ease; }
-.speedTick { stroke: rgba(255,255,255,0.92); stroke-width: 3; stroke-linecap: round; }
-.speedTickMinor { stroke: rgba(255,255,255,0.5); stroke-width: 2; stroke-linecap: round; }
-.speedTickLabel { fill: rgba(255,255,255,0.9); font-size: 12px; font-weight: 800; }
-#stationCard.inzone { animation: hudZonePulse 0.9s ease-in-out infinite alternate; }
-@keyframes hudZonePulse { from { box-shadow: 0 8px 24px rgba(0,0,0,0.35), 0 0 0 2px rgba(127,227,136,0.35); } to { box-shadow: 0 8px 24px rgba(0,0,0,0.35), 0 0 18px 4px rgba(127,227,136,0.55); } }
-#stationCard.inzone #stBar { animation: hudBarPulse 0.9s ease-in-out infinite alternate; }
-@keyframes hudBarPulse { from { filter: brightness(1); } to { filter: brightness(1.45) drop-shadow(0 0 5px rgba(127,227,136,0.9)); } }
-#stationCard.inzone .meta { color: #c2f7cb; animation: hudMetaPulse 0.9s ease-in-out infinite alternate; }
-@keyframes hudMetaPulse { from { opacity: 0.8; } to { opacity: 1; } }
-.verb, .iconbtn, .bigbtn, .leverEnd { transition: transform 0.08s ease, box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease; }
-.verb:active, .iconbtn:active, .bigbtn:active, .leverEnd:active { transform: scale(0.92) translateY(2px); }
-#btnHorn.active { box-shadow: 0 0 0 3px rgba(255,180,107,0.55), 0 0 20px rgba(255,180,107,0.65), 0 8px 20px rgba(0,0,0,0.35); }
-#btnEmergency { border-color: rgba(255,90,80,0.75); background: linear-gradient(180deg, rgba(150,30,24,0.85), rgba(96,16,12,0.85)); color: #ffd9d4; }
-#btnEmergency.active { box-shadow: 0 0 0 3px rgba(255,60,50,0.7), 0 0 22px rgba(255,60,50,0.8), 0 8px 20px rgba(0,0,0,0.35); animation: hudEmergPulse 0.7s ease-in-out infinite alternate; }
-@keyframes hudEmergPulse { from { filter: brightness(1); } to { filter: brightness(1.5); } }
-#btnLights.active, #btnDoors.active { box-shadow: 0 0 0 3px rgba(127,227,136,0.5), 0 0 20px rgba(127,227,136,0.6), 0 8px 20px rgba(0,0,0,0.35); }
-#btnDoors.needed { animation: hudNeededPulse 0.8s ease-in-out infinite alternate; }
-@keyframes hudNeededPulse { from { box-shadow: 0 0 0 0 rgba(255,209,102,0.5); } to { box-shadow: 0 0 0 6px rgba(255,209,102,0.12); } }
-#routePanel { position: absolute; bottom: 122px; left: 50%; transform: translateX(-50%); z-index: 17; text-align: center; padding: 10px 14px; }
-#routePanel .routeTitle { font-weight: 900; font-size: 13px; letter-spacing: 0.6px; margin-bottom: 8px; }
-#routePanel .routeBtns { display: flex; gap: 10px; }
-.routeBtn { padding: 12px 18px; font-size: 16px; border-radius: 14px; }
-.routeBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); }
-.routeBtn:disabled { opacity: 0.55; }
-#minimap { position: absolute; left: 12px; top: 88px; z-index: 16; padding: 8px 10px 6px; width: 174px; pointer-events: none; }
-#minimap .mapTitle { font-size: 11px; font-weight: 900; letter-spacing: 1.5px; color: #ffd166; text-align: center; margin-bottom: 4px; }
-#mapSvg { width: 100%; height: auto; display: block; }
-#mapSvg .mapLabel { fill: #eaf2fa; font-size: 7px; font-weight: 800; stroke: rgba(8,14,22,0.85); stroke-width: 2.2; paint-order: stroke; }
-#junctionBanner { position: absolute; top: 174px; left: 50%; transform: translateX(-50%); z-index: 26; padding: 10px 20px; font-size: 17px; font-weight: 900; color: #ffe1a8; border-color: rgba(255,176,58,0.65); background: rgba(58,38,8,0.85); display: none; max-width: 92vw; text-align: center; pointer-events: none; }
-#junctionBanner.show { display: block; }
-#speedo.overspeed #speedNum { color: #ff6b5e; text-shadow: 0 0 12px rgba(255,60,40,0.85), 0 2px 6px rgba(0,0,0,0.6); }
-#speedo.overspeed #speedUnit { color: #ffb0a6; }
-#speedLimit { display: none; margin-top: 2px; font-size: 13px; font-weight: 900; letter-spacing: 1px; color: #ff8a7a; text-shadow: 0 1px 4px rgba(0,0,0,0.65); }
-#speedo.overspeed #speedLimit { display: block; }
-@media (max-width: 640px) { #minimap { width: 128px; top: 76px; left: 8px; } #junctionBanner { top: 158px; font-size: 14px; } }
-#btnReverse.active { box-shadow: 0 0 0 3px rgba(255,176,58,0.7), 0 0 20px rgba(255,176,58,0.6), 0 8px 20px rgba(0,0,0,0.35); background: rgba(120,70,10,0.85); }
-#coach.show { animation: hudCoachIn 0.32s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
-@keyframes hudCoachIn { from { opacity: 0; transform: translate(-50%, -12px) scale(0.94); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
-#winScreen.show .card { animation: hudWinPop 0.5s cubic-bezier(0.2, 1.35, 0.4, 1) both; }
-@keyframes hudWinPop { from { opacity: 0; transform: scale(0.82) translateY(16px); } to { opacity: 1; transform: scale(1) translateY(0); } }
-.winStarCount { display: inline-block; color: #ffd166; font-weight: 900; }
-.winPaxCount { display: inline-block; color: #9fd8ff; font-weight: 900; }
-.lever .centerNotch { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 34px; height: 5px; border-radius: 3px; background: #ffd166; box-shadow: 0 0 8px rgba(255,209,102,0.85), 0 0 0 2px rgba(10,16,24,0.35); pointer-events: none; }
-.lever .centerNotch::before, .lever .centerNotch::after { content: ""; position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 50%; background: #ffd166; transform: translateY(-50%); }
-.lever .centerNotch::before { left: -12px; }
-.lever .centerNotch::after { right: -12px; }
-#powerWrap .leverEnd { min-width: 92px; letter-spacing: 0.6px; }
-#powerWrap .leverUp { border-color: #7fe388; color: #c8f7cf; background: rgba(28,110,52,0.55); }
-#powerWrap .leverDown { border-color: #ff9a8a; color: #ffd2c9; background: rgba(158,43,37,0.5); }
-@media (prefers-reduced-motion: reduce) { #stationCard.inzone, #stationCard.inzone #stBar, #stationCard.inzone .meta, #btnDoors.needed, #coach.show, #winScreen.show .card { animation: none !important; } }
-`;
-    document.head.appendChild(style);
-  }
 
   private build(): void {
     const root = document.body;
-    this.injectPolishStyles();
     this.gameHud = el("div", "hudHidden");
     this.gameHud.id = "gameHud";
     root.appendChild(this.gameHud);
@@ -304,8 +266,6 @@ export class Hud {
         <text class="speedTickLabel" x="88" y="93" text-anchor="middle">25</text>
         <text class="speedTickLabel" x="150" y="67" text-anchor="middle">50</text>
         <text class="speedTickLabel" x="212" y="93" text-anchor="middle">75</text>
-        <text x="34" y="148" fill="#fff" font-size="15" font-weight="800">slow</text>
-        <text x="232" y="148" fill="#fff" font-size="15" font-weight="800">fast</text>
       </svg>
       <div id="speedNum">0</div><div id="speedUnit">km/h</div><div id="speedLimit">LIMIT</div>`;
     this.speedArc = speedo.querySelector("#speedArc")!;
@@ -348,12 +308,25 @@ export class Hud {
     this.routePanel.id = "routePanel";
     this.routePanel.innerHTML = `<div class="routeTitle" id="routeTitle">Junction</div><div class="routeBtns"><button class="bigbtn routeBtn" id="btnRouteDiverge">◀</button><button class="bigbtn routeBtn" id="btnRouteThrough">▶</button></div>`;
     this.routePanel.style.display = "none";
+    this.liveryPanel = el("div", "panel");
+    this.liveryPanel.id = "liveryPanel";
+    this.liveryPanel.innerHTML = `<div class="liveryTitle">DEPOT — PICK A LIVERY</div><div class="liveryBtns" id="liveryBtns"></div>`;
+    this.liveryPanel.style.display = "none";
+    this.gameHud.appendChild(this.liveryPanel);
     this.routeTitle = this.routePanel.querySelector("#routeTitle")!;
     this.btnRouteDiverge = this.routePanel.querySelector("#btnRouteDiverge")! as HTMLButtonElement;
     this.btnRouteThrough = this.routePanel.querySelector("#btnRouteThrough")! as HTMLButtonElement;
     this.btnRouteDiverge.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "diverge"); });
     this.btnRouteThrough.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "through"); });
     this.gameHud.appendChild(this.routePanel);
+    this.jobPanel = el("div", "panel");
+    this.jobPanel.id = "jobPanel";
+    this.jobPanel.innerHTML = `<div class="jobText" id="jobText"></div><div class="jobBtns"><button class="bigbtn routeBtn" id="btnJobYes">Accept</button><button class="bigbtn routeBtn" id="btnJobNo">Not now</button></div>`;
+    this.jobPanel.style.display = "none";
+    this.jobText = this.jobPanel.querySelector("#jobText")!;
+    this.jobPanel.querySelector("#btnJobYes")!.addEventListener("click", () => this.cb.onJob(true));
+    this.jobPanel.querySelector("#btnJobNo")!.addEventListener("click", () => this.cb.onJob(false));
+    this.gameHud.appendChild(this.jobPanel);
 
     this.minimapEl = el("div", "panel");
     this.minimapEl.id = "minimap";
@@ -408,12 +381,20 @@ export class Hud {
           <b>C</b> camera &nbsp; <b>W</b> rain on/off &nbsp; <b>M</b> sound<br/>
           <b>R</b> back to last station &nbsp; <b>P</b>/<b>Esc</b> resume
         </div>
+        <div class="todWrap"><div class="todTitle">TIME OF DAY</div><div class="todBtns"><button class="todBtn" id="tod0">☀ Day</button><button class="todBtn" id="tod1">🌇 Golden</button><button class="todBtn" id="tod2">🌙 Night</button></div><p class="todHint" id="todHint"></p></div>
+        <p class="credit" id="pauseLivery">Livery: Classic Teal</p>
+        <div class="stamps" id="stampBook"></div>
         <p class="credit" id="pauseCore">Simulation core: starting…</p>
         <div>
           <button class="bigbtn" id="resumeBtn">▶ Keep driving</button>
           <button class="bigbtn alt" id="restartBtn">Restart ride</button>
         </div>
       </div>`;
+    this.pauseLiveryEl = this.pauseEl.querySelector("#pauseLivery");
+    this.todBtns = ["#tod0", "#tod1", "#tod2"].map((s) => this.pauseEl.querySelector(s)! as HTMLButtonElement);
+    this.todBtns.forEach((b, i) => b.addEventListener("click", () => this.cb.onTod(i)));
+    this.todHint = this.pauseEl.querySelector("#todHint")!;
+    this.stampsEl = this.pauseEl.querySelector("#stampBook")!;
     this.pauseEl.querySelector("#resumeBtn")!.addEventListener("click", () => this.cb.onResume());
     this.pauseEl.querySelector("#restartBtn")!.addEventListener("click", () => this.cb.onRestart());
     root.appendChild(this.pauseEl);
@@ -445,14 +426,6 @@ export class Hud {
     if (Math.abs(this.power - oldPower) > 0.001) this.cb.onLever("power", this.power);
     if (Math.abs(this.brake - oldBrake) > 0.001) this.cb.onLever("brake", this.brake);
     this.syncLevers();
-  }
-
-  setPower(v: number): void {
-    this.setLeverValue(THREEClamp(v));
-  }
-
-  setBrake(v: number): void {
-    this.setLeverValue(-THREEClamp(v));
   }
 
   resetLevers(): void {
@@ -488,14 +461,14 @@ export class Hud {
     }
   }
 
-  setStation(name: string, progress: number, metres: number, inZone: boolean, mode: PlayMode): void {
+  setStation(name: string, progress: number, metres: number, inZone: boolean, mode: PlayMode, aboard: boolean): void {
     const c = this.hudCache;
     if (name !== c.name) { c.name = name; this.stName.textContent = name; }
     const next = mode === "free" ? "STATION AHEAD" : "NEXT STATION";
     if (next !== c.next) { c.next = next; this.stNextEl.textContent = next; }
     const pct = Math.round(progress * 100);
     if (pct !== c.pct) { c.pct = pct; this.stBar.style.width = `${pct}%`; }
-    const meta = inZone ? "You are in the green zone — stop here!" : `${Math.max(0, Math.round(metres))} m to go`;
+    const meta = aboard ? "All aboard!" : inZone ? "You are in the green zone — stop here!" : metres < 0 ? "No station here!" : metres > 1500 ? "ahead" : `${Math.round(metres)} m to go`;
     if (meta !== c.meta) { c.meta = meta; this.stMeta.textContent = meta; }
     if (inZone !== c.zone) { c.zone = inZone; this.stCard.classList.toggle("inzone", inZone); }
   }
@@ -518,13 +491,23 @@ export class Hud {
     this.doorsBtn.classList.toggle("needed", needed && !open);
     this.doorsBtn.classList.toggle("locked", locked);
   }
+  setJobCard(text: string | null): void {
+    if (text === this.jobCache) return;
+    this.jobCache = text;
+    this.jobPanel.style.display = text ? "" : "none";
+    if (text) this.jobText.textContent = text;
+  }
+
   setRoutePanel(state: RoutePanelState): void {
     const key = [state.visible ? 1 : 0, state.title, state.divergeLabel, state.throughLabel, state.selected, state.disabled ? 1 : 0, state.switchId].join("|");
     if (key === this.routeCache) return;
     this.routeCache = key;
     this.routeSwitchId = state.switchId;
     this.routePanel.style.display = state.visible ? "" : "none";
-    if (!state.visible) return;
+    if (!state.visible) {
+      if (state.switchId >= 0) this.setJunctionSelected(state.switchId, state.selected);
+      return;
+    }
     this.routeTitle.textContent = state.title;
     this.btnRouteDiverge.textContent = `◀ ${state.divergeLabel}`;
     this.btnRouteThrough.textContent = `${state.throughLabel} ▶`;
@@ -676,6 +659,52 @@ export class Hud {
     this.reverseLabel.textContent = reverseMode ? "FORWARD" : "REVERSE";
   }
 
+  // Depot livery panel (Phase 3d): swatch buttons are built once
+  // from main's palette list; visibility/selected state is driven
+  // per frame by main (stopped on the spur only), cached like the
+  // route panel so steady state costs one string compare.
+  setLiveryOptions(options: LiveryOption[], current: number): void {
+    const wrap = this.liveryPanel.querySelector("#liveryBtns")!;
+    wrap.innerHTML = "";
+    this.liveryBtns = options.map((opt, i) => {
+      const b = el("button", "liveryBtn") as HTMLButtonElement;
+      b.type = "button";
+      b.innerHTML = `<span class="liveryChip" style="background: linear-gradient(90deg, ${opt.body} 62%, ${opt.accent} 62%)"></span><span>${opt.name}</span><span class="liveryKey">${i + 1}</span>`;
+      b.setAttribute("aria-label", `Livery ${opt.name}`);
+      b.addEventListener("click", () => this.cb.onLivery(i));
+      wrap.appendChild(b);
+      b.classList.toggle("selected", i === current);
+      return b;
+    });
+    this.liveryCache = "";
+  }
+
+  setLiveryPanel(visible: boolean, current: number): void {
+    const key = `${visible ? 1 : 0}|${current}`;
+    if (key === this.liveryCache) return;
+    this.liveryCache = key;
+    this.liveryPanel.style.display = visible ? "" : "none";
+    this.liveryBtns.forEach((b, i) => b.classList.toggle("selected", i === current));
+  }
+
+  // Stamp book (Phase 3f): pause-menu lines for every station,
+  // check-marked once visited (mask bit per station index).
+  setStamps(mask: number, names: string[]): void {
+    this.stampsEl.textContent = names.map((nm, i) => (mask >> i & 1 ? "✓ " : "○ ") + nm).join("\n");
+  }
+
+  setTod(index: number, locked: boolean): void {
+    const key = `${index}|${locked ? 1 : 0}`;
+    if (key === this.todCache) return;
+    this.todCache = key;
+    this.todBtns.forEach((b, i) => { b.classList.toggle("selected", i === index); b.disabled = locked; });
+    this.todHint.textContent = locked ? "Timetable rides run in daytime — choose Free Roam for golden hour and night driving." : "";
+  }
+
+  setLiveryName(name: string): void {
+    if (this.pauseLiveryEl) this.pauseLiveryEl.textContent = `Livery: ${name}`;
+  }
+
   setRainOn(on: boolean): void { this.rainBtn.classList.toggle("on", on); }
   setSoundOn(on: boolean): void { this.soundBtn.classList.toggle("on", on); this.soundBtn.textContent = on ? "♪" : "∅"; }
 
@@ -741,6 +770,3 @@ export class Hud {
   }
 }
 
-function THREEClamp(v: number): number {
-  return Math.min(1, Math.max(0, v));
-}

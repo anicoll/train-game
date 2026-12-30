@@ -2,5 +2,5 @@ Package {
     name: "trainsim"
     version: "0.1.0"
     entry: "trainsim.main"
-    ffi: Ffi { symbols: ["tg_version", "tg_abi", "tg_step", "tg_stars", "tg_stop", "tg_assist", "tg_harsh", "tg_emerg", "tg_switch", "tg_rev", "tg_jwarn", "tg_over"] }
+    ffi: Ffi { symbols: ["tg_version", "tg_abi", "tg_step", "tg_stars", "tg_stop", "tg_assist", "tg_harsh", "tg_emerg", "tg_switch", "tg_rev", "tg_jwarn", "tg_over", "tg_job", "tg_coll"] }
 }

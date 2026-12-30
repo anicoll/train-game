@@ -15,6 +15,8 @@ export interface CameraEnv {
   elapsed: number;
   title: boolean;
   mode: CamMode;
+  docked?: boolean;
+  dockSide: number;
   cabWorld: (out: THREE.Vector3) => void;
 }
 
@@ -54,18 +56,23 @@ export function gameCamera(camera: THREE.PerspectiveCamera, dt: number, env: Cam
   } else if (env.mode === 1) {
     const side = route.sideAt(loc, tmpSide);
     const inBore = route.inTunnel(loc) || route.inTunnel(route.locBehind(loc, 27, behindLoc));
-    tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, inBore ? -2.2 : -6.5);
-    tmpV.y += inBore ? 3.1 : 9.5;
+    // Docked at a station (standstill in a zone, doors open): pull
+    // back and swing low to the platform side, sighting under the
+    // canopy edge so platform and boarding passengers frame the
+    // stopped train's doors.
+    const dock = env.docked && !inBore;
+    tmpV.copy(locoPos).addScaledVector(tan, dock ? -28 : -27).addScaledVector(side, inBore ? -2.2 : dock ? 10 * env.dockSide : -6.5);
+    tmpV.y += inBore ? 3.1 : dock ? 4.5 : 9.5;
     if (chasePos.lengthSq() === 0) chasePos.copy(tmpV);
     chasePos.lerp(tmpV, 1 - Math.exp(-dt * 3.2));
     // Inside the bore use the unsmoothed point: the smoothed chase point
     // lags outside the tube (through the hill shell) on entry.
     if (inBore) camera.position.copy(tmpV);
     else camera.position.copy(chasePos);
-    tmpV2.copy(locoPos).addScaledVector(tan, 4);
+    tmpV2.copy(locoPos).addScaledVector(tan, dock ? 2 : 4);
     tmpV2.y += 2.0;
     camera.lookAt(tmpV2);
-    camera.fov += (56 + v * 0.35 - camera.fov) * Math.min(1, dt * 3);
+    camera.fov += ((dock ? 64 : 56 + v * 0.35) - camera.fov) * Math.min(1, dt * 3);
   } else {
     const ahead = route.locAhead(loc, 58, aheadLoc);
     const p = route.posAt(ahead, tmpA);

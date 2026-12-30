@@ -84,6 +84,10 @@ pub struct AssistOut {
     power: f64
 }
 
+// Kid-friendly station assist: tops the driver's brake UP to the
+// stopping profile, but never reduces it — full lever always means
+// full BRAKE_DECEL. Power is added only under a gentle brake hold
+// (<= 0.35) so an uphill creep does not stall short.
 pub fn station_assist(brake: f64, power: f64, v: f64, signed_dist: f64, grade: f64) -> AssistOut {
     if brake > 0.02 && v > 0.3 && signed_dist < 300.0 && signed_dist > -80.0 {
         let rem: f64 = if signed_dist - 2.0 > 1.0 { signed_dist - 2.0 } else { 1.0 }
@@ -93,11 +97,15 @@ pub fn station_assist(brake: f64, power: f64, v: f64, signed_dist: f64, grade: f
         let net: f64 = a_des - drag_est - grade_decel
         if net >= 0.0 {
             let b: f64 = if net / BRAKE_DECEL < 1.0 { net / BRAKE_DECEL } else { 1.0 }
-            return AssistOut { brake: b, power: 0.0 }
+            let bb: f64 = if b > brake { b } else { brake }
+            return AssistOut { brake: bb, power: 0.0 }
         }
-        let headroom: f64 = if v >= 30.0 { 0.01 } else { 1.0 - v / 30.0 }
-        let p: f64 = if -net / (1.15 * headroom) < 1.0 { -net / (1.15 * headroom) } else { 1.0 }
-        return AssistOut { brake: 0.0, power: p }
+        if brake <= 0.35 {
+            let headroom: f64 = if v >= 30.0 { 0.01 } else { 1.0 - v / 30.0 }
+            let p: f64 = if -net / (1.15 * headroom) < 1.0 { -net / (1.15 * headroom) } else { 1.0 }
+            return AssistOut { brake: 0.0, power: p }
+        }
+        return AssistOut { brake: brake, power: 0.0 }
     }
     AssistOut { brake: brake, power: power }
 }
@@ -134,7 +142,7 @@ pub fn tg_stars(flags: i32) -> i32 {
 
 @export("tg_version")
 pub fn tg_version() -> i32 {
-    26
+    27
 }
 
 @export("tg_abi")
@@ -271,6 +279,136 @@ pub fn tg_over(speed: f32, limit: f32) -> i32 {
     overspeed_band(speed.to_f64(), limit.to_f64())
 }
 
+// Freeroam jobs (Phase 3e, ABI stays 4, append-only export): Blood owns
+// the offer gate, the destination cycle, and the loaded/delivered
+// transitions; the host owns the plain-number state. Offer: every
+// second serve (serveCount even) while nothing is loaded and no offer
+// is outstanding. Destination: deterministic cycle over all stations
+// except the origin and the previous destination. Events for
+// job_transition/tg_job: 1 accept, 2 deliver, 3 decline.
+priv fn job_offer(loaded: bool, offer_out: bool, serve_count: i32) -> bool {
+    !loaded && !offer_out && serve_count % 2 == 0
+}
+
+priv fn job_dest_index(serve_count: i32, origin: i32, prev_dest: i32, n: i32) -> i32 {
+    if n < 2 {
+        return -1
+    }
+    let skip2: bool = prev_dest >= 0 && prev_dest != origin && prev_dest < n
+    let count: i32 = if skip2 { n - 2 } else { n - 1 }
+    let want: i32 = ((serve_count % count) + count) % count
+    let c: i32 = 0
+    loop (i: i32 = 0) {
+        if i >= n {
+            break -1
+        }
+        if i != origin && !(skip2 && i == prev_dest) {
+            if c == want {
+                break i
+            }
+            c += 1
+        }
+        continue(i + 1)
+    }
+}
+
+@derive(Copy)
+priv struct JobOut {
+    loaded_dest: i32
+    offer_dest: i32
+    delivered: bool
+}
+
+priv fn job_transition(loaded_dest: i32, offer_dest: i32, ev: i32, at_dest: bool) -> JobOut {
+    if ev == 1 && loaded_dest < 0 && offer_dest >= 0 {
+        return JobOut { loaded_dest: offer_dest, offer_dest: -1, delivered: false }
+    }
+    if ev == 2 && loaded_dest >= 0 && at_dest {
+        return JobOut { loaded_dest: -1, offer_dest: offer_dest, delivered: true }
+    }
+    if ev == 3 {
+        return JobOut { loaded_dest: loaded_dest, offer_dest: -1, delivered: false }
+    }
+    JobOut { loaded_dest: loaded_dest, offer_dest: offer_dest, delivered: false }
+}
+
+// tg_job buffer (len >= 12): in 0 op (0 decide, 1 transition),
+// 1 event, 2 serveCount, 3 originIdx, 4 prevDestIdx, 5 n, 6 atDest01,
+// 7 loadedDest, 8 offerDest; out 0 offer01, 1 destIdx, 2 newLoadedDest,
+// 3 newOfferDest, 4 delivered01.
+@export("tg_job")
+pub fn tg_job(mut buf: [f32]) -> i32 {
+    if buf.len() < 12 {
+        return 0
+    }
+    let loaded: i32 = buf[7].to_i32()
+    let offer: i32 = buf[8].to_i32()
+    if buf[0].to_i32() == 0 {
+        let off: bool = job_offer(loaded >= 0, offer >= 0, buf[2].to_i32())
+        let dest: i32 = if off { job_dest_index(buf[2].to_i32(), buf[3].to_i32(), buf[4].to_i32(), buf[5].to_i32()) } else { -1 }
+        buf[0] = if off { 1.0 } else { 0.0 }
+        buf[1] = dest.to_f32()
+        buf[2] = loaded.to_f32()
+        buf[3] = offer.to_f32()
+        buf[4] = 0.0
+        return 1
+    }
+    let t: JobOut = job_transition(loaded, offer, buf[1].to_i32(), buf[6].to_i32() == 1)
+    buf[0] = 0.0
+    let nd: i32 = -1
+    buf[1] = nd.to_f32()
+    buf[2] = t.loaded_dest.to_f32()
+    buf[3] = t.offer_dest.to_f32()
+    buf[4] = if t.delivered { 1.0 } else { 0.0 }
+    1
+}
+
+// Postcard collect + station stamp book (Phase 3f, ABI stays 4,
+// append-only export): both are bitmask picks. collect_pick adds
+// bit idx (postcards 0..4) only within 30 m (boundary inclusive);
+// stamp_pick adds bit idx (stations 0..7) unconditionally. Already
+// collected/stamped and out-of-range picks return 0 (the new mask
+// is returned otherwise; a successful pick is never 0).
+priv fn collect_pick(mask: i32, idx: i32, dist_m: f64) -> i32 {
+    if idx < 0 || idx > 4 || dist_m < 0.0 || dist_m > 30.0 {
+        return 0
+    }
+    let bit: i32 = 1 << idx
+    if mask & bit != 0 {
+        return 0
+    }
+    mask | bit
+}
+
+priv fn stamp_pick(mask: i32, idx: i32) -> i32 {
+    if idx < 0 || idx > 7 {
+        return 0
+    }
+    let bit: i32 = 1 << idx
+    if mask & bit != 0 {
+        return 0
+    }
+    mask | bit
+}
+
+// tg_coll buffer (len >= 4): in 0 mode (0 collect, 1 stamp), 1 idx,
+// 2 distM, 3 mask; out 0 newMask (or 0 when the pick does not apply).
+@export("tg_coll")
+pub fn tg_coll(mut buf: [f32]) -> i32 {
+    if buf.len() < 4 {
+        return 0
+    }
+    let mask: i32 = buf[3].to_i32()
+    let idx: i32 = buf[1].to_i32()
+    let nm: i32 = if buf[0].to_i32() == 1 {
+        stamp_pick(mask, idx)
+    } else {
+        collect_pick(mask, idx, buf[2].to_f64())
+    }
+    buf[0] = nm.to_f32()
+    1
+}
+
 @export("tg_switch")
 pub fn tg_switch(locked: i32, dist_ahead_ok: i32) -> i32 {
     if can_throw(locked == 1, dist_ahead_ok == 1) {
@@ -330,7 +468,7 @@ test "station stars" {
 }
 
 test "abi and version pins" {
-    assert tg_version() == 26
+    assert tg_version() == 27
     assert tg_abi() == 4
 }
 
@@ -439,13 +577,22 @@ test "assist lands on the station point" {
         if i >= 4000 {
             break sv
         }
-        let a: AssistOut = station_assist(1.0, 0.0, vv, 300.0 - sv, 0.0)
+        let a: AssistOut = station_assist(0.05, 0.0, vv, 300.0 - sv, 0.0)
         let out: StepOut = physics(0.05, a.power, a.brake, 0.0, sv, vv, 0.0, 100000.0)
         continue(i + 1, out.s, out.v)
     }
     let err: f64 = landed - 300.0
     assert err > -34.0 && err < 34.0
     assert err > -5.0 && err < 5.0
+}
+
+test "assist never reduces the driver's brake" {
+    let full: AssistOut = station_assist(1.0, 0.0, 10.0, 200.0, 0.0)
+    assert full.brake == 1.0 && full.power == 0.0
+    let firm: AssistOut = station_assist(0.6, 0.0, 10.0, 100.0, 0.0)
+    assert firm.brake == 0.6 && firm.power == 0.0
+    let gentle: AssistOut = station_assist(0.2, 0.0, 10.0, 250.0, 0.0)
+    assert gentle.brake == 0.0 && gentle.power > 0.0
 }
 
 test "harsh bands" {
@@ -522,6 +669,145 @@ test "overspeed band" {
     assert tg_over(20.0, 18.0) == 1
     assert tg_over(31.1, 30.0) == 1
     assert tg_over(10.0, 30.0) == 0
+}
+
+test "job offer gating" {
+    assert job_offer(false, false, 0)
+    assert !job_offer(false, false, 1)
+    assert job_offer(false, false, 2)
+    assert !job_offer(false, false, 3)
+    assert job_offer(false, false, 4)
+    assert !job_offer(true, false, 0)
+    assert !job_offer(true, false, 2)
+    assert !job_offer(false, true, 0)
+    assert !job_offer(false, true, 2)
+    assert !job_offer(true, true, 0)
+}
+
+test "job destination cycle" {
+    // n=8, origin 0, no previous: cycle covers 1..7, never 0.
+    assert job_dest_index(0, 0, -1, 8) == 1
+    assert job_dest_index(1, 0, -1, 8) == 2
+    assert job_dest_index(6, 0, -1, 8) == 7
+    assert job_dest_index(7, 0, -1, 8) == 1
+    assert job_dest_index(-1, 0, -1, 8) == 7
+    // Origin skipped mid-range: origin 3 cycles 0,1,2,4,5,6,7.
+    assert job_dest_index(0, 3, -1, 8) == 0
+    assert job_dest_index(3, 3, -1, 8) == 4
+    assert job_dest_index(6, 3, -1, 8) == 7
+    // Previous destination also skipped: origin 0, prev 2 -> 1,3,4,5,6,7.
+    assert job_dest_index(0, 0, 2, 8) == 1
+    assert job_dest_index(1, 0, 2, 8) == 3
+    assert job_dest_index(5, 0, 2, 8) == 7
+    assert job_dest_index(6, 0, 2, 8) == 1
+    // prev == origin counts once; prev out of range ignored.
+    assert job_dest_index(0, 2, 2, 8) == 0
+    assert job_dest_index(0, 0, 99, 8) == 1
+    assert job_dest_index(0, 0, -1, 1) == -1
+    // Sweep: no serve count ever yields origin or previous dest.
+    loop (sc: i32 = -20) {
+        if sc > 40 {
+            break
+        }
+        let d0: i32 = job_dest_index(sc, 5, 2, 8)
+        assert d0 != 5 && d0 != 2 && d0 >= 0 && d0 < 8
+        let d1: i32 = job_dest_index(sc, 5, -1, 8)
+        assert d1 != 5 && d1 >= 0 && d1 < 8
+        continue(sc + 1)
+    }
+}
+
+test "job transitions and tg_job buffer" {
+    let a: JobOut = job_transition(-1, 4, 1, false)
+    assert a.loaded_dest == 4 && a.offer_dest == -1 && !a.delivered
+    // Accept with nothing outstanding or already loaded: no-op.
+    let a2: JobOut = job_transition(-1, -1, 1, false)
+    assert a2.loaded_dest == -1 && a2.offer_dest == -1
+    let a3: JobOut = job_transition(2, 4, 1, false)
+    assert a3.loaded_dest == 2 && a3.offer_dest == 4
+    // Deliver only at destination while loaded.
+    let d: JobOut = job_transition(4, -1, 2, true)
+    assert d.loaded_dest == -1 && d.delivered
+    let dw: JobOut = job_transition(4, -1, 2, false)
+    assert dw.loaded_dest == 4 && !dw.delivered
+    let dn: JobOut = job_transition(-1, 4, 2, true)
+    assert dn.loaded_dest == -1 && dn.offer_dest == 4 && !dn.delivered
+    // Decline clears the offer, keeps any load.
+    let x: JobOut = job_transition(-1, 4, 3, false)
+    assert x.loaded_dest == -1 && x.offer_dest == -1 && !x.delivered
+    let x2: JobOut = job_transition(2, 4, 3, false)
+    assert x2.loaded_dest == 2 && x2.offer_dest == -1
+    // Unknown event: unchanged.
+    let u: JobOut = job_transition(2, 4, 9, true)
+    assert u.loaded_dest == 2 && u.offer_dest == 4 && !u.delivered
+    // tg_job decide: offer at serveCount 0 from origin 0, prev -1.
+    let buf: [f32] = [0.0, 0.0, 0.0, 0.0, -1.0, 8.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0]
+    let b0 = buf.to_vec()
+    assert tg_job(mut b0) == 1
+    assert b0[0] == 1.0 && b0[1] == 1.0 && b0[2] == -1.0 && b0[3] == -1.0 && b0[4] == 0.0
+    // tg_job transition accept then wrong-station deliver then deliver.
+    let buf2: [f32] = [1.0, 1.0, 0.0, 0.0, -1.0, 8.0, 0.0, -1.0, 4.0, 0.0, 0.0, 0.0]
+    let b2 = buf2.to_vec()
+    assert tg_job(mut b2) == 1
+    assert b2[2] == 4.0 && b2[3] == -1.0 && b2[4] == 0.0
+    let buf3: [f32] = [1.0, 2.0, 0.0, 0.0, -1.0, 8.0, 0.0, 4.0, -1.0, 0.0, 0.0, 0.0]
+    let b3 = buf3.to_vec()
+    assert tg_job(mut b3) == 1
+    assert b3[2] == 4.0 && b3[4] == 0.0
+    let buf4: [f32] = [1.0, 2.0, 0.0, 0.0, -1.0, 8.0, 1.0, 4.0, -1.0, 0.0, 0.0, 0.0]
+    let b4 = buf4.to_vec()
+    assert tg_job(mut b4) == 1
+    assert b4[2] == -1.0 && b4[4] == 1.0
+    // Short buffer refused.
+    let short: [f32] = [0.0, 0.0, 0.0]
+    let bs = short.to_vec()
+    assert tg_job(mut bs) == 0
+}
+
+test "postcard collect pick" {
+    assert collect_pick(0, 0, 0.0) == 1
+    assert collect_pick(0, 4, 30.0) == 16
+    assert collect_pick(0, 2, 29.9) == 4
+    assert collect_pick(0, 2, 30.1) == 0
+    assert collect_pick(0, 2, -1.0) == 0
+    // Already collected: no-op sentinel 0, other bits untouched.
+    assert collect_pick(4, 2, 10.0) == 0
+    assert collect_pick(4, 1, 10.0) == 6
+    assert collect_pick(31, 0, 0.0) == 0
+    // Out-of-range indices never pick.
+    assert collect_pick(0, 5, 0.0) == 0
+    assert collect_pick(0, -1, 0.0) == 0
+}
+
+test "stamp pick and tg_coll buffer" {
+    assert stamp_pick(0, 0) == 1
+    assert stamp_pick(0, 7) == 128
+    assert stamp_pick(128, 7) == 0
+    assert stamp_pick(255, 3) == 0
+    assert stamp_pick(0, 8) == 0
+    assert stamp_pick(0, -1) == 0
+    // tg_coll mode 0 (collect) within and beyond the 30 m band.
+    let buf: [f32] = [0.0, 3.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let b0 = buf.to_vec()
+    assert tg_coll(mut b0) == 1
+    assert b0[0] == 8.0
+    let buf2: [f32] = [0.0, 3.0, 45.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let b1 = buf2.to_vec()
+    assert tg_coll(mut b1) == 1
+    assert b1[0] == 0.0
+    // tg_coll mode 1 (stamp): first visit picks, duplicate is a no-op.
+    let buf3: [f32] = [1.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let b2 = buf3.to_vec()
+    assert tg_coll(mut b2) == 1
+    assert b2[0] == 32.0
+    let buf4: [f32] = [1.0, 5.0, 0.0, 32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let b3 = buf4.to_vec()
+    assert tg_coll(mut b3) == 1
+    assert b3[0] == 0.0
+    // Short buffer refused.
+    let short: [f32] = [1.0, 5.0, 0.0]
+    let b4 = short.to_vec()
+    assert tg_coll(mut b4) == 0
 }
 
 test "emergency release truth table" {

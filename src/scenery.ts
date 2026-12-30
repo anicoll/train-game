@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
-import { route } from "./track";
-import type { Anchor, TrainLoc } from "./track";
+import { route, MOUNTAIN_LAKE } from "./track";
+import type { Anchor, CrossingDef, TrainLoc } from "./track";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture, leafCardTexture, crossingMarkingTexture } from "./textures";
@@ -12,6 +12,10 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+// Tunnel-2 exit portal s (edge-local on the mountain edge) for
+// the lake corridor special in approxGround (mirrors world).
+const _mtnS1l = route.tunnels.find((t) => t.edge === route.mountainEdge)?.s1l ?? Infinity;
+
 export function approxGround(x: number, z: number): number {
   const near = route.nearestTrack(x, z);
   let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
@@ -21,9 +25,20 @@ export function approxGround(x: number, z: number): number {
   // terrain slopes down to a -3.5 seabed from x=-540 to -720.
   const westT = smooth(-540, -720, x);
   h = h * (1 - westT) + (-3.5) * westT;
+  // Mountain lake basin (Phase 3c; mirrors world.groundBase
+  // identically): cosine-falloff dip at MOUNTAIN_LAKE.
+  {
+    const ld = Math.hypot(x - MOUNTAIN_LAKE.x, z - MOUNTAIN_LAKE.z);
+    if (ld < MOUNTAIN_LAKE.radius) {
+      h -= MOUNTAIN_LAKE.depth * (0.5 + 0.5 * Math.cos(Math.PI * (ld / MOUNTAIN_LAKE.radius)));
+    }
+  }
   const flat = smooth(13, 42, near.d);
   let target = near.y - 0.06;
-  if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge) {
+  // Mountain lake section only (mirrors world.groundBase).
+  const mtnLakeCorr = near.loc.edge === route.mountainEdge
+    && near.loc.s > _mtnS1l - 15 && near.loc.s < route.mountainLakeS + 100;
+  if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge || mtnLakeCorr) {
     // City viaduct / seaside shore corridor (mirrors
     // world.groundBase): terrain stays natural under elevated
     // sections so piers and the beach show.
@@ -39,17 +54,49 @@ function inSea(x: number, gy: number): boolean {
   return x < -700 && gy < -1.2;
 }
 
-const _tunMid = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-const _tunTan = route.tanAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-const _tunSide = route.sideAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-// True inside the tunnel hill footprint (+margin): scatter must stay out,
-// or trees/boulders bury into the hill shell or poke through it.
+// Per-span tunnel-hill ellipses (Phase 3c): span 0 is the main
+// tunnel with the original axes (132 x 80 at the span mid
+// point, computed from the edge loc so it matches the old
+// scalar-mid ellipse); span 1 is tunnel 2 with axes scaled to
+// its 120 m bore (len/2 + 48). Explicit caller axes scale
+// proportionally per span, so the main-tunnel exclusion with
+// any (alongSemi, perpSemi) is unchanged.
+const _tunSpans = route.tunnels.map((span, i) => {
+  const midLoc: TrainLoc = { edge: span.edge, s: (span.s0l + span.s1l) / 2, dir: 1 };
+  return {
+    mid: route.posAtLoc(midLoc, new THREE.Vector3()),
+    tan: route.tanAtCanon(midLoc, new THREE.Vector3()),
+    side: route.sideAt(midLoc, new THREE.Vector3()),
+    along0: i === 0 ? 132 : (span.s1l - span.s0l) / 2 + 48,
+    perp0: 80,
+  };
+});
+
+// Master-ring positions (edge.s0 + edge-local s, wrapped) used by
+// the lineside-clearance ring checks below.
+const _ringS = (at: Anchor) => (route.edges[at.edge].s0 + at.s) % route.length;
+const _stRing = route.stations.map((st) => _ringS(st.at));
+const _crRing = route.crossings.map((c) => _ringS(c.at));
+const _tunR0 = _ringS(route.tunnels[0].a0);
+const _tunR1 = _ringS(route.tunnels[0].a1);
+const _d2t = (x: number, z: number) => route.nearestTrack(x, z).d;
+// True inside any tunnel hill footprint (+margin) or the lake
+// water area: scatter must stay out, or trees/boulders bury
+// into the hill shells or stand in the lake.
 export function inTunnelHill(x: number, z: number, alongSemi = 132, perpSemi = 80): boolean {
-  const rx = x - _tunMid.x;
-  const rz = z - _tunMid.z;
-  const along = rx * _tunTan.x + rz * _tunTan.z;
-  const perp = rx * _tunSide.x + rz * _tunSide.z;
-  return (along / alongSemi) * (along / alongSemi) + (perp / perpSemi) * (perp / perpSemi) < 1;
+  const ldx = x - MOUNTAIN_LAKE.x;
+  const ldz = z - MOUNTAIN_LAKE.z;
+  if (ldx * ldx + ldz * ldz < 78 * 78) return true;
+  for (const span of _tunSpans) {
+    const rx = x - span.mid.x;
+    const rz = z - span.mid.z;
+    const along = rx * span.tan.x + rz * span.tan.z;
+    const perp = rx * span.side.x + rz * span.side.z;
+    const a = alongSemi * (span.along0 / 132);
+    const p = perpSemi * (span.perp0 / 80);
+    if ((along / a) * (along / a) + (perp / p) * (perp / p) < 1) return true;
+  }
+  return false;
 }
 
 // Oakham approach-corridor cut (Phase 3a perf fix): scatter
@@ -58,7 +105,7 @@ export function inTunnelHill(x: number, z: number, alongSemi = 132, perpSemi = 8
 // to 20%, so the corridor's instanced buckets empty and stop
 // drawing at the Oakham/J-East viewpoints. Hash-based where
 // partial, like the Sunnybrook tuft trim.
-const _oakPos = route.posAt(route.stations.find((s) => s.name === "Oakham")!.s);
+const _oakPos = route.posAtLoc(route.stations.find((s) => s.name === "Oakham")!.at);
 const OAK_CUT_R2 = 350 * 350;
 const OAK_CUT_R2_WIDE = 400 * 400;
 function inOakCut(x: number, z: number): boolean {
@@ -160,7 +207,6 @@ interface CarRig {
 }
 
 interface CrossingRig {
-  s: number;
   at: Anchor;
   group: THREE.Group;
   px: number;
@@ -185,6 +231,10 @@ export class Scenery {
   private grassMeshes: THREE.InstancedMesh[] = [];
   private cityBlocks: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
   private _gatePos = new THREE.Vector3();
+  private todLamps: Array<[THREE.MeshStandardMaterial, number]> = [];
+  private todWinMats: THREE.MeshStandardMaterial[] = [];
+  private cloudMats: THREE.SpriteMaterial[] = [];
+  private todMul = 1;
   private time = 0;
   private rainPos!: Float32Array;
 
@@ -224,7 +274,7 @@ export class Scenery {
     this.buildSignals();
     await yieldFrame();
     for (const c of route.crossings) {
-      this.buildCrossing(c.s);
+      this.buildCrossing(c);
       await yieldFrame();
     }
     this.buildRain();
@@ -234,7 +284,9 @@ export class Scenery {
     const rnd = mulberry32(7);
     for (let i = 0; i < 28; i++) {
       const tex = cloudTexture(20 + i);
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color: 0xfff1dd, transparent: true, opacity: 0.75, depthWrite: false, fog: false }));
+      const cm = new THREE.SpriteMaterial({ map: tex, color: 0xfff1dd, transparent: true, opacity: 0.75, depthWrite: false, fog: false });
+      this.cloudMats.push(cm);
+      const sp = new THREE.Sprite(cm);
       sp.position.set(-900 + rnd() * 1800, 150 + rnd() * 90, -900 + rnd() * 1800);
       sp.scale.set(180 + rnd() * 180, 60 + rnd() * 50, 1);
       this.clouds.push(sp);
@@ -244,8 +296,8 @@ export class Scenery {
 
   private onRoad(x: number, z: number): boolean {
     for (const c of route.crossings) {
-      const p = route.posAt(c.s);
-      const side = route.sideAt(c.s);
+      const p = route.posAtLoc(c.at);
+      const side = route.sideAt(c.at);
       const dx = x - p.x;
       const dz = z - p.z;
       const along = dx * side.x + dz * side.z;
@@ -319,8 +371,9 @@ export class Scenery {
     }
     while (placed < N) {
       const sPos = rnd() * route.length;
-      const p = route.posAt(sPos);
-      const side = route.sideAt(sPos);
+      const l = route.locAtS(sPos);
+      const p = route.posAtLoc(l);
+      const side = route.sideAt(l);
       const off = (10 + rnd() * 20) * (rnd() > 0.5 ? 1 : -1);
       const x = p.x + side.x * off;
       const z = p.z + side.z * off;
@@ -402,15 +455,16 @@ export class Scenery {
     // 20% (hash-based) and tufts within 350 m of Oakham station
     // (approach corridor) are removed, which empties the
     // corridor tuft buckets that otherwise draw at Oakham.
-    const sunnyPos = route.posAt(route.stations[0].s);
+    const sunnyPos = route.posAtLoc(route.stations[0].at);
     while (placed < COUNT && guard++ < COUNT * 6) {
       const sPos = rnd() * route.length;
-      const pp = route.posAt(sPos);
-      const side = route.sideAt(sPos);
+      const l = route.locAtS(sPos);
+      const pp = route.posAtLoc(l);
+      const side = route.sideAt(l);
       const off = (2.5 + 30 * Math.pow(rnd(), 1.9)) * (rnd() > 0.5 ? 1 : -1);
       const x = pp.x + side.x * off;
       const z = pp.z + side.z * off;
-      if (route.inTunnel(sPos) || inTunnelHill(x, z)) continue;
+      if (route.inTunnel(l) || inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
       const dx0 = x - sunnyPos.x;
       const dz0 = z - sunnyPos.z;
@@ -468,20 +522,21 @@ export class Scenery {
       let z: number;
       if (rnd() < 0.7) {
         const sPos = rnd() * route.length;
-        const pp = route.posAt(sPos);
-        const side = route.sideAt(sPos);
+        const l = route.locAtS(sPos);
+        const pp = route.posAtLoc(l);
+        const side = route.sideAt(l);
         const off = (12 + 52 * Math.pow(rnd(), 1.4)) * (rnd() > 0.5 ? 1 : -1);
         x = pp.x + side.x * off;
         z = pp.z + side.z * off;
-        if (route.inTunnel(sPos) || route.nearTunnelAhead(sPos, 30)) continue;
+        if (route.inTunnel(l) || route.nearTunnelAhead(l, 30)) continue;
       } else {
         x = -760 + rnd() * 1520;
         z = -760 + rnd() * 1520;
-        if (route.distToTrack(x, z) < 24) continue;
+        if (_d2t(x, z) < 24) continue;
       }
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
-      if (route.distToTrack(x, z) < 13) continue;
+      if (_d2t(x, z) < 13) continue;
       if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
       if (inSea(x, gy)) { placed++; continue; }
@@ -517,8 +572,9 @@ export class Scenery {
       let guard = 0;
       while (placed < 7 && guard++ < 300) {
         const sPos = rnd() * route.length;
-        const pp = route.posAt(sPos);
-        const side = route.sideAt(sPos);
+        const l = route.locAtS(sPos);
+        const pp = route.posAtLoc(l);
+        const side = route.sideAt(l);
         const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
         const x = pp.x + side.x * off;
         const z = pp.z + side.z * off;
@@ -543,11 +599,20 @@ export class Scenery {
     for (const c of this.clouds) c.visible = v;
   }
 
+  applyTod(mul: number): void {
+    this.todMul = mul;
+    for (const [m, b] of this.todLamps) m.emissiveIntensity = b * mul;
+    const w = Math.max(0, mul - 1) * 0.45;
+    for (const m of this.todWinMats) m.emissiveIntensity = w;
+    const k = Math.min(1, Math.max(0, (mul - 1) / 2));
+    for (const m of this.cloudMats) m.opacity = 0.75 * (1 - 0.65 * k);
+  }
+
   private buildTownAt(stIdx: number, houseCount: number, spread: number, seed: number, dist: number): void {
     const rnd = mulberry32(seed);
     const st2 = route.stations[stIdx];
-    const sp = route.posAt(st2.s);
-    const side = route.sideAt(st2.s);
+    const sp = route.posAtLoc(st2.at);
+    const side = route.sideAt(st2.at);
     const outward = (sp.x * side.x + sp.z * side.z >= 0 ? 1 : -1);
     const cx = sp.x + side.x * outward * dist;
     const cz = sp.z + side.z * outward * dist;
@@ -569,7 +634,7 @@ export class Scenery {
     while (houses < houseCount && guard++ < 1200) {
       const x = cx + (rnd() - 0.5) * spread;
       const z = cz + (rnd() - 0.5) * spread;
-      if (route.distToTrack(x, z) < 26 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
+      if (_d2t(x, z) < 26 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
       const gy = approxGround(x, z);
       const w = 6 + rnd() * 4;
       const h = 3 + rnd() * 2.4;
@@ -633,11 +698,9 @@ export class Scenery {
       hedges.receiveShadow = true;
       this.group.add(hedges);
     }
-    const winInst = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.95, 1.25, 0.07),
-      new THREE.MeshStandardMaterial({ color: 0x1e2c38, roughness: 0.08, metalness: 0.1 }),
-      windowMats.length,
-    );
+    const winMat = new THREE.MeshStandardMaterial({ color: 0x1e2c38, roughness: 0.08, metalness: 0.1, emissive: 0xffca7a, emissiveIntensity: 0 });
+    this.todWinMats.push(winMat);
+    const winInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.95, 1.25, 0.07), winMat, windowMats.length);
     windowMats.forEach((m, i) => winInst.setMatrixAt(i, m));
     this.group.add(winInst);
   }
@@ -651,6 +714,7 @@ export class Scenery {
         map: skylineTexture(300 + v * 13), color: 0xb9cbdd, roughness: 0.85,
         emissive: 0x8899aa, emissiveMap: skylineTexture(300 + v * 13), emissiveIntensity: 0.22,
       });
+      this.todLamps.push([mat, 0.22]);
       const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 20);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
@@ -684,6 +748,7 @@ export class Scenery {
         map: skylineTexture(seed), color: 0xb9cbdd, roughness: 0.85,
         emissive: 0x8899aa, emissiveMap: skylineTexture(seed), emissiveIntensity: 0.22,
       });
+      this.todLamps.push([mat, 0.22]);
       const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, count);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
@@ -695,7 +760,7 @@ export class Scenery {
         const out = 38 + rnd() * 78;
         const x = base.x + dirx * out + tn.x * along;
         const z = base.z + dirz * out + tn.z * along;
-        if (route.distToTrack(x, z) < 32) continue;
+        if (_d2t(x, z) < 32) continue;
         const w = 16 + rnd() * 16;
         const h = 22 + rnd() * rnd() * 55;
         const gy = approxGround(x, z);
@@ -715,14 +780,15 @@ export class Scenery {
   }
 
   private ringDiff(a: number, b: number): number {
-    const fwd = route.distAlongPath(route.locAtS(a), route.locAtS(b), true);
+    let fwd = (b - a) % route.length;
+    if (fwd < 0) fwd += route.length;
     return Math.min(fwd, route.length - fwd);
   }
 
   private linesideClear(s: number): boolean {
-    for (const st of route.stations) if (this.ringDiff(s, st.s) < 55) return false;
-    for (const c of route.crossings) if (this.ringDiff(s, c.s) < 13) return false;
-    if (s > route.tunnel.s0 - 6 && s < route.tunnel.s1 + 6) return false;
+    for (const r of _stRing) if (this.ringDiff(s, r) < 55) return false;
+    for (const r of _crRing) if (this.ringDiff(s, r) < 13) return false;
+    if (s > _tunR0 - 6 && s < _tunR1 + 6) return false;
     return true;
   }
 
@@ -736,7 +802,7 @@ export class Scenery {
     while (accepted < 44 && guard++ < 700) {
       const x = -720 + rnd() * 1440;
       const z = -720 + rnd() * 1440;
-      if (route.distToTrack(x, z) < 42) continue;
+      if (_d2t(x, z) < 42) continue;
       if (inTunnelHill(x, z, 175, 120)) continue;
       if (this.onRoad(x, z)) continue;
       if (Math.hypot(x - 820, z + 740) < 230 || Math.hypot(x + 780, z + 560) < 210) continue;
@@ -798,19 +864,20 @@ export class Scenery {
       let z: number;
       if (rnd() < 0.72) {
         const sPos = rnd() * route.length;
-        const p = route.posAt(sPos);
-        const side = route.sideAt(sPos);
+        const l = route.locAtS(sPos);
+        const p = route.posAtLoc(l);
+        const side = route.sideAt(l);
         const off = (6 + 36 * Math.pow(rnd(), 1.5)) * (rnd() > 0.5 ? 1 : -1);
         x = p.x + side.x * off;
         z = p.z + side.z * off;
-        if (route.inTunnel(sPos) && Math.abs(off) < 18) continue;
+        if (route.inTunnel(l) && Math.abs(off) < 18) continue;
         let nearStation = false;
-        for (const st of route.stations) if (this.ringDiff(sPos, st.s) < 26) { nearStation = true; break; }
+        for (const r of _stRing) if (this.ringDiff(sPos, r) < 26) { nearStation = true; break; }
         if (nearStation) continue;
       } else {
         x = -760 + rnd() * 1520;
         z = -760 + rnd() * 1520;
-        if (route.distToTrack(x, z) < 14) continue;
+        if (_d2t(x, z) < 14) continue;
       }
       if (inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
@@ -840,6 +907,7 @@ export class Scenery {
         map: skylineTexture(700 + v * 29), color: 0xb9cbdd, roughness: 0.85,
         emissive: 0x8899aa, emissiveMap: skylineTexture(700 + v * 29), emissiveIntensity: 0.22,
       });
+      this.todLamps.push([mat, 0.22]);
       const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 12);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
@@ -878,8 +946,9 @@ export class Scenery {
     const tops: Array<{ s: number; ends: THREE.Vector3[] }> = [];
     for (let s = 2; s < route.length; s += 47) {
       if (!this.linesideClear(s)) continue;
-      const p = route.posAt(s);
-      const sd = route.sideAt(s);
+      const l = route.locAtS(s);
+      const p = route.posAtLoc(l);
+      const sd = route.sideAt(l);
       const x = p.x - sd.x * 7.4;
       const z = p.z - sd.z * 7.4;
       const gy = approxGround(x, z);
@@ -940,9 +1009,10 @@ export class Scenery {
       let prev: { s: number; x: number; y: number; z: number } | null = null;
       for (let s = 0; s < route.length; s += step) {
         if (!this.linesideClear(s)) { prev = null; continue; }
-        const p = route.posAt(s);
-        const sd = route.sideAt(s);
-        const tn = route.tanAt(s);
+        const l = route.locAtS(s);
+        const p = route.posAtLoc(l);
+        const sd = route.sideAt(l);
+        const tn = route.tanAtCanon(l);
         const x = p.x + sd.x * 5.4 * sign;
         const z = p.z + sd.z * 5.4 * sign;
         const y = approxGround(x, z);
@@ -968,6 +1038,7 @@ export class Scenery {
   private buildSignals(): void {
     const redMat = new THREE.MeshStandardMaterial({ color: 0x330d0b, emissive: 0xff2a1a, emissiveIntensity: 0.12, roughness: 0.4 });
     const greenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 1.5, roughness: 0.4 });
+    this.todLamps.push([redMat, 0.12], [greenMat, 1.5]);
     const ladderParts: THREE.BufferGeometry[] = [];
     for (const lx of [-0.15, 0.15]) {
       const rail = new THREE.BoxGeometry(0.045, 3.9, 0.045);
@@ -1003,13 +1074,14 @@ export class Scenery {
     template.add(lampB);
     for (let i = 0; i < 8; i++) {
       const s = (0.075 + i * 0.117) * route.length;
-      if (route.inTunnel(s)) continue;
+      const l = route.locAtS(s);
+      if (route.inTunnel(l)) continue;
       let nearStation = false;
-      for (const st of route.stations) if (this.ringDiff(s, st.s) < 70) { nearStation = true; break; }
+      for (const r of _stRing) if (this.ringDiff(s, r) < 70) { nearStation = true; break; }
       if (nearStation) continue;
-      const p = route.posAt(s);
-      const sd = route.sideAt(s);
-      const tn = route.tanAt(s);
+      const p = route.posAtLoc(l);
+      const sd = route.sideAt(l);
+      const tn = route.tanAtCanon(l);
       const x = p.x + sd.x * 4.7;
       const z = p.z + sd.z * 4.7;
       const sig = template.clone(true);
@@ -1057,11 +1129,12 @@ export class Scenery {
     return g;
   }
 
-  private buildCrossing(s: number): void {
+  private buildCrossing(c: CrossingDef): void {
+    const s = (route.edges[c.at.edge].s0 + c.at.s) % route.length;
     const rnd = mulberry32(3000 + ((s * 7) | 0));
-    const p = route.posAt(s);
-    const t = route.tanAt(s);
-    const side = route.sideAt(s);
+    const p = route.posAtLoc(c.at);
+    const t = route.tanAtCanon(c.at);
+    const side = route.sideAt(c.at);
     const g = new THREE.Group();
     g.position.set(p.x, p.y, p.z);
     g.rotation.order = "YXZ";
@@ -1108,7 +1181,7 @@ export class Scenery {
       g.add(new THREE.Mesh(mergeGeometries(markParts)!, new THREE.MeshStandardMaterial({ color: 0xe0dbc6, roughness: 0.82 })));
     }
     const rig: CrossingRig = {
-      s, at: route.locAtS(s), group: g, px: p.x, py: p.y, pz: p.z, sideX: side.x, sideZ: side.z,
+      at: c.at, group: g, px: p.x, py: p.y, pz: p.z, sideX: side.x, sideZ: side.z,
       barriers: [], lightMats: [], cars: [], active: false, angle: 0,
     };
     const postStaticMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.45 });
@@ -1270,7 +1343,7 @@ export class Scenery {
       const flash = Math.sin(this.time * 7) > 0;
       rig.lightMats.forEach((m, i) => {
         const on = nowActive && (((i % 2 === 0) && flash) || ((i % 2 === 1) && !flash));
-        m.emissiveIntensity = on ? 3.2 : 0.05;
+        m.emissiveIntensity = on ? 3.2 * this.todMul : 0.05;
       });
       if (xvis) for (const car of rig.cars) {
         const stopU = car.dir > 0 ? -7.2 - car.slot * 6.4 : 7.2 + car.slot * 6.4;

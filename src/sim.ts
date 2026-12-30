@@ -65,10 +65,11 @@ export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number, out
 }
 
 // Station assist (kid-friendly): once the driver brakes at all for the
-// target station, a closed-loop speed controller meters the train onto
-// the stopping profile that lands on the station point — braking when
-// ahead of profile, gentle power when below it (upgrades/drag can stall
-// a brake-only profile short). Releasing the brake (lever to power)
+// target station, a closed-loop controller tops the brake UP to the
+// stopping profile that lands on the station point, but never reduces
+// the driver's brake — full lever always means full BRAKE_DECEL.
+// Power is added only under a gentle brake hold (<= 0.35) so an uphill
+// drag stall does not stop short. Releasing the brake (lever to power)
 // disengages instantly. signedDist is the signed distance to the target
 // station point (positive before it, negative past it — staying engaged
 // just past the point brakes the run-out to a stop); grade is the track
@@ -87,7 +88,8 @@ export function stationAssist(inp: StationAssistInput): { brake: number; power: 
     const dragEst = 0.0035 * v * v + 0.015 * v;
     const gradeDecel = 9.81 * grade;
     const net = aDes - dragEst - gradeDecel; // >0 needs brake, <0 needs power
-    if (net >= 0) return { brake: Math.min(1, net / BRAKE_DECEL), power: 0 };
+    if (net >= 0) return { brake: Math.max(brake, Math.min(1, net / BRAKE_DECEL)), power: 0 };
+    if (brake > 0.35) return { brake, power: 0 };
     const headroom = v >= 30 ? 0.01 : 1 - v / 30;
     return { brake: 0, power: Math.min(1, -net / (1.15 * headroom)) };
   }
@@ -168,6 +170,42 @@ export function overspeedBand(speed: number, limit: number): number {
   return speed > lim + 1 ? 1 : 0;
 }
 
+// Freeroam jobs (Phase 3e): offer every second serve while nothing
+// is loaded and no offer is outstanding; destination cycles over all
+// stations except origin and previous destination. Events:
+// 1 accept, 2 deliver, 3 decline. Mirrors Blood job_*/tg_job.
+export function jobOffer(loaded: boolean, offerOut: boolean, sc: number): boolean {
+  return !loaded && !offerOut && sc % 2 === 0;
+}
+export function jobDestIndex(sc: number, origin: number, prev: number, n: number): number {
+  if (n < 2) return -1;
+  const skip2 = prev >= 0 && prev !== origin && prev < n;
+  const count = skip2 ? n - 2 : n - 1;
+  const want = ((sc % count) + count) % count;
+  let c = 0;
+  for (let i = 0; i < n; i++) {
+    if (i === origin || (skip2 && i === prev)) continue;
+    if (c === want) return i;
+    c++;
+  }
+  return -1;
+}
+export interface JobOut { ld: number; od: number; done: boolean }
+export function jobTransition(ld: number, od: number, ev: number, at: boolean): JobOut {
+  if (ev === 1 && ld < 0 && od >= 0) return { ld: od, od: -1, done: false };
+  if (ev === 2 && ld >= 0 && at) return { ld: -1, od, done: true };
+  if (ev === 3) return { ld, od: -1, done: false };
+  return { ld, od, done: false };
+}
+// Postcard/stamp bitmask pick (Phase 3f): collect (mode 0) adds bit
+// idx (0..4) only within 30 m inclusive; stamp (mode 1) adds bit idx
+// (0..7). Already-picked and out-of-range return 0. Mirrors Blood
+// collect_pick/stamp_pick/tg_coll.
+const collPick = (mask: number, idx: number, max: number, ok: boolean): number =>
+  idx >= 0 && idx <= max && ok && !(mask >> idx & 1) ? mask | (1 << idx) : 0;
+export interface JobIn { op: number; ev?: number; sc?: number; org?: number; prev?: number; n?: number; at?: boolean; ld: number; od: number }
+export interface JobResult { off: boolean; dst: number; ld: number; od: number; done: boolean }
+
 type WasmExports = {
   memory: WebAssembly.Memory;
   blood_alloc: (len: number, align: number) => number;
@@ -184,6 +222,8 @@ type WasmExports = {
   tg_rev?: (edge_kind: number, facing_speed: number) => number;
   tg_jwarn?: (dist_facing: number, in_range: number) => number;
   tg_over?: (speed: number, limit: number) => number;
+  tg_job?: (ptr: number, len: number) => number;
+  tg_coll?: (ptr: number, len: number) => number;
   __wasm_call_ctors?: () => void;
   [k: string]: unknown;
 };
@@ -205,7 +245,7 @@ export class BloodSim {
       const ex = instance.exports as WasmExports;
       if (!ex.memory || !ex.blood_alloc || !ex.tg_step || !ex.tg_version) return false;
       ex.__wasm_call_ctors?.();
-      if (ex.tg_version() !== 26) return false;
+      if (ex.tg_version() !== 27) return false;
       const abi = typeof ex.tg_abi === "function" ? ex.tg_abi() : 0;
       this.abi = abi;
       // 14 f32 slots (ABI 4 buffer). Allocating the larger buffer
@@ -225,7 +265,7 @@ export class BloodSim {
         return true;
       }
       this.ready = true;
-      this.label = `Blood/WASM sim core v0.0.26 (ABI ${abi})`;
+      this.label = `Blood/WASM sim core v0.0.27 (ABI ${abi})`;
       return true;
     } catch {
       return false;
@@ -349,6 +389,50 @@ export class BloodSim {
       }
     }
     return overspeedBand(speed, limit);
+  }
+
+  job(inp: JobIn, out?: JobResult): JobResult {
+    const o = out ?? { off: false, dst: -1, ld: inp.ld, od: inp.od, done: false };
+    if (this.ex && typeof this.ex.tg_job === "function") {
+      try {
+        const buf = this.bufView();
+        if (buf) {
+          buf[0] = inp.op; buf[1] = inp.ev ?? 0; buf[2] = inp.sc ?? 0;
+          buf[3] = inp.org ?? -1; buf[4] = inp.prev ?? -1; buf[5] = inp.n ?? 0;
+          buf[6] = inp.at ? 1 : 0; buf[7] = inp.ld; buf[8] = inp.od;
+          if (this.ex.tg_job(this.ptr, 14) === 1) {
+            o.off = buf[0] === 1; o.dst = Math.round(buf[1]);
+            o.ld = Math.round(buf[2]); o.od = Math.round(buf[3]);
+            o.done = buf[4] === 1;
+            return o;
+          }
+        }
+      } catch {
+        this.faulted();
+      }
+    }
+    const t = inp.op === 0
+      ? { ld: inp.ld, od: inp.od, done: false }
+      : jobTransition(inp.ld, inp.od, inp.ev ?? 0, inp.at === true);
+    o.ld = t.ld; o.od = t.od; o.done = t.done;
+    o.off = inp.op === 0 && jobOffer(inp.ld >= 0, inp.od >= 0, inp.sc ?? 0);
+    o.dst = o.off ? jobDestIndex(inp.sc ?? 0, inp.org ?? -1, inp.prev ?? -1, inp.n ?? 0) : -1;
+    return o;
+  }
+
+  coll(mode: number, mask: number, idx: number, dist = 0): number {
+    if (this.ex && typeof this.ex.tg_coll === "function") {
+      try {
+        const buf = this.bufView();
+        if (buf) {
+          buf[0] = mode; buf[1] = idx; buf[2] = dist; buf[3] = mask;
+          if (this.ex.tg_coll(this.ptr, 4) === 1) return buf[0] | 0;
+        }
+      } catch {
+        this.faulted();
+      }
+    }
+    return collPick(mask, idx, mode ? 7 : 4, mode ? true : dist >= 0 && dist <= 30);
   }
 
   reverseAllowed(edgeKind: number, facingSpeed: number): boolean {
