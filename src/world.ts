@@ -1221,6 +1221,17 @@ export class World {
     platform.receiveShadow = true; platform.castShadow = true;
     g.add(platform);
     g.add(new THREE.Mesh(mergeGeoParts(edgeParts), std(0xe8b33a, 0.7)));
+    if (st === route.stations[2]) {
+      // City apron: dark asphalt under the platform, so the towers
+      // meet hardstanding instead of bare grass facets.
+      const l = locAt(-16);
+      this.frameQuatLoc(l, fq);
+      m4.compose(tp(l, 2, 0.1, new THREE.Vector3()), fq, one);
+      const geo = new THREE.PlaneGeometry(18, 52);
+      geo.rotateX(-Math.PI / 2);
+      geo.applyMatrix4(m4);
+      g.add(new THREE.Mesh(geo, std(0x3d4249, 0.95)));
+    }
     const roofMat = std(0x4c5560, 0.6, 0.3);
     this.wetMaterials.push(roofMat);
     const roofParts: THREE.BufferGeometry[] = [];

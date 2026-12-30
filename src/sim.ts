@@ -65,10 +65,11 @@ export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number, out
 }
 
 // Station assist (kid-friendly): once the driver brakes at all for the
-// target station, a closed-loop speed controller meters the train onto
-// the stopping profile that lands on the station point — braking when
-// ahead of profile, gentle power when below it (upgrades/drag can stall
-// a brake-only profile short). Releasing the brake (lever to power)
+// target station, a closed-loop controller tops the brake UP to the
+// stopping profile that lands on the station point, but never reduces
+// the driver's brake — full lever always means full BRAKE_DECEL.
+// Power is added only under a gentle brake hold (<= 0.35) so an uphill
+// drag stall does not stop short. Releasing the brake (lever to power)
 // disengages instantly. signedDist is the signed distance to the target
 // station point (positive before it, negative past it — staying engaged
 // just past the point brakes the run-out to a stop); grade is the track
@@ -87,7 +88,8 @@ export function stationAssist(inp: StationAssistInput): { brake: number; power: 
     const dragEst = 0.0035 * v * v + 0.015 * v;
     const gradeDecel = 9.81 * grade;
     const net = aDes - dragEst - gradeDecel; // >0 needs brake, <0 needs power
-    if (net >= 0) return { brake: Math.min(1, net / BRAKE_DECEL), power: 0 };
+    if (net >= 0) return { brake: Math.max(brake, Math.min(1, net / BRAKE_DECEL)), power: 0 };
+    if (brake > 0.35) return { brake, power: 0 };
     const headroom = v >= 30 ? 0.01 : 1 - v / 30;
     return { brake: 0, power: Math.min(1, -net / (1.15 * headroom)) };
   }

@@ -461,14 +461,14 @@ export class Hud {
     }
   }
 
-  setStation(name: string, progress: number, metres: number, inZone: boolean, mode: PlayMode): void {
+  setStation(name: string, progress: number, metres: number, inZone: boolean, mode: PlayMode, aboard: boolean): void {
     const c = this.hudCache;
     if (name !== c.name) { c.name = name; this.stName.textContent = name; }
     const next = mode === "free" ? "STATION AHEAD" : "NEXT STATION";
     if (next !== c.next) { c.next = next; this.stNextEl.textContent = next; }
     const pct = Math.round(progress * 100);
     if (pct !== c.pct) { c.pct = pct; this.stBar.style.width = `${pct}%`; }
-    const meta = inZone ? "You are in the green zone — stop here!" : metres < 0 ? "No station here!" : `${Math.max(0, Math.round(metres))} m to go`;
+    const meta = aboard ? "All aboard!" : inZone ? "You are in the green zone — stop here!" : metres < 0 ? "No station here!" : metres > 1500 ? "ahead" : `${Math.round(metres)} m to go`;
     if (meta !== c.meta) { c.meta = meta; this.stMeta.textContent = meta; }
     if (inZone !== c.zone) { c.zone = inZone; this.stCard.classList.toggle("inzone", inZone); }
   }

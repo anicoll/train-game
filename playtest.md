@@ -443,3 +443,48 @@ critics/wave1-expansion-{timetable,freeroam}.md, screenshots inspected):
   cab; toast throttle swallows action confirmations; speed readout
   hidden/duplicated at small viewport; serve payoff framing poor.
 Fix wave dispatched (J-City move + lock semantics + ranked majors).
+
+## Wave-1 fix gate (build aed093f, lead-run)
+- Eastfield BLOCKER fixed and proven by driving (lead + critic): J-City
+  655→605 (gap 111.6 m), lock only while over node; throw succeeds first try.
+- Pause fits 800×500 (buttons bottom 442 < 500, mouse click verified).
+- Timetable banner names next unserved station; route panel hidden in
+  timetable (minimap kept). Missed-stop toast fires once. Marker visible
+  in cab but see wave-2 regression note below.
+- Lead gate on final build: perf ALL 21 viewpoints OK (jsGzip 219,868),
+  blood 29/29.
+
+## Critic wave 2 (2026-12-31, frozen build aed093f)
+Fresh critics, real input only (reports critics/wave2-{timetable,freeroam}.md):
+- Timetable Overall 5/10 (was 4). V1–V4 wave-1 fixes verified by driving;
+  marker V5 PARTIAL — depthTest:false disc draws over cab dash.
+  Majors: marker occludes; brake guidance too late (measured decel
+  ≈0.3 m/s² vs design 2.8 — stale-WASM vs code root cause under
+  investigation); serve payoff text-only from cab/chase.
+- Freeroam Overall 5/10 (was 4). BLOCKER closed (Eastfield entered,
+  served/stamped/postcard/job on supplementary leg). Majors: branch
+  routes cross empty grass plain; City Central close-range faceted
+  terrain/slab towers. Minors: transient bogus distances ("6254 m"),
+  branch limits advisory under assist, speedo occluded by panel in cab,
+  clipped minimap labels, marker through loco roof.
+Fix wave 2 dispatched (decel root cause, marker depth, serve framing,
+cheap minors, city apron if perf allows). Wave 3 (final) after fixes.
+
+## Wave-2 fix gate (lead-run on final build)
+- Brake root cause: station_assist replaced driver brake with profile
+  brake (≈0.30 m/s² at full lever). Floored at driver command in Blood +
+  TS mirror (power help only under brake ≤0.35); new Blood test
+  "assist never reduces the driver's brake" (30/30, lint 0). Driven:
+  decel 3.11 m/s², stops ~19 m from 38 km/h. WASM is gitignored; CI
+  rebuilds it (pages.yml) — staleness disproved by byte-identical rebuild.
+- Marker depthTest restored (opacity .98, +1.35 m): cab screenshots show
+  ground ellipse, no disc over dash/roof; occluded below nose sightline
+  at long range/in-zone creep (honest limit).
+- Serve chase reframed low on platform side under canopy: platform,
+  doors side and passenger figure visible in served screenshot.
+- Minors: toast/banner separated (measured rects), >1500 m shows no
+  metres, rain toast, route panel top-right clear of speedo, served
+  card "All aboard!". City Central asphalt apron added; full branch
+  density remains impossible under perf budgets (documented waiver).
+- Gates: blood 30/30 + lint 0; perf ALL OK (lead rerun); jsGzip 219,967
+  (+99, 33B headroom — any wave-3 fix needs a compensating trim).

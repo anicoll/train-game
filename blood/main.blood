@@ -84,6 +84,10 @@ pub struct AssistOut {
     power: f64
 }
 
+// Kid-friendly station assist: tops the driver's brake UP to the
+// stopping profile, but never reduces it — full lever always means
+// full BRAKE_DECEL. Power is added only under a gentle brake hold
+// (<= 0.35) so an uphill creep does not stall short.
 pub fn station_assist(brake: f64, power: f64, v: f64, signed_dist: f64, grade: f64) -> AssistOut {
     if brake > 0.02 && v > 0.3 && signed_dist < 300.0 && signed_dist > -80.0 {
         let rem: f64 = if signed_dist - 2.0 > 1.0 { signed_dist - 2.0 } else { 1.0 }
@@ -93,11 +97,15 @@ pub fn station_assist(brake: f64, power: f64, v: f64, signed_dist: f64, grade: f
         let net: f64 = a_des - drag_est - grade_decel
         if net >= 0.0 {
             let b: f64 = if net / BRAKE_DECEL < 1.0 { net / BRAKE_DECEL } else { 1.0 }
-            return AssistOut { brake: b, power: 0.0 }
+            let bb: f64 = if b > brake { b } else { brake }
+            return AssistOut { brake: bb, power: 0.0 }
         }
-        let headroom: f64 = if v >= 30.0 { 0.01 } else { 1.0 - v / 30.0 }
-        let p: f64 = if -net / (1.15 * headroom) < 1.0 { -net / (1.15 * headroom) } else { 1.0 }
-        return AssistOut { brake: 0.0, power: p }
+        if brake <= 0.35 {
+            let headroom: f64 = if v >= 30.0 { 0.01 } else { 1.0 - v / 30.0 }
+            let p: f64 = if -net / (1.15 * headroom) < 1.0 { -net / (1.15 * headroom) } else { 1.0 }
+            return AssistOut { brake: 0.0, power: p }
+        }
+        return AssistOut { brake: brake, power: 0.0 }
     }
     AssistOut { brake: brake, power: power }
 }
@@ -569,13 +577,22 @@ test "assist lands on the station point" {
         if i >= 4000 {
             break sv
         }
-        let a: AssistOut = station_assist(1.0, 0.0, vv, 300.0 - sv, 0.0)
+        let a: AssistOut = station_assist(0.05, 0.0, vv, 300.0 - sv, 0.0)
         let out: StepOut = physics(0.05, a.power, a.brake, 0.0, sv, vv, 0.0, 100000.0)
         continue(i + 1, out.s, out.v)
     }
     let err: f64 = landed - 300.0
     assert err > -34.0 && err < 34.0
     assert err > -5.0 && err < 5.0
+}
+
+test "assist never reduces the driver's brake" {
+    let full: AssistOut = station_assist(1.0, 0.0, 10.0, 200.0, 0.0)
+    assert full.brake == 1.0 && full.power == 0.0
+    let firm: AssistOut = station_assist(0.6, 0.0, 10.0, 100.0, 0.0)
+    assert firm.brake == 0.6 && firm.power == 0.0
+    let gentle: AssistOut = station_assist(0.2, 0.0, 10.0, 250.0, 0.0)
+    assert gentle.brake == 0.0 && gentle.power > 0.0
 }
 
 test "harsh bands" {

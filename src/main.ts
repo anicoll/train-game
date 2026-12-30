@@ -527,6 +527,7 @@ function togglePause(): void {
 
 function toggleRain(): void {
   rainOn = !rainOn;
+  toast(rainOn ? "Rain on!" : "Rain off!");
   hud.setRainOn(rainOn);
   world.setWet(rainOn);
   audio.setRain(rainOn);
@@ -651,7 +652,7 @@ const tailLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
 
 // Stopping marker: full-brake predicted stop point, one ring mesh.
 // Hidden at standstill and off-play, so standstill viewpoints pay nothing.
-const markerMat = new THREE.MeshBasicMaterial({ color: 0xffb03a, transparent: true, opacity: 0.98, depthWrite: false, depthTest: false });
+const markerMat = new THREE.MeshBasicMaterial({ color: 0xffb03a, transparent: true, opacity: 0.98, depthWrite: false });
 const marker = new THREE.Mesh(new THREE.RingGeometry(0.9, 3.2, 40), markerMat);
 marker.rotation.x = -Math.PI / 2;
 marker.renderOrder = 5;
@@ -678,6 +679,7 @@ function updateCamera(dt: number, docked = false): void {
     title: phase === "title",
     mode: camMode,
     docked,
+    dockSide: route.stations[targetIdx].side,
     cabWorld: (out) => train.cabWorld(out),
   });
 }
@@ -689,15 +691,16 @@ function updateCoach(dt: number): void {
   const v = speedNow();
   const st = route.stations[targetIdx];
   const distT = onSpurEdge() ? Infinity : route.distAlongPath(loc, st.at);
+  const sd = blood.stoppingDistance(v, route.gradeAt(loc) * loc.dir, 1);
   if (tutorialStep >= 0) {
     tutorialIdleT += dt;
     if (tutorialStep === 0) { text = "Push the lever UP to go!"; target = "power"; key = "t0"; }
     else if (tutorialStep === 1) { text = "Push the lever up again — feel the speed!"; target = "power"; key = "t1"; }
-    else if (tutorialStep === 2 && distT <= blood.stoppingDistance(v, route.gradeAt(loc) * loc.dir, 1) * 1.6 + 60) { text = "Nearly there — push the lever DOWN (back) to brake gently!"; target = "brake"; key = "t2"; }
+    else if (tutorialStep === 2 && distT <= sd * 2 + 80) { text = "Nearly there — push the lever DOWN (back) to brake gently!"; target = "brake"; key = "t2"; }
     else if (tutorialStep === 3) { text = "You stopped! Open the DOORS — passengers are waiting!"; target = "doors"; key = "t3"; }
   } else if (v < 0.35 && distT > 34 && distT < 170) {
     text = "Push POWER gently to creep into the station!"; target = "power"; key = "creep";
-  } else if (v > 3 && distT > 2 && distT < (v * v) / (2 * 2.2) * 1.15 + 10 && hud.brake < 0.05) {
+  } else if (v > 3 && distT > 2 && distT <= sd * 1.3 + 40 && hud.brake < 0.05) {
     text = "Brake now — your station is ahead!"; target = "brake"; key = "brakenow";
   } else if (lightsOn === false && route.nearTunnelAhead(loc, 110)) {
     text = "Tunnel ahead — switch the LIGHTS on!"; target = "lights"; key = "tunnel";
@@ -998,7 +1001,7 @@ function animate(): void {
   const distNow = route.distAlongPath(effectiveLoc(), st.at);
   const progress = mode === "free" ? 1 - Math.min(1, distNow / 500) : 1 - Math.min(1, distNow / legLen);
   const spurNow = onSpurEdge();
-  hud.setStation(spurNow ? "Depot spur" : st.name, spurNow ? 0 : progress, spurNow ? -1 : distNow, inZone(targetIdx), mode);
+  hud.setStation(spurNow ? "Depot spur" : st.name, spurNow ? 0 : progress, spurNow ? -1 : distNow, inZone(targetIdx), mode, doorsOpen && servedAtStation === targetIdx);
   hud.setDoors(doorsOpen, tutorialStep === 3 || (av.ok && servedAtStation !== av.idx), !av.ok && !doorsOpen);
   hud.setRainGlass(rainOn && camMode === 0 && phase !== "title");
   hud.setReverseButton(phase === "playing" && spurNow, reverseMode);
