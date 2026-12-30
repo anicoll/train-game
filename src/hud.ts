@@ -10,6 +10,7 @@ export interface HudCallbacks {
   onSound(): void;
   onPause(): void;
   onHorn(down: boolean): void;
+  onEmergency(): void;
   onLights(): void;
   onDoors(): void;
   onLever(kind: "power" | "brake", value: number): void;
@@ -40,6 +41,7 @@ export class Hud {
   private coachEl!: HTMLElement;
   private toastTimer = 0;
   private hornBtn!: HTMLButtonElement;
+  private emergBtn!: HTMLButtonElement;
   private lightsBtn!: HTMLButtonElement;
   private doorsBtn!: HTMLButtonElement;
   private rainGlass!: HTMLElement;
@@ -125,6 +127,9 @@ export class Hud {
 .verb, .iconbtn, .bigbtn, .leverEnd { transition: transform 0.08s ease, box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease; }
 .verb:active, .iconbtn:active, .bigbtn:active, .leverEnd:active { transform: scale(0.92) translateY(2px); }
 #btnHorn.active { box-shadow: 0 0 0 3px rgba(255,180,107,0.55), 0 0 20px rgba(255,180,107,0.65), 0 8px 20px rgba(0,0,0,0.35); }
+#btnEmergency { border-color: rgba(255,90,80,0.75); background: linear-gradient(180deg, rgba(150,30,24,0.85), rgba(96,16,12,0.85)); color: #ffd9d4; }
+#btnEmergency.active { box-shadow: 0 0 0 3px rgba(255,60,50,0.7), 0 0 22px rgba(255,60,50,0.8), 0 8px 20px rgba(0,0,0,0.35); animation: hudEmergPulse 0.7s ease-in-out infinite alternate; }
+@keyframes hudEmergPulse { from { filter: brightness(1); } to { filter: brightness(1.5); } }
 #btnLights.active, #btnDoors.active { box-shadow: 0 0 0 3px rgba(127,227,136,0.5), 0 0 20px rgba(127,227,136,0.6), 0 8px 20px rgba(0,0,0,0.35); }
 #btnDoors.needed { animation: hudNeededPulse 0.8s ease-in-out infinite alternate; }
 @keyframes hudNeededPulse { from { box-shadow: 0 0 0 0 rgba(255,209,102,0.5); } to { box-shadow: 0 0 0 6px rgba(255,209,102,0.12); } }
@@ -236,6 +241,9 @@ export class Hud {
     this.lightsBtn.id = "btnLights";
     this.doorsBtn = el("button", "verb", `<span class="glyph">▥</span><span>DOORS</span>`) as HTMLButtonElement;
     this.doorsBtn.id = "btnDoors";
+    this.emergBtn = el("button", "verb", `<span class="glyph">🛑</span><span>STOP</span>`) as HTMLButtonElement;
+    this.emergBtn.id = "btnEmergency";
+    this.emergBtn.title = "Emergency brake (Shift)";
     const hornDown = (e: Event) => { e.preventDefault(); this.cb.onHorn(true); this.hornBtn.classList.add("active"); };
     const hornUp = () => { this.cb.onHorn(false); this.hornBtn.classList.remove("active"); };
     this.hornBtn.addEventListener("pointerdown", hornDown);
@@ -244,7 +252,8 @@ export class Hud {
     this.hornBtn.addEventListener("pointercancel", hornUp);
     this.lightsBtn.addEventListener("click", () => this.cb.onLights());
     this.doorsBtn.addEventListener("click", () => this.cb.onDoors());
-    verbs.append(this.hornBtn, this.lightsBtn, this.doorsBtn);
+    this.emergBtn.addEventListener("click", () => this.cb.onEmergency());
+    verbs.append(this.hornBtn, this.lightsBtn, this.doorsBtn, this.emergBtn);
     this.gameHud.appendChild(verbs);
 
     this.buildOverlays(root);
@@ -266,6 +275,7 @@ export class Hud {
         <span><b>↑ ↓</b> arrow keys — or drag the levers with mouse &amp; touch</span>
         <span><b>Space</b> horn when held</span>
         <span><b>L</b> lights in tunnels</span>
+        <span><b>Shift</b> emergency brake</span>
         <span><b>Enter</b> open doors at stations</span>
         <span><b>C</b> camera</span>
       </div>
@@ -285,7 +295,7 @@ export class Hud {
         <div class="keys">
           <b>↑</b> push lever up — faster &nbsp; <b>↓</b> push lever back — brake<br/>
           <b>Space</b> hold to sound the horn<br/>
-          <b>L</b> lights &nbsp; <b>Enter</b>/<b>D</b> doors at stations<br/>
+          <b>L</b> lights &nbsp; <b>Shift</b> emergency brake &nbsp; <b>Enter</b>/<b>D</b> doors at stations<br/>
           <b>C</b> camera &nbsp; <b>W</b> rain on/off &nbsp; <b>M</b> sound<br/>
           <b>R</b> back to last station &nbsp; <b>P</b>/<b>Esc</b> resume
         </div>
@@ -389,6 +399,7 @@ export class Hud {
     this.coreEl.textContent = s;
   }
   setLightsOn(on: boolean): void { this.lightsBtn.classList.toggle("active", on); }
+  setEmergency(on: boolean): void { this.emergBtn?.classList.toggle("active", on); }
   setHornActive(on: boolean): void { this.hornBtn.classList.toggle("active", on); }
   setDoors(open: boolean, needed: boolean, locked: boolean): void {
     const key = `${open ? 1 : 0}|${needed && !open ? 1 : 0}|${locked ? 1 : 0}`;

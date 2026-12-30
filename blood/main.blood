@@ -1,5 +1,7 @@
 namespace trainsim
 
+const BRAKE_DECEL: f64 = 2.8
+
 @derive(Copy)
 pub struct StepOut {
     s: f64
@@ -15,7 +17,7 @@ pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grad
     let grade_accel: f64 = -9.81 * grade
     let accel: f64 = tractive - drag + grade_accel
     if v > 0.0 {
-        accel -= brake * 1.5
+        accel -= brake * BRAKE_DECEL
     }
     let v2: f64 = v + accel * dt
     if brake > 0.05 && v > 0.0 && v2 < 0.0 {
@@ -31,6 +33,72 @@ pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grad
         }
     }
     StepOut { s: s2, v: v2, accel: accel }
+}
+
+pub fn stopping_distance(v: f64, grade: f64, brake_level: f64) -> f64 {
+    if v <= 0.0 {
+        return 0.0
+    }
+    loop (i: u64 = 0, vv: f64 = v, dist: f64 = 0.0) {
+        if vv <= 0.0 {
+            break dist
+        }
+        if i >= 8000 {
+            break 4000.0
+        }
+        let drag: f64 = 0.0035 * vv * vv + 0.015 * vv
+        let accel: f64 = -drag - 9.81 * grade - brake_level * BRAKE_DECEL
+        let v2: f64 = vv + accel * 0.05
+        if brake_level > 0.05 && vv > 0.0 && v2 < 0.0 {
+            v2 = 0.0
+        }
+        if v2 < 0.0 {
+            v2 = 0.0
+        }
+        let dist2: f64 = dist + v2 * 0.05
+        if dist2 >= 4000.0 {
+            break 4000.0
+        }
+        continue(i + 1, v2, dist2)
+    }
+}
+
+@derive(Copy)
+pub struct AssistOut {
+    brake: f64
+    power: f64
+}
+
+pub fn station_assist(brake: f64, power: f64, v: f64, signed_dist: f64, grade: f64) -> AssistOut {
+    if brake > 0.02 && v > 0.3 && signed_dist < 300.0 && signed_dist > -80.0 {
+        let rem: f64 = if signed_dist - 2.0 > 1.0 { signed_dist - 2.0 } else { 1.0 }
+        let a_des: f64 = v * v / (2.0 * rem)
+        let drag_est: f64 = 0.0035 * v * v + 0.015 * v
+        let grade_decel: f64 = 9.81 * grade
+        let net: f64 = a_des - drag_est - grade_decel
+        if net >= 0.0 {
+            let b: f64 = if net / BRAKE_DECEL < 1.0 { net / BRAKE_DECEL } else { 1.0 }
+            return AssistOut { brake: b, power: 0.0 }
+        }
+        let headroom: f64 = if v >= 30.0 { 0.01 } else { 1.0 - v / 30.0 }
+        let p: f64 = if -net / (1.15 * headroom) < 1.0 { -net / (1.15 * headroom) } else { 1.0 }
+        return AssistOut { brake: 0.0, power: p }
+    }
+    AssistOut { brake: brake, power: power }
+}
+
+pub fn harsh_band(peak_brake_decel: f64) -> i32 {
+    if peak_brake_decel < 1.4 {
+        return 0
+    }
+    if peak_brake_decel < 2.2 {
+        return 1
+    }
+    2
+}
+
+pub fn emergency_release(v: f64, brake_cmd: f64, power_cmd: f64, latched: bool) -> bool {
+    latched && v <= 0.05 && brake_cmd <= 0.02 && power_cmd <= 0.02
 }
 
 pub fn station_stars(flags: i32) -> i32 {
@@ -54,6 +122,11 @@ pub fn tg_version() -> i32 {
     26
 }
 
+@export("tg_abi")
+pub fn tg_abi() -> i32 {
+    3
+}
+
 @export("tg_step")
 pub fn tg_step(mut buf: [f32]) -> i32 {
     let out: StepOut = physics(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[6].to_f64(), buf[3].to_f64(), buf[4].to_f64(), buf[5].to_f64(), buf[7].to_f64())
@@ -62,6 +135,40 @@ pub fn tg_step(mut buf: [f32]) -> i32 {
     buf[10] = out.accel.to_f32()
     buf[11] = 26.0
     1
+}
+
+@export("tg_stop")
+pub fn tg_stop(mut buf: [f32]) -> i32 {
+    if buf.len() < 3 {
+        return 0
+    }
+    let d: f64 = stopping_distance(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64())
+    buf[0] = d.to_f32()
+    1
+}
+
+@export("tg_assist")
+pub fn tg_assist(mut buf: [f32]) -> i32 {
+    if buf.len() < 5 {
+        return 0
+    }
+    let a: AssistOut = station_assist(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[3].to_f64(), buf[4].to_f64())
+    buf[0] = a.brake.to_f32()
+    buf[1] = a.power.to_f32()
+    1
+}
+
+@export("tg_harsh")
+pub fn tg_harsh(peak: f32) -> i32 {
+    harsh_band(peak.to_f64())
+}
+
+@export("tg_emerg")
+pub fn tg_emerg(v: f32, brake_cmd: f32, power_cmd: f32, latched: i32) -> i32 {
+    if emergency_release(v.to_f64(), brake_cmd.to_f64(), power_cmd.to_f64(), latched == 1) {
+        return 1
+    }
+    0
 }
 
 pub fn main() -> u8 {
@@ -104,4 +211,79 @@ test "station stars" {
     assert station_stars(0) == 1
     assert station_stars(3) == 3
     assert station_stars(1) == 2
+}
+
+test "abi and version pins" {
+    assert tg_version() == 26
+    assert tg_abi() == 3
+}
+
+test "stopping distance bands" {
+    let d30: f64 = stopping_distance(30.0, 0.0, 1.0)
+    assert d30 > 90.0 && d30 < 112.0
+    let d30e: f64 = stopping_distance(30.0, 0.0, 1.5)
+    assert d30e > 68.0 && d30e < 84.0
+    let d30h: f64 = stopping_distance(30.0, 0.0, 0.5)
+    assert d30h > 138.0 && d30h < 168.0
+    let d10: f64 = stopping_distance(10.0, 0.0, 1.0)
+    assert d10 > 13.0 && d10 < 19.0
+    assert stopping_distance(0.0, 0.0, 1.0) == 0.0
+    let ddown: f64 = stopping_distance(30.0, -0.02, 1.0)
+    let dup: f64 = stopping_distance(30.0, 0.04, 1.0)
+    assert ddown > d30 && d30 > dup
+}
+
+test "coast decelerates on drag alone" {
+    let out: StepOut = physics(1.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 2000.0)
+    assert out.v < 10.0 && out.v > 9.3
+    assert out.s > 9.0
+    let dcoast: f64 = stopping_distance(10.0, 0.0, 0.0)
+    assert dcoast == 4000.0
+}
+
+test "hill hold at standstill" {
+    let up: StepOut = physics(1.0, 0.0, 0.0, 0.0, 500.0, 0.0, 0.03, 2000.0)
+    assert up.v == 0.0 && up.s == 500.0
+    let flat: StepOut = physics(1.0, 0.0, 0.0, 0.0, 500.0, 0.0, 0.0, 2000.0)
+    assert flat.v == 0.0 && flat.s == 500.0
+    let down: StepOut = physics(1.0, 0.0, 0.0, 0.0, 500.0, 0.0, -0.03, 2000.0)
+    assert down.v > 0.2
+}
+
+test "assist lands on the station point" {
+    let landed: f64 = loop (i: u64 = 0, sv: f64 = 0.0, vv: f64 = 30.0) {
+        if vv == 0.0 && i > 0 {
+            break sv
+        }
+        if i >= 4000 {
+            break sv
+        }
+        let a: AssistOut = station_assist(1.0, 0.0, vv, 300.0 - sv, 0.0)
+        let out: StepOut = physics(0.05, a.power, a.brake, 0.0, sv, vv, 0.0, 100000.0)
+        continue(i + 1, out.s, out.v)
+    }
+    let err: f64 = landed - 300.0
+    assert err > -34.0 && err < 34.0
+    assert err > -5.0 && err < 5.0
+}
+
+test "harsh bands" {
+    assert harsh_band(0.0) == 0
+    assert harsh_band(1.39) == 0
+    assert harsh_band(1.4) == 1
+    assert harsh_band(2.19) == 1
+    assert harsh_band(2.2) == 2
+    assert harsh_band(4.2) == 2
+}
+
+test "emergency release truth table" {
+    assert emergency_release(0.0, 0.0, 0.0, true)
+    assert emergency_release(0.05, 0.02, 0.02, true)
+    assert !emergency_release(0.0, 0.0, 0.0, false)
+    assert !emergency_release(0.06, 0.0, 0.0, true)
+    assert !emergency_release(0.0, 0.03, 0.0, true)
+    assert !emergency_release(1.0, 0.0, 0.0, true)
+    assert !emergency_release(0.0, 1.5, 0.0, true)
+    assert !emergency_release(0.0, 0.0, 0.03, true)
+    assert !emergency_release(0.0, 0.0, 1.0, true)
 }

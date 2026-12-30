@@ -1,6 +1,6 @@
 # Phase 2 spec — track graph, switches, minimap (issues #22–#27)
 
-Lead-owned design for the Phase 2 implementer. Builds on Phase 1 (Blood ABI 2,
+Lead-owned design for the Phase 2 implementer. Builds on Phase 1 (Blood ABI 3,
 BRAKE_DECEL 2.8). Zero visual change in step A; steps B–D are player-visible.
 
 ## Topology decision
@@ -79,11 +79,11 @@ D. Junction-ahead warning + route preview, auto/manual routing modes,
 - Pure decision logic (canThrow, lockAtNode, autoRoute choice) in Blood with
   tests; graph topology itself stays host data (Three curves).
 
-## Physics bridge (Blood ABI 3, append-only)
+## Physics bridge (Blood ABI 4, append-only)
 
 - Slots: freeze 0–11, Phase 1 used no new tg_step slots. Append 12=reverse01,
   13=speedLimit (0 ⇒ legacy 30). Grow alloc 48→56 B and length arg together;
-  length-check before indexing. `tg_abi()` returns 3; host requires abi≥3 for
+  length-check before indexing. `tg_abi()` returns 4; host requires abi≥4 for
   graph/reverse paths, abi≥2 (Phase 1) still drives the main loop; else mirror.
   TS mirror implements identical signed behaviour.
 - Signed canonical velocity u per edge (host state now TrainLoc + u; screen

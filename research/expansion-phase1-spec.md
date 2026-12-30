@@ -24,9 +24,11 @@ init, perf gate, Blood Browser harness) lands first and must not be redone.
    out [brake, power]; length-checked.
 4. `harsh_band(peak_brake_decel) -> i32`: 0 gentle (<1.4), 1 firm (<2.2),
    2 harsh (≥2.2). Export `tg_harsh(peak: f32) -> i32` (no buffer, like tg_stars).
-5. `emergency_release(v, brake_cmd, latched) -> bool`: true iff latched && v≤0.05
-   && brake_cmd≤0.02. Export `tg_emerg(...) -> i32` 1/0.
-6. `tg_abi() -> i32 = 2`. `tg_version()` stays 26 (compiler pin, do not conflate).
+5. `emergency_release(v, brake_cmd, power_cmd, latched) -> bool`: true iff latched && v≤0.05
+   && brake_cmd≤0.02 && power_cmd≤0.02 (both levers neutral — held power must not
+   auto-release at standstill). Export `tg_emerg(...) -> i32` 1/0.
+6. `tg_abi() -> i32 = 3` (ABI 2's `tg_emerg` lacked `power_cmd`; no ABI-2 WASM shipped).
+   `tg_version()` stays 26 (compiler pin, do not conflate).
    Add tg_abi, tg_stop, tg_assist, tg_harsh, tg_emerg to ffi.symbols.
 7. Blood tests added per function; assist test simulates assist+physics loop
    from 300 m @30 m/s and asserts landing inside ±34 m (target ≤5 m error).
@@ -41,7 +43,7 @@ init, perf gate, Blood Browser harness) lands first and must not be redone.
   wrappers with mirror fallback. main.ts call site swaps stationAssist→blood.assist.
 - Emergency: latch state in main.ts; while latched, effective brake input = 1.5
   (→4.2 m/s² through the same physics), power=0; latch clears only via Blood
-  release rule (stopped + brake released), then toast. HUD red STOP button +
+  release rule (stopped + both levers neutral), then toast. HUD red STOP button +
   Shift key; active state shown. resetRide clears latch.
 - Harshness: main.ts tracks peak effective brake decel per leg (reset in
   advanceTarget/resetRide, update in stepGame). serveAt gentle =

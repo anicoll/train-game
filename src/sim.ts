@@ -4,6 +4,14 @@
 // are kept in sync by blood/main.blood tests and the checks in playtest.md.
 // Buffer layout (f32 x 12): 0 dt, 1 power, 2 brake, 3 s, 4 v, 5 grade,
 // 6 doors01, 7 trackLen, 8 out s, 9 out v, 10 out accel, 11 version.
+// ABI gate: tg_step is only used when tg_abi() >= 2. An older sim.wasm
+// (tg_step with the pre-2.8 decel and no tg_abi) must fall back to the
+// TS mirror below, which carries the current constants. tg_emerg is
+// only used when tg_abi() >= 3: the ABI-3 tg_emerg takes a power_cmd
+// argument the ABI-2 export did not have, so ABI 2 falls back to the
+// TS mirror for the release rule.
+
+export const BRAKE_DECEL = 2.8;
 
 export interface SimInput {
   dt: number;
@@ -24,7 +32,7 @@ export function stepPhysicsTs(inp: SimInput, st: SimState, trackLen: number, out
   const tractive = effPower * 1.15 * headroom;
   const drag = 0.0035 * st.v * st.v + 0.015 * st.v;
   let accel = tractive - drag - 9.81 * inp.grade;
-  if (st.v > 0) accel -= inp.brake * 1.5;
+  if (st.v > 0) accel -= inp.brake * BRAKE_DECEL;
   let v2 = st.v + accel * inp.dt;
   if (inp.brake > 0.05 && st.v > 0 && v2 < 0) v2 = 0;
   if (v2 < 0) v2 = 0;
@@ -58,11 +66,42 @@ export function stationAssist(inp: StationAssistInput): { brake: number; power: 
     const dragEst = 0.0035 * v * v + 0.015 * v;
     const gradeDecel = 9.81 * grade;
     const net = aDes - dragEst - gradeDecel; // >0 needs brake, <0 needs power
-    if (net >= 0) return { brake: Math.min(1, net / 1.5), power: 0 };
+    if (net >= 0) return { brake: Math.min(1, net / BRAKE_DECEL), power: 0 };
     const headroom = v >= 30 ? 0.01 : 1 - v / 30;
     return { brake: 0, power: Math.min(1, -net / (1.15 * headroom)) };
   }
   return { brake, power };
+}
+
+// Semi-implicit integration with the same drag/grade/brake terms as
+// stepPhysicsTs (power=0), dt=0.05, <=8000 steps, capped at 4000 m.
+// Mirrors Blood stopping_distance() in blood/main.blood.
+export function stoppingDistance(v: number, grade: number, brakeLevel: number): number {
+  if (v <= 0) return 0;
+  let vv = v;
+  let dist = 0;
+  for (let i = 0; i < 8000; i++) {
+    if (vv <= 0) break;
+    const drag = 0.0035 * vv * vv + 0.015 * vv;
+    const accel = -drag - 9.81 * grade - brakeLevel * BRAKE_DECEL;
+    let v2 = vv + accel * 0.05;
+    if (brakeLevel > 0.05 && vv > 0 && v2 < 0) v2 = 0;
+    if (v2 < 0) v2 = 0;
+    dist += v2 * 0.05;
+    if (dist >= 4000) return 4000;
+    vv = v2;
+  }
+  return dist;
+}
+
+export function harshBand(peakBrakeDecel: number): number {
+  if (peakBrakeDecel < 1.4) return 0;
+  if (peakBrakeDecel < 2.2) return 1;
+  return 2;
+}
+
+export function emergencyRelease(v: number, brakeCmd: number, powerCmd: number, latched: boolean): boolean {
+  return latched && v <= 0.05 && brakeCmd <= 0.02 && powerCmd <= 0.02;
 }
 
 export function stationStars(gentle: boolean, contextual: boolean): number {
@@ -76,6 +115,11 @@ type WasmExports = {
   tg_step: (ptr: number, len: number) => number;
   tg_stars: (flags: number) => number;
   tg_version: () => number;
+  tg_abi?: () => number;
+  tg_stop?: (ptr: number, len: number) => number;
+  tg_assist?: (ptr: number, len: number) => number;
+  tg_harsh?: (peak: number) => number;
+  tg_emerg?: (v: number, brakeCmd: number, powerCmd: number, latched: number) => number;
   __wasm_call_ctors?: () => void;
   [k: string]: unknown;
 };
@@ -85,6 +129,7 @@ export class BloodSim {
   private ptr = 0;
   private buf: Float32Array | null = null;
   ready = false;
+  abi = 0;
   label = "TypeScript mirror sim (Blood WASM pending)";
 
   async init(url: string): Promise<boolean> {
@@ -97,11 +142,23 @@ export class BloodSim {
       if (!ex.memory || !ex.blood_alloc || !ex.tg_step || !ex.tg_version) return false;
       ex.__wasm_call_ctors?.();
       if (ex.tg_version() !== 26) return false;
+      const abi = typeof ex.tg_abi === "function" ? ex.tg_abi() : 0;
+      this.abi = abi;
+      if (abi < 2) {
+        // Stale sim.wasm predates ABI 2 (its tg_step still uses the old
+        // decel): keep the bundle for per-export feature detects, but
+        // never call tg_step through it — the TS mirror runs instead.
+        this.ex = ex;
+        this.ptr = ex.blood_alloc(48, 4) >>> 0;
+        this.ready = false;
+        this.label = "TypeScript mirror sim (Blood WASM predates ABI 2)";
+        return true;
+      }
       this.ptr = ex.blood_alloc(48, 4) >>> 0;
       if (this.ptr === 0) return false;
       this.ex = ex;
       this.ready = true;
-      this.label = "Blood/WASM sim core v0.0.26";
+      this.label = `Blood/WASM sim core v0.0.26 (ABI ${abi})`;
       return true;
     } catch {
       return false;
@@ -114,15 +171,88 @@ export class BloodSim {
       try {
         return this.ex.tg_stars(flags);
       } catch {
-        this.ready = false;
-        this.label = "TypeScript mirror sim (Blood WASM faulted)";
+        this.faulted();
       }
     }
     return stationStars(gentle, contextual);
   }
 
+  private bufView(): Float32Array | null {
+    if (!this.ex || this.ptr === 0) return null;
+    if (!this.buf || this.buf.buffer !== this.ex.memory.buffer) {
+      this.buf = new Float32Array(this.ex.memory.buffer, this.ptr, 12);
+    }
+    return this.buf;
+  }
+
+  private faulted(): void {
+    this.ready = false;
+    this.ex = null;
+    this.buf = null;
+    this.label = "TypeScript mirror sim (Blood WASM faulted)";
+  }
+
+  assist(inp: StationAssistInput, out?: { brake: number; power: number }): { brake: number; power: number } {
+    const o = out ?? { brake: 0, power: 0 };
+    if (this.ex && typeof this.ex.tg_assist === "function") {
+      try {
+        const buf = this.bufView();
+        if (buf) {
+          buf[0] = inp.brake; buf[1] = inp.power; buf[2] = inp.v;
+          buf[3] = inp.signedDist; buf[4] = inp.grade;
+          if (this.ex.tg_assist(this.ptr, 5) === 1) {
+            o.brake = buf[0]; o.power = buf[1];
+            return o;
+          }
+        }
+      } catch {
+        this.faulted();
+      }
+    }
+    const r = stationAssist(inp);
+    o.brake = r.brake; o.power = r.power;
+    return o;
+  }
+
+  stoppingDistance(v: number, grade: number, brakeLevel: number): number {
+    if (this.ex && typeof this.ex.tg_stop === "function") {
+      try {
+        const buf = this.bufView();
+        if (buf) {
+          buf[0] = v; buf[1] = grade; buf[2] = brakeLevel;
+          if (this.ex.tg_stop(this.ptr, 3) === 1) return buf[0];
+        }
+      } catch {
+        this.faulted();
+      }
+    }
+    return stoppingDistance(v, grade, brakeLevel);
+  }
+
+  harshBand(peak: number): number {
+    if (this.ex && typeof this.ex.tg_harsh === "function") {
+      try {
+        return this.ex.tg_harsh(peak);
+      } catch {
+        this.faulted();
+      }
+    }
+    return harshBand(peak);
+  }
+
+  emergencyRelease(v: number, brakeCmd: number, powerCmd: number, latched: boolean): boolean {
+    if (this.abi >= 3 && this.ex && typeof this.ex.tg_emerg === "function") {
+      try {
+        return this.ex.tg_emerg(v, brakeCmd, powerCmd, latched ? 1 : 0) === 1;
+      } catch {
+        this.faulted();
+      }
+    }
+    return emergencyRelease(v, brakeCmd, powerCmd, latched);
+  }
+
   step(inp: SimInput, st: SimState, trackLen: number, out?: SimState): SimState {
-    if (!this.ready || !this.ex) return stepPhysicsTs(inp, st, trackLen, out);
+    if (!this.ready || !this.ex || this.abi < 2) return stepPhysicsTs(inp, st, trackLen, out);
     try {
       // Reuse the buffer view across calls; recreate only if the WASM
       // memory buffer object changed (memory growth detaches the old one).
@@ -139,8 +269,7 @@ export class BloodSim {
       o.s = buf[8]; o.v = buf[9]; o.accel = buf[10];
       return o;
     } catch {
-      this.ready = false;
-      this.label = "TypeScript mirror sim (Blood WASM faulted)";
+      this.faulted();
       return stepPhysicsTs(inp, st, trackLen, out);
     }
   }

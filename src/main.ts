@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
-import { BloodSim, stationAssist, stationStars } from "./sim";
+import { BloodSim, BRAKE_DECEL } from "./sim";
 import { gameCamera, type CamMode } from "./cameras";
 import { World } from "./world";
 import { Scenery } from "./scenery";
@@ -72,6 +72,10 @@ let servedAtStation = -1;
 let hornedThisLeg = false;
 let lightsUsedThisLeg = false;
 let approachSpeed = 99;
+let peakBrakeDecel = 0;
+let emergLatched = false;
+let effBrake = 0;
+let effPower = 0;
 let tutorialStep = -1; // -1 done, 0..3 active
 let tutorialIdleT = 0;
 let clicketyAcc = 0;
@@ -144,6 +148,11 @@ function resetRide(): void {
   hornedThisLeg = false;
   lightsUsedThisLeg = false;
   approachSpeed = 99;
+  peakBrakeDecel = 0;
+  emergLatched = false;
+  effBrake = 0;
+  effPower = 0;
+  hud.setEmergency(false);
   doorsOpen = false;
   lightsOn = false;
   hud.resetLevers();
@@ -209,10 +218,18 @@ function toggleDoors(): void {
   serveAt(av.idx);
 }
 
+function triggerEmergency(): void {
+  if (phase !== "playing" || emergLatched) return;
+  emergLatched = true;
+  hud.setEmergency(true);
+  toast("Emergency brake! Power cut — stop, then release the brake lever.");
+}
+
 function serveAt(idx: number): void {
   if (servedAtStation === idx) return;
   servedAtStation = idx;
-  const gentle = approachSpeed < 9;
+  const harsh = blood.harshBand(peakBrakeDecel);
+  const gentle = approachSpeed < 9 && harsh === 0;
   const contextual = hornedThisLeg || lightsUsedThisLeg;
   const got = blood.stars(gentle, contextual);
   stars += got;
@@ -222,7 +239,7 @@ function serveAt(idx: number): void {
   hud.setStars(stars);
   hud.setPassengers(passengers);
   audio.celebrate();
-  toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!`);
+  toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!${harsh === 2 ? " Bit harsh — ease off the brake next time!" : ""}`);
   if (tutorialStep === 3) tutorialStep = -1;
 }
 
@@ -232,6 +249,7 @@ function advanceTarget(fromIdx: number): void {
   hornedThisLeg = false;
   lightsUsedThisLeg = false;
   approachSpeed = 99;
+  peakBrakeDecel = 0;
 }
 
 function togglePause(): void {
@@ -257,6 +275,8 @@ function resetToLastStation(): void {
   const idx = servedSet.size ? [...servedSet][servedSet.size - 1] : 0;
   s = route.stations[idx].s;
   v = 0;
+  emergLatched = false;
+  hud.setEmergency(false);
   doorsOpen = false;
   servedAtStation = -1;
   hud.resetLevers();
@@ -273,7 +293,7 @@ function buildHud(): Hud {
   onPlay: (m) => { audio.ensure(); startRide(m); },
   onResume: () => togglePause(),
   onRestart: () => { audio.ensure(); resetRide(); phase = "playing"; hud.showPause(false); },
-  onKeepDriving: () => { phase = "playing"; hud.showWin(false, 0, 0); servedSet.clear(); legStartS = s; hornedThisLeg = false; lightsUsedThisLeg = false; approachSpeed = 99; },
+  onKeepDriving: () => { phase = "playing"; hud.showWin(false, 0, 0); servedSet.clear(); legStartS = s; hornedThisLeg = false; lightsUsedThisLeg = false; approachSpeed = 99; peakBrakeDecel = 0; },
   onCamera: () => { camMode = (camMode + 1) % 3; toast(["Cab view", "Chase view", "Trackside view"][camMode]); },
   onRain: () => toggleRain(),
   onSound: () => {
@@ -285,6 +305,7 @@ function buildHud(): Hud {
   onHorn: (down) => { hornHud = down; if (phase === "playing") setHorn(down || hornKey); },
   onLights: () => { if (phase === "playing") toggleLights(); },
   onDoors: () => { if (phase === "playing") toggleDoors(); },
+  onEmergency: () => { if (phase === "playing") triggerEmergency(); },
   onLever: (kind, value) => {
     if (kind === "power" && Math.abs(value - lastNotchPower) > 0.05) { lastNotchPower = value; audio.notch(); }
     if (kind === "brake" && Math.abs(value - lastNotchBrake) > 0.05) { lastNotchBrake = value; audio.notch(); }
@@ -306,6 +327,7 @@ window.addEventListener("keydown", (e) => {
     case "KeyC": if (!e.repeat) { camMode = (camMode + 1) % 3; toast(["Cab view", "Chase view", "Trackside view"][camMode]); } break;
     case "KeyW": if (!e.repeat) toggleRain(); break;
     case "KeyM": if (!e.repeat) { soundOn = !soundOn; audio.setMuted(!soundOn); hud.setSoundOn(soundOn); } break;
+    case "ShiftLeft": case "ShiftRight": if (!e.repeat) triggerEmergency(); break;
     case "KeyR": if (!e.repeat) resetToLastStation(); break;
   }
 });
@@ -322,6 +344,29 @@ window.addEventListener("resize", () => {
 
 const tmpLoco = new THREE.Vector3();
 const tmpTan = new THREE.Vector3();
+const tmpMark = new THREE.Vector3();
+
+// Stopping marker: full-brake predicted stop point, one ring mesh.
+// Hidden at standstill and off-play, so standstill viewpoints pay nothing.
+const markerMat = new THREE.MeshBasicMaterial({ color: 0xffb03a, transparent: true, opacity: 0.85, depthWrite: false });
+const marker = new THREE.Mesh(new THREE.RingGeometry(1.6, 2.3, 32), markerMat);
+marker.rotation.x = -Math.PI / 2;
+marker.renderOrder = 5;
+marker.visible = false;
+scene.add(marker);
+
+function updateMarker(): void {
+  const show = phase === "playing" && v >= 1;
+  marker.visible = show;
+  if (!show) return;
+  const stopDist = blood.stoppingDistance(v, route.gradeAt(s), 1.0);
+  const stopS = route.wrap(s + stopDist);
+  const distT = route.distAhead(s, route.stations[targetIdx].s);
+  const err = stopDist - distT;
+  markerMat.color.setHex(Math.abs(err) <= 34 ? 0x53e06a : 0xffb03a);
+  route.posAt(stopS, tmpMark);
+  marker.position.set(tmpMark.x, tmpMark.y + 0.63, tmpMark.z);
+}
 
 function updateCamera(dt: number): void {
   gameCamera(camera, dt, {
@@ -372,18 +417,38 @@ const simInp = { dt: 0, power: 0, brake: 0, doors: false, grade: 0 };
 const simState = { s: 0, v: 0, accel: 0 };
 const simOut = { s: 0, v: 0, accel: 0 };
 
+const assistInp = { brake: 0, power: 0, v: 0, signedDist: 0, grade: 0 };
+const assistOut = { brake: 0, power: 0 };
+
 function stepGame(dt: number): void {
-  const assist = stationAssist({
-    brake: hud.brake, power: hud.power, v,
-    signedDist: -wrapSigned(s - route.stations[targetIdx].s),
-    grade: route.gradeAt(s),
-  });
-  const brakeCmd = assist.brake;
+  if (emergLatched && blood.emergencyRelease(v, hud.brake, hud.power, true)) {
+    emergLatched = false;
+    hud.setEmergency(false);
+    toast("Emergency released — power restored!");
+  }
+  let brakeCmd = 0;
+  let powerCmd = 0;
+  if (emergLatched) {
+    brakeCmd = 1.5;
+    powerCmd = 0;
+  } else {
+    assistInp.brake = hud.brake;
+    assistInp.power = hud.power;
+    assistInp.v = v;
+    assistInp.signedDist = -wrapSigned(s - route.stations[targetIdx].s);
+    assistInp.grade = route.gradeAt(s);
+    const a = blood.assist(assistInp, assistOut);
+    brakeCmd = a.brake;
+    powerCmd = a.power;
+  }
+  effBrake = brakeCmd;
+  effPower = powerCmd;
+  if (v > 0) peakBrakeDecel = Math.max(peakBrakeDecel, brakeCmd * BRAKE_DECEL);
   let remaining = dt;
   while (remaining > 0) {
     const h = Math.min(remaining, 1 / 120);
     remaining -= h;
-    let power = assist.power;
+    let power = powerCmd;
     if (tutorialStep === 0 && hud.power > 0.15) { tutorialStep = 1; tutorialIdleT = 0; }
     if (tutorialStep === 1 && v > 6) { tutorialStep = 2; tutorialIdleT = 0; }
     if (tutorialStep === 0) power = Math.min(power, 0.45);
@@ -511,7 +576,7 @@ function animate(): void {
   }
   if (phase !== "paused") {
     train.pose(s);
-    train.update(rawDt, phase === "playing" ? v : 0, hud.power, hud.brake, lightsOn, doorsOpen, rainOn);
+    train.update(rawDt, phase === "playing" ? v : 0, effPower, effBrake, lightsOn, doorsOpen, rainOn);
     world.update(rawDt, s, targetIdx, !doorsOpen);
     const bell = scenery.update(rawDt, s, rainOn, camera.position);
     if (bell && phase === "playing") audio.bell();
@@ -527,6 +592,7 @@ function animate(): void {
   (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(0.0006, 0.0019, rainAmt);
   world.rainSky.value = rainAmt;
 
+  updateMarker();
   updateCamera(rawDt);
 
   const kmh = v * 3.6;

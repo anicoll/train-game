@@ -204,3 +204,27 @@ the clearance sweep.
   playable evidence.
 - Lead re-verified: `npm run build` ok, `blood test` 7/7. Phases 1–3 not
   yet implemented; no gameplay change in this unit.
+
+## Phase 1: Blood logic + stronger brakes (2026-12-30)
+- Blood: BRAKE_DECEL 2.8, stopping_distance, station_assist moved in,
+  harsh_band, emergency_release (both-levers-neutral rule after lead review
+  caught held-power auto-release), tg_abi=3 (tg_version stays 26), slots
+  0–11 frozen, new exports length-checked + ffi.symbols registered.
+  TS mirrors identical; WASM tg_step gated on abi≥2, tg_emerg on abi≥3 —
+  stale local sim.wasm falls back to mirror with honest HUD label.
+- Lead oracle on shipped WASM (old brake×1.5 scaled inputs): service stop
+  30 m/s = 101.1 m flat / 110.4 m downhill; emergency = 76.1 m; assist
+  landing error ≤0.3 m on grades −0.036/0/+0.036. Blood tests 14/14.
+- Browser drives (Chromium/SwiftShader): marker visible moving (amber),
+  hidden at standstill; emergency latch stops train, stays latched with
+  power held (15 samples), releases at neutral, drives away; Shift works;
+  zero page errors. Full-speed station-stop + green marker + harsh toast
+  rows unverified in-browser (SwiftShader reached only ~21 km/h);
+  pinned numerically by Blood assist-landing test + parity probe (≤1.4%).
+  New WASM exports verified via blood test only (no local wasm-ld; CI
+  rebuilds). Blood Browser remains UNSUPPORTED (foundation verdict).
+- Perf gate: first enforced run timed out all viewpoints under rising load
+  (3.9/6.5/7.4, ready-timeout only); rerun at load 1.5/2.6/5.2 PASSED all
+  8 viewpoints, counts identical to foundation (337 calls / 201,024 tris
+  at start). Ladder-on 4× CPU sample reached tier 4 (SwiftShader fps
+  inconclusive for real GPU). ReadyMs 8.0–11.5 s under SwiftShader.
