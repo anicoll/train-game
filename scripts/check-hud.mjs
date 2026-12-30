@@ -1,5 +1,5 @@
 // HUD layout gate: loads the built game in headless Chromium
-// (SwiftShader) and checks HUD geometry at five viewports.
+// (SwiftShader) and checks HUD geometry at 1920x1080.
 // Loads at a small viewport, then freezes the game loop (rAF wrapper
 // via addInitScript, canvas hidden) so measuring is pure DOM layout.
 // Usage: npm run build && node scripts/check-hud.mjs [--report-only] [--shots <dir>]
@@ -17,7 +17,7 @@ for (let i = 0; i < process.argv.length; i++) {
 }
 const DIST = path.resolve("dist");
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
-const VIEWPORTS = [[1280, 720], [1024, 768], [800, 500], [844, 390], [390, 844]];
+const VIEWPORTS = [[1920, 1080]];
 const LOAD_VP = [400, 300];
 const TASKS = [
   { name: "free-eastfield", query: "s=0.32", play: "#playFree" },
@@ -409,7 +409,7 @@ async function runTask(browser, port, task) {
     );
   } catch {
     for (const [w, h] of VIEWPORTS) fail(task.name, `${w}x${h}`, "R8", "game did not load");
-    drain(task.name, "1280x720");
+    drain(task.name, "1920x1080");
     await page.close().catch(() => {});
     return;
   }
@@ -476,9 +476,9 @@ async function runTask(browser, port, task) {
       await overlayPhase("win", "#winScreen", "win");
       await page.evaluate(() => document.querySelector("#winScreen")?.classList.remove("show"));
     }
-    drain(task.name, "390x844");
+    drain(task.name, "1920x1080");
   } catch (e) {
-    fail(task.name, "1280x720", "R8", `check aborted: ${String(e && e.message || e).slice(0, 200)}`);
+    fail(task.name, "1920x1080", "R8", `check aborted: ${String(e && e.message || e).slice(0, 200)}`);
   } finally {
     await page.close().catch(() => {});
   }

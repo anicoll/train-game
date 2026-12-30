@@ -1,24 +1,17 @@
 import * as THREE from "three";
 import { canThrow as canThrowPure } from "./sim";
 
-// Track graph (Phase 2b1 + 3a City + 3b Seaside): the main loop
+// Track graph: the main loop (straights with clothoid corners)
 // split into interval edges between station/junction nodes, plus
-// the Eastfield chord branch (J-East -> Rejoin, kind "branch",
-// limit 18), the City branch (J-City -> Riverton, kind "branch",
-// limit 22, NE detour to City Central merging trailing at
-// Riverton), the Seaside branch (J-Sea -> Sunnybrook, kind
-// "branch", limit 16, west detour to Pier Head merging trailing
-// at Sunnybrook), the Mountain branch (J-Mtn at master s=250 ->
-// Oakham node, kind "branch", limit 18, NW detour through tunnel
-// 2, the lake viaduct and Falls Halt, merging trailing at
-// Oakham; outbound is the near leg and the return the far-north
-// leg, the only simple non-crossing hairpin) and the Sunnybrook
-// depot spur (Sunnybrook ->
-// Buffer, kind "spur", dead end), each a new CatmullRom curve
-// starting/ending exactly at the
-// node points it joins. Main edges share the master CatmullRom
-// curve, so loop
-// geometry is bit-identical to the scalar route. Runtime state is
+// the Eastfield chord branch (J-East -> Rejoin, limit 18), the
+// City branch (J-City -> Riverton, limit 22, east detour to City
+// Central), the Seaside branch (J-Sea -> Sunnybrook, limit 16,
+// west detour to Pier Head) and the Mountain branch (J-Mtn ->
+// Oakham, limit 18, northern outer loop through tunnel 2, the
+// lake viaduct and Falls Halt), all built from straights, arcs
+// and easements starting and ending tangent at their nodes, plus
+// the Sunnybrook depot spur (Sunnybrook -> Buffer, dead end)
+// leaving forward to the left. Runtime state is
 // TrainLoc {edge, s (edge-local, canonical a->b), dir (+1 in host
 // play; -1 only as a query facing for reverse travel on the spur)}.
 //
@@ -73,7 +66,6 @@ export interface TrackEdge {
   length: number;
   kind: "main" | "branch" | "spur";
   speedLimit: number;
-  curve: THREE.CatmullRomCurve3;
   heightAt(sLocal: number): number;
   samples: TrackSample[];
 }
@@ -115,15 +107,10 @@ export interface TunnelSpan {
 }
 export type TunnelDef = TunnelSpan;
 
-// Mountain lake basin (Phase 3c): gaussian-cosine dip in the
-// terrain functions (world.groundBase + scenery.approxGround)
-// centred here; the water disc sits at waterY. Tuned by numeric
-// probe: the basin centre sits 25 m south of the outbound leg
-// just after the tunnel-2 exit portal, so the leg crosses the
-// lake on a viaduct. (The kickoff sketch centred it at
-// (-480,-380); that point lies inside the tunnel-2 bore span
-// for every straight bore through the (-420,-420) hill.)
-export const MOUNTAIN_LAKE = { x: -500, z: -430, radius: 130, depth: 9.5, waterY: -2.5 };
+// Mountain lake basin: flat bed in scenery.groundAt, blended
+// over 0.75-1.25 of the radius; the water disc sits at waterY.
+// The Mountain branch curves round its north side on a viaduct.
+export const MOUNTAIN_LAKE = { x: 130, z: -640, radius: 130, depth: 3, waterY: -1.5 };
 
 export interface JunctionAhead {
   node: NodeId;
@@ -137,17 +124,66 @@ interface HistSeg {
   s1: number;
 }
 
-const PTS: Array<[number, number]> = [
-  [-340, -60], [-180, -215], [80, -255], [300, -175], [405, 10],
-  [300, 195], [60, 255], [-220, 215], [-395, 95],
-];
+// Railway alignment elements: [kind, len, R, sgn] with kind 0 =
+// straight, 1 = easement-in (curvature 0 -> sgn/R), 2 = arc,
+// 3 = easement-out (curvature sgn/R -> 0). Signed curvature ramps
+// linearly along easements, so heading and curvature are continuous
+// at every element join. Alignments are integrated at <=1 m steps
+// into sample lists; positions interpolate linearly between samples.
+type El = [number, number, number, number];
+const S = (len: number): El => [0, len, 1, 1];
+function curveEls(R: number, Le: number, ddeg: number): El[] {
+  const sg = ddeg >= 0 ? 1 : -1;
+  const arc = (Math.abs(ddeg) * Math.PI / 180 - Le / R) * R;
+  return [[1, Le, R, sg], [2, arc, R, sg], [3, Le, R, sg]];
+}
+function elDpsi(k: number, len: number, R: number, sg: number, tau: number): number {
+  if (k === 0) return 0;
+  if (k === 2) return sg * len / R * tau;
+  if (k === 1) return sg * len / (2 * R) * tau * tau;
+  return sg * len / (2 * R) * (2 * tau - tau * tau);
+}
+interface Samp { ss: number[]; xs: number[]; zs: number[]; psis: number[]; len: number; bounds: number[] }
+function buildSamp(els: El[], x0: number, z0: number, psi0: number): Samp {
+  const ss = [0], xs = [x0], zs = [z0], psis = [psi0], bounds = [0];
+  let x = x0, z = z0, ps = psi0, s = 0;
+  for (const [k, len, R, sg] of els) {
+    if (len <= 0) { bounds.push(s); continue; }
+    const n = Math.max(1, Math.ceil(len)), ds = len / n;
+    for (let i = 0; i < n; i++) {
+      const pm = ps + elDpsi(k, len, R, sg, (i + 0.5) / n);
+      x += ds * Math.cos(pm); z += ds * Math.sin(pm); s += ds;
+      ss.push(s); xs.push(x); zs.push(z); psis.push(ps + elDpsi(k, len, R, sg, (i + 1) / n));
+    }
+    ps += elDpsi(k, len, R, sg, 1); bounds.push(s);
+  }
+  return { ss, xs, zs, psis, len: s, bounds };
+}
+interface SampPt { x: number; z: number; psi: number }
+// Interpolated position and heading at sample-s, clamped to the ends.
+function sampAt(samp: Samp, s: number, out: SampPt): SampPt {
+  const { ss, xs, zs, psis } = samp;
+  let lo = 1, hi = ss.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (ss[mid] < s) lo = mid + 1; else hi = mid; }
+  const i = lo - 1, f = Math.min(1, Math.max(0, (s - ss[i]) / (ss[lo] - ss[i])));
+  const mix = (a: number[]) => a[i] + f * (a[lo] - a[i]);
+  out.x = mix(xs); out.z = mix(zs); out.psi = mix(psis);
+  return out;
+}
+// Cubic Hermite height profile matching endpoint height+grade, plus
+// a sin^2 bump (zero value and slope at both ends).
+function hermite(h0: number, g0: number, h1: number, g1: number, len: number, bump: number, s: number): number {
+  const t = Math.min(1, Math.max(0, s / len)), t2 = t * t, t3 = t2 * t;
+  const sn = Math.sin(Math.PI * t);
+  return (2 * t3 - 3 * t2 + 1) * h0 + (t3 - 2 * t2 + t) * len * g0
+    + (-2 * t3 + 3 * t2) * h1 + (t3 - t2) * len * g1 + bump * sn * sn;
+}
+const cumEls = (els: El[], k: number) => els.slice(0, k).reduce((a, e) => a + e[1], 0);
 
-// Periodic in u (2*pi*integer frequencies: 2 and 6 cycles), so height
-// and grade are continuous across the u=0/1 seam. The Phase 1 second
-// term used 11*pi (5.5 cycles), which jumped ~2 m at the seam and
-// spiked the grade to 0.348 near s=0.
+// Periodic in u (2 and 6 cycles), so height and grade are continuous
+// across the u=0/1 seam. Amplitudes cap the main-loop grade at ~0.016.
 export function heightAtU(u: number): number {
-  return 3.0 * Math.sin(u * Math.PI * 4 + 0.6) + 1.1 * Math.sin(u * Math.PI * 12 + 2.0);
+  return 2.3 * Math.sin(u * Math.PI * 4 + 0.6) + 0.45 * Math.sin(u * Math.PI * 12 + 2.0);
 }
 
 const HIST_KEEP = 280; // metres of travel history retained
@@ -155,7 +191,6 @@ const SWITCH_LOCK_EXTENT = 84; // train length across a node locks it
 const SWITCH_THROW_RANGE = 300; // actionable window ahead (facing)
 
 class TrackGraph {
-  curve: THREE.CatmullRomCurve3;
   length: number; // master (main-loop) length
   graphSpan: number = 0; // sum of all edge lengths; unreachable sentinel
   nodes: TrackNode[] = [];
@@ -197,354 +232,205 @@ class TrackGraph {
   private _ta = new THREE.Vector3();
   private _tb = new THREE.Vector3();
   private _tt = new THREE.Vector3();
+  mainSamp!: Samp;
+  sunS = 0; // sample-s of Sunnybrook on the main alignment
+  samp: Array<Samp | null> = []; // per-edge alignments (null for main)
+  private _sx = { x: 0, z: 0, psi: 0 };
 
   constructor() {
-    const v3 = PTS.map(([x, z], i) => new THREE.Vector3(x, heightAtU(i / PTS.length), z));
-    this.curve = new THREE.CatmullRomCurve3(v3, true, "catmullrom", 0.65);
-    this.length = this.curve.getLength();
-    const L = this.length;
-
-    const names = ["Sunnybrook", "Oakham", "Riverton", "Hillcrest"];
-    const colors = ["#14555a", "#9e2b25", "#2d5a3d", "#7a4a8c"];
-    const fracs = [0.02, 0.27, 0.52, 0.785];
-    // Junction mileposts: J-City at master s=605 (splits the
-    // Oakham -> J-East main edge, 112 m before J-East so the
-    // Eastfield panel window opens after passing J-City),
-    // J-East u~0.34, rejoin u~0.60,
-    // J-Sea at master s=1900 (splits the Hillcrest -> Sunnybrook
-    // main edge; probed position (-379, -2.88, 124)), J-Mtn at
-    // master s=250 (splits the Sunnybrook -> Oakham main edge;
-    // probed position (-159, 2.81, -224), 87 m before crossing 1
-    // at s=337 on the through arm).
-    const junctionSpecs: Array<{ s: number; stationIdx: number }> = [
-      { s: 605, stationIdx: -1 },
-      { s: 0.34 * L, stationIdx: -1 },
-      { s: 0.6 * L, stationIdx: -1 },
-      { s: 1900, stationIdx: -1 },
-      { s: 250, stationIdx: -1 },
+    // Main loop: straights joined by R185 clothoid corners (45 m
+    // easements), built from the Rejoin point heading west. Node
+    // mileposts are alignment sample-s values converted to
+    // Sunnybrook-relative s. Branch alignments start/end exactly at
+    // main-loop sample points with the main-loop heading there, so
+    // every junction and merge is tangent by construction.
+    const corner = curveEls(185, 40, 90);
+    const mainEls: El[] = [
+      S(507.8), ...corner, S(347.8), ...corner,
+      S(507.8), ...corner, S(347.8), ...corner,
     ];
-    const nodeSpecs: Array<{ s: number; stationIdx: number }> = [
-      ...fracs.map((frac, i) => ({ s: frac * L, stationIdx: i })),
-      ...junctionSpecs,
-    ].sort((a, b) => a.s - b.s);
-    this.nodes = nodeSpecs.map((n, id) => ({ id, s: n.s, stationIdx: n.stationIdx }));
-    const sunnyNode = this.nodes.find((n) => n.stationIdx === 0)!;
-    const jCityNode = this.nodes.find((n) => Math.abs(n.s - 605) < 0.5)!;
-    const jNode = this.nodes.find((n) => Math.abs(n.s - 0.34 * L) < 0.5)!;
-    const rejoinNode = this.nodes.find((n) => Math.abs(n.s - 0.6 * L) < 0.5)!;
-    const jSeaNode = this.nodes.find((n) => Math.abs(n.s - 1900) < 0.5)!;
-    const jMtnNode = this.nodes.find((n) => Math.abs(n.s - 250) < 0.5)!;
-    this.sunnybrookNode = sunnyNode.id;
-    this.jCityNode = jCityNode.id;
-    this.jEastNode = jNode.id;
-    this.jSeaNode = jSeaNode.id;
-    this.jMtnNode = jMtnNode.id;
-    this.rejoinNode = rejoinNode.id;
+    const mainSamp = buildSamp(mainEls, 253.9, 379.25, Math.PI);
+    this.mainSamp = mainSamp;
+    this.length = mainSamp.len;
+    const L = this.length;
+    const bnd = mainSamp.bounds;
+    const easD = 40 / (2 * 185);
+    const corOff = (fromDeg: number, toDeg: number) =>
+      40 + 185 * ((toDeg - fromDeg) * Math.PI / 180 - easD);
+    const sHillS = 333.9;
+    const sJSeaS = bnd[1] + corOff(180, 225);
+    const sSunnyS = bnd[5] + corOff(270, 330);
+    const sJMS = bnd[8];
+    const sOakS = bnd[9] + corOff(0, 30);
+    const sJCS = bnd[9] + corOff(0, 50), sJES = bnd[12] + 153.9, sRivS = bnd[12] + 330;
+    this.sunS = sSunnyS;
+    const tsOf = (ss: number) => (((ss - sSunnyS) % L) + L) % L;
+    const defs = [
+      { key: "sunny", s: sSunnyS, st: 0 }, { key: "jmtn", s: sJMS, st: -1 },
+      { key: "oak", s: sOakS, st: 1 }, { key: "jcity", s: sJCS, st: -1 },
+      { key: "jeast", s: sJES, st: -1 }, { key: "riv", s: sRivS, st: 2 },
+      { key: "rejoin", s: 0, st: -1 }, { key: "hill", s: sHillS, st: 3 },
+      { key: "jsea", s: sJSeaS, st: -1 },
+    ].map((d) => ({ ...d, ts: tsOf(d.s) })).sort((a, b) => a.ts - b.ts);
+    this.nodes = defs.map((d, i) => ({ id: i, s: d.ts, stationIdx: d.st }));
+    const nodeOf = (k: string) => defs.findIndex((d) => d.key === k);
+    const nSunny = nodeOf("sunny"), nJMtn = nodeOf("jmtn"), nOak = nodeOf("oak");
+    const nJCity = nodeOf("jcity"), nJEast = nodeOf("jeast"), nRiv = nodeOf("riv");
+    const nRejoin = nodeOf("rejoin"), nHill = nodeOf("hill"), nJSea = nodeOf("jsea");
+    this.sunnybrookNode = nSunny; this.jMtnNode = nJMtn; this.jCityNode = nJCity;
+    this.jEastNode = nJEast; this.rejoinNode = nRejoin; this.jSeaNode = nJSea;
     this.bufferNode = this.nodes.length;
-    this.nodes.push({ id: this.bufferNode, s: sunnyNode.s, stationIdx: -1 });
-    const nN = nodeSpecs.length;
-    this.edges = this.nodes.slice(0, nN).map((node, id) => {
-      const b = this.nodes[(id + 1) % nN];
-      const len = id + 1 < nN ? b.s - node.s : b.s + L - node.s;
-      const edge: TrackEdge = {
-        id, a: node.id, b: b.id, s0: node.s, length: len,
-        kind: "main", speedLimit: 30, curve: this.curve,
-        heightAt: (sLocal: number) => heightAtU(((node.s + sLocal) % L) / L),
-        samples: [],
-      };
-      return edge;
-    });
+    this.nodes.push({ id: this.bufferNode, s: 0, stationIdx: -1 });
+    this.edges = [];
+    this.samp = [];
+    for (let i = 0; i < 9; i++) {
+      const a = this.nodes[i], b = this.nodes[(i + 1) % 9];
+      const len = i < 8 ? b.s - a.s : b.s + L - a.s;
+      this.edges.push({
+        id: i, a: a.id, b: b.id, s0: a.s, length: len, kind: "main", speedLimit: 30,
+        heightAt: (sl: number) => heightAtU(((a.s + sl) % L) / L), samples: [],
+      });
+      this.samp.push(null);
+    }
     const mainEdgeByEnds = (a: NodeId, b: NodeId): EdgeId =>
       this.edges.find((e) => e.a === a && e.b === b)!.id;
-    const oakhamNode = this.nodes.find((n) => n.stationIdx === 1)!;
-    const rivertonNode = this.nodes.find((n) => n.stationIdx === 2)!;
-    const hillcrestNode = this.nodes.find((n) => n.stationIdx === 3)!;
-
-    // Eastfield chord branch: J-East point -> inside-loop control
-    // points -> rejoin point (endpoints exact). Height is a cosine
-    // blend of the endpoint master heights plus a gentle sine.
-    const sJ = jNode.s;
-    const sR = rejoinNode.s;
-    const pJ = this.posAtMasterS(sJ, new THREE.Vector3());
-    const pR = this.posAtMasterS(sR, new THREE.Vector3());
-    const hJ = heightAtU(sJ / L);
-    const hR = heightAtU(sR / L);
-    const branchPts: Array<[number, number]> = [
-      [pJ.x, pJ.z], [232, -118], [210, -60], [194, 60], [205, 150], [pR.x, pR.z],
+    const mainPt = (ss: number) => sampAt(mainSamp, ((ss % L) + L) % L, { x: 0, z: 0, psi: 0 });
+    const MH = (ss: number) => heightAtU(tsOf(ss) / L);
+    const MG = (ss: number) => {
+      const u = tsOf(ss) / L;
+      return (2.3 * 4 * Math.PI * Math.cos(4 * Math.PI * u + 0.6)
+        + 0.45 * 12 * Math.PI * Math.cos(12 * Math.PI * u + 2.0)) / L;
+    };
+    const addEdge = (els: El[], sA: number, sB: number, a: NodeId, b: NodeId,
+      kind: "branch" | "spur", speed: number, bump: number): EdgeId => {
+      const p0 = mainPt(sA);
+      const samp = buildSamp(els, p0.x, p0.z, p0.psi);
+      const len = samp.len;
+      const h0 = MH(sA), g0 = MG(sA);
+      let h1 = MH(sB), g1 = MG(sB);
+      if (kind === "spur") { h1 = h0 + g0 * len * 0.55; g1 = 0; }
+      const id = this.edges.length;
+      this.edges.push({
+        id, a, b, s0: tsOf(sA), length: len, kind, speedLimit: speed,
+        heightAt: (sl: number) => hermite(h0, g0, h1, g1, len, bump, sl), samples: [],
+      });
+      this.samp.push(samp);
+      return id;
+    };
+    // Eastfield chord inside the loop (J-East -> Rejoin).
+    const elsE: El[] = [
+      ...curveEls(170, 28, 19.44), S(239.34),
+      [1, 32, 112, 1], [2, 89.94, 112, 1], [2, 32, 112, 1],
     ];
-    const branchCurve = new THREE.CatmullRomCurve3(
-      branchPts.map(([x, z]) => new THREE.Vector3(x, 0, z)), false, "catmullrom", 0.5,
-    );
-    const branchLen = branchCurve.getLength();
-    const branchHeightAt = (sLocal: number): number => {
-      const t = THREE.MathUtils.clamp(sLocal / branchLen, 0, 1);
-      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
-      return hJ + (hR - hJ) * blend + 1.0 * Math.sin(Math.PI * t) * Math.sin(2 * Math.PI * t + 0.6);
-    };
-    this.branchEdge = this.edges.length;
-    this.edges.push({
-      id: this.branchEdge, a: jNode.id, b: rejoinNode.id, s0: sJ, length: branchLen,
-      kind: "branch", speedLimit: 18, curve: branchCurve,
-      heightAt: branchHeightAt, samples: [],
-    });
-
-    // City branch (Phase 3a): J-City -> Riverton node, diverging NE
-    // out of the loop to City Central by the NE skyline and merging
-    // trailing at Riverton (single outgoing edge there, so the
-    // city incoming successor is the next main edge automatically).
-    // Apex control points lie on a circular arc (R~140) so the
-    // heading change stays gradual (numeric probe: max adjacent
-    // tangent change ~16deg per 10 m, grade <=0.02). Height is a
-    // cosine blend of the endpoint master heights plus an 8 m mid
-    // bump decaying to zero at both ends (elevated feel).
-    const pJC = this.posAtMasterS(jCityNode.s, new THREE.Vector3());
-    const hJC = heightAtU(jCityNode.s / L);
-    const pRiv = this.posAtMasterS(rivertonNode.s, new THREE.Vector3());
-    const hRiv = heightAtU(rivertonNode.s / L);
-    const cityCtrl: Array<[number, number]> = [
-      [300, -300], [440, -390], [559, -470], [594, -487], [632, -494],
-      [671, -490], [707, -475], [738, -451], [761, -420], [774, -383],
-      [722, -298], [658, -176], [588, -66], [524, 24], [472, 72],
-      [424, 102], [388, 124],
+    this.branchEdge = addEdge(elsE, sJES, 0, nJEast, nRejoin, "branch", 18, 1.0);
+    // City branch: one sweeping right-hand curve east of the loop;
+    // City Central sits on the return straight.
+    const elsC: El[] = [
+      ...curveEls(150, 40, -50), S(79.229), ...curveEls(110, 40, 160), S(139.572), ...curveEls(110, 40, -70),
     ];
-    const cityCurve = new THREE.CatmullRomCurve3(
-      [[pJC.x, pJC.z], ...cityCtrl, [pRiv.x, pRiv.z]].map(([x, z]) => new THREE.Vector3(x, 0, z)),
-      false, "centripetal",
-    );
-    const cityLen = cityCurve.getLength();
-    const cityHeightAt = (sLocal: number): number => {
-      const t = THREE.MathUtils.clamp(sLocal / cityLen, 0, 1);
-      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
-      return hJC + (hRiv - hJC) * blend + 8 * Math.sin(Math.PI * t);
-    };
-    this.cityEdge = this.edges.length;
-    this.edges.push({
-      id: this.cityEdge, a: jCityNode.id, b: rivertonNode.id, s0: jCityNode.s, length: cityLen,
-      kind: "branch", speedLimit: 22, curve: cityCurve,
-      heightAt: cityHeightAt, samples: [],
-    });
-
-    // Seaside branch (Phase 3b): J-Sea -> Sunnybrook node,
-    // diverging west off the Hillcrest -> Sunnybrook main edge to
-    // the Pier Head apex and merging trailing at Sunnybrook
-    // (single outgoing main edge there for the seaside incoming,
-    // so its successor is automatic). Control points form one
-    // smooth west bulge through the apex (-680, 40) (numeric
-    // probe: length ~805 m, max tangent change ~17deg per 10 m,
-    // grade <=0.015, no self-intersection, bounds within the
-    // +-840 terrain). Height is a cosine blend of the endpoint
-    // master heights plus a gentle sine (<=1.2 m).
-    const pJSea = this.posAtMasterS(jSeaNode.s, new THREE.Vector3());
-    const hJSea = heightAtU(jSeaNode.s / L);
-    const pSun = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
-    const hSun = heightAtU(sunnyNode.s / L);
-    const seaCtrl: Array<[number, number]> = [
-      [-470, 105], [-560, 80], [-640, 55], [-680, 40], [-700, -10],
-      [-660, -70], [-560, -120], [-460, -130], [-380, -120],
+    this.cityEdge = addEdge(elsC, sJCS, sRivS, nJCity, nRiv, "branch", 22, 6.0);
+    // Seaside branch: west bulge past Pier Head, rejoining at
+    // Sunnybrook tangent.
+    const elsS: El[] = [
+      ...curveEls(155, 42, -25), S(89.32), ...curveEls(165, 45, 70),
+      S(126.29), ...curveEls(200, 48, 75), S(99.14),
+      [1, 48, 220, -1], [2, 33.55, 220, -1],
     ];
-    const seaCurve = new THREE.CatmullRomCurve3(
-      [[pJSea.x, pJSea.z], ...seaCtrl, [pSun.x, pSun.z]].map(([x, z]) => new THREE.Vector3(x, 0, z)),
-      false, "centripetal",
-    );
-    const seaLen = seaCurve.getLength();
-    const seaHeightAt = (sLocal: number): number => {
-      const t = THREE.MathUtils.clamp(sLocal / seaLen, 0, 1);
-      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
-      return hJSea + (hSun - hJSea) * blend + 1.2 * Math.sin(Math.PI * t) * Math.sin(2 * Math.PI * t + 0.6);
-    };
-    this.seasideEdge = this.edges.length;
-    this.edges.push({
-      id: this.seasideEdge, a: jSeaNode.id, b: sunnyNode.id, s0: jSeaNode.s, length: seaLen,
-      kind: "branch", speedLimit: 16, curve: seaCurve,
-      heightAt: seaHeightAt, samples: [],
-    });
-
-    // Mountain branch (Phase 3c): J-Mtn -> Oakham node, diverging
-    // NW to tunnel 2 through the hill mound at ~(-420,-420), the
-    // lake viaduct just past the exit portal, Falls Halt on the
-    // outbound leg after the lake, a west-end hairpin bend and a
-    // far-north return leg merging trailing at Oakham (single
-    // outgoing main edge there). Topology note (numeric probe):
-    // a hairpin whose return leg passes south of J-Mtn or north
-    // of it must cross either the outbound leg or the main loop
-    // (Jordan-curve argument); the simple form is outbound = near
-    // leg heading WNW, return = far-north leg, as built here.
-    // Probe: length 1377 m, max kink 19deg/10m, grade <=0.011,
-    // min self-distance 35 m (hairpin), bounds within +-840,
-    // tunnel section straight (max deviation 0.5 m over the
-    // 120 m bore), >=38 m clear of the NW skyline boxes. Height
-    // is a cosine blend of the endpoint master heights plus a
-    // 4 m sine bump, so the bore sits near the hill shoulder
-    // height (~4.8 m vs ~4.0 m natural at the hill centre).
-    const pJM = this.posAtMasterS(jMtnNode.s, new THREE.Vector3());
-    const hJM = heightAtU(jMtnNode.s / L);
-    const pOak2 = this.posAtMasterS(oakhamNode.s, new THREE.Vector3());
-    const hOak2 = heightAtU(oakhamNode.s / L);
-    const mtnCtrl: Array<[number, number]> = [
-      [-225, -265], [-290, -322], [-340, -372], [-388, -398], [-436, -424],
-      [-484, -450], [-532, -476], [-585, -486], [-603, -505], [-585, -540],
-      [-528, -535], [-460, -512], [-380, -492], [-295, -455], [-210, -415],
-      [-120, -372], [-30, -330], [55, -292], [110, -265],
+    this.seasideEdge = addEdge(elsS, sJSeaS, sSunnyS, nJSea, nSunny, "branch", 16, 1.5);
+    // Mountain outer loop: tangent off J-Mtn, tunnel-2 straight,
+    // lake viaduct, Falls Halt, tangent into Oakham.
+    const elsM: El[] = [
+      ...curveEls(165, 45, -65), S(161.602), ...curveEls(130, 45, 145), S(131.421), ...curveEls(130, 45, -50),
     ];
-    const mtnCurve = new THREE.CatmullRomCurve3(
-      [[pJM.x, pJM.z], ...mtnCtrl, [pOak2.x, pOak2.z]].map(([x, z]) => new THREE.Vector3(x, 0, z)),
-      false, "centripetal",
-    );
-    const mtnLen = mtnCurve.getLength();
-    const mtnHeightAt = (sLocal: number): number => {
-      const t = THREE.MathUtils.clamp(sLocal / mtnLen, 0, 1);
-      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
-      return hJM + (hOak2 - hJM) * blend + 4 * Math.sin(Math.PI * t);
-    };
-    this.mountainEdge = this.edges.length;
-    this.edges.push({
-      id: this.mountainEdge, a: jMtnNode.id, b: oakhamNode.id, s0: jMtnNode.s, length: mtnLen,
-      kind: "branch", speedLimit: 18, curve: mtnCurve,
-      heightAt: mtnHeightAt, samples: [],
-    });
-    // Nearest edge-local s in [lo, hi] (2 m steps) to (tx, tz).
-    const nearestS = (edge: EdgeId, lo: number, hi: number, tx: number, tz: number, init: number): number => {
-      const tmp = new THREE.Vector3();
-      let best = init;
-      let bd = Infinity;
-      for (let sPos = lo; sPos <= hi; sPos += 2) {
-        const p = this.posAtEdgeS(edge, sPos, tmp);
-        const d = (p.x - tx) * (p.x - tx) + (p.z - tz) * (p.z - tz);
-        if (d < bd) { bd = d; best = sPos; }
-      }
-      return best;
-    };
-    // Tunnel-2 bore: 120 m span whose centre is shifted 25 m
-    // east of the hill-centre point (nearest curve point to
-    // (-420,-420)), so the exit portal clears the lake crossing
-    // (nearest point to MOUNTAIN_LAKE centre) by ~40 m of runs.
-    let mtnS1l = 0;
-    {
-      const sHill = nearestS(this.mountainEdge, 0, mtnLen, -420, -420, mtnLen * 0.25);
-      const s0l = Math.max(30, sHill - 85);
-      mtnS1l = s0l + 120;
-      this.mountainLakeS = nearestS(this.mountainEdge, 0, mtnLen, MOUNTAIN_LAKE.x, MOUNTAIN_LAKE.z, 0);
-    }
-
-    // Depot spur: Sunnybrook point westward to the buffer node.
-    const pS = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
-    const hS = heightAtU(sunnyNode.s / L);
-    const spurPts: Array<[number, number]> = [
-      [pS.x, pS.z], [pS.x - 38, pS.z + 10], [pS.x - 78, pS.z + 22], [pS.x - 118, pS.z + 34],
-    ];
-    const spurCurve = new THREE.CatmullRomCurve3(
-      spurPts.map(([x, z]) => new THREE.Vector3(x, 0, z)), false, "catmullrom", 0.5,
-    );
-    const spurLen = spurCurve.getLength();
-    const spurHeightAt = (sLocal: number): number => {
-      const t = THREE.MathUtils.clamp(sLocal / spurLen, 0, 1);
-      return hS + 0.8 * Math.sin(Math.PI * t);
-    };
-    this.spurEdge = this.edges.length;
-    this.edges.push({
-      id: this.spurEdge, a: sunnyNode.id, b: this.bufferNode, s0: sunnyNode.s, length: spurLen,
-      kind: "spur", speedLimit: 30, curve: spurCurve,
-      heightAt: spurHeightAt, samples: [],
-    });
+    this.mountainEdge = addEdge(elsM, sJMS, sOakS, nJMtn, nOak, "branch", 18, 4.0);
+    // Depot spur: forward off Sunnybrook, peeling left (outside,
+    // clear of the platform side) to the buffer.
+    const elsSpur: El[] = [S(40), ...curveEls(150, 40, -50), S(45), ...curveEls(150, 40, -40)];
+    this.spurEdge = addEdge(elsSpur, sSunnyS, sSunnyS, nSunny, this.bufferNode, "spur", 30, 0.5);
     this.graphSpan = this.edges.reduce((acc, e) => acc + e.length, 0);
-
-    // Switches: J-East (through = main via Riverton, diverge =
-    // Eastfield branch), Sunnybrook (through = next main, diverge =
-    // spur), J-City (through = main toward J-East, diverge = City
-    // branch), J-Sea (through = main toward Sunnybrook, diverge
-    // = Seaside branch) and J-Mtn (through = main toward Oakham,
-    // diverge = Mountain branch).
+    // Nearest mountain-edge s to the lake centre (viaduct crossing).
+    {
+      let bd = Infinity;
+      this.mountainLakeS = 0;
+      const mLen = this.edges[this.mountainEdge].length;
+      for (let sPos = 0; sPos <= mLen; sPos += 2) {
+        const p = this.posAtEdgeS(this.mountainEdge, sPos, new THREE.Vector3());
+        const d = (p.x - MOUNTAIN_LAKE.x) ** 2 + (p.z - MOUNTAIN_LAKE.z) ** 2;
+        if (d < bd) { bd = d; this.mountainLakeS = sPos; }
+      }
+    }
+    // Switches: 0 Eastfield, 1 depot, 2 City, 3 Seaside, 4 Mountain.
     this.switches = [
       {
-        id: 0, node: jNode.id,
-        incoming: mainEdgeByEnds(jCityNode.id, jNode.id),
-        through: mainEdgeByEnds(jNode.id, rivertonNode.id),
+        id: 0, node: nJEast,
+        incoming: mainEdgeByEnds(nJCity, nJEast),
+        through: mainEdgeByEnds(nJEast, nRiv),
         diverge: this.branchEdge, selected: "through",
       },
       {
-        id: 1, node: sunnyNode.id,
-        incoming: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
-        through: mainEdgeByEnds(sunnyNode.id, jMtnNode.id),
+        id: 1, node: nSunny,
+        incoming: mainEdgeByEnds(nJSea, nSunny),
+        through: mainEdgeByEnds(nSunny, nJMtn),
         diverge: this.spurEdge, selected: "through",
       },
       {
-        id: 2, node: jCityNode.id,
-        incoming: mainEdgeByEnds(oakhamNode.id, jCityNode.id),
-        through: mainEdgeByEnds(jCityNode.id, jNode.id),
+        id: 2, node: nJCity,
+        incoming: mainEdgeByEnds(nOak, nJCity),
+        through: mainEdgeByEnds(nJCity, nJEast),
         diverge: this.cityEdge, selected: "through",
       },
       {
-        id: 3, node: jSeaNode.id,
-        incoming: mainEdgeByEnds(hillcrestNode.id, jSeaNode.id),
-        through: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
+        id: 3, node: nJSea,
+        incoming: mainEdgeByEnds(nHill, nJSea),
+        through: mainEdgeByEnds(nJSea, nSunny),
         diverge: this.seasideEdge, selected: "through",
       },
       {
-        id: 4, node: jMtnNode.id,
-        incoming: mainEdgeByEnds(sunnyNode.id, jMtnNode.id),
-        through: mainEdgeByEnds(jMtnNode.id, oakhamNode.id),
+        id: 4, node: nJMtn,
+        incoming: mainEdgeByEnds(nSunny, nJMtn),
+        through: mainEdgeByEnds(nJMtn, nOak),
         diverge: this.mountainEdge, selected: "through",
       },
     ];
 
-    // Incident edge lists in edge-id order (main edges first).
     this.outEdges = this.nodes.map((n) => this.edges.filter((e) => e.a === n.id).map((e) => e.id));
     this.inEdges = this.nodes.map((n) => this.edges.filter((e) => e.b === n.id).map((e) => e.id));
     this.fwdNodeDist = this.computeNodeDist(false);
     this.bwdNodeDist = this.computeNodeDist(true);
 
-    // Station array order is the timetable itinerary order:
-    // Sunnybrook, Oakham, City Central, Riverton, Hillcrest
-    // (win = serve all five). Eastfield stays freeroam-only, last.
+    // Station order is the timetable itinerary order; Eastfield,
+    // Pier Head and Falls Halt are freeroam-only.
     const mkStation = (name: string, color: string, at: Anchor, side: 1 | -1, timetable: boolean): StationDef => {
       return { name, color, at, side, timetable };
     };
-    // City Central: nearest curve point in the mid range to the
-    // planned apex anchor (620, -520); side -1 puts the platform on
-    // the skyline side of the apex arc.
-    const cityS = nearestS(this.cityEdge, cityLen * 0.25, cityLen * 0.7, 620, -520, cityLen * 0.35);
-    // Eastfield: freeroam-only station mid-branch, nearest curve
-    // point in the mid range to the planned anchor (205, 150).
-    const eastS = nearestS(this.branchEdge, branchLen * 0.35, branchLen * 0.85, 205, 150, branchLen * 0.5);
-    // Pier Head: freeroam-only station at the seaside apex
-    // (~45% along, nearest curve point to (-695, -5) in the mid
-    // range; tangent there runs south so side -1 puts the
-    // platform due west, facing the water).
-    const pierS = nearestS(this.seasideEdge, seaLen * 0.35, seaLen * 0.6, -695, -5, seaLen * 0.45);
-    // Falls Halt: freeroam-only station on the mountain outbound
-    // leg after tunnel 2 and the lake viaduct (search starts
-    // 125 m past the exit portal so the platform, laid back
-    // 108 m from the anchor, clears the bore), nearest curve
-    // point in that range to the planned anchor (-520,-330) —
-    // the simple-topology curve passes ~135 m north of that
-    // sketch point (see the mountain-edge note). Tangent there
-    // runs WNW, so side -1 puts the platform on the lake side.
-    const fallsS = nearestS(this.mountainEdge, mtnS1l + 125, Math.min(mtnLen, mtnS1l + 340), -520, -330, Math.min(mtnLen, mtnS1l + 160));
+    const cityS = cumEls(elsC, 7) + 125;
+    const eastS = cumEls(elsE, 3) + 85;
+    const pierS = cumEls(elsS, 7) + 130;
+    const fallsS = cumEls(elsM, 7) + 118;
     this.stations = [
-      mkStation(names[0], colors[0], { edge: sunnyNode.id, s: 0 }, 1, true),
-      mkStation(names[1], colors[1], { edge: oakhamNode.id, s: 0 }, 1, true),
+      mkStation("Sunnybrook", "#14555a", { edge: mainEdgeByEnds(nSunny, nJMtn), s: 0 }, 1, true),
+      mkStation("Oakham", "#9e2b25", { edge: mainEdgeByEnds(nOak, nJCity), s: 0 }, 1, true),
       mkStation("City Central", "#31578f", { edge: this.cityEdge, s: cityS }, -1, true),
-      mkStation(names[2], colors[2], { edge: rivertonNode.id, s: 0 }, 1, true),
-      mkStation(names[3], colors[3], { edge: hillcrestNode.id, s: 0 }, 1, true),
+      mkStation("Riverton", "#2d5a3d", { edge: mainEdgeByEnds(nRiv, nRejoin), s: 0 }, 1, true),
+      mkStation("Hillcrest", "#7a4a8c", { edge: mainEdgeByEnds(nHill, nJSea), s: 0 }, 1, true),
       mkStation("Eastfield", "#b7791f", { edge: this.branchEdge, s: eastS }, 1, false),
       mkStation("Pier Head", "#1b7f8e", { edge: this.seasideEdge, s: pierS }, -1, false),
       mkStation("Falls Halt", "#4a7d8c", { edge: this.mountainEdge, s: fallsS }, -1, false),
     ];
-    this.crossings = [0.16, 0.4].map((frac) => ({ at: this.locAtS(frac * L) }));
+    this.crossings = [0.16, 0.7].map((frac) => ({ at: this.locAtS(frac * L) }));
     {
-      const s0m = 0.635 * L;
-      const s1m = 0.715 * L;
-      const a0 = this.locAtS(s0m);
-      const a1 = this.locAtS(s1m);
+      // Main tunnel: 150 m of the south straight on Rejoin->Hillcrest.
+      const e6 = mainEdgeByEnds(nRejoin, nHill);
       const mainSpan: TunnelSpan = {
-        edge: a0.edge, s0l: a0.s, s1l: a1.s,
-        a0: { edge: a0.edge, s: a0.s }, a1: { edge: a1.edge, s: a1.s },
+        edge: e6, s0l: 83.9, s1l: 233.9,
+        a0: { edge: e6, s: 83.9 }, a1: { edge: e6, s: 233.9 },
       };
-      const mtnS0l = mtnS1l - 120;
+      // Tunnel 2: the 120 m mountain straight after the first curve.
+      const mS0 = cumEls(elsM, 3) + 20;
       const mtnSpan: TunnelSpan = {
-        edge: this.mountainEdge, s0l: mtnS0l, s1l: mtnS1l,
-        a0: { edge: this.mountainEdge, s: mtnS0l },
-        a1: { edge: this.mountainEdge, s: mtnS1l },
+        edge: this.mountainEdge, s0l: mS0, s1l: mS0 + 120,
+        a0: { edge: this.mountainEdge, s: mS0 },
+        a1: { edge: this.mountainEdge, s: mS0 + 120 },
       };
       this.tunnels = [mainSpan, mtnSpan];
     }
@@ -568,7 +454,6 @@ class TrackGraph {
         e.samples.push(sample);
       }
     }
-    // Bucket samples into the spatial grid used by nearestTrack.
     const cell = TrackGraph.CELL;
     let minI = Infinity, maxI = -Infinity, minJ = Infinity, maxJ = -Infinity;
     for (const p of this.samples) {
@@ -1026,6 +911,21 @@ class TrackGraph {
     return SWITCH_THROW_RANGE;
   }
 
+  // Side the diverge arm leaves on, as seen by the driver on the
+  // incoming edge: compares the arms 90 m past the node, right =
+  // dot(delta, (-sin h, cos h)) with h the through-arm heading.
+  divergeSide(id: SwitchId): "left" | "right" {
+    const sw = this.switchById(id);
+    const sT = Math.min(90, this.edges[sw.through].length);
+    const sD = Math.min(90, this.edges[sw.diverge].length);
+    const pt = this.posAtEdgeS(sw.through, sT, new THREE.Vector3());
+    const pd = this.posAtEdgeS(sw.diverge, sD, new THREE.Vector3());
+    const tan = this.tanAtCanon({ edge: sw.through, s: sT }, new THREE.Vector3());
+    const h = Math.atan2(tan.z, tan.x);
+    const right = (pd.x - pt.x) * -Math.sin(h) + (pd.z - pt.z) * Math.cos(h);
+    return right >= 0 ? "right" : "left";
+  }
+
   // Destination station name reached via one arm of a switch
   // (optimistic nearest station from the arm's start; "Depot"
   // when the arm reaches no station, i.e. the spur).
@@ -1038,6 +938,9 @@ class TrackGraph {
     let best = this.graphSpan;
     let name = "Depot";
     for (const st of this.stations) {
+      // Straight on never names a branch station: reaching it takes
+      // another diverge further along.
+      if (arm === "through" && this.edges[st.at.edge].kind !== "main") continue;
       const d = this.distAlongPath(fromLoc, st.at, true);
       if (d > 1 && d < best) { best = d; name = st.name; }
     }
@@ -1045,22 +948,23 @@ class TrackGraph {
   }
 
   private posAtMasterS(m: number, out?: THREE.Vector3): THREE.Vector3 {
-    const u = (m % this.length) / this.length;
-    const p = this.curve.getPointAt(u, out);
-    p.y = heightAtU(u);
-    return p;
+    const L = this.length;
+    const mm = ((m % L) + L) % L;
+    sampAt(this.mainSamp, (((mm + this.sunS) % L) + L) % L, this._sx);
+    const o = out ?? new THREE.Vector3();
+    o.set(this._sx.x, heightAtU(mm / L), this._sx.z);
+    return o;
   }
 
-  // World point at edge-local s (canonical a->b). Main edges ride
-  // the master curve; branch/spur ride their own curves with the
-  // analytic edge height.
+  // World point at edge-local s (canonical a->b), interpolated from
+  // the edge alignment samples; y from the analytic edge height.
   posAtEdgeS(edge: EdgeId, sLocal: number, out?: THREE.Vector3): THREE.Vector3 {
     const e = this.edges[edge];
     if (e.kind === "main") return this.posAtMasterS(e.s0 + sLocal, out);
-    const u = THREE.MathUtils.clamp(sLocal / e.length, 0, 1);
-    const p = e.curve.getPointAt(u, out);
-    p.y = e.heightAt(sLocal);
-    return p;
+    const o = out ?? new THREE.Vector3();
+    sampAt(this.samp[edge]!, Math.min(Math.max(sLocal, 0), e.length), this._sx);
+    o.set(this._sx.x, e.heightAt(sLocal), this._sx.z);
+    return o;
   }
 
   posAtLoc(loc: Anchor, out?: THREE.Vector3): THREE.Vector3 {
@@ -1074,14 +978,11 @@ class TrackGraph {
   // Canonical (a->b) tangent, independent of facing dir.
   tanAtCanon(loc: Anchor, out?: THREE.Vector3): THREE.Vector3 {
     const e = this.edges[loc.edge];
-    const sA = Math.max(0, loc.s - 2);
-    const sB = Math.min(e.length, loc.s + 2);
+    const sA = Math.min(Math.max(0, loc.s - 2), e.length - 4);
+    const sB = Math.min(e.length, sA + 4);
     const a = this.posAtEdgeS(loc.edge, sA, this._ta);
     const b = this.posAtEdgeS(loc.edge, sB, this._tb);
     const r = out ?? new THREE.Vector3();
-    if (sB - sA < 1e-6) {
-      return r.copy(e.curve.getTangentAt(THREE.MathUtils.clamp(loc.s / e.length, 0, 1)));
-    }
     return r.copy(b).sub(a).normalize();
   }
 
