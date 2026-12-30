@@ -8,7 +8,12 @@ import { canThrow as canThrowPure } from "./sim";
 // limit 22, NE detour to City Central merging trailing at
 // Riverton), the Seaside branch (J-Sea -> Sunnybrook, kind
 // "branch", limit 16, west detour to Pier Head merging trailing
-// at Sunnybrook) and the Sunnybrook depot spur (Sunnybrook ->
+// at Sunnybrook), the Mountain branch (J-Mtn at master s=250 ->
+// Oakham node, kind "branch", limit 18, NW detour through tunnel
+// 2, the lake viaduct and Falls Halt, merging trailing at
+// Oakham; outbound is the near leg and the return the far-north
+// leg, the only simple non-crossing hairpin) and the Sunnybrook
+// depot spur (Sunnybrook ->
 // Buffer, kind "spur", dead end), each a new CatmullRom curve
 // starting/ending exactly at the
 // node points it joins. Main edges share the master CatmullRom
@@ -105,7 +110,10 @@ export interface CrossingDef {
   at: Anchor;
 }
 
-export interface TunnelDef {
+// One tunnel bore span on one edge (edge-local s0l..s1l).
+// route.tunnels[0] is the main-line tunnel (s0/s1 = master
+// mileposts); route.tunnel aliases it for the scalar shim.
+export interface TunnelSpan {
   s0: number;
   s1: number;
   len: number;
@@ -115,6 +123,17 @@ export interface TunnelDef {
   a0: Anchor;
   a1: Anchor;
 }
+export type TunnelDef = TunnelSpan;
+
+// Mountain lake basin (Phase 3c): gaussian-cosine dip in the
+// terrain functions (world.groundBase + scenery.approxGround)
+// centred here; the water disc sits at waterY. Tuned by numeric
+// probe: the basin centre sits 25 m south of the outbound leg
+// just after the tunnel-2 exit portal, so the leg crosses the
+// lake on a viaduct. (The kickoff sketch centred it at
+// (-480,-380); that point lies inside the tunnel-2 bore span
+// for every straight bore through the (-420,-420) hill.)
+export const MOUNTAIN_LAKE = { x: -500, z: -430, radius: 130, depth: 9.5, waterY: -2.5 };
 
 export interface JunctionAhead {
   node: NodeId;
@@ -154,17 +173,21 @@ class TrackGraph {
   stations: StationDef[] = [];
   crossings: CrossingDef[] = [];
   switches: SwitchDef[] = [];
-  tunnel: TunnelDef = { s0: 0, s1: 0, len: 0, edge: 0, s0l: 0, s1l: 0, a0: { edge: 0, s: 0 }, a1: { edge: 0, s: 0 } };
+  tunnel: TunnelSpan = { s0: 0, s1: 0, len: 0, edge: 0, s0l: 0, s1l: 0, a0: { edge: 0, s: 0 }, a1: { edge: 0, s: 0 } };
+  tunnels: TunnelSpan[] = [];
+  mountainLakeS = 0; // edge-local s of the mountain-edge point nearest the lake centre
   samples: TrackSample[] = [];
   jEastNode: NodeId = -1;
   jCityNode: NodeId = -1;
   jSeaNode: NodeId = -1;
+  jMtnNode: NodeId = -1;
   rejoinNode: NodeId = -1;
   sunnybrookNode: NodeId = -1;
   bufferNode: NodeId = -1;
   branchEdge: EdgeId = -1;
   cityEdge: EdgeId = -1;
   seasideEdge: EdgeId = -1;
+  mountainEdge: EdgeId = -1;
   spurEdge: EdgeId = -1;
   private outEdges: EdgeId[][] = [];
   private inEdges: EdgeId[][] = [];
@@ -198,12 +221,16 @@ class TrackGraph {
     // Junction mileposts: J-City at master s=655 (splits the
     // Oakham -> J-East main edge), J-East u~0.34, rejoin u~0.60,
     // J-Sea at master s=1900 (splits the Hillcrest -> Sunnybrook
-    // main edge; probed position (-379, -2.88, 124)).
+    // main edge; probed position (-379, -2.88, 124)), J-Mtn at
+    // master s=250 (splits the Sunnybrook -> Oakham main edge;
+    // probed position (-159, 2.81, -224), 87 m before crossing 1
+    // at s=337 on the through arm).
     const junctionSpecs: Array<{ s: number; stationIdx: number }> = [
       { s: 655, stationIdx: -1 },
       { s: 0.34 * L, stationIdx: -1 },
       { s: 0.6 * L, stationIdx: -1 },
       { s: 1900, stationIdx: -1 },
+      { s: 250, stationIdx: -1 },
     ];
     const nodeSpecs: Array<{ s: number; stationIdx: number }> = [
       ...fracs.map((frac, i) => ({ s: frac * L, stationIdx: i })),
@@ -215,10 +242,12 @@ class TrackGraph {
     const jNode = this.nodes.find((n) => Math.abs(n.s - 0.34 * L) < 0.5)!;
     const rejoinNode = this.nodes.find((n) => Math.abs(n.s - 0.6 * L) < 0.5)!;
     const jSeaNode = this.nodes.find((n) => Math.abs(n.s - 1900) < 0.5)!;
+    const jMtnNode = this.nodes.find((n) => Math.abs(n.s - 250) < 0.5)!;
     this.sunnybrookNode = sunnyNode.id;
     this.jCityNode = jCityNode.id;
     this.jEastNode = jNode.id;
     this.jSeaNode = jSeaNode.id;
+    this.jMtnNode = jMtnNode.id;
     this.rejoinNode = rejoinNode.id;
     this.bufferNode = this.nodes.length;
     this.nodes.push({ id: this.bufferNode, s: sunnyNode.s, stationIdx: -1 });
@@ -339,6 +368,73 @@ class TrackGraph {
       heightAt: seaHeightAt, samples: [],
     });
 
+    // Mountain branch (Phase 3c): J-Mtn -> Oakham node, diverging
+    // NW to tunnel 2 through the hill mound at ~(-420,-420), the
+    // lake viaduct just past the exit portal, Falls Halt on the
+    // outbound leg after the lake, a west-end hairpin bend and a
+    // far-north return leg merging trailing at Oakham (single
+    // outgoing main edge there). Topology note (numeric probe):
+    // a hairpin whose return leg passes south of J-Mtn or north
+    // of it must cross either the outbound leg or the main loop
+    // (Jordan-curve argument); the simple form is outbound = near
+    // leg heading WNW, return = far-north leg, as built here.
+    // Probe: length 1377 m, max kink 19deg/10m, grade <=0.011,
+    // min self-distance 35 m (hairpin), bounds within +-840,
+    // tunnel section straight (max deviation 0.5 m over the
+    // 120 m bore), >=38 m clear of the NW skyline boxes. Height
+    // is a cosine blend of the endpoint master heights plus a
+    // 4 m sine bump, so the bore sits near the hill shoulder
+    // height (~4.8 m vs ~4.0 m natural at the hill centre).
+    const pJM = this.posAtMasterS(jMtnNode.s, new THREE.Vector3());
+    const hJM = heightAtU(jMtnNode.s / L);
+    const pOak2 = this.posAtMasterS(oakhamNode.s, new THREE.Vector3());
+    const hOak2 = heightAtU(oakhamNode.s / L);
+    const mtnCtrl: Array<[number, number]> = [
+      [-225, -265], [-290, -322], [-340, -372], [-388, -398], [-436, -424],
+      [-484, -450], [-532, -476], [-585, -486], [-603, -505], [-585, -540],
+      [-528, -535], [-460, -512], [-380, -492], [-295, -455], [-210, -415],
+      [-120, -372], [-30, -330], [55, -292], [110, -265],
+    ];
+    const mtnCurve = new THREE.CatmullRomCurve3(
+      [[pJM.x, pJM.z], ...mtnCtrl, [pOak2.x, pOak2.z]].map(([x, z]) => new THREE.Vector3(x, 0, z)),
+      false, "centripetal",
+    );
+    const mtnLen = mtnCurve.getLength();
+    const mtnHeightAt = (sLocal: number): number => {
+      const t = THREE.MathUtils.clamp(sLocal / mtnLen, 0, 1);
+      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
+      return hJM + (hOak2 - hJM) * blend + 4 * Math.sin(Math.PI * t);
+    };
+    this.mountainEdge = this.edges.length;
+    this.edges.push({
+      id: this.mountainEdge, a: jMtnNode.id, b: oakhamNode.id, s0: jMtnNode.s, length: mtnLen,
+      kind: "branch", speedLimit: 18, curve: mtnCurve,
+      heightAt: mtnHeightAt, samples: [],
+    });
+    // Tunnel-2 bore: 120 m span whose centre is shifted 25 m
+    // east of the hill-centre point (nearest curve point to
+    // (-420,-420)), so the exit portal clears the lake crossing
+    // (nearest point to MOUNTAIN_LAKE centre) by ~40 m of runs.
+    let mtnS1l = 0;
+    {
+      const tmp = new THREE.Vector3();
+      let sHill = mtnLen * 0.25;
+      let bd = Infinity;
+      for (let sPos = 0; sPos <= mtnLen; sPos += 2) {
+        const p = this.posAtEdgeS(this.mountainEdge, sPos, tmp);
+        const d = (p.x + 420) * (p.x + 420) + (p.z + 420) * (p.z + 420);
+        if (d < bd) { bd = d; sHill = sPos; }
+      }
+      const s0l = Math.max(30, sHill - 85);
+      mtnS1l = s0l + 120;
+      let bdL = Infinity;
+      for (let sPos = 0; sPos <= mtnLen; sPos += 2) {
+        const p = this.posAtEdgeS(this.mountainEdge, sPos, tmp);
+        const d = (p.x - MOUNTAIN_LAKE.x) * (p.x - MOUNTAIN_LAKE.x) + (p.z - MOUNTAIN_LAKE.z) * (p.z - MOUNTAIN_LAKE.z);
+        if (d < bdL) { bdL = d; this.mountainLakeS = sPos; }
+      }
+    }
+
     // Depot spur: Sunnybrook point westward to the buffer node.
     const pS = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
     const hS = heightAtU(sunnyNode.s / L);
@@ -364,8 +460,9 @@ class TrackGraph {
     // Switches: J-East (through = main via Riverton, diverge =
     // Eastfield branch), Sunnybrook (through = next main, diverge =
     // spur), J-City (through = main toward J-East, diverge = City
-    // branch) and J-Sea (through = main toward Sunnybrook, diverge
-    // = Seaside branch).
+    // branch), J-Sea (through = main toward Sunnybrook, diverge
+    // = Seaside branch) and J-Mtn (through = main toward Oakham,
+    // diverge = Mountain branch).
     this.switches = [
       {
         id: 0, node: jNode.id,
@@ -376,7 +473,7 @@ class TrackGraph {
       {
         id: 1, node: sunnyNode.id,
         incoming: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
-        through: mainEdgeByEnds(sunnyNode.id, oakhamNode.id),
+        through: mainEdgeByEnds(sunnyNode.id, jMtnNode.id),
         diverge: this.spurEdge, selected: "through",
       },
       {
@@ -390,6 +487,12 @@ class TrackGraph {
         incoming: mainEdgeByEnds(hillcrestNode.id, jSeaNode.id),
         through: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
         diverge: this.seasideEdge, selected: "through",
+      },
+      {
+        id: 4, node: jMtnNode.id,
+        incoming: mainEdgeByEnds(sunnyNode.id, jMtnNode.id),
+        through: mainEdgeByEnds(jMtnNode.id, oakhamNode.id),
+        diverge: this.mountainEdge, selected: "through",
       },
     ];
 
@@ -449,6 +552,24 @@ class TrackGraph {
         if (d < bd) { bd = d; pierS = sPos; }
       }
     }
+    // Falls Halt: freeroam-only station on the mountain outbound
+    // leg after tunnel 2 and the lake viaduct (search starts
+    // 125 m past the exit portal so the platform, laid back
+    // 108 m from the anchor, clears the bore), nearest curve
+    // point in that range to the planned anchor (-520,-330) —
+    // the simple-topology curve passes ~135 m north of that
+    // sketch point (see the mountain-edge note). Tangent there
+    // runs WNW, so side -1 puts the platform on the lake side.
+    let fallsS = Math.min(mtnLen, mtnS1l + 160);
+    {
+      const tmp = new THREE.Vector3();
+      let bd = Infinity;
+      for (let sPos = mtnS1l + 125; sPos <= Math.min(mtnLen, mtnS1l + 340); sPos += 2) {
+        const p = this.posAtEdgeS(this.mountainEdge, sPos, tmp);
+        const d = (p.x + 520) * (p.x + 520) + (p.z + 330) * (p.z + 330);
+        if (d < bd) { bd = d; fallsS = sPos; }
+      }
+    }
     this.stations = [
       mkStation(names[0], colors[0], { edge: sunnyNode.id, s: 0 }, 1, true),
       mkStation(names[1], colors[1], { edge: oakhamNode.id, s: 0 }, 1, true),
@@ -457,6 +578,7 @@ class TrackGraph {
       mkStation(names[3], colors[3], { edge: hillcrestNode.id, s: 0 }, 1, true),
       mkStation("Eastfield", "#b7791f", { edge: this.branchEdge, s: eastS }, 1, false),
       mkStation("Pier Head", "#1b7f8e", { edge: this.seasideEdge, s: pierS }, -1, false),
+      mkStation("Falls Halt", "#4a7d8c", { edge: this.mountainEdge, s: fallsS }, -1, false),
     ];
     this.crossings = [0.16, 0.4].map((frac) => {
       const at = this.locAtS(frac * L);
@@ -472,11 +594,22 @@ class TrackGraph {
       const s1m = 0.715 * L;
       const a0 = this.locAtS(s0m);
       const a1 = this.locAtS(s1m);
-      this.tunnel = {
+      const mainSpan: TunnelSpan = {
         s0: s0m, s1: s1m, len: s1m - s0m,
         edge: a0.edge, s0l: a0.s, s1l: a1.s,
         a0: { edge: a0.edge, s: a0.s }, a1: { edge: a1.edge, s: a1.s },
       };
+      const mtnS0l = mtnS1l - 120;
+      const mtnSpan: TunnelSpan = {
+        s0: this.masterSOf({ edge: this.mountainEdge, s: mtnS0l }),
+        s1: this.masterSOf({ edge: this.mountainEdge, s: mtnS1l }),
+        len: 120,
+        edge: this.mountainEdge, s0l: mtnS0l, s1l: mtnS1l,
+        a0: { edge: this.mountainEdge, s: mtnS0l },
+        a1: { edge: this.mountainEdge, s: mtnS1l },
+      };
+      this.tunnels = [mainSpan, mtnSpan];
+      this.tunnel = mainSpan;
     }
 
     const n = 460;
@@ -1077,10 +1210,14 @@ class TrackGraph {
   inTunnel(s: number): boolean;
   inTunnel(x: TrainLoc | number): boolean {
     if (typeof x === "number") {
+      // Scalar shim is master-loop only: the main tunnel span.
       const w = this.wrap(x);
       return w >= this.tunnel.s0 && w <= this.tunnel.s1;
     }
-    return x.edge === this.tunnel.edge && x.s >= this.tunnel.s0l && x.s <= this.tunnel.s1l;
+    for (const span of this.tunnels) {
+      if (x.edge === span.edge && x.s >= span.s0l && x.s <= span.s1l) return true;
+    }
+    return false;
   }
 
   nearTunnelAhead(loc: TrainLoc, within?: number): boolean;
@@ -1090,7 +1227,11 @@ class TrackGraph {
       const d = this.distAhead(x, this.tunnel.s0);
       return d < within || this.inTunnel(x);
     }
-    return this.distAlongPath(x, this.tunnel.a0) < within || this.inTunnel(x);
+    if (this.inTunnel(x)) return true;
+    for (const span of this.tunnels) {
+      if (this.distAlongPath(x, span.a0) < within) return true;
+    }
+    return false;
   }
 
   distToTrack(x: number, z: number): number {

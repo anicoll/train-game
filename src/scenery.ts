@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
-import { route } from "./track";
+import { route, MOUNTAIN_LAKE } from "./track";
 import type { Anchor, TrainLoc } from "./track";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -12,6 +12,10 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
+// Tunnel-2 exit portal s (edge-local on the mountain edge) for
+// the lake corridor special in approxGround (mirrors world).
+const _mtnS1l = route.tunnels.find((t) => t.edge === route.mountainEdge)?.s1l ?? Infinity;
+
 export function approxGround(x: number, z: number): number {
   const near = route.nearestTrack(x, z);
   let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
@@ -21,9 +25,20 @@ export function approxGround(x: number, z: number): number {
   // terrain slopes down to a -3.5 seabed from x=-540 to -720.
   const westT = smooth(-540, -720, x);
   h = h * (1 - westT) + (-3.5) * westT;
+  // Mountain lake basin (Phase 3c; mirrors world.groundBase
+  // identically): cosine-falloff dip at MOUNTAIN_LAKE.
+  {
+    const ld = Math.hypot(x - MOUNTAIN_LAKE.x, z - MOUNTAIN_LAKE.z);
+    if (ld < MOUNTAIN_LAKE.radius) {
+      h -= MOUNTAIN_LAKE.depth * (0.5 + 0.5 * Math.cos(Math.PI * (ld / MOUNTAIN_LAKE.radius)));
+    }
+  }
   const flat = smooth(13, 42, near.d);
   let target = near.y - 0.06;
-  if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge) {
+  // Mountain lake section only (mirrors world.groundBase).
+  const mtnLakeCorr = near.loc.edge === route.mountainEdge
+    && near.loc.s > _mtnS1l - 15 && near.loc.s < route.mountainLakeS + 100;
+  if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge || mtnLakeCorr) {
     // City viaduct / seaside shore corridor (mirrors
     // world.groundBase): terrain stays natural under elevated
     // sections so piers and the beach show.
@@ -39,17 +54,40 @@ function inSea(x: number, gy: number): boolean {
   return x < -700 && gy < -1.2;
 }
 
-const _tunMid = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-const _tunTan = route.tanAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-const _tunSide = route.sideAt((route.tunnel.s0 + route.tunnel.s1) / 2);
-// True inside the tunnel hill footprint (+margin): scatter must stay out,
-// or trees/boulders bury into the hill shell or poke through it.
+// Per-span tunnel-hill ellipses (Phase 3c): span 0 is the main
+// tunnel with the original axes (132 x 80 at the span mid
+// point, computed from the edge loc so it matches the old
+// scalar-mid ellipse); span 1 is tunnel 2 with axes scaled to
+// its 120 m bore (len/2 + 48). Explicit caller axes scale
+// proportionally per span, so the main-tunnel exclusion with
+// any (alongSemi, perpSemi) is unchanged.
+const _tunSpans = route.tunnels.map((span, i) => {
+  const midLoc: TrainLoc = { edge: span.edge, s: (span.s0l + span.s1l) / 2, dir: 1 };
+  return {
+    mid: route.posAtLoc(midLoc, new THREE.Vector3()),
+    tan: route.tanAtCanon(midLoc, new THREE.Vector3()),
+    side: route.sideAt(midLoc, new THREE.Vector3()),
+    along0: i === 0 ? 132 : span.len / 2 + 48,
+    perp0: 80,
+  };
+});
+// True inside any tunnel hill footprint (+margin) or the lake
+// water area: scatter must stay out, or trees/boulders bury
+// into the hill shells or stand in the lake.
 export function inTunnelHill(x: number, z: number, alongSemi = 132, perpSemi = 80): boolean {
-  const rx = x - _tunMid.x;
-  const rz = z - _tunMid.z;
-  const along = rx * _tunTan.x + rz * _tunTan.z;
-  const perp = rx * _tunSide.x + rz * _tunSide.z;
-  return (along / alongSemi) * (along / alongSemi) + (perp / perpSemi) * (perp / perpSemi) < 1;
+  const ldx = x - MOUNTAIN_LAKE.x;
+  const ldz = z - MOUNTAIN_LAKE.z;
+  if (ldx * ldx + ldz * ldz < 78 * 78) return true;
+  for (const span of _tunSpans) {
+    const rx = x - span.mid.x;
+    const rz = z - span.mid.z;
+    const along = rx * span.tan.x + rz * span.tan.z;
+    const perp = rx * span.side.x + rz * span.side.z;
+    const a = alongSemi * (span.along0 / 132);
+    const p = perpSemi * (span.perp0 / 80);
+    if ((along / a) * (along / a) + (perp / p) * (perp / p) < 1) return true;
+  }
+  return false;
 }
 
 // Oakham approach-corridor cut (Phase 3a perf fix): scatter

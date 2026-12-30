@@ -191,6 +191,37 @@ export function glowTexture(): THREE.Texture {
   return t;
 }
 
+// Waterfall face (Phase 3c): transparent canvas of vertical
+// white/blue streaks over a soft blue wash, faded at the edges.
+export function waterfallTexture(): THREE.Texture {
+  const [c, g] = canvas(128, 256);
+  const rnd = mulberry32(555385);
+  g.clearRect(0, 0, 128, 256);
+  const wash = g.createLinearGradient(0, 0, 0, 256);
+  wash.addColorStop(0, "rgba(190,220,245,0.55)");
+  wash.addColorStop(0.7, "rgba(220,240,252,0.75)");
+  wash.addColorStop(1, "rgba(245,252,255,0.9)");
+  g.fillStyle = wash;
+  g.fillRect(14, 0, 100, 256);
+  for (let i = 0; i < 110; i++) {
+    const x = 14 + rnd() * 100;
+    const w = 0.8 + rnd() * 2.6;
+    const a = 0.25 + rnd() * 0.65;
+    const blue = rnd() > 0.45;
+    g.strokeStyle = blue ? `rgba(130,185,235,${a.toFixed(2)})` : `rgba(255,255,255,${a.toFixed(2)})`;
+    g.lineWidth = w;
+    g.beginPath();
+    g.moveTo(x, -4);
+    g.lineTo(x + (rnd() - 0.5) * 5, 130 + rnd() * 60);
+    g.lineTo(x + (rnd() - 0.5) * 7, 260);
+    g.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+
 export function cloudTexture(seed: number): THREE.Texture {
   const [c, g] = canvas(256, 128);
   const rnd = mulberry32(seed);

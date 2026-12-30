@@ -7,9 +7,9 @@ import { pbrMaterial, pbrSet } from "./pbr";
 function mergeGeoParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return mergeGeometries(parts)!;
 }
-import { route } from "./track";
-import type { Anchor, StationDef, TrainLoc } from "./track";
-import { mulberry32, signTexture, glowTexture, speedSignTexture } from "./textures";
+import { route, MOUNTAIN_LAKE } from "./track";
+import type { Anchor, StationDef, TrainLoc, TunnelSpan } from "./track";
+import { mulberry32, signTexture, glowTexture, speedSignTexture, waterfallTexture } from "./textures";
 
 function std(color: number, rough = 0.8, metal = 0.05): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
@@ -20,12 +20,15 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
-// Perf gate (Phase 3a fix, generalised 3b): branch furniture
-// (city + seaside chunks/piers/signs/switches) only draws within
-// its gate radius of the train (track ahead of the cab always
-// inside). City/seaside track content uses 250 m; the pier-head
-// deck and lighthouse use 450 m (like station rigs); the water
-// and sand planes use 900 m (2 tris each, horizon scenery).
+// Perf gate (Phase 3a fix, generalised 3b/3c): branch furniture
+// (city + seaside + mountain chunks/piers/signs/switches) only
+// draws within its gate radius of the train (track ahead of the
+// cab always inside). City/seaside/mountain track content uses
+// 250 m (waterfall group too); the pier-head deck and
+// lighthouse use 450 m (like station rigs); the water/sand
+// planes and lake disc use 900 m (few tris each, horizon
+// scenery); the tunnel-2 complex gates at 300 m (see
+// buildTunnelSpan).
 const BRANCH_GATE_M = 250;
 
 
@@ -119,6 +122,17 @@ export class World {
   private branchGate: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
   private pierMesh: THREE.InstancedMesh | null = null;
   private pierPos: Array<{ x: number; z: number }> = [];
+  private waterMat: THREE.MeshStandardMaterial | null = null;
+  // Tunnel-2 exit portal s (edge-local on the mountain edge):
+  // the lake corridor special in groundBase starts just before it.
+  private mtnS1l = route.tunnels.find((t) => t.edge === route.mountainEdge)?.s1l ?? Infinity;
+  private getWaterMat(): THREE.MeshStandardMaterial {
+    if (!this.waterMat) {
+      this.waterMat = new THREE.MeshStandardMaterial({ color: 0x2f7fb8, roughness: 0.32, metalness: 0.0 });
+      this.wetMaterials.push(this.waterMat);
+    }
+    return this.waterMat;
+  }
   private lampGreenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 2.2, roughness: 0.4 });
   private lampAmberMat = new THREE.MeshStandardMaterial({ color: 0x332200, emissive: 0xffb03a, emissiveIntensity: 2.2, roughness: 0.4 });
 
@@ -236,9 +250,24 @@ export class World {
     // Mirrors scenery.approxGround exactly.
     const westT = smooth(-540, -720, x);
     h = h * (1 - westT) + (-3.5) * westT;
+    // Mountain lake basin (Phase 3c): cosine-falloff dip centred
+    // on MOUNTAIN_LAKE, radius 130 m, depth 9.5 m; the water disc
+    // sits at MOUNTAIN_LAKE.waterY. Mirrors scenery.approxGround.
+    {
+      const ld = Math.hypot(x - MOUNTAIN_LAKE.x, z - MOUNTAIN_LAKE.z);
+      if (ld < MOUNTAIN_LAKE.radius) {
+        h -= MOUNTAIN_LAKE.depth * (0.5 + 0.5 * Math.cos(Math.PI * (ld / MOUNTAIN_LAKE.radius)));
+      }
+    }
     const flat = smooth(13, 42, near.d);
     let target = near.y - 0.06;
-    if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge) {
+    // Mountain lake section only (just before the tunnel-2 exit
+    // portal through 100 m past the lake crossing): terrain stays
+    // at the dipped natural height under the viaduct instead of
+    // being pulled up to the rail head. Mirrors approxGround.
+    const mtnLakeCorr = near.loc.edge === route.mountainEdge
+      && near.loc.s > this.mtnS1l - 15 && near.loc.s < route.mountainLakeS + 100;
+    if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge || mtnLakeCorr) {
       // City viaduct / seaside shore corridor: where the elevated
       // track runs well above natural ground, the terrain stays
       // natural under it (piers bridge the gap) instead of being
@@ -401,7 +430,7 @@ export class World {
     const locScratch: TrainLoc = { edge: 0, s: 0, dir: 1 };
     const tanScratch = new THREE.Vector3();
     let shadeIdx = count;
-    for (const eid of [route.branchEdge, route.cityEdge, route.seasideEdge, route.spurEdge]) {
+    for (const eid of [route.branchEdge, route.cityEdge, route.seasideEdge, route.mountainEdge, route.spurEdge]) {
       const edge = route.edges[eid];
       const nChE = Math.max(1, Math.ceil(edge.length / edgeChunk));
       for (let c = 0; c < nChE; c++) {
@@ -419,7 +448,7 @@ export class World {
         rails.receiveShadow = true;
         this.group.add(rails);
         chunkMeshes.push(rails);
-        if (eid === route.cityEdge || eid === route.seasideEdge) {
+        if (eid === route.cityEdge || eid === route.seasideEdge || eid === route.mountainEdge) {
           const mid = route.posAtEdgeS(eid, (s0 + s1) / 2, new THREE.Vector3());
           for (const m of chunkMeshes) this.branchGate.push({ o: m, x: mid.x, z: mid.z, r: BRANCH_GATE_M });
         }
@@ -448,7 +477,7 @@ export class World {
         inst.computeBoundingSphere();
         inst.receiveShadow = true;
         this.group.add(inst);
-        if (eid === route.cityEdge || eid === route.seasideEdge) {
+        if (eid === route.cityEdge || eid === route.seasideEdge || eid === route.mountainEdge) {
           const mid = route.posAtEdgeS(eid, Math.min(edge.length, bi * 100 + 50), new THREE.Vector3());
           this.branchGate.push({ o: inst, x: mid.x, z: mid.z, r: BRANCH_GATE_M });
         }
@@ -456,7 +485,9 @@ export class World {
     }
     this.buildCityPiers();
     this.buildSeasidePiers();
+    this.buildMountainPiers();
     this.buildSeaside();
+    this.buildMountainDressing();
     this.buildSwitchVisuals();
     this.buildSpeedSigns();
     this.buildBufferStop();
@@ -586,6 +617,118 @@ export class World {
     });
   }
 
+  // Lake viaduct piers (Phase 3c): one instanced box per pier
+  // (~30 m spacing, cap 20) on the mountain outbound leg from
+  // just past the tunnel-2 exit portal across the lake basin,
+  // only where the track runs more than 2.5 m above the
+  // (corridor-adjusted) dipped ground. Same groundBase formula
+  // as scenery.approxGround, so piers sit on the rendered
+  // terrain. Gated like the seaside piers.
+  private buildMountainPiers(): void {
+    const edge = route.edges[route.mountainEdge];
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mat = std(0x9aa0a3, 0.95, 0.0);
+    const mats: THREE.Matrix4[] = [];
+    const loc: TrainLoc = { edge: route.mountainEdge, s: 0, dir: 1 };
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    const sEnd = route.mountainLakeS + 95;
+    for (let s = this.mtnS1l + 12; s < Math.min(edge.length, sEnd) && mats.length < 20; s += 30) {
+      loc.s = s;
+      const p = route.posAtEdgeS(route.mountainEdge, s, new THREE.Vector3());
+      const gy = this.groundBase(p.x, p.z).y;
+      if (p.y - gy <= 2.5) continue;
+      const top = p.y - 0.05;
+      const bot = gy - 0.6;
+      const tan = route.tanAtCanon(loc, new THREE.Vector3());
+      e.set(0, Math.atan2(tan.x, tan.z), 0);
+      q.setFromEuler(e);
+      mats.push(new THREE.Matrix4().compose(
+        new THREE.Vector3(p.x, (top + bot) / 2, p.z), q,
+        new THREE.Vector3(6.5, top - bot, 2.2),
+      ));
+    }
+    if (!mats.length) return;
+    const inst = new THREE.InstancedMesh(geo, mat, mats.length);
+    mats.forEach((m, i) => inst.setMatrixAt(i, m));
+    inst.computeBoundingSphere();
+    inst.castShadow = true;
+    inst.receiveShadow = true;
+    this.group.add(inst);
+    const bs = inst.boundingSphere;
+    if (bs) this.branchGate.push({
+      o: inst, x: bs.center.x, z: bs.center.z, r: BRANCH_GATE_M + bs.radius,
+    });
+  }
+
+  // Mountain lake + waterfall dressing (Phase 3c): one water
+  // disc (r=120 at the basin waterline, shared seaside water
+  // material, gated 900 m) and the waterfall cliff at
+  // (-555,-385) on the lake's west shore, ~92 m clear of the
+  // track: an instanced dodecahedron rock face, a streak-
+  // textured fall plane, a foam disc at the base and one mist
+  // sprite (existing glow texture). Static; no new lights.
+  // The group is gated at 250 m like the branch track content
+  // (the cliff is ~92 m from the track, so it is on well before
+  // it matters; at 450 m it uploaded into the start views).
+  private buildMountainDressing(): void {
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(120, 40), this.getWaterMat());
+    disc.geometry.rotateX(-Math.PI / 2);
+    disc.position.set(MOUNTAIN_LAKE.x, MOUNTAIN_LAKE.waterY, MOUNTAIN_LAKE.z);
+    this.group.add(disc);
+    this.branchGate.push({ o: disc, x: MOUNTAIN_LAKE.x, z: MOUNTAIN_LAKE.z, r: 900 });
+
+    const fallsSt = route.stations.find((s) => s.name === "Falls Halt")!;
+    const fallsP = route.posAtEdgeS(route.mountainEdge, fallsSt.at.s, new THREE.Vector3());
+    const wf = new THREE.Group();
+    const baseY = this.groundBase(-555, -385).y;
+    wf.position.set(-555, baseY, -385);
+    wf.lookAt(fallsP.x, baseY, fallsP.z);
+    const rockGeo = new THREE.DodecahedronGeometry(1, 0);
+    const rockMat = std(0x8d9299, 0.95, 0.0);
+    const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 10);
+    {
+      const rndR = mulberry32(555385);
+      const m4 = new THREE.Matrix4();
+      const q = new THREE.Quaternion();
+      const e = new THREE.Euler();
+      for (let i = 0; i < 10; i++) {
+        const lx = -11 + (i % 5) * 5.5 + (rndR() - 0.5) * 3;
+        const ly = 3 + Math.floor(i / 5) * 13 + rndR() * 5;
+        const lz = (rndR() - 0.5) * 4 - 1;
+        const sc = 5.5 + rndR() * 4.5;
+        e.set(rndR() * 0.7, rndR() * Math.PI * 2, rndR() * 0.7);
+        q.setFromEuler(e);
+        m4.compose(new THREE.Vector3(lx, ly, lz), q, new THREE.Vector3(sc, sc * (0.9 + rndR() * 0.5), sc));
+        rocks.setMatrixAt(i, m4);
+      }
+    }
+    rocks.castShadow = true;
+    rocks.receiveShadow = true;
+    wf.add(rocks);
+    const fall = new THREE.Mesh(
+      new THREE.PlaneGeometry(11, 34),
+      new THREE.MeshBasicMaterial({ map: waterfallTexture(), transparent: true, depthWrite: false, side: THREE.DoubleSide }),
+    );
+    fall.position.set(0, 19, 3.4);
+    wf.add(fall);
+    const foam = new THREE.Mesh(
+      new THREE.CircleGeometry(7, 24),
+      new THREE.MeshStandardMaterial({ color: 0xf4fbff, roughness: 0.6, transparent: true, opacity: 0.85 }),
+    );
+    foam.geometry.rotateX(-Math.PI / 2);
+    foam.position.set(0, MOUNTAIN_LAKE.waterY + 0.12 - baseY, 4.5);
+    wf.add(foam);
+    const mist = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTexture(), color: 0xeaf6ff, transparent: true, opacity: 0.35, depthWrite: false,
+    }));
+    mist.scale.setScalar(17);
+    mist.position.set(0, MOUNTAIN_LAKE.waterY + 2.5 - baseY, 5);
+    wf.add(mist);
+    this.group.add(wf);
+    this.branchGate.push({ o: wf, x: -555, z: -385, r: 250 });
+  }
+
   // Seaside shore dressing (Phase 3b): one water plane (x<-600,
   // y=-1.4) and one sand strip plane (y=-0.7, x -760..-560) whose
   // surfaces the sloped terrain pokes through as the shoreline,
@@ -595,8 +738,7 @@ export class World {
   // Shared materials throughout; the lamp is emissive only (no
   // new light). All gated in update() via branchGate.
   private buildSeaside(): void {
-    const waterMat = new THREE.MeshStandardMaterial({ color: 0x2f7fb8, roughness: 0.32, metalness: 0.0 });
-    this.wetMaterials.push(waterMat);
+    const waterMat = this.getWaterMat();
     const water = new THREE.Mesh(new THREE.PlaneGeometry(275, 1750), waterMat);
     water.geometry.rotateX(-Math.PI / 2);
     water.position.set(-737.5, -1.4, 0);
@@ -847,6 +989,26 @@ export class World {
     const sdSun = route.sideAt(sunOutLoc, new THREE.Vector3());
     const lat30Sea = ((seaEndP.x - sunP.x) * sdSun.x + (seaEndP.z - sunP.z) * sdSun.z >= 0 ? 1 : -1) * 4.4;
     addSign({ edge: sunOut.id, s: 35, dir: 1 }, lat30Sea, mkBoardMat("30"));
+    // Mountain branch (Phase 3c): '18' on the approach to J-Mtn
+    // on the diverge side, '30' just past the Oakham merge on
+    // the main line (mountain side).
+    const jMtn = route.switches.find((sw) => sw.node === route.jMtnNode)!;
+    const mInEdge = route.edges[jMtn.incoming];
+    const mNodeLoc: TrainLoc = { edge: jMtn.incoming, s: mInEdge.length, dir: 1 };
+    const mNodeP = route.posAtEdgeS(jMtn.incoming, mInEdge.length, new THREE.Vector3());
+    const mtnP = route.posAtEdgeS(route.mountainEdge, 12, new THREE.Vector3());
+    const sdJM = route.sideAt(mNodeLoc, new THREE.Vector3());
+    const lat18M = ((mtnP.x - mNodeP.x) * sdJM.x + (mtnP.z - mNodeP.z) * sdJM.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: jMtn.incoming, s: Math.max(0, mInEdge.length - 45), dir: 1 }, lat18M, mkBoardMat("18"));
+    const oakStation = route.stations.find((st) => st.name === "Oakham")!;
+    const oakOut = route.edges[oakStation.at.edge];
+    const oakOutLoc: TrainLoc = { edge: oakOut.id, s: 0, dir: 1 };
+    const oakP = route.posAtEdgeS(oakOut.id, 0, new THREE.Vector3());
+    const mtnEdgeLen = route.edges[route.mountainEdge].length;
+    const mtnEndP = route.posAtEdgeS(route.mountainEdge, mtnEdgeLen - 12, new THREE.Vector3());
+    const sdOak = route.sideAt(oakOutLoc, new THREE.Vector3());
+    const lat30Oak = ((mtnEndP.x - oakP.x) * sdOak.x + (mtnEndP.z - oakP.z) * sdOak.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: oakOut.id, s: 35, dir: 1 }, lat30Oak, mkBoardMat("30"));
   }
 
   private syncSwitchVisuals(): void {
@@ -1372,13 +1534,36 @@ export class World {
     }
   }
 
+  // Tunnel builder, parametrised per span (Phase 3c): route.tunnels
+  // [0] is the main tunnel with the original geometry (edge-local
+  // sampling on a main edge reduces to the old master-sampling)
+  // and stays ungated (hill skyline); [1] reuses the same
+  // tube/headwall/hill-shell/lamp/rib build for the mountain
+  // bore but is distance-gated at 300 m from the span midpoint
+  // (its concrete/brick/glow texture sets would otherwise upload
+  // in the start-viewpoint frustum fringe and breach the
+  // geometry/texture budgets there; 300 m keeps the whole bore
+  // complex on screen well before either portal).
   private buildTunnel(): void {
-    const { s0, s1 } = route.tunnel;
     this.group.add(this.tunnelGroup);
+    for (const span of route.tunnels) this.buildTunnelSpan(span);
+  }
+
+  private buildTunnelSpan(span: TunnelSpan): void {
+    const s0 = span.s0l;
+    const s1 = span.s1l;
+    const gateSpan = span.edge === route.mountainEdge;
+    const gateMid = route.posAtEdgeS(span.edge, (s0 + s1) / 2, new THREE.Vector3());
+    const addTun = (o: THREE.Object3D) => {
+      this.tunnelGroup.add(o);
+      if (gateSpan) this.branchGate.push({ o, x: gateMid.x, z: gateMid.z, r: 300 });
+    };
+    const edgeLen = route.edges[span.edge].length;
     const pts: THREE.Vector3[] = [];
     const steps = 24;
     for (let i = 0; i <= steps; i++) {
-      const p = route.posAt(s0 - 1.2 + ((s1 - s0 + 2.4) * i) / steps);
+      const sLocal = THREE.MathUtils.clamp(s0 - 1.2 + ((s1 - s0 + 2.4) * i) / steps, 0, edgeLen);
+      const p = route.posAtEdgeS(span.edge, sLocal, new THREE.Vector3());
       p.y += 0.1;
       pts.push(p);
     }
@@ -1390,12 +1575,12 @@ export class World {
     });
     const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 64, 5.6, 20, false), tubeMat);
     tube.receiveShadow = false;
-    this.tunnelGroup.add(tube);
+    addTun(tube);
     {
       const ringParts: THREE.BufferGeometry[] = [];
       for (let sPos = s0 + 8; sPos < s1 - 4; sPos += 11) {
-        const pp = route.posAt(sPos);
-        const tt = route.tanAt(sPos);
+        const pp = route.posAtEdgeS(span.edge, sPos, new THREE.Vector3());
+        const tt = route.tanAtCanon({ edge: span.edge, s: sPos, dir: 1 }, new THREE.Vector3());
         const ringGeo = new THREE.TorusGeometry(5.56, 0.09, 6, 22, Math.PI);
         const m4 = new THREE.Matrix4().compose(
           new THREE.Vector3(pp.x, pp.y + 0.1, pp.z),
@@ -1406,25 +1591,26 @@ export class World {
         ringParts.push(ringGeo);
       }
       const rings = new THREE.Mesh(mergeGeoParts(ringParts), std(0x3f454e, 0.95));
-      this.tunnelGroup.add(rings);
+      addTun(rings);
     }
     const glowTex = glowTexture();
     for (let s = s0 + 14; s < s1 - 8; s += 25) {
-      const p = route.posAt(s);
+      const loc: TrainLoc = { edge: span.edge, s, dir: 1 };
       const lamp = new THREE.Mesh(
         new THREE.BoxGeometry(1.5, 0.16, 0.5),
         new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffb46b, emissiveIntensity: 2.4 }),
       );
-      lamp.position.copy(this.trackPoint(s, -4.3, 3.95, new THREE.Vector3()));
-      lamp.rotation.y = Math.atan2(route.tanAt(s).x, route.tanAt(s).z) + Math.PI / 2;
-      this.tunnelGroup.add(lamp);
+      lamp.position.copy(this.trackPointLoc(loc, -4.3, 3.95, new THREE.Vector3()));
+      const tanL = route.tanAtCanon(loc, new THREE.Vector3());
+      lamp.rotation.y = Math.atan2(tanL.x, tanL.z) + Math.PI / 2;
+      addTun(lamp);
       const sp = new THREE.Sprite(new THREE.SpriteMaterial({
         map: glowTex, color: 0xffbe78, transparent: true, opacity: 0.55,
         blending: THREE.AdditiveBlending, depthWrite: false,
       }));
       sp.scale.setScalar(7);
       sp.position.copy(lamp.position);
-      this.tunnelGroup.add(sp);
+      addTun(sp);
     }
     // Hill over the bore: a lofted shell following the curve, ending in
     // vertical earth curtains at the portal planes (skipping the bore
@@ -1438,8 +1624,8 @@ export class World {
     };
     const lats = [-70, -58, -48, -39, -31, -24, -18, -13, -9, -6, -3, 0, 3, 6, 9, 13, 18, 24, 31, 39, 48, 58, 70];
     const hillPoint = (sPos: number, lat: number, out: THREE.Vector3): THREE.Vector3 => {
-      const p = route.posAt(sPos, out);
-      const sd = route.sideAt(sPos);
+      const p = route.posAtEdgeS(span.edge, sPos, out);
+      const sd = route.sideAt({ edge: span.edge, s: sPos, dir: 1 });
       const x = p.x + sd.x * lat;
       const z = p.z + sd.z * lat;
       let y = this.groundBase(x, z).y + domeAt(sPos, lat);
@@ -1458,7 +1644,7 @@ export class World {
         for (const lat of lats) {
           hillPoint(sPos, lat, tmp);
           hPos.push(tmp.x, tmp.y, tmp.z);
-          hUv.push(sPos / 2.2, lat / 2.2);
+          hUv.push((span.s0 + (sPos - s0)) / 2.2, lat / 2.2);
         }
         if (i > 0) {
           const a = (i - 1) * lats.length;
@@ -1491,7 +1677,7 @@ export class World {
       const hill = new THREE.Mesh(hGeo, hillMat);
       hill.castShadow = true;
       hill.receiveShadow = true;
-      this.tunnelGroup.add(hill);
+      addTun(hill);
     }
     {
       const curtMat = new THREE.MeshStandardMaterial({ color: 0x8f7a58, roughness: 1, side: THREE.DoubleSide });
@@ -1518,17 +1704,18 @@ export class World {
         const curt = new THREE.Mesh(cGeo, curtMat);
         curt.castShadow = true;
         curt.receiveShadow = true;
-        this.tunnelGroup.add(curt);
+        addTun(curt);
       }
     }
     // Portal headwalls: stone face shaped to the hill profile (top edge
     // buried in the shell) with an arched hole the tube passes through.
     const stone = pbrMaterial("brick_4", { rx: 0.85, ry: 0.85, withRoughMap: false, rough: 0.95, color: 0xa8adb3 });
     for (const [sEnd, isEntry] of [[s0, true], [s1, false]] as Array<[number, boolean]>) {
-      const p = route.posAt(sEnd);
+      const endLoc: TrainLoc = { edge: span.edge, s: sEnd, dir: 1 };
+      const p = route.posAtEdgeS(span.edge, sEnd, new THREE.Vector3());
       const profAt = (shapeX: number): number => {
         const lat = -shapeX;
-        const sd = route.sideAt(sEnd);
+        const sd = route.sideAt(endLoc);
         const x = p.x + sd.x * lat;
         const z = p.z + sd.z * lat;
         return this.groundBase(x, z).y + domeAt(sEnd, lat) - p.y + 1.3;
@@ -1549,7 +1736,7 @@ export class World {
       shape.holes.push(hole);
       const grp = new THREE.Group();
       grp.position.copy(p);
-      grp.quaternion.copy(this.frameQuat(sEnd, new THREE.Quaternion()));
+      grp.quaternion.copy(this.frameQuatLoc(endLoc, new THREE.Quaternion()));
       const wall = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 1.8, bevelEnabled: false }), stone);
       wall.position.z = -0.9;
       wall.castShadow = true;
@@ -1572,7 +1759,7 @@ export class World {
       plate.position.z = isEntry ? -1.12 : 0.9;
       plate.castShadow = true;
       grp.add(plate);
-      this.tunnelGroup.add(grp);
+      addTun(grp);
     }
   }
 

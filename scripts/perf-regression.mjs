@@ -48,6 +48,13 @@ const BUDGETS = {
   seasideApproach: { calls: 173, tris: 46702, geoms: 310, texs: 69 },
   pierHead:        { calls: 186, tris: 59053, geoms: 219, texs: 48 },
   junctionSea:     { calls: 219, tris: 131179, geoms: 256, texs: 80 },
+  // Phase 3c mountain viewpoints (report-only): budgets =
+  // measured x1.12 from the 3c landing run (174/54112/189/58,
+  // 147/48386/188/57, 83/21132/178/38, 304/144025/248/86).
+  mountainApproach:{ calls: 194, tris: 60605, geoms: 211, texs: 64 },
+  tunnel2Interior: { calls: 164, tris: 54192, geoms: 210, texs: 63 },
+  fallsHalt:       { calls: 92, tris: 23667, geoms: 199, texs: 42 },
+  junctionMtn:     { calls: 340, tris: 161308, geoms: 277, texs: 96 },
 };
 
 // Dist size budgets (bytes, decimal kB/MB as quoted for the current
@@ -72,6 +79,10 @@ const VIEWPOINTS = [
   { name: "seasideApproach", frac: "seaside:0.18", reportOnly: true },
   { name: "pierHead", frac: "seaside:0.45", reportOnly: true },
   { name: "junctionSea", frac: "0.854", reportOnly: true },
+  { name: "mountainApproach", frac: "mtn:0.14", reportOnly: true },
+  { name: "tunnel2Interior", frac: "mtn:0.22", reportOnly: true },
+  { name: "fallsHalt", frac: "mtn:0.354", reportOnly: true },
+  { name: "junctionMtn", frac: "0.09", reportOnly: true },
 ];
 
 function distSizes() {

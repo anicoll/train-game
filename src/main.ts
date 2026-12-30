@@ -67,8 +67,9 @@ let legStartLoc: TrainLoc = { ...loc };
 const jEastSwitch: SwitchDef = route.switches.find((s) => s.node === route.jEastNode)!;
 const sunnybrookSwitch: SwitchDef = route.switches.find((s) => s.node === route.sunnybrookNode)!;
 // Timetable itinerary: timetable stations in station-array order
-// (Sunnybrook, Oakham, City Central, Riverton, Hillcrest; Eastfield
-// is freeroam-only). Win condition follows this list, not all stations.
+// (Sunnybrook, Oakham, City Central, Riverton, Hillcrest;
+// Eastfield/Pier Head/Falls Halt are freeroam-only). Win condition
+// follows this list, not all stations.
 const itinerary: number[] = route.stations.map((_, i) => i).filter((i) => route.stations[i].timetable);
 let itinPos = 0;
 let reverseMode = false;
@@ -181,7 +182,9 @@ const startLoc: TrainLoc = startParam?.startsWith("city:")
   ? route.edgeLocAt(route.branchEdge, Number(startParam.slice(7)) || 0)
   : startParam?.startsWith("seaside:")
   ? route.edgeLocAt(route.seasideEdge, Number(startParam.slice(8)) || 0)
-  : startParam?.startsWith("spur:")
+  : startParam?.startsWith("mtn:")
+    ? route.edgeLocAt(route.mountainEdge, Number(startParam.slice(4)) || 0)
+    : startParam?.startsWith("spur:")
     ? route.edgeLocAt(route.spurEdge, Number(startParam.slice(5)) || 0)
     : Number.isFinite(startRaw)
       ? route.locAtS(startRaw < 2 ? startRaw * route.length : startRaw)
@@ -822,7 +825,7 @@ function animate(): void {
     const sw = actSw.sw;
     hud.setRoutePanel({
       visible: true,
-      title: sw.node === route.jCityNode ? "City junction" : sw.node === route.jSeaNode ? "Seaside junction" : sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
+      title: sw.node === route.jCityNode ? "City junction" : sw.node === route.jSeaNode ? "Seaside junction" : sw.node === route.jMtnNode ? "Mountain junction" : sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
       divergeLabel: actSw.onSpurCtx ? "Depot" : route.armDestination(sw.id, "diverge"),
       throughLabel: actSw.onSpurCtx ? "Main line" : route.armDestination(sw.id, "through"),
       selected: sw.selected,

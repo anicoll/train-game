@@ -331,3 +331,27 @@ the clearance sweep.
   389/297; seasideApproach 156, pierHead 166, junctionSea 195 calls).
   depotSpur report-only prints 169>166 calls (informational only, does
   not fail gate). Blood 24/24, build ok.
+
+## Phase 3c: Mountain branch (2026-12-30)
+- Topology: J-Mtn switch at master s=250 (crossing1 87 m past on through
+  arm); mountain edge 1,377 m (limit 18) J-Mtn→Oakham merge, grade max
+  0.0111, kink 19.4°, endpoints exact, min self-distance 35.2 m. Outbound
+  is the near WNW leg (far-north return; hairpin sketch would cross
+  itself/main loop — Jordan argument, verified numerically).
+- Tunnel handling generalised to route.tunnels span list (main span
+  geometry identical; scatter-exclusion invariance probe 0 disagreements
+  on 1.7 m grid). Span 2: 120 m bore, chord deviation 0.53 m. Lake dip
+  (−500,−430) mirrored in both height functions; water disc + instanced
+  viaduct piers; waterfall rock face + streak plane + foam + mist sprite
+  at (−555,−385), 92 m from track. Falls Halt (timetable:false) at
+  (−566,−481). Signs 18/30. inTunnel(span2)=true numerically.
+- Perf: run 1 red on start viewpoints (tunnel-2 uploads in start frustum
+  fringe + lake disc); span-2 complex gated 300 m, disc frustum-culled →
+  run 2 green all viewpoints (mountainApproach 174, tunnel2Interior 147,
+  fallsHalt 83, junctionMtn 304 calls). Budgets untouched. One string-only
+  panel-title fix followed the green run (counts unaffected).
+- Drive: timetable through-arm + panel/banner/minimap proven at J-Mtn
+  (screenshots inspected by lead: 18 sign, Falls Halt/Oakham buttons,
+  mountain line on minimap). Unverified in-browser: diverge throw +
+  traverse (drive started inside lock extent), tunnel2/lake/waterfall/
+  Falls visuals, lights-star in tunnel 2. Blood 24/24, build ok.
