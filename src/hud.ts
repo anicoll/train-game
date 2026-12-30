@@ -18,6 +18,7 @@ export interface HudCallbacks {
   onToggleReverse(): void;
   onLivery(index: number): void;
   onJob(accept: boolean): void;
+  onTod(index: number): void;
 }
 
 // Depot livery swatch data (Phase 3d): main supplies the palette
@@ -126,6 +127,9 @@ export class Hud {
   private liveryBtns: HTMLButtonElement[] = [];
   private liveryCache = "";
   private pauseLiveryEl: HTMLElement | null = null;
+  private todBtns: HTMLButtonElement[] = [];
+  private todHint!: HTMLElement;
+  private todCache = "";
   private stampsEl!: HTMLElement;
   private minimapEl!: HTMLElement;
   private mapSvg!: SVGSVGElement;
@@ -379,6 +383,7 @@ export class Hud {
           <b>C</b> camera &nbsp; <b>W</b> rain on/off &nbsp; <b>M</b> sound<br/>
           <b>R</b> back to last station &nbsp; <b>P</b>/<b>Esc</b> resume
         </div>
+        <div class="todWrap"><div class="todTitle">TIME OF DAY</div><div class="todBtns"><button class="todBtn" id="tod0">☀ Day</button><button class="todBtn" id="tod1">🌇 Golden</button><button class="todBtn" id="tod2">🌙 Night</button></div><p class="todHint" id="todHint"></p></div>
         <p class="credit" id="pauseLivery">Livery: Classic Teal</p>
         <div class="stamps" id="stampBook"></div>
         <p class="credit" id="pauseCore">Simulation core: starting…</p>
@@ -388,6 +393,9 @@ export class Hud {
         </div>
       </div>`;
     this.pauseLiveryEl = this.pauseEl.querySelector("#pauseLivery");
+    this.todBtns = ["#tod0", "#tod1", "#tod2"].map((s) => this.pauseEl.querySelector(s)! as HTMLButtonElement);
+    this.todBtns.forEach((b, i) => b.addEventListener("click", () => this.cb.onTod(i)));
+    this.todHint = this.pauseEl.querySelector("#todHint")!;
     this.stampsEl = this.pauseEl.querySelector("#stampBook")!;
     this.pauseEl.querySelector("#resumeBtn")!.addEventListener("click", () => this.cb.onResume());
     this.pauseEl.querySelector("#restartBtn")!.addEventListener("click", () => this.cb.onRestart());
@@ -690,6 +698,14 @@ export class Hud {
   // check-marked once visited (mask bit per station index).
   setStamps(mask: number, names: string[]): void {
     this.stampsEl.textContent = names.map((nm, i) => (mask >> i & 1 ? "✓ " : "○ ") + nm).join("\n");
+  }
+
+  setTod(index: number, locked: boolean): void {
+    const key = `${index}|${locked ? 1 : 0}`;
+    if (key === this.todCache) return;
+    this.todCache = key;
+    this.todBtns.forEach((b, i) => { b.classList.toggle("selected", i === index); b.disabled = locked; });
+    this.todHint.textContent = locked ? "Timetable rides run in daytime — choose Free Roam for golden hour and night driving." : "";
   }
 
   setLiveryName(name: string): void {

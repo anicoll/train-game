@@ -47,6 +47,17 @@ export const POSTCARDS: Array<[string, Anchor, number]> = [
   ["Falls Halt", route.stations[7].at, -2.4],
 ];
 
+// Time of day (Phase 3g, #35): preset rows are
+// [sunCol, sunI, sunWet, hemiSky, hemiGnd, hemiI, hemiWet, fogCol, fogD,
+// fogWet, zenith, horizon, groundGlow, phiDeg, thetaDeg, exposure, env, lampMul].
+// Row 0 is today's exact rig (buildSky + main rain lerp endpoints).
+type TodP = [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number];
+const TODP: TodP[] = [
+  [0xffdfae, 3.35, 1.15, 0xcfe0f2, 0x86a353, 0.34, 0.22, 0xd9dfd0, 0.0006, 0.0019, 0x204e8c, 0xdfe3d2, 0x9c9a68, 43, -128, 0.74, 0.55, 1],
+  [0xffb066, 2.5, 0.9, 0xf2c9a0, 0x8a7a52, 0.28, 0.16, 0xe8c9a8, 0.00085, 0.0021, 0x5a6fae, 0xf7c489, 0xb98a5e, 76, -112, 0.8, 0.48, 1.6],
+  [0x8fb0e8, 0.45, 0.2, 0x5a76b8, 0x2c3a34, 0.38, 0.24, 0x1c2a44, 0.0011, 0.0024, 0x0a1836, 0x35507e, 0x1c2a30, 58, -70, 1.05, 0.16, 3],
+];
+
 
 interface PassengerAnim {
   fig: THREE.Group;
@@ -155,6 +166,16 @@ export class World {
   }
   private lampGreenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 2.2, roughness: 0.4 });
   private lampAmberMat = new THREE.MeshStandardMaterial({ color: 0x332200, emissive: 0xffb03a, emissiveIntensity: 2.2, roughness: 0.4 });
+  private todLamps: Array<[THREE.MeshStandardMaterial, number]> = [];
+  private domeU: Record<string, THREE.IUniform> | null = null;
+  todLamp = 1;
+  todSunI = 3.35; todSunWet = 1.15; todHemiI = 0.34; todHemiWet = 0.22;
+  todFogD = 0.0006; todFogWet = 0.0019; todEnv = 0.55;
+  private todT = 1;
+  private _todFrom: TodP = TODP[0];
+  private _todTo: TodP = TODP[0];
+  private _ta = new THREE.Color();
+  private _tb = new THREE.Color();
 
   private scene: THREE.Scene;
   private renderer: THREE.WebGLRenderer;
@@ -162,6 +183,7 @@ export class World {
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
     this.scene = scene;
     this.renderer = renderer;
+    this.todLamps.push([this.lampGreenMat, 2.2], [this.lampAmberMat, 2.2]);
   }
 
   // Chunked build: yields between major steps so the title HUD paints and
@@ -227,6 +249,7 @@ export class World {
       }),
     );
     scene.add(dome);
+    this.domeU = (dome.material as THREE.ShaderMaterial).uniforms;
     const envScene = new THREE.Scene();
     envScene.add(makeSky(50));
     const groundDisc = new THREE.Mesh(
@@ -764,10 +787,9 @@ export class World {
     rail.rotation.x = Math.PI / 2;
     rail.position.y = ly + 1.25;
     lh.add(rail);
-    const lamp = new THREE.Mesh(
-      new THREE.SphereGeometry(0.58, 14, 12),
-      new THREE.MeshStandardMaterial({ color: 0x59471a, emissive: 0xffe9a8, emissiveIntensity: 2.2, roughness: 0.35 }),
-    );
+    const lhLampMat = new THREE.MeshStandardMaterial({ color: 0x59471a, emissive: 0xffe9a8, emissiveIntensity: 2.2, roughness: 0.35 });
+    this.todLamps.push([lhLampMat, 2.2]);
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.58, 14, 12), lhLampMat);
     lamp.position.y = ly + 1.05;
     lh.add(lamp);
     const cap = new THREE.Mesh(new THREE.ConeGeometry(1.65, 1.3, 14), redMat);
@@ -1224,7 +1246,9 @@ export class World {
       const cols = new THREE.Mesh(mergeGeoParts(colParts), std(0x39414a, 0.5, 0.6));
       cols.castShadow = true;
       g.add(cols);
-      g.add(new THREE.Mesh(mergeGeoParts(lampParts), new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffca7a, emissiveIntensity: 0.7 })));
+      const slMat = new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffca7a, emissiveIntensity: 0.7 });
+      this.todLamps.push([slMat, 0.7]);
+      g.add(new THREE.Mesh(mergeGeoParts(lampParts), slMat));
     }
     const signMat = new THREE.MeshStandardMaterial({ map: signTexture(st.name, st.color), roughness: 0.6 });
     for (const ds of [-14, -58]) {
@@ -1623,6 +1647,66 @@ export class World {
     }
   }
 
+  setTod(i: number, instant = false): void {
+    if (!this.sun || !this.hemi) return;
+    this._todFrom = this.todSnapshot();
+    this._todTo = TODP[i] ?? TODP[0];
+    this.todT = instant ? 1 : 0;
+    if (instant) this.applyTod(1);
+  }
+
+  todActive(): boolean { return this.todT < 1; }
+
+  updateTod(dt: number): void {
+    if (this.todT >= 1) return;
+    this.todT = Math.min(1, this.todT + dt / 1.5);
+    this.applyTod(this.todT);
+  }
+
+  private lcTod(c: THREE.Color, a: number, b: number, k: number): void {
+    c.lerpColors(this._ta.setHex(a), this._tb.setHex(b), k);
+  }
+
+  private todSnapshot(): TodP {
+    const phi = THREE.MathUtils.radToDeg(Math.acos(THREE.MathUtils.clamp(this.sunDir.y, -1, 1)));
+    const th = THREE.MathUtils.radToDeg(Math.atan2(this.sunDir.x, this.sunDir.z));
+    const fog = this.scene.fog as THREE.FogExp2 | null;
+    const u = this.domeU;
+    const uc = (key: string, fallback: number) => (u ? (u[key].value as THREE.Color).getHex() : fallback);
+    return [
+      this.sun.color.getHex(), this.todSunI, this.todSunWet,
+      this.hemi.color.getHex(), this.hemi.groundColor.getHex(), this.todHemiI, this.todHemiWet,
+      fog ? fog.color.getHex() : 0xd9dfd0, this.todFogD, this.todFogWet,
+      uc("zenith", 0x204e8c), uc("horizon", 0xdfe3d2), uc("groundGlow", 0x9c9a68),
+      phi, th, this.renderer.toneMappingExposure, this.todEnv, this.todLamp,
+    ];
+  }
+
+  private applyTod(kRaw: number): void {
+    const k = kRaw * kRaw * (3 - 2 * kRaw);
+    const f = this._todFrom, t = this._todTo, L = THREE.MathUtils.lerp;
+    this.lcTod(this.sun.color, f[0], t[0], k);
+    this.lcTod(this.hemi.color, f[3], t[3], k);
+    this.lcTod(this.hemi.groundColor, f[4], t[4], k);
+    const fog = this.scene.fog as THREE.FogExp2 | null;
+    if (fog) this.lcTod(fog.color, f[7], t[7], k);
+    if (this.domeU) {
+      this.lcTod(this.domeU.zenith.value as THREE.Color, f[10], t[10], k);
+      this.lcTod(this.domeU.horizon.value as THREE.Color, f[11], t[11], k);
+      this.lcTod(this.domeU.groundGlow.value as THREE.Color, f[12], t[12], k);
+    }
+    this.sunDir.setFromSphericalCoords(1, THREE.MathUtils.degToRad(L(f[13], t[13], k)), THREE.MathUtils.degToRad(L(f[14], t[14], k))).normalize();
+    this.todSunI = L(f[1], t[1], k); this.todSunWet = L(f[2], t[2], k);
+    this.todHemiI = L(f[5], t[5], k); this.todHemiWet = L(f[6], t[6], k);
+    this.todFogD = L(f[8], t[8], k); this.todFogWet = L(f[9], t[9], k);
+    this.todEnv = L(f[16], t[16], k);
+    this.todLamp = L(f[17], t[17], k);
+    for (const [m, b] of this.todLamps) m.emissiveIntensity = b * this.todLamp;
+    this.renderer.toneMappingExposure = L(f[15], t[15], k);
+    this.sun.position.copy(this._snap).addScaledVector(this.sunDir, 260);
+    this.sun.target.position.copy(this._snap);
+  }
+
   setWet(on: boolean): void {
     for (const m of this.wetMaterials) {
       m.roughness = on ? Math.max(0.12, m.roughness * 0.45) : (m === this.wetMaterials[0] ? 0.95 : m.roughness);
@@ -1636,6 +1720,7 @@ export class World {
 
   update(dt: number, trainLoc: TrainLoc, targetStation: number, signalGreen = true): void {
     this.time += dt;
+    this.updateTod(dt);
     const tp = route.posAt(trainLoc, this._tp);
     for (const g of this.branchGate) {
       const dx = tp.x - g.x;
@@ -1681,8 +1766,8 @@ export class World {
       const vis = Math.min(d1, d2) < (route.edges[rig.at.edge].kind === "main" ? 650 : 400);
       if (rig.group.visible !== vis) rig.group.visible = vis;
       if (rig.anims.length > 0) this.passengersAnimating = true;
-      rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 : 0.08;
-      rig.sigRed.emissiveIntensity = signalGreen ? 0.08 : 2.8;
+      rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 * this.todLamp : 0.08;
+      rig.sigRed.emissiveIntensity = signalGreen ? 0.08 : 2.8 * this.todLamp;
       const ringMat = rig.ring.material as THREE.MeshBasicMaterial;
       ringMat.opacity = i === targetStation ? 0.55 + 0.4 * Math.sin(this.time * 4) : 0.0;
       const sc = 1 + (i === targetStation ? 0.12 * Math.sin(this.time * 4) : 0);

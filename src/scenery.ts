@@ -231,6 +231,10 @@ export class Scenery {
   private grassMeshes: THREE.InstancedMesh[] = [];
   private cityBlocks: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
   private _gatePos = new THREE.Vector3();
+  private todLamps: Array<[THREE.MeshStandardMaterial, number]> = [];
+  private todWinMats: THREE.MeshStandardMaterial[] = [];
+  private cloudMats: THREE.SpriteMaterial[] = [];
+  private todMul = 1;
   private time = 0;
   private rainPos!: Float32Array;
 
@@ -280,7 +284,9 @@ export class Scenery {
     const rnd = mulberry32(7);
     for (let i = 0; i < 28; i++) {
       const tex = cloudTexture(20 + i);
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color: 0xfff1dd, transparent: true, opacity: 0.75, depthWrite: false, fog: false }));
+      const cm = new THREE.SpriteMaterial({ map: tex, color: 0xfff1dd, transparent: true, opacity: 0.75, depthWrite: false, fog: false });
+      this.cloudMats.push(cm);
+      const sp = new THREE.Sprite(cm);
       sp.position.set(-900 + rnd() * 1800, 150 + rnd() * 90, -900 + rnd() * 1800);
       sp.scale.set(180 + rnd() * 180, 60 + rnd() * 50, 1);
       this.clouds.push(sp);
@@ -593,6 +599,15 @@ export class Scenery {
     for (const c of this.clouds) c.visible = v;
   }
 
+  applyTod(mul: number): void {
+    this.todMul = mul;
+    for (const [m, b] of this.todLamps) m.emissiveIntensity = b * mul;
+    const w = Math.max(0, mul - 1) * 0.45;
+    for (const m of this.todWinMats) m.emissiveIntensity = w;
+    const k = Math.min(1, Math.max(0, (mul - 1) / 2));
+    for (const m of this.cloudMats) m.opacity = 0.75 * (1 - 0.65 * k);
+  }
+
   private buildTownAt(stIdx: number, houseCount: number, spread: number, seed: number, dist: number): void {
     const rnd = mulberry32(seed);
     const st2 = route.stations[stIdx];
@@ -683,11 +698,9 @@ export class Scenery {
       hedges.receiveShadow = true;
       this.group.add(hedges);
     }
-    const winInst = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.95, 1.25, 0.07),
-      new THREE.MeshStandardMaterial({ color: 0x1e2c38, roughness: 0.08, metalness: 0.1 }),
-      windowMats.length,
-    );
+    const winMat = new THREE.MeshStandardMaterial({ color: 0x1e2c38, roughness: 0.08, metalness: 0.1, emissive: 0xffca7a, emissiveIntensity: 0 });
+    this.todWinMats.push(winMat);
+    const winInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.95, 1.25, 0.07), winMat, windowMats.length);
     windowMats.forEach((m, i) => winInst.setMatrixAt(i, m));
     this.group.add(winInst);
   }
@@ -701,6 +714,7 @@ export class Scenery {
         map: skylineTexture(300 + v * 13), color: 0xb9cbdd, roughness: 0.85,
         emissive: 0x8899aa, emissiveMap: skylineTexture(300 + v * 13), emissiveIntensity: 0.22,
       });
+      this.todLamps.push([mat, 0.22]);
       const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 20);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
@@ -734,6 +748,7 @@ export class Scenery {
         map: skylineTexture(seed), color: 0xb9cbdd, roughness: 0.85,
         emissive: 0x8899aa, emissiveMap: skylineTexture(seed), emissiveIntensity: 0.22,
       });
+      this.todLamps.push([mat, 0.22]);
       const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, count);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
@@ -892,6 +907,7 @@ export class Scenery {
         map: skylineTexture(700 + v * 29), color: 0xb9cbdd, roughness: 0.85,
         emissive: 0x8899aa, emissiveMap: skylineTexture(700 + v * 29), emissiveIntensity: 0.22,
       });
+      this.todLamps.push([mat, 0.22]);
       const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat, 12);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
@@ -1022,6 +1038,7 @@ export class Scenery {
   private buildSignals(): void {
     const redMat = new THREE.MeshStandardMaterial({ color: 0x330d0b, emissive: 0xff2a1a, emissiveIntensity: 0.12, roughness: 0.4 });
     const greenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 1.5, roughness: 0.4 });
+    this.todLamps.push([redMat, 0.12], [greenMat, 1.5]);
     const ladderParts: THREE.BufferGeometry[] = [];
     for (const lx of [-0.15, 0.15]) {
       const rail = new THREE.BoxGeometry(0.045, 3.9, 0.045);
@@ -1326,7 +1343,7 @@ export class Scenery {
       const flash = Math.sin(this.time * 7) > 0;
       rig.lightMats.forEach((m, i) => {
         const on = nowActive && (((i % 2 === 0) && flash) || ((i % 2 === 1) && !flash));
-        m.emissiveIntensity = on ? 3.2 : 0.05;
+        m.emissiveIntensity = on ? 3.2 * this.todMul : 0.05;
       });
       if (xvis) for (const car of rig.cars) {
         const stopU = car.dir > 0 ? -7.2 - car.slot * 6.4 : 7.2 + car.slot * 6.4;

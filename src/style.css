@@ -95,6 +95,13 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 .keys b { background: rgba(255,255,255,0.16); border-radius: 6px; padding: 1px 7px; }
 .stamps { text-align: left; font-weight: 800; font-size: 15px; line-height: 1.55; white-space: pre-line; display: inline-block; margin: 4px auto 16px; color: #d7e6f5; }
 .stamps::before { content: "Stamp book"; display: block; font-weight: 900; letter-spacing: 1px; color: #ffd166; margin-bottom: 4px; }
+.todWrap { margin-top: 14px; }
+.todTitle { font-weight: 900; font-size: 13px; letter-spacing: 0.6px; margin-bottom: 8px; }
+.todBtns { display: flex; gap: 8px; justify-content: center; }
+.todBtn { padding: 10px 16px; border-radius: 14px; background: rgba(255,255,255,0.10); border: 2px solid rgba(255,255,255,0.22); color: #fff; font-weight: 900; font-size: 15px; }
+.todBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); border-color: #ffd166; }
+.todBtn:disabled { opacity: 0.55; }
+.todHint { margin: 8px 0 0; font-size: 12px; font-weight: 700; color: #9fc4d8; min-height: 14px; }
 
 #rainGlass { position: absolute; inset: 0; z-index: 10; pointer-events: none; opacity: 0; transition: opacity 0.6s;
   background-image:

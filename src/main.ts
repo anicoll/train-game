@@ -121,6 +121,18 @@ let bestPax = Number(localStorage.getItem("tg_best_pax") || 0);
 // startup and applied in init() before the first render.
 const liveryRaw = Number(localStorage.getItem("tg_livery") || 0);
 let liveryIndex = Number.isInteger(liveryRaw) && liveryRaw >= 0 && liveryRaw < LIVERIES.length ? liveryRaw : 0;
+// Time of day (Phase 3g): freeroam preference tg_tod (0 Day, 1
+// Golden, 2 Night); timetable forces Day without overwriting it.
+const todRaw = Number(localStorage.getItem("tg_tod") || 0);
+let todPref = Number.isInteger(todRaw) && todRaw >= 0 && todRaw < 3 ? todRaw : 0;
+let lastTodMul = -1;
+const TODTEXT = ["Daytime", "Golden hour!", "Night driving — mind the dark!"];
+function applyTodMode(): void {
+  const free = mode === "free";
+  world.setTod(free ? todPref : 0, true);
+  hud.setTod(free ? todPref : 0, !free);
+  lastTodMul = -1;
+}
 let depotToastShown = false;
 function liveryCss(n: number): string {
   return "#" + n.toString(16).padStart(6, "0");
@@ -306,6 +318,7 @@ function resetRide(): void {
   tutorialStep = mode === "timetable" && loc.edge === route.stations[0].at.edge && loc.s === route.stations[0].at.s ? 0 : -1;
   tutorialIdleT = 0;
   coachKey = "";
+  applyTodMode();
   world.resetStations();
   train.pose(loc);
 }
@@ -578,6 +591,16 @@ function buildHud(): Hud {
   onToggleReverse: () => toggleReverseMode(),
   onLivery: (i) => requestLivery(i),
   onJob: (accept) => answerJob(accept),
+  onTod: (i) => {
+    if (mode !== "free") return;
+    todPref = i;
+    localStorage.setItem("tg_tod", String(i));
+    world.setTod(i, false);
+    hud.setTod(i, false);
+    audio.ensure();
+    audio.ding();
+    hud.toast(TODTEXT[i]);
+  },
   });
 }
 
@@ -943,14 +966,18 @@ function animate(): void {
     if (bell && phase === "playing") audio.bell();
     const bellNear = phase === "playing" && route.crossings.some((c) => route.distAlongPath(loc, c.at) < 175 || route.distAlongPath(route.locBehind(loc, 74, tailLoc), c.at) < 92);
     audio.setCrossingBell(bellNear);
+  } else {
+    world.updateTod(rawDt);
   }
 
   rainAmt += ((rainOn ? 1 : 0) - rainAmt) * Math.min(1, rawDt * 1.5);
   const dry = world.tunnelDark;
-  world.sun.intensity = THREE.MathUtils.lerp(3.35, 1.15, rainAmt) * (1 - dry * 0.88);
-  world.hemi.intensity = THREE.MathUtils.lerp(0.34, 0.22, rainAmt) * (1 - dry * 0.72);
-  scene.environmentIntensity = 0.55 * (1 - dry * 0.85);
-  (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(0.0006, 0.0019, rainAmt);
+  world.sun.intensity = THREE.MathUtils.lerp(world.todSunI, world.todSunWet, rainAmt) * (1 - dry * 0.88);
+  world.hemi.intensity = THREE.MathUtils.lerp(world.todHemiI, world.todHemiWet, rainAmt) * (1 - dry * 0.72);
+  scene.environmentIntensity = world.todEnv * (1 - dry * 0.85);
+  (scene.fog as THREE.FogExp2).density = THREE.MathUtils.lerp(world.todFogD, world.todFogWet, rainAmt);
+  if (world.todActive()) shadowDirtyNow = true;
+  if (Math.abs(world.todLamp - lastTodMul) > 0.002) { lastTodMul = world.todLamp; scenery.applyTod(lastTodMul); }
   world.rainSky.value = rainAmt;
 
   updateMarker();

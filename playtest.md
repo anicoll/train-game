@@ -413,3 +413,16 @@ the clearance sweep.
   cascade tail position) → jsGzip 218,258, HUD screenshot verified
   unchanged. Blood 29/29. Enforced perf gate PASS all 21 viewpoints
   (lead run after trim; startTrackside 386 calls/297 geoms at budget).
+
+## Phase 3g: Time-of-day (2026-12-30)
+- Freeroam Day/Golden/Night presets lerping sun/hemi/fog/sky/exposure/
+  env + lamp/window emissives over 1.5 s in world.updateTod (reused
+  temps, no new lights/geometries). Day values captured from the
+  pre-change rig and reproduced bit-for-bit (settled values sampled
+  live in drive: sun #ffdfae 3.35, hemi 0.34, fog #d9dfd0, exposure
+  0.74); Golden and Night endpoints sampled likewise. Night remains
+  readable in lead-inspected screenshot (track/platform/lamps visible).
+- Pause segmented control freeroam-only; timetable forces Day (locked
+  UI + hint, tg_tod pref preserved); freeroam reload restores pref.
+  No Blood changes (29/29). Perf gate green (day counts unchanged);
+  jsGzip 219,866 (134B headroom — bundle is now tight by design).
