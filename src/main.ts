@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
-import { BloodSim, stationAssistBrake, stationStars } from "./sim";
+import { BloodSim, stationAssist, stationStars } from "./sim";
 import { gameCamera, type CamMode } from "./cameras";
 import { World } from "./world";
 import { Scenery } from "./scenery";
@@ -88,7 +88,7 @@ function stationErr(idx: number): number {
 }
 
 function inZone(idx: number): boolean {
-  return Math.abs(stationErr(idx)) <= 40;
+  return Math.abs(stationErr(idx)) <= 34;
 }
 
 function nearestStationIdx(): number {
@@ -208,7 +208,7 @@ function serveAt(idx: number): void {
   const contextual = hornedThisLeg || lightsUsedThisLeg;
   const got = blood.stars(gentle, contextual);
   stars += got;
-  const counts = world.serveStation(idx);
+  const counts = world.serveStation(idx, s);
   passengers += counts.boarded;
   servedSet.add(idx);
   hud.setStars(stars);
@@ -337,6 +337,8 @@ function updateCoach(dt: number): void {
     else if (tutorialStep === 1) { text = "Push the lever up again — feel the speed!"; target = "power"; key = "t1"; }
     else if (tutorialStep === 2) { text = "Nearly there — push the lever DOWN (back) to brake gently!"; target = "brake"; key = "t2"; }
     else if (tutorialStep === 3) { text = "You stopped! Open the DOORS — passengers are waiting!"; target = "doors"; key = "t3"; }
+  } else if (v < 0.35 && distT > 34 && distT < 170) {
+    text = "Push POWER gently to creep into the station!"; target = "power"; key = "creep";
   } else if (v > 3 && distT > 2 && distT < (v * v) / (2 * 2.2) * 1.15 + 10 && hud.brake < 0.05) {
     text = "Brake now — your station is ahead!"; target = "brake"; key = "brakenow";
   } else if (lightsOn === false && route.nearTunnelAhead(s, 110)) {
@@ -364,12 +366,17 @@ const simState = { s: 0, v: 0, accel: 0 };
 const simOut = { s: 0, v: 0, accel: 0 };
 
 function stepGame(dt: number): void {
-  const brakeCmd = stationAssistBrake(hud.brake, v, route.distAhead(s, route.stations[targetIdx].s));
+  const assist = stationAssist({
+    brake: hud.brake, power: hud.power, v,
+    signedDist: -wrapSigned(s - route.stations[targetIdx].s),
+    grade: route.gradeAt(s),
+  });
+  const brakeCmd = assist.brake;
   let remaining = dt;
   while (remaining > 0) {
     const h = Math.min(remaining, 1 / 120);
     remaining -= h;
-    let power = hud.power;
+    let power = assist.power;
     if (tutorialStep === 0 && hud.power > 0.15) { tutorialStep = 1; tutorialIdleT = 0; }
     if (tutorialStep === 1 && v > 6) { tutorialStep = 2; tutorialIdleT = 0; }
     if (tutorialStep === 0) power = Math.min(power, 0.45);
