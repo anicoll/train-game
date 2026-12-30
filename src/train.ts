@@ -3,6 +3,8 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { trainDecalTexture, dashTexture, awsTexture, cctvTexture, glowTexture } from "./textures";
 import { route } from "./track";
+import type { TrainLoc } from "./track";
+import { BRAKE_DECEL } from "./sim";
 
 const LEN = 20.2;
 const HALF = LEN / 2;
@@ -135,6 +137,7 @@ export class Train {
   private screenTex: THREE.CanvasTexture;
   private screenTimer = 0;
   private time = 0;
+  private brakeShake = 0;
   private _poseP = new THREE.Vector3();
   private _poseT = new THREE.Vector3();
   private paint = paintMat(0x14555a);
@@ -151,13 +154,21 @@ export class Train {
     this.screenCtx = sc.getContext("2d")!;
     this.screenTex = new THREE.CanvasTexture(sc);
     this.screenTex.colorSpace = THREE.SRGBColorSpace;
-    this.vehicles.push(this.buildCar(0, true, false));
-    this.vehicles.push(this.buildCar(1, false, false));
-    this.vehicles.push(this.buildCar(2, false, false));
-    this.vehicles.push(this.buildCar(3, false, true));
-    for (const v of this.vehicles) this.group.add(v);
     this.group.name = "train";
     this.drawScreen(0, 0, 0);
+  }
+
+  // Chunked build: yields between cars so init stays responsive.
+  async build(yieldFrame: () => Promise<void>): Promise<void> {
+    const specs: Array<[number, boolean, boolean]> = [
+      [0, true, false], [1, false, false], [2, false, false], [3, false, true],
+    ];
+    for (const [idx, frontCab, rearCab] of specs) {
+      const car = this.buildCar(idx, frontCab, rearCab);
+      this.vehicles.push(car);
+      this.group.add(car);
+      await yieldFrame();
+    }
   }
 
   private glassMat(): THREE.MeshPhysicalMaterial {
@@ -595,11 +606,13 @@ export class Train {
     car.add(cabLight);
   }
 
-  pose(sLoco: number): void {
+  private _poseLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
+
+  pose(loc: TrainLoc): void {
     for (let i = 0; i < this.vehicles.length; i++) {
-      const s = route.wrap(sLoco + this.offsets[i]);
-      const p = route.posAt(s, this._poseP);
-      const t = route.tanAt(s, this._poseT);
+      const vLoc = route.locAhead(loc, this.offsets[i], this._poseLoc);
+      const p = route.posAt(vLoc, this._poseP);
+      const t = route.tanAt(vLoc, this._poseT);
       const v = this.vehicles[i];
       v.position.set(p.x, p.y + 0.45, p.z);
       v.rotation.order = "YXZ";
@@ -619,6 +632,16 @@ export class Train {
       const side = Math.sign(d.home.x) || 1;
       d.mesh.position.x = d.home.x + side * this.doorOpenAmt * 0.09;
       d.mesh.position.z = d.home.z - this.doorOpenAmt * 1.05;
+    }
+    // Cab shake from harsh braking: scales with decel overage past the
+    // gentle band (1.4 m/s^2), decays smoothly, kept tiny.
+    const decel = brake * BRAKE_DECEL;
+    const over = Math.max(0, decel - 1.4);
+    this.brakeShake = Math.max(over * 0.004, this.brakeShake * Math.exp(-dt * 3));
+    if (this.cabGroup) {
+      const sh = this.brakeShake;
+      this.cabGroup.position.y = Math.sin(this.time * 47) * sh * 0.6;
+      this.cabGroup.rotation.z = Math.sin(this.time * 39) * sh;
     }
     if (this.powerLever) this.powerLever.rotation.x = -0.5 + power * 0.9;
     if (this.brakeLever) this.brakeLever.rotation.x = 0.5 - brake * 0.9;

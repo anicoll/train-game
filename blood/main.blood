@@ -1,5 +1,7 @@
 namespace trainsim
 
+const BRAKE_DECEL: f64 = 2.8
+
 @derive(Copy)
 pub struct StepOut {
     s: f64
@@ -7,30 +9,111 @@ pub struct StepOut {
     accel: f64
 }
 
-pub fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
+// Signed canonical velocity physics (ABI 4). u is velocity along the
+// edge canonical direction (a->b); grade is the canonical grade (rise
+// per metre a->b), so gravity acts on the canonical axis regardless of
+// motion sign. reverse01 > 0.5 selects reverse mode: lever-up power
+// drives u negative, capped at -2.5 m/s. speed_limit 0 means the
+// legacy 30 m/s forward headroom. With reverse off this is identical
+// to the Phase 1 physics (u >= 0 clamp, forward headroom vs limit).
+pub fn physics_signed(dt: f64, power: f64, brake: f64, doors: f64, s: f64, u: f64, grade: f64, track_len: f64, reverse01: f64, speed_limit: f64) -> StepOut {
+    let limit: f64 = if speed_limit > 0.0 { speed_limit } else { 30.0 }
+    let reverse: bool = reverse01 > 0.5
     let eff_power: f64 = if brake > 0.02 || doors > 0.5 { 0.0 } else { power }
-    let headroom: f64 = if v >= 30.0 { 0.0 } else { 1.0 - v / 30.0 }
-    let tractive: f64 = eff_power * 1.15 * headroom
-    let drag: f64 = 0.0035 * v * v + 0.015 * v
+    let tractive: f64 = if reverse {
+        let rm: f64 = if u < 0.0 { -u } else { 0.0 }
+        let rh: f64 = if rm >= 2.5 { 0.0 } else { 1.0 - rm / 2.5 }
+        -eff_power * 1.15 * rh
+    } else {
+        let headroom: f64 = if u >= limit { 0.0 } else { 1.0 - u / limit }
+        eff_power * 1.15 * headroom
+    }
+    let drag: f64 = if u >= 0.0 { 0.0035 * u * u + 0.015 * u } else { -0.0035 * u * u + 0.015 * u }
     let grade_accel: f64 = -9.81 * grade
-    let accel: f64 = tractive - drag + grade_accel
-    if v > 0.0 {
-        accel -= brake * 1.5
+    let brake_accel: f64 = if u > 0.0 { -brake * BRAKE_DECEL } else { if u < 0.0 { brake * BRAKE_DECEL } else { 0.0 } }
+    let accel: f64 = tractive - drag + grade_accel + brake_accel
+    let u2raw: f64 = u + accel * dt
+    let u2a: f64 = if brake > 0.05 && u != 0.0 && ((u > 0.0 && u2raw < 0.0) || (u < 0.0 && u2raw > 0.0)) { 0.0 } else { u2raw }
+    let u2: f64 = if reverse {
+        if u2a < -2.5 { -2.5 } else { u2a }
+    } else {
+        if u2a < 0.0 { 0.0 } else { u2a }
     }
-    let v2: f64 = v + accel * dt
-    if brake > 0.05 && v > 0.0 && v2 < 0.0 {
-        v2 = 0.0
+    let s2raw: f64 = s + u2 * dt
+    let s2: f64 = if track_len > 0.0 {
+        if s2raw >= track_len { s2raw - track_len } else { if s2raw < 0.0 { s2raw + track_len } else { s2raw } }
+    } else { s2raw }
+    StepOut { s: s2, v: u2, accel: accel }
+}
+
+priv fn physics(dt: f64, power: f64, brake: f64, doors: f64, s: f64, v: f64, grade: f64, track_len: f64) -> StepOut {
+    physics_signed(dt, power, brake, doors, s, v, grade, track_len, 0.0, 0.0)
+}
+
+pub fn stopping_distance(v: f64, grade: f64, brake_level: f64) -> f64 {
+    if v <= 0.0 {
+        return 0.0
     }
-    if v2 < 0.0 {
-        v2 = 0.0
-    }
-    let s2: f64 = s + v2 * dt
-    if track_len > 0.0 {
-        if s2 >= track_len {
-            s2 -= track_len
+    loop (i: u64 = 0, vv: f64 = v, dist: f64 = 0.0) {
+        if vv <= 0.0 {
+            break dist
         }
+        if i >= 8000 {
+            break 4000.0
+        }
+        let drag: f64 = 0.0035 * vv * vv + 0.015 * vv
+        let accel: f64 = -drag - 9.81 * grade - brake_level * BRAKE_DECEL
+        let v2: f64 = vv + accel * 0.05
+        if brake_level > 0.05 && vv > 0.0 && v2 < 0.0 {
+            v2 = 0.0
+        }
+        if v2 < 0.0 {
+            v2 = 0.0
+        }
+        let dist2: f64 = dist + v2 * 0.05
+        if dist2 >= 4000.0 {
+            break 4000.0
+        }
+        continue(i + 1, v2, dist2)
     }
-    StepOut { s: s2, v: v2, accel: accel }
+}
+
+@derive(Copy)
+pub struct AssistOut {
+    brake: f64
+    power: f64
+}
+
+pub fn station_assist(brake: f64, power: f64, v: f64, signed_dist: f64, grade: f64) -> AssistOut {
+    if brake > 0.02 && v > 0.3 && signed_dist < 300.0 && signed_dist > -80.0 {
+        let rem: f64 = if signed_dist - 2.0 > 1.0 { signed_dist - 2.0 } else { 1.0 }
+        let a_des: f64 = v * v / (2.0 * rem)
+        let drag_est: f64 = 0.0035 * v * v + 0.015 * v
+        let grade_decel: f64 = 9.81 * grade
+        let net: f64 = a_des - drag_est - grade_decel
+        if net >= 0.0 {
+            let b: f64 = if net / BRAKE_DECEL < 1.0 { net / BRAKE_DECEL } else { 1.0 }
+            return AssistOut { brake: b, power: 0.0 }
+        }
+        let headroom: f64 = if v >= 30.0 { 0.01 } else { 1.0 - v / 30.0 }
+        let p: f64 = if -net / (1.15 * headroom) < 1.0 { -net / (1.15 * headroom) } else { 1.0 }
+        return AssistOut { brake: 0.0, power: p }
+    }
+    AssistOut { brake: brake, power: power }
+}
+
+pub fn harsh_band(peak_brake_decel: f64) -> i32 {
+    if peak_brake_decel < 1.4 {
+        return 0
+    }
+    if peak_brake_decel < 2.2 {
+        return 1
+    }
+    2
+}
+
+pub fn emergency_release(v: f64, brake_cmd: f64, power_cmd: f64, latched: bool) -> bool {
+    latched && v <= 0.05 && brake_cmd <= 0.02 && power_cmd <= 0.02
 }
 
 pub fn station_stars(flags: i32) -> i32 {
@@ -54,14 +137,154 @@ pub fn tg_version() -> i32 {
     26
 }
 
+@export("tg_abi")
+pub fn tg_abi() -> i32 {
+    4
+}
+
+@derive(Copy)
+pub struct RevLimit {
+    reverse01: f64
+    speed_limit: f64
+}
+
+// ABI 4 append-only tg_step inputs: slot 12 = reverse01, slot 13 =
+// speedLimit (0 = legacy 30). Length-checked before indexing: a
+// 12-slot (ABI 3) buffer still works and reads as reverse off,
+// limit 0 (legacy). A 13-slot buffer reads reverse but limit 0.
+pub fn reverse_limit(buf: [f32]) -> RevLimit {
+    let reverse01: f64 = if buf.len() >= 13 { buf[12].to_f64() } else { 0.0 }
+    let speed_limit: f64 = if buf.len() >= 14 { buf[13].to_f64() } else { 0.0 }
+    RevLimit { reverse01: reverse01, speed_limit: speed_limit }
+}
+
 @export("tg_step")
 pub fn tg_step(mut buf: [f32]) -> i32 {
-    let out: StepOut = physics(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[6].to_f64(), buf[3].to_f64(), buf[4].to_f64(), buf[5].to_f64(), buf[7].to_f64())
+    if buf.len() < 12 {
+        return 0
+    }
+    let rl: RevLimit = reverse_limit(buf)
+    let out: StepOut = physics_signed(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[6].to_f64(), buf[3].to_f64(), buf[4].to_f64(), buf[5].to_f64(), buf[7].to_f64(), rl.reverse01, rl.speed_limit)
     buf[8] = out.s.to_f32()
     buf[9] = out.v.to_f32()
     buf[10] = out.accel.to_f32()
     buf[11] = 26.0
     1
+}
+
+@export("tg_stop")
+pub fn tg_stop(mut buf: [f32]) -> i32 {
+    if buf.len() < 3 {
+        return 0
+    }
+    let d: f64 = stopping_distance(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64())
+    buf[0] = d.to_f32()
+    1
+}
+
+@export("tg_assist")
+pub fn tg_assist(mut buf: [f32]) -> i32 {
+    if buf.len() < 5 {
+        return 0
+    }
+    let a: AssistOut = station_assist(buf[0].to_f64(), buf[1].to_f64(), buf[2].to_f64(), buf[3].to_f64(), buf[4].to_f64())
+    buf[0] = a.brake.to_f32()
+    buf[1] = a.power.to_f32()
+    1
+}
+
+@export("tg_harsh")
+pub fn tg_harsh(peak: f32) -> i32 {
+    harsh_band(peak.to_f64())
+}
+
+@export("tg_emerg")
+pub fn tg_emerg(v: f32, brake_cmd: f32, power_cmd: f32, latched: i32) -> i32 {
+    if emergency_release(v.to_f64(), brake_cmd.to_f64(), power_cmd.to_f64(), latched == 1) {
+        return 1
+    }
+    0
+}
+
+// Switch throw gate (Phase 2b1, ABI stays 4, append-only exports):
+// a throw applies only when the train is not locked over the node
+// and the junction is actionable (within 300 m ahead in the facing
+// direction, or the spur-entry switch while on the spur — the host
+// folds that exception into dist_ahead_ok).
+priv fn can_throw(locked: bool, dist_ahead_ok: bool) -> bool {
+    !locked && dist_ahead_ok
+}
+
+// Reverse-mode gate: toggles only at standstill on spur edges.
+// edge_kind codes: 0 main, 1 branch, 2 spur. facing_speed is the
+// signed facing velocity (canonical velocity x facing dir).
+// Standstill band +-0.05 m/s (same tolerance as emergency_release):
+// under full brake on a downhill grade the physics creep clamp
+// oscillates around ~0.001 m/s and never sits at exact 0.0.
+pub fn reverse_allowed(edge_kind: i32, facing_speed: f64) -> bool {
+    edge_kind == 2 && facing_speed <= 0.05 && facing_speed >= -0.05
+}
+
+// Automatic routing choice: returns 0 = set through, -1 = manual.
+// Timetable mode auto-sets through well before arrival; freeroam is
+// manual only.
+priv fn auto_route(mode_timetable: bool) -> i32 {
+    if mode_timetable {
+        0
+    } else {
+        -1
+    }
+}
+
+// Junction-ahead warning gate (Phase 2b2, ABI stays 4, append-only
+// exports): warn once an approach is inside the 200 m prompt band on
+// the facing path. dist_facing is the signed facing distance to the
+// switch node (host: nextJunction dist); in_range says a junction is
+// ahead on the facing path at all. Distances <= 0 (at/past the node)
+// and > 200 stay silent; the host owns the once-per-approach latch.
+pub fn junction_warn(dist_facing: f64, in_range: bool) -> bool {
+    in_range && dist_facing > 0.0 && dist_facing <= 200.0
+}
+
+// Overspeed band (Phase 2b2): 0 = at or under limit + 1 m/s tolerance,
+// 1 = over. limit <= 0 means the legacy 30 m/s main-line limit. Speed
+// is the facing speed magnitude (host passes |u| with dir handled).
+pub fn overspeed_band(speed: f64, limit: f64) -> i32 {
+    let lim: f64 = if limit > 0.0 { limit } else { 30.0 }
+    if speed > lim + 1.0 {
+        1
+    } else {
+        0
+    }
+}
+
+@export("tg_jwarn")
+pub fn tg_jwarn(dist_facing: f32, in_range: i32) -> i32 {
+    if junction_warn(dist_facing.to_f64(), in_range == 1) {
+        return 1
+    }
+    0
+}
+
+@export("tg_over")
+pub fn tg_over(speed: f32, limit: f32) -> i32 {
+    overspeed_band(speed.to_f64(), limit.to_f64())
+}
+
+@export("tg_switch")
+pub fn tg_switch(locked: i32, dist_ahead_ok: i32) -> i32 {
+    if can_throw(locked == 1, dist_ahead_ok == 1) {
+        return 1
+    }
+    0
+}
+
+@export("tg_rev")
+pub fn tg_rev(edge_kind: i32, facing_speed: f32) -> i32 {
+    if reverse_allowed(edge_kind, facing_speed.to_f64()) {
+        return 1
+    }
+    0
 }
 
 pub fn main() -> u8 {
@@ -104,4 +327,211 @@ test "station stars" {
     assert station_stars(0) == 1
     assert station_stars(3) == 3
     assert station_stars(1) == 2
+}
+
+test "abi and version pins" {
+    assert tg_version() == 26
+    assert tg_abi() == 4
+}
+
+test "signed legacy stop band from 30" {
+    let landed: f64 = loop (i: u64 = 0, sv: f64 = 0.0, uu: f64 = 30.0) {
+        if uu == 0.0 && i > 0 {
+            break sv
+        }
+        if i >= 4000 {
+            break sv
+        }
+        let out: StepOut = physics_signed(0.05, 0.0, 1.0, 0.0, sv, uu, 0.0, 0.0, 0.0, 0.0)
+        continue(i + 1, out.s, out.v)
+    }
+    assert landed > 90.0 && landed < 112.0
+    let legacy: StepOut = physics(0.5, 0.7, 0.0, 0.0, 100.0, 12.0, 0.01, 2000.0)
+    let signed: StepOut = physics_signed(0.5, 0.7, 0.0, 0.0, 100.0, 12.0, 0.01, 2000.0, 0.0, 0.0)
+    assert legacy.v == signed.v && legacy.s == signed.s && legacy.accel == signed.accel
+}
+
+test "reverse accelerates and caps at 2.5" {
+    let one: StepOut = physics_signed(1.0, 1.0, 0.0, 0.0, 500.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    assert one.v < -0.8
+    let fin: f64 = loop (i: u64 = 0, uu: f64 = 0.0) {
+        if i >= 1000 {
+            break uu
+        }
+        let out: StepOut = physics_signed(0.05, 1.0, 0.0, 0.0, 0.0, uu, 0.0, 0.0, 1.0, 0.0)
+        continue(i + 1, out.v)
+    }
+    assert fin >= -2.5 && fin < -2.2
+    let steep: f64 = loop (i: u64 = 0, uu: f64 = 0.0) {
+        if i >= 1000 {
+            break uu
+        }
+        let out: StepOut = physics_signed(0.05, 1.0, 0.0, 0.0, 0.0, uu, 0.1, 0.0, 1.0, 0.0)
+        continue(i + 1, out.v)
+    }
+    assert steep == -2.5
+}
+
+test "reverse brake stops without creep" {
+    let b1: StepOut = physics_signed(1.0, 0.0, 1.0, 0.0, 500.0, -1.0, 0.0, 0.0, 1.0, 0.0)
+    assert b1.v == 0.0
+    let b2: StepOut = physics_signed(0.05, 0.0, 1.0, 0.0, b1.s, b1.v, 0.0, 0.0, 1.0, 0.0)
+    assert b2.v == 0.0 && b2.s == b1.s
+    let f1: StepOut = physics_signed(1.0, 0.0, 1.0, 0.0, 500.0, 1.0, 0.0, 0.0, 1.0, 0.0)
+    assert f1.v == 0.0
+}
+
+test "forward limit headroom at 18" {
+    let atlim: StepOut = physics_signed(0.1, 1.0, 0.0, 0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 18.0)
+    assert atlim.v > 17.8 && atlim.v < 17.92
+    let lim30: StepOut = physics_signed(0.1, 1.0, 0.0, 0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 0.0)
+    assert lim30.v > atlim.v
+    let expl30: StepOut = physics_signed(0.1, 1.0, 0.0, 0.0, 0.0, 18.0, 0.0, 0.0, 0.0, 30.0)
+    assert expl30.v == lim30.v
+}
+
+test "step buffer length guard" {
+    let rl12: RevLimit = reverse_limit([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert rl12.reverse01 == 0.0 && rl12.speed_limit == 0.0
+    let rl13: RevLimit = reverse_limit([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    assert rl13.reverse01 == 1.0 && rl13.speed_limit == 0.0
+    let rl14: RevLimit = reverse_limit([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 18.0])
+    assert rl14.reverse01 == 1.0 && rl14.speed_limit == 18.0
+}
+
+test "stopping distance bands" {
+    let d30: f64 = stopping_distance(30.0, 0.0, 1.0)
+    assert d30 > 90.0 && d30 < 112.0
+    let d30e: f64 = stopping_distance(30.0, 0.0, 1.5)
+    assert d30e > 68.0 && d30e < 84.0
+    let d30h: f64 = stopping_distance(30.0, 0.0, 0.5)
+    assert d30h > 138.0 && d30h < 168.0
+    let d10: f64 = stopping_distance(10.0, 0.0, 1.0)
+    assert d10 > 13.0 && d10 < 19.0
+    assert stopping_distance(0.0, 0.0, 1.0) == 0.0
+    let ddown: f64 = stopping_distance(30.0, -0.02, 1.0)
+    let dup: f64 = stopping_distance(30.0, 0.04, 1.0)
+    assert ddown > d30 && d30 > dup
+}
+
+test "coast decelerates on drag alone" {
+    let out: StepOut = physics(1.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 2000.0)
+    assert out.v < 10.0 && out.v > 9.3
+    assert out.s > 9.0
+    let dcoast: f64 = stopping_distance(10.0, 0.0, 0.0)
+    assert dcoast == 4000.0
+}
+
+test "hill hold at standstill" {
+    let up: StepOut = physics(1.0, 0.0, 0.0, 0.0, 500.0, 0.0, 0.03, 2000.0)
+    assert up.v == 0.0 && up.s == 500.0
+    let flat: StepOut = physics(1.0, 0.0, 0.0, 0.0, 500.0, 0.0, 0.0, 2000.0)
+    assert flat.v == 0.0 && flat.s == 500.0
+    let down: StepOut = physics(1.0, 0.0, 0.0, 0.0, 500.0, 0.0, -0.03, 2000.0)
+    assert down.v > 0.2
+}
+
+test "assist lands on the station point" {
+    let landed: f64 = loop (i: u64 = 0, sv: f64 = 0.0, vv: f64 = 30.0) {
+        if vv == 0.0 && i > 0 {
+            break sv
+        }
+        if i >= 4000 {
+            break sv
+        }
+        let a: AssistOut = station_assist(1.0, 0.0, vv, 300.0 - sv, 0.0)
+        let out: StepOut = physics(0.05, a.power, a.brake, 0.0, sv, vv, 0.0, 100000.0)
+        continue(i + 1, out.s, out.v)
+    }
+    let err: f64 = landed - 300.0
+    assert err > -34.0 && err < 34.0
+    assert err > -5.0 && err < 5.0
+}
+
+test "harsh bands" {
+    assert harsh_band(0.0) == 0
+    assert harsh_band(1.39) == 0
+    assert harsh_band(1.4) == 1
+    assert harsh_band(2.19) == 1
+    assert harsh_band(2.2) == 2
+    assert harsh_band(4.2) == 2
+}
+
+test "switch throw truth table" {
+    assert !can_throw(false, false)
+    assert can_throw(false, true)
+    assert !can_throw(true, false)
+    assert !can_throw(true, true)
+    assert tg_switch(0, 0) == 0
+    assert tg_switch(0, 1) == 1
+    assert tg_switch(1, 0) == 0
+    assert tg_switch(1, 1) == 0
+}
+
+test "reverse gate truth table" {
+    assert reverse_allowed(2, 0.0)
+    assert reverse_allowed(2, 0.04)
+    assert reverse_allowed(2, -0.04)
+    assert !reverse_allowed(2, 0.5)
+    assert !reverse_allowed(2, -1.0)
+    assert !reverse_allowed(0, 0.0)
+    assert !reverse_allowed(1, 0.0)
+    assert !reverse_allowed(0, 2.0)
+    assert tg_rev(2, 0.0) == 1
+    assert tg_rev(2, 0.25) == 0
+    assert tg_rev(0, 0.0) == 0
+    assert tg_rev(1, 0.0) == 0
+}
+
+test "auto route choice" {
+    assert auto_route(true) == 0
+    assert auto_route(false) == -1
+}
+
+test "junction warn truth table" {
+    assert junction_warn(200.0, true)
+    assert junction_warn(150.0, true)
+    assert junction_warn(0.5, true)
+    assert !junction_warn(200.1, true)
+    assert !junction_warn(300.0, true)
+    assert !junction_warn(0.0, true)
+    assert !junction_warn(-5.0, true)
+    assert !junction_warn(100.0, false)
+    assert !junction_warn(0.0, false)
+    assert tg_jwarn(200.0, 1) == 1
+    assert tg_jwarn(199.0, 1) == 1
+    assert tg_jwarn(200.5, 1) == 0
+    assert tg_jwarn(0.0, 1) == 0
+    assert tg_jwarn(100.0, 0) == 0
+    assert tg_jwarn(100.0, 2) == 0
+}
+
+test "overspeed band" {
+    assert overspeed_band(0.0, 18.0) == 0
+    assert overspeed_band(18.0, 18.0) == 0
+    assert overspeed_band(19.0, 18.0) == 0
+    assert overspeed_band(19.1, 18.0) == 1
+    assert overspeed_band(25.0, 18.0) == 1
+    assert overspeed_band(30.0, 30.0) == 0
+    assert overspeed_band(31.0, 30.0) == 0
+    assert overspeed_band(31.1, 30.0) == 1
+    assert overspeed_band(31.0, 0.0) == 0
+    assert overspeed_band(31.1, 0.0) == 1
+    assert overspeed_band(-3.0, 18.0) == 0
+    assert tg_over(19.0, 18.0) == 0
+    assert tg_over(20.0, 18.0) == 1
+    assert tg_over(31.1, 30.0) == 1
+    assert tg_over(10.0, 30.0) == 0
+}
+
+test "emergency release truth table" {
+    assert emergency_release(0.0, 0.0, 0.0, true)
+    assert emergency_release(0.05, 0.02, 0.02, true)
+    assert !emergency_release(0.0, 0.0, 0.0, false)
+    assert !emergency_release(0.06, 0.0, 0.0, true)
+    assert !emergency_release(0.0, 0.03, 0.0, true)
+    assert !emergency_release(1.0, 0.0, 0.0, true)
+    assert !emergency_release(0.0, 1.5, 0.0, true)
+    assert !emergency_release(0.0, 0.0, 0.03, true)
+    assert !emergency_release(0.0, 0.0, 1.0, true)
 }

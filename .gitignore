@@ -6,4 +6,9 @@ blood/.blood-store/
 *.log
 public/sim.wasm
 .npm-cache/
+.blood-browser/
+.bb-deps/
+.create-issues.py
+.issue-nums*.txt
+.issue-epic.txt
 assets/incoming/

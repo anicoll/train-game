@@ -165,3 +165,169 @@ Not verified by driving in-browser: headless SwiftShader runs ~1.2 fps
 in the probe; stopping accuracy is instead verified numerically above
 with the exact sim formulas, and station alignment by stopped shots +
 the clearance sweep.
+
+## Expansion setup (2026-12-30, branch feat/freeroam-expansion)
+- Interrogation probes (WASM vs TS mirror byte-identical at C=1.5): stop from
+  30 m/s = 147.9 m flat / 170.6 m at −0.036 grade; C=2.6 → 106.2 m; C=3.0 →
+  96.5 m. Late engage boundary (30 m/s): 125 m @1.5, 70 m @3.0. Stale assist
+  divisor stops 4–14 m short at real stations. Full findings in direction.md.
+- Blood Browser 0.1.12 installed project-locally (`.blood-browser/`, SHA-256
+  verified by its installer, no PATH/rc edits). CDP over playwright-core works
+  with `NO_PROXY=127.0.0.1,localhost` (sandbox proxy otherwise breaks loopback
+  discovery). WebGL2 context: present. Game drive: main module script execution
+  timed out during synchronous world/scenery build — title HUD never appeared,
+  screenshot blank dark. Conclusion: Blood Browser is not yet able to drive
+  this game; needs chunked async init (#15). Chromium remains render authority.
+- Machine at probe time: 6 cores, load average 17 (busy) — perf numbers taken
+  now must be repeated on a quieter machine before acting on them.
+
+## Foundation unit (2026-12-30, commit 89f2d10)
+- Exact spatial grid for nearestTrack: parity probe 65,920 random points,
+  0 mismatches vs brute force (exact d/y/s). Near-track queries ~2× faster;
+  far queries fall back to bounded brute force.
+- Chunked async init: HUD/title paints first (Play disabled, loading label),
+  rAF yields between World/Scenery/Train build steps; `__trainGame` still
+  published only when built. Instrumented page-time: HUD 253 ms, PMREM env
+  ~3.1 s (largest step), terrain 423 ms, scenery ~700 ms, complete ~4.9 s.
+  Wall time-to-ready in Chromium gate ~11–18 s/viewpoint under load 5–7
+  (SwiftShader first frames dominate; fps/timing inconclusive).
+- Perf gate hardened without raising budgets: dist-size checks (JS gzip
+  ≤220kB, raw ≤800kB, total ≤24MB — measured 199kB/727kB/21.7MB), chase +
+  trackside viewpoints (363 calls/214,101 tris chase measured), ready-time
+  reporting, report-only ladder/CPU-throttle sample (terminated unverified
+  under load; enforced exit not yet recorded — counts at all 8 viewpoints
+  within existing/new budgets in the report-only run).
+- Blood Browser: title + loading label now paint, but first render times
+  out (software WebGL draw limits; shader VALIDATE_STATUS false). Harness
+  `scripts/blood-browser-drive.mjs` reports UNSUPPORTED exit — honest
+  verdict, Chromium remains render/perf authority. Title screenshot ≠
+  playable evidence.
+- Lead re-verified: `npm run build` ok, `blood test` 7/7. Phases 1–3 not
+  yet implemented; no gameplay change in this unit.
+
+## Phase 1: Blood logic + stronger brakes (2026-12-30)
+- Blood: BRAKE_DECEL 2.8, stopping_distance, station_assist moved in,
+  harsh_band, emergency_release (both-levers-neutral rule after lead review
+  caught held-power auto-release), tg_abi=3 (tg_version stays 26), slots
+  0–11 frozen, new exports length-checked + ffi.symbols registered.
+  TS mirrors identical; WASM tg_step gated on abi≥2, tg_emerg on abi≥3 —
+  stale local sim.wasm falls back to mirror with honest HUD label.
+- Lead oracle on shipped WASM (old brake×1.5 scaled inputs): service stop
+  30 m/s = 101.1 m flat / 110.4 m downhill; emergency = 76.1 m; assist
+  landing error ≤0.3 m on grades −0.036/0/+0.036. Blood tests 14/14.
+- Browser drives (Chromium/SwiftShader): marker visible moving (amber),
+  hidden at standstill; emergency latch stops train, stays latched with
+  power held (15 samples), releases at neutral, drives away; Shift works;
+  zero page errors. Full-speed station-stop + green marker + harsh toast
+  rows unverified in-browser (SwiftShader reached only ~21 km/h);
+  pinned numerically by Blood assist-landing test + parity probe (≤1.4%).
+  New WASM exports verified via blood test only (no local wasm-ld; CI
+  rebuilds). Blood Browser remains UNSUPPORTED (foundation verdict).
+- Perf gate: first enforced run timed out all viewpoints under rising load
+  (3.9/6.5/7.4, ready-timeout only); rerun at load 1.5/2.6/5.2 PASSED all
+  8 viewpoints, counts identical to foundation (337 calls / 201,024 tris
+  at start). Ladder-on 4× CPU sample reached tier 4 (SwiftShader fps
+  inconclusive for real GPU). ReadyMs 8.0–11.5 s under SwiftShader.
+
+## Phase 2a: track graph migration + ABI 4 physics bridge (2026-12-30)
+- Loop re-expressed as 6 interval edges / 6 nodes (4 stations + J-East and
+  rejoin placeholders) over the same curve; runtime state TrainLoc
+  {edge,s,dir} + signed u; substep clamps to edge remainder and transfers
+  inside the 1/120 loop. Scalar route.* survives only as build-time shim.
+- Blood ABI 4: tg_step slots 12=reverse, 13=speedLimit (length-checked,
+  56 B buffer); signed-v physics with reverse cap 2.5 m/s and per-edge
+  limit headroom; legacy equivalence pinned (101.09 m stop from 30 m/s).
+  Blood tests 19/19. Host gates tg_step ≥4, tg_emerg ≥3, others ≥2.
+- heightAtU seam fixed (2π-integer frequencies): seam jump 1.3e-15,
+  max |grade| 0.0375 (was 0.348 spike). Perf gate: all 8 viewpoints OK,
+  start −1 call / −40 tris vs Phase 1 (seam scatter delta), budgets untouched.
+- Chromium drive: Oakham approach → brake-to-stop in green zone → doors
+  serve ★+1, 5 passengers; marker visible in chase; zero page errors.
+  Unverified: ABI4 WASM in-browser (mirror path; CI rebuilds), green
+  marker colour row, real-GPU timing.
+
+## Phase 2b1: Eastfield switch branch + depot spur (2026-12-30)
+- Topology: J-East switch at master s≈717 (through via Riverton 548 m vs
+  diverge branch 449 m to rejoin s≈1264), Eastfield station on branch
+  (timetable:false; win follows explicit 4-station itinerary), branch
+  grade max 0.02, limit 18. Sunnybrook switch to 122.8 m depot spur
+  (buffer stop), reverse cap 2.5 m/s Blood-gated at standstill (±0.05 band).
+- Switch-aware walks proven numerically (locks at J−50/past+30, behind-
+  string rope across crossings and reverse-out to main edge s485.3,
+  optimistic vs selected distances). Blood 22/22 (switch/reverse/auto
+  truth tables; tg_switch/tg_rev feature-detected, abi stays 4).
+- Perf: first run breached start tris (207,506 > 203,800) + oakham from
+  branch geometry in view; fixed by halving tuft density within 650 m of
+  Sunnybrook (−11.5k tris at start), budgets untouched. Gate then passes
+  all viewpoints; branch viewpoints report-only (eastfield 213 calls/
+  105k tris, junctionEast 261/143k, depotSpur 148/90k). JS 209kB gzip.
+- Browser smoke (zero errors): branch viewpoint renders Eastfield
+  platform/track; route panel labels correct; diverge throw applied;
+  REVERSE button engages at standstill, lever-up drives u<0.
+  Unverified in-browser: full traversals (Eastfield stop+serve, Riverton
+  through stop, locked-throw in motion, timetable auto-through drive,
+  spur full cycle) — SwiftShader dilates ~16×; substituted with numeric
+  graph-walk + Blood evidence. Critic waves must drive these for real.
+
+## Phase 2b2: minimap, junction warnings, speed signs (2026-12-30)
+- Route minimap HUD: prerendered SVG from edge samples (stations solid =
+  timetable, Eastfield hollow), junction dots green/amber by selection,
+  train dot at 10 Hz. Junction banner at ≤200 m with destination preview
+  following live selection; ding once per approach. Blood junction_warn +
+  overspeed_band truth tables (24/24 total).
+- Speed signs: '18' roundel 45 m before J-East diverge side, '30' at
+  rejoin merge; shared geometry/materials, no new lights. Overspeed:
+  danger speedo + LIMIT badge + rising-edge toast (Blood-pinned;
+  unverified in-browser — SwiftShader reached only 5.8 m/s in 150 s).
+- Chromium drive: minimap visible cab+chase, dot moves, banner flips
+  Riverton→Eastfield on ArrowLeft at ~180 m, signs legible in cab shots.
+  Perf gate: all 11 viewpoints within budgets (start 342 calls/196k tris;
+  junctionEast 261; eastfield 216). Phase 2 traversals still owe critic
+  waves a real drive (see 2b1 note).
+
+## Phase 3a: City branch (2026-12-30)
+- Topology: J-City switch at master s=655; city edge 1,369 m (limit 22)
+  from J-City to Riverton merge, heights −1.93 → +8.37 → +2.67, grade max
+  0.0191, kink 17.3°/10 m, no self-intersection. City Central at apex
+  (622.9, 6.5, −493.3) side −1 facing skyline, timetable:true (itinerary
+  now 5 stations; win = serve all five). 8 viaduct piers, 2×12 city
+  blocks ≥56 m from track. Minimap auto-includes the edge (10 polylines).
+- Perf journey (budgets never raised): first gate RED — start calls,
+  oakham (370 calls/204k tris), village geoms, junctionEast. Fix round:
+  city distance gate 550→250 m (chunks/signs/switch rigs/piers/blocks),
+  rail+blade merges, Oakham 400 m scatter disc cut + canopy 20% within
+  350 m, Sunnybrook tufts 20%. Lead fix: counted-skip (not redistributed)
+  disc-cut for cones/cards/bushes cured tunnelInterior +166 tris.
+  Harness fix: perf script relaunches Chromium on failed load and bounds
+  every CDP call (long runs lost the GPU/renderer session after
+  startChase; trackside MEASURE needs 60 s under shader compile).
+  Final enforced run PASS all 14 viewpoints (start 302 calls/139,670 tris,
+  oakham 314/147,187, tunnelInterior 313/180,996, startTrackside
+  365/175,357, cityCentral 91/28,364; ladder tier 4). Loadavg at start
+  5.63/4.82/3.57; SwiftShader fps inconclusive. Visual cost: Oakham
+  corridor scatter removed within 400 m.
+- Drives: freeroam J-City throw to diverge proven (panel/banner/state),
+  City Central + viaduct visuals screenshotted. Unverified in-browser:
+  full city traverse + timetable serve chain (numeric walks substitute;
+  SwiftShader dilation). Blood 24/24 (no Blood changes).
+
+## Phase 3b: Seaside branch (2026-12-30)
+- Topology: J-Sea switch at master s=1900; seaside edge 805 m (limit 16)
+  J-Sea→Sunnybrook merge, grade max 0.0141, kink 17.1°, endpoints exact.
+  Pier Head (timetable:false) at (−700, −0.87, −5) apex, platform west,
+  wooden pier deck on posts over sand/water; lighthouse 99 m clear of
+  track (red/white bands, emissive lamp, boulder base). West terrain
+  slopes to a −3.5 seabed (mirrored in groundBase/approxGround), water +
+  sand planes. Beach passengers: sun hats, summer colours, red spade
+  (crop screenshot inspected).
+- Drives: J-Sea ArrowLeft throw proven (panel/banner/state + numeric
+  walk to Pier Head 413.8 m); doors serve at Pier Head TWICE in-browser
+  (HUD stars/pax 1/6 then 2/6). Full traverse unverified (SwiftShader
+  dilation; numeric substitute). Sand plane intersects low track bed as
+  a beach causeway look — flagged by implementer, accepted visually.
+- Perf: run 1 red only on startTrackside (Pier Head rig in view inside
+  the 450 m off-loop station gate: 419 calls/328 geoms); gate trimmed to
+  400 m → run 2 green all viewpoints (startTrackside 377/287 within
+  389/297; seasideApproach 156, pierHead 166, junctionSea 195 calls).
+  depotSpur report-only prints 169>166 calls (informational only, does
+  not fail gate). Blood 24/24, build ok.

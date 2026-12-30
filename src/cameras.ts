@@ -5,11 +5,12 @@
 // swinging through canopies and station buildings.
 import * as THREE from "three";
 import { route } from "./track";
+import type { TrainLoc } from "./track";
 
 export type CamMode = 0 | 1 | 2;
 
 export interface CameraEnv {
-  s: number;
+  loc: TrainLoc;
   v: number;
   elapsed: number;
   title: boolean;
@@ -25,11 +26,13 @@ const tmpTan = new THREE.Vector3();
 const tmpSide = new THREE.Vector3();
 const tmpA = new THREE.Vector3();
 const tmpB = new THREE.Vector3();
+const aheadLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
+const behindLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
 
 export function gameCamera(camera: THREE.PerspectiveCamera, dt: number, env: CameraEnv): void {
-  const { s, v, elapsed } = env;
-  const locoPos = route.posAt(s, tmpLoco);
-  const tan = route.tanAt(s, tmpTan);
+  const { loc, v, elapsed } = env;
+  const locoPos = route.posAt(loc, tmpLoco);
+  const tan = route.tanAt(loc, tmpTan);
   if (env.title) {
     const a = elapsed * 0.07;
     camera.position.set(locoPos.x + Math.sin(a) * 34, locoPos.y + 9, locoPos.z + Math.cos(a) * 34);
@@ -49,8 +52,8 @@ export function gameCamera(camera: THREE.PerspectiveCamera, dt: number, env: Cam
     camera.lookAt(tmpV2);
     camera.fov += (63 - camera.fov) * Math.min(1, dt * 5);
   } else if (env.mode === 1) {
-    const side = route.sideAt(s, tmpSide);
-    const inBore = route.inTunnel(s) || route.inTunnel(s - 27);
+    const side = route.sideAt(loc, tmpSide);
+    const inBore = route.inTunnel(loc) || route.inTunnel(route.locBehind(loc, 27, behindLoc));
     tmpV.copy(locoPos).addScaledVector(tan, -27).addScaledVector(side, inBore ? -2.2 : -6.5);
     tmpV.y += inBore ? 3.1 : 9.5;
     if (chasePos.lengthSq() === 0) chasePos.copy(tmpV);
@@ -64,15 +67,15 @@ export function gameCamera(camera: THREE.PerspectiveCamera, dt: number, env: Cam
     camera.lookAt(tmpV2);
     camera.fov += (56 + v * 0.35 - camera.fov) * Math.min(1, dt * 3);
   } else {
-    const aheadS = s + 58;
-    const p = route.posAt(aheadS, tmpA);
-    const side = route.sideAt(aheadS, tmpSide);
-    if (route.inTunnel(s) || route.inTunnel(aheadS)) {
+    const ahead = route.locAhead(loc, 58, aheadLoc);
+    const p = route.posAt(ahead, tmpA);
+    const side = route.sideAt(ahead, tmpSide);
+    if (route.inTunnel(loc) || route.inTunnel(ahead)) {
       camera.position.set(p.x - side.x * 3.4, p.y + 3.3, p.z - side.z * 3.4);
     } else {
       camera.position.set(p.x - side.x * 11, p.y + 5.5, p.z - side.z * 11);
     }
-    const mid = route.posAt(s - 30, tmpB);
+    const mid = route.posAt(route.locBehind(loc, 30, behindLoc), tmpB);
     camera.lookAt(mid.x, mid.y + 2.2, mid.z);
     camera.fov += (50 - camera.fov) * Math.min(1, dt * 5);
   }
