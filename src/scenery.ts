@@ -13,39 +13,40 @@ const smooth = (a: number, b: number, x: number) => {
 };
 
 // Tunnel-2 exit portal s (edge-local on the mountain edge) for
-// the lake corridor special in approxGround (mirrors world).
+// the lake corridor special in groundAt.
 const _mtnS1l = route.tunnels.find((t) => t.edge === route.mountainEdge)?.s1l ?? Infinity;
 
-export function approxGround(x: number, z: number): number {
+export function groundAt(x: number, z: number): { y: number; d: number } {
   const near = route.nearestTrack(x, z);
   let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
     + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
     + 12 * smooth(480, 850, Math.hypot(x, z));
-  // Seaside shore (mirrors world.groundBase identically): west
-  // terrain slopes down to a -3.5 seabed from x=-540 to -720.
+  // Seaside shore: west terrain slopes down to a -3.5 seabed
+  // from x=-540 to -720.
   const westT = smooth(-540, -720, x);
   h = h * (1 - westT) + (-3.5) * westT;
-  // Mountain lake basin (Phase 3c; mirrors world.groundBase
-  // identically): cosine-falloff dip at MOUNTAIN_LAKE.
-  {
-    const ld = Math.hypot(x - MOUNTAIN_LAKE.x, z - MOUNTAIN_LAKE.z);
-    if (ld < MOUNTAIN_LAKE.radius) {
-      h -= MOUNTAIN_LAKE.depth * (0.5 + 0.5 * Math.cos(Math.PI * (ld / MOUNTAIN_LAKE.radius)));
-    }
-  }
+  // Mountain lake basin: flat bed blended in over 0.75-1.25 of
+  // the radius (natural ground here is 0-15 m, so a plain dip
+  // would leave dry land). depth = bed depth below water.
+  const R = MOUNTAIN_LAKE.radius;
+  const lw = 1 - smooth(0.75 * R, 1.25 * R, Math.hypot(x - MOUNTAIN_LAKE.x, z - MOUNTAIN_LAKE.z));
+  h = h * (1 - lw) + (MOUNTAIN_LAKE.waterY - MOUNTAIN_LAKE.depth) * lw;
   const flat = smooth(13, 42, near.d);
   let target = near.y - 0.06;
-  // Mountain lake section only (mirrors world.groundBase).
+  // Mountain lake section only.
   const mtnLakeCorr = near.loc.edge === route.mountainEdge
-    && near.loc.s > _mtnS1l - 15 && near.loc.s < route.mountainLakeS + 100;
+    && near.loc.s > _mtnS1l - 15 && near.loc.s < route.mountainLakeS + 180;
   if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge || mtnLakeCorr) {
-    // City viaduct / seaside shore corridor (mirrors
-    // world.groundBase): terrain stays natural under elevated
-    // sections so piers and the beach show.
+    // City viaduct / seaside shore corridor: terrain stays
+    // natural under elevated sections so piers and the beach show.
     const clr = near.y - h;
     target -= smooth(1.5, 3.5, clr) * clr;
   }
-  return flat * h + (1 - flat) * target;
+  return { y: flat * h + (1 - flat) * target, d: near.d };
+}
+
+export function approxGround(x: number, z: number): number {
+  return groundAt(x, z).y;
 }
 
 // Below-sea scatter cut: nothing grows on the west seabed
@@ -86,7 +87,7 @@ const _d2t = (x: number, z: number) => route.nearestTrack(x, z).d;
 export function inTunnelHill(x: number, z: number, alongSemi = 132, perpSemi = 80): boolean {
   const ldx = x - MOUNTAIN_LAKE.x;
   const ldz = z - MOUNTAIN_LAKE.z;
-  if (ldx * ldx + ldz * ldz < 78 * 78) return true;
+  if (ldx * ldx + ldz * ldz < 135 * 135) return true;
   for (const span of _tunSpans) {
     const rx = x - span.mid.x;
     const rz = z - span.mid.z;

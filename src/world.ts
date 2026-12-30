@@ -8,6 +8,7 @@ function mergeGeoParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return mergeGeometries(parts)!;
 }
 import { route, MOUNTAIN_LAKE } from "./track";
+import { groundAt } from "./scenery";
 import type { Anchor, StationDef, TrainLoc, TunnelSpan } from "./track";
 import { mulberry32, signTexture, glowTexture, speedSignTexture, waterfallTexture } from "./textures";
 
@@ -37,12 +38,12 @@ const BRANCH_GATE_M = 250;
 // Pier Head's card floats at the pier deck end (35 m out over the
 // water, deck local +X), and the Waterfall card sits on the
 // lake-viaduct section (mountainLakeS, the track point nearest the
-// lake centre) on the falls side (negative lateral there faces
-// the falls at (-555,-385)).
+// lake centre) on the falls side (positive lateral there faces
+// the falls on the south shore at (130,-522)).
 export const POSTCARDS: Array<[string, Anchor, number]> = [
   ["City Central", route.stations[2].at, -2.4],
   ["Pier Head", route.stations[6].at, -35],
-  ["Waterfall", { edge: route.mountainEdge, s: route.mountainLakeS }, -2.4],
+  ["Waterfall", { edge: route.mountainEdge, s: route.mountainLakeS }, 2.4],
   ["Eastfield", route.stations[5].at, 2.4],
   ["Falls Halt", route.stations[7].at, -2.4],
 ];
@@ -155,7 +156,7 @@ export class World {
   private pierPos: Array<{ x: number; z: number }> = [];
   private waterMat: THREE.MeshStandardMaterial | null = null;
   // Tunnel-2 exit portal s (edge-local on the mountain edge):
-  // the lake corridor special in groundBase starts just before it.
+  // the lake corridor special in groundAt starts just before it.
   private mtnS1l = route.tunnels.find((t) => t.edge === route.mountainEdge)?.s1l ?? Infinity;
   private getWaterMat(): THREE.MeshStandardMaterial {
     if (!this.waterMat) {
@@ -280,47 +281,6 @@ export class World {
     scene.add(this.sun, this.sun.target);
   }
 
-  // Base terrain height (no tunnel mound — the hill over the bore is a
-  // separate lofted mesh in buildTunnel). Shared with scenery.approxGround.
-  private groundBase(x: number, z: number): { y: number; d: number } {
-    const near = route.nearestTrack(x, z);
-    let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
-      + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
-      + 12 * smooth(480, 850, Math.hypot(x, z));
-    // Seaside shore: west terrain slopes down to a -3.5 seabed
-    // from x=-540 to -720 (water plane sits at -1.4 over it).
-    // Mirrors scenery.approxGround exactly.
-    const westT = smooth(-540, -720, x);
-    h = h * (1 - westT) + (-3.5) * westT;
-    // Mountain lake basin (Phase 3c): cosine-falloff dip centred
-    // on MOUNTAIN_LAKE, radius 130 m, depth 9.5 m; the water disc
-    // sits at MOUNTAIN_LAKE.waterY. Mirrors scenery.approxGround.
-    {
-      const ld = Math.hypot(x - MOUNTAIN_LAKE.x, z - MOUNTAIN_LAKE.z);
-      if (ld < MOUNTAIN_LAKE.radius) {
-        h -= MOUNTAIN_LAKE.depth * (0.5 + 0.5 * Math.cos(Math.PI * (ld / MOUNTAIN_LAKE.radius)));
-      }
-    }
-    const flat = smooth(13, 42, near.d);
-    let target = near.y - 0.06;
-    // Mountain lake section only (just before the tunnel-2 exit
-    // portal through 100 m past the lake crossing): terrain stays
-    // at the dipped natural height under the viaduct instead of
-    // being pulled up to the rail head. Mirrors approxGround.
-    const mtnLakeCorr = near.loc.edge === route.mountainEdge
-      && near.loc.s > this.mtnS1l - 15 && near.loc.s < route.mountainLakeS + 100;
-    if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge || mtnLakeCorr) {
-      // City viaduct / seaside shore corridor: where the elevated
-      // track runs well above natural ground, the terrain stays
-      // natural under it (piers bridge the gap) instead of being
-      // pulled up to the rail head. Mirrors scenery.approxGround
-      // exactly.
-      const clr = near.y - h;
-      target -= smooth(1.5, 3.5, clr) * clr;
-    }
-    return { y: flat * h + (1 - flat) * target, d: near.d };
-  }
-
   private buildTerrain(): void {
     const size = 1750;
     const seg = 150;
@@ -347,7 +307,7 @@ export class World {
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
       const z = pos.getZ(i);
-      const gb = this.groundBase(x, z);
+      const gb = groundAt(x, z);
       pos.setY(i, gb.y);
       const fieldN = Math.sin(x * 0.004 + z * 0.003 + 1.3) + Math.sin(x * 0.0013 - z * 0.005 + 4.0);
       tmp.copy(cA);
@@ -542,7 +502,7 @@ export class World {
       }
     }
     this.buildPiers(route.seasideEdge, 10, route.edges[route.seasideEdge].length, 14, 48, 1.4, 5.6, 1.8, true);
-    this.buildPiers(route.mountainEdge, this.mtnS1l + 12, route.mountainLakeS + 95, 30, 20, 2.5, 6.5, 2.2, true);
+    this.buildPiers(route.mountainEdge, this.mtnS1l + 12, route.mountainLakeS + 175, 30, 20, 2.5, 6.5, 2.2, true);
     this.buildSeaside();
     this.buildMountainDressing();
     this.buildSwitchVisuals();
@@ -580,9 +540,8 @@ export class World {
 
   // Viaduct/causeway piers: one instanced box per pier along an
   // edge span, only where the track runs more than minClear above
-  // the (corridor-adjusted) ground. Ground here is groundBase,
-  // the same formula as scenery.approxGround, so piers sit on the
-  // rendered terrain. Gate pushes the instanced mesh into
+  // the (corridor-adjusted) ground (scenery.groundAt), so piers
+  // sit on the rendered terrain. Gate pushes the instanced mesh into
   // branchGate (city piers gate via pierPos in update instead).
   private buildPiers(eid: number, sStart: number, sEnd: number, step: number, cap: number, minClear: number, w: number, d: number, gate: boolean): THREE.InstancedMesh | null {
     const edge = route.edges[eid];
@@ -595,7 +554,7 @@ export class World {
     for (let s = sStart; s < Math.min(edge.length, sEnd) && mats.length < cap; s += step) {
       loc.s = s;
       const p = route.posAtEdgeS(eid, s, new THREE.Vector3());
-      const gy = this.groundBase(p.x, p.z).y;
+      const gy = groundAt(p.x, p.z).y;
       if (p.y - gy <= minClear) continue;
       const top = p.y - 0.05;
       const bot = gy - 0.6;
@@ -624,28 +583,25 @@ export class World {
   }
 
   // Mountain lake + waterfall dressing (Phase 3c): one water
-  // disc (r=120 at the basin waterline, shared seaside water
-  // material, gated 900 m) and the waterfall cliff at
-  // (-555,-385) on the lake's west shore, ~92 m clear of the
-  // track: an instanced dodecahedron rock face, a streak-
-  // textured fall plane, a foam disc at the base and one mist
-  // sprite (existing glow texture). Static; no new lights.
-  // The group is gated at 250 m like the branch track content
-  // (the cliff is ~92 m from the track, so it is on well before
-  // it matters; at 450 m it uploaded into the start views).
+  // disc (r=132, shared seaside water material, gated 900 m) and
+  // the waterfall cliff at (130,-522) on the lake's south shore,
+  // facing north across the water towards the viaduct: an
+  // instanced dodecahedron rock face, a streak-textured fall
+  // plane, a foam disc at the base and one mist sprite (existing
+  // glow texture). Static; no new lights. The group is gated at
+  // 250 m like the branch track content.
   private buildMountainDressing(): void {
-    const disc = new THREE.Mesh(new THREE.CircleGeometry(120, 40), this.getWaterMat());
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(132, 48), this.getWaterMat());
     disc.geometry.rotateX(-Math.PI / 2);
     disc.position.set(MOUNTAIN_LAKE.x, MOUNTAIN_LAKE.waterY, MOUNTAIN_LAKE.z);
     this.group.add(disc);
     this.branchGate.push({ o: disc, x: MOUNTAIN_LAKE.x, z: MOUNTAIN_LAKE.z, r: 900 });
 
-    const fallsSt = route.stations.find((s) => s.name === "Falls Halt")!;
-    const fallsP = route.posAtEdgeS(route.mountainEdge, fallsSt.at.s, new THREE.Vector3());
+    const wx = 130, wz = -522;
     const wf = new THREE.Group();
-    const baseY = this.groundBase(-555, -385).y;
-    wf.position.set(-555, baseY, -385);
-    wf.lookAt(fallsP.x, baseY, fallsP.z);
+    const baseY = groundAt(wx, wz).y;
+    wf.position.set(wx, baseY, wz);
+    wf.lookAt(130, baseY, -737);
     const rockGeo = new THREE.DodecahedronGeometry(1, 0);
     const rockMat = std(0x8d9299, 0.95, 0.0);
     const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 10);
@@ -672,23 +628,23 @@ export class World {
       new THREE.PlaneGeometry(11, 34),
       new THREE.MeshBasicMaterial({ map: waterfallTexture(), transparent: true, depthWrite: false, side: THREE.DoubleSide }),
     );
-    fall.position.set(0, 19, 3.4);
+    fall.position.set(0, 14, 11);
     wf.add(fall);
     const foam = new THREE.Mesh(
       new THREE.CircleGeometry(7, 24),
       new THREE.MeshStandardMaterial({ color: 0xf4fbff, roughness: 0.6, transparent: true, opacity: 0.85 }),
     );
     foam.geometry.rotateX(-Math.PI / 2);
-    foam.position.set(0, MOUNTAIN_LAKE.waterY + 0.12 - baseY, 4.5);
+    foam.position.set(0, MOUNTAIN_LAKE.waterY + 0.12 - baseY, 13);
     wf.add(foam);
     const mist = new THREE.Sprite(new THREE.SpriteMaterial({
       map: glowTexture(), color: 0xeaf6ff, transparent: true, opacity: 0.35, depthWrite: false,
     }));
     mist.scale.setScalar(17);
-    mist.position.set(0, MOUNTAIN_LAKE.waterY + 2.5 - baseY, 5);
+    mist.position.set(0, MOUNTAIN_LAKE.waterY + 2.5 - baseY, 14);
     wf.add(mist);
     this.group.add(wf);
-    this.branchGate.push({ o: wf, x: -555, z: -385, r: 250 });
+    this.branchGate.push({ o: wf, x: wx, z: wz, r: 250 });
   }
 
   // Seaside shore dressing (Phase 3b): one water plane (x<-600,
@@ -696,7 +652,7 @@ export class World {
   // surfaces the sloped terrain pokes through as the shoreline,
   // the Pier Head wooden deck on instanced posts extending 30 m
   // west from the platform over the shore, and the lighthouse at
-  // (-745, 115) with an instanced boulder cluster at its base.
+  // (-745, 215) with an instanced boulder cluster at its base.
   // Shared materials throughout; the lamp is emissive only (no
   // new light). All gated in update() via branchGate.
   private buildSeaside(): void {
@@ -755,10 +711,10 @@ export class World {
     this.group.add(deckGrp);
     this.branchGate.push({ o: deckGrp, x: anchorP.x, z: anchorP.z, r: 450 });
 
-    // Lighthouse at (-745, 115), ~99 m clear of the nearest track.
+    // Lighthouse at (-745, 215).
     const lh = new THREE.Group();
     const lhBaseY = -1.2;
-    lh.position.set(-745, lhBaseY, 115);
+    lh.position.set(-745, lhBaseY, 215);
     const whiteMat = std(0xf2efe8, 0.7, 0.0);
     const redMat = std(0xc23b2e, 0.7, 0.0);
     const darkMat = std(0x2b2f36, 0.65, 0.4);
@@ -820,7 +776,7 @@ export class World {
       lh.add(rocks);
     }
     this.group.add(lh);
-    this.branchGate.push({ o: lh, x: -745, z: 115, r: 450 });
+    this.branchGate.push({ o: lh, x: -745, z: 215, r: 450 });
   }
 
   // Points at each switch node: two thin blade boxes rotating
@@ -1033,7 +989,7 @@ export class World {
     const tan = route.tanAtCanon(anchorLoc, new THREE.Vector3());
     const side = route.sideAt(anchorLoc, new THREE.Vector3());
     const centre = p.clone().addScaledVector(side, 24);
-    const gy = this.groundBase(centre.x, centre.z).y;
+    const gy = groundAt(centre.x, centre.z).y;
     const g = new THREE.Group();
     g.name = "depotShed";
     g.position.set(centre.x, gy - 1.0, centre.z);
@@ -1523,7 +1479,7 @@ export class World {
       const sd = route.sideAt({ edge: span.edge, s: sPos });
       const x = p.x + sd.x * lat;
       const z = p.z + sd.z * lat;
-      let y = this.groundBase(x, z).y + domeAt(sPos, lat);
+      let y = groundAt(x, z).y + domeAt(sPos, lat);
       if (Math.abs(lat) >= 58) y -= 0.35;
       out.set(x, y, z);
       return out;
@@ -1584,7 +1540,7 @@ export class World {
         for (const lat of lats) {
           hillPoint(sEnd, lat, tmp);
           cPos.push(tmp.x, tmp.y, tmp.z);
-          cPos.push(tmp.x, this.groundBase(tmp.x, tmp.z).y - 0.5, tmp.z);
+          cPos.push(tmp.x, groundAt(tmp.x, tmp.z).y - 0.5, tmp.z);
         }
         for (let j = 0; j < lats.length - 1; j++) {
           if (Math.abs(lats[j]) < 6 || Math.abs(lats[j + 1]) < 6) continue;
@@ -1613,7 +1569,7 @@ export class World {
         const sd = route.sideAt(endLoc);
         const x = p.x + sd.x * lat;
         const z = p.z + sd.z * lat;
-        return this.groundBase(x, z).y + domeAt(sEnd, lat) - p.y + 1.3;
+        return groundAt(x, z).y + domeAt(sEnd, lat) - p.y + 1.3;
       };
       const shape = new THREE.Shape();
       shape.moveTo(-20, -2);

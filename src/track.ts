@@ -107,10 +107,9 @@ export interface TunnelSpan {
 }
 export type TunnelDef = TunnelSpan;
 
-// Mountain lake basin: gaussian-cosine dip in the terrain
-// functions (world.groundBase + scenery.approxGround) centred
-// here; the water disc sits at waterY. The centre sits south of
-// the mountain descent leg, so the leg crosses on a viaduct.
+// Mountain lake basin: flat bed in scenery.groundAt, blended
+// over 0.75-1.25 of the radius; the water disc sits at waterY.
+// The Mountain branch curves round its north side on a viaduct.
 export const MOUNTAIN_LAKE = { x: 130, z: -640, radius: 130, depth: 3, waterY: -1.5 };
 
 export interface JunctionAhead {
@@ -324,8 +323,8 @@ class TrackGraph {
       [1, 32, 112, 1], [2, 89.94, 112, 1], [2, 32, 112, 1],
     ];
     this.branchEdge = addEdge(elsE, sJES, 0, nJEast, nRejoin, "branch", 18, 1.0);
-    // City branch: east side out to the NE apex, back south into
-    // Riverton. City Central sits on the southern descent leg.
+    // City branch: one sweeping right-hand curve east of the loop;
+    // City Central sits on the return straight.
     const elsC: El[] = [
       ...curveEls(150, 40, -50), S(79.229), ...curveEls(110, 40, 160), S(139.572), ...curveEls(110, 40, -70),
     ];

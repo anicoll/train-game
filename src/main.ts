@@ -740,10 +740,10 @@ function stepGame(dt: number): void {
   // distAlongPath to it, well before arrival and never while
   // locked over the node. Next-unserved (not current target) so
   // the J-City points are already set for City Central while the
-  // doors are still open at Oakham — Oakham->J-City is only 86 m
-  // and the current-target flip at 45 m past would land inside
-  // the 84 m lock. (At Sunnybrook the spur arm is unreachable,
-  // so through wins.)
+  // doors are still open at Oakham — Oakham->J-City is now 65 m,
+  // inside the 84 m lock length; the reasoning still holds: the
+  // points are set while the train stands at Oakham. (At
+  // Sunnybrook the spur arm is unreachable, so through wins.)
   if (mode === "timetable" && autoRoute(true) === 0) {
     const nj = route.nextJunction(loc);
     if (nj && nj.dist < 600) {
