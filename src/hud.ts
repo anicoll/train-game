@@ -14,6 +14,18 @@ export interface HudCallbacks {
   onLights(): void;
   onDoors(): void;
   onLever(kind: "power" | "brake", value: number): void;
+  onThrowSwitch(id: number, arm: "through" | "diverge"): void;
+  onToggleReverse(): void;
+}
+
+export interface RoutePanelState {
+  visible: boolean;
+  title: string;
+  divergeLabel: string;
+  throughLabel: string;
+  selected: "through" | "diverge";
+  disabled: boolean;
+  switchId: number;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, html?: string): HTMLElementTagNameMap[K] {
@@ -58,6 +70,15 @@ export class Hud {
   private playFreeBtn!: HTMLButtonElement;
   private loadLabel!: HTMLElement;
   private winAnim = 0;
+  private routePanel!: HTMLElement;
+  private routeTitle!: HTMLElement;
+  private btnRouteDiverge!: HTMLButtonElement;
+  private btnRouteThrough!: HTMLButtonElement;
+  private routeSwitchId = -1;
+  private routeCache = "";
+  private reverseBtn!: HTMLButtonElement;
+  private reverseLabel!: HTMLElement;
+  private revCache = "";
 
   constructor(cb: HudCallbacks) {
     this.cb = cb;
@@ -133,6 +154,13 @@ export class Hud {
 #btnLights.active, #btnDoors.active { box-shadow: 0 0 0 3px rgba(127,227,136,0.5), 0 0 20px rgba(127,227,136,0.6), 0 8px 20px rgba(0,0,0,0.35); }
 #btnDoors.needed { animation: hudNeededPulse 0.8s ease-in-out infinite alternate; }
 @keyframes hudNeededPulse { from { box-shadow: 0 0 0 0 rgba(255,209,102,0.5); } to { box-shadow: 0 0 0 6px rgba(255,209,102,0.12); } }
+#routePanel { position: absolute; bottom: 122px; left: 50%; transform: translateX(-50%); z-index: 17; text-align: center; padding: 10px 14px; }
+#routePanel .routeTitle { font-weight: 900; font-size: 13px; letter-spacing: 0.6px; margin-bottom: 8px; }
+#routePanel .routeBtns { display: flex; gap: 10px; }
+.routeBtn { padding: 12px 18px; font-size: 16px; border-radius: 14px; }
+.routeBtn.selected { box-shadow: 0 0 0 3px #ffd166, 0 8px 20px rgba(0,0,0,0.4); }
+.routeBtn:disabled { opacity: 0.55; }
+#btnReverse.active { box-shadow: 0 0 0 3px rgba(255,176,58,0.7), 0 0 20px rgba(255,176,58,0.6), 0 8px 20px rgba(0,0,0,0.35); background: rgba(120,70,10,0.85); }
 #coach.show { animation: hudCoachIn 0.32s cubic-bezier(0.2, 1.2, 0.4, 1) both; }
 @keyframes hudCoachIn { from { opacity: 0; transform: translate(-50%, -12px) scale(0.94); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
 #winScreen.show .card { animation: hudWinPop 0.5s cubic-bezier(0.2, 1.35, 0.4, 1) both; }
@@ -253,8 +281,25 @@ export class Hud {
     this.lightsBtn.addEventListener("click", () => this.cb.onLights());
     this.doorsBtn.addEventListener("click", () => this.cb.onDoors());
     this.emergBtn.addEventListener("click", () => this.cb.onEmergency());
-    verbs.append(this.hornBtn, this.lightsBtn, this.doorsBtn, this.emergBtn);
+    this.reverseBtn = el("button", "verb", `<span class="glyph">⇄</span><span class="vlabel">REVERSE</span>`) as HTMLButtonElement;
+    this.reverseBtn.id = "btnReverse";
+    this.reverseBtn.title = "Toggle reverse drive (depot spur)";
+    this.reverseBtn.style.display = "none";
+    this.reverseLabel = this.reverseBtn.querySelector(".vlabel")!;
+    this.reverseBtn.addEventListener("click", () => this.cb.onToggleReverse());
+    verbs.append(this.hornBtn, this.lightsBtn, this.doorsBtn, this.emergBtn, this.reverseBtn);
     this.gameHud.appendChild(verbs);
+
+    this.routePanel = el("div", "panel");
+    this.routePanel.id = "routePanel";
+    this.routePanel.innerHTML = `<div class="routeTitle" id="routeTitle">Junction</div><div class="routeBtns"><button class="bigbtn routeBtn" id="btnRouteDiverge">◀</button><button class="bigbtn routeBtn" id="btnRouteThrough">▶</button></div>`;
+    this.routePanel.style.display = "none";
+    this.routeTitle = this.routePanel.querySelector("#routeTitle")!;
+    this.btnRouteDiverge = this.routePanel.querySelector("#btnRouteDiverge")! as HTMLButtonElement;
+    this.btnRouteThrough = this.routePanel.querySelector("#btnRouteThrough")! as HTMLButtonElement;
+    this.btnRouteDiverge.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "diverge"); });
+    this.btnRouteThrough.addEventListener("click", () => { if (this.routeSwitchId >= 0) this.cb.onThrowSwitch(this.routeSwitchId, "through"); });
+    this.gameHud.appendChild(this.routePanel);
 
     this.buildOverlays(root);
     this.syncLevers();
@@ -409,6 +454,31 @@ export class Hud {
     this.doorsBtn.classList.toggle("needed", needed && !open);
     this.doorsBtn.classList.toggle("locked", locked);
   }
+  setRoutePanel(state: RoutePanelState): void {
+    const key = [state.visible ? 1 : 0, state.title, state.divergeLabel, state.throughLabel, state.selected, state.disabled ? 1 : 0, state.switchId].join("|");
+    if (key === this.routeCache) return;
+    this.routeCache = key;
+    this.routeSwitchId = state.switchId;
+    this.routePanel.style.display = state.visible ? "" : "none";
+    if (!state.visible) return;
+    this.routeTitle.textContent = state.title;
+    this.btnRouteDiverge.textContent = `◀ ${state.divergeLabel}`;
+    this.btnRouteThrough.textContent = `${state.throughLabel} ▶`;
+    this.btnRouteDiverge.classList.toggle("selected", state.selected === "diverge");
+    this.btnRouteThrough.classList.toggle("selected", state.selected === "through");
+    this.btnRouteDiverge.disabled = state.disabled;
+    this.btnRouteThrough.disabled = state.disabled;
+  }
+
+  setReverseButton(visible: boolean, reverseMode: boolean): void {
+    const key = `${visible ? 1 : 0}|${reverseMode ? 1 : 0}`;
+    if (key === this.revCache) return;
+    this.revCache = key;
+    this.reverseBtn.style.display = visible ? "" : "none";
+    this.reverseBtn.classList.toggle("active", reverseMode);
+    this.reverseLabel.textContent = reverseMode ? "FORWARD" : "REVERSE";
+  }
+
   setRainOn(on: boolean): void { this.rainBtn.classList.toggle("on", on); }
   setSoundOn(on: boolean): void { this.soundBtn.classList.toggle("on", on); this.soundBtn.textContent = on ? "♪" : "∅"; }
 

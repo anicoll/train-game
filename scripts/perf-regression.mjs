@@ -31,6 +31,11 @@ const BUDGETS = {
   tunnelInterior:  { calls: 349, tris: 206200, geoms: 324, texs: 100 },
   startChase:      { calls: 407, tris: 239800, geoms: 249, texs: 81 },
   startTrackside:  { calls: 389, tris: 202900, geoms: 297, texs: 89 },
+  // Phase 2b1 branch viewpoints (report-only): budgets are
+  // measured x1.12 from the 2b1 landing run, never gate failures.
+  eastfield:       { calls: 239, tris: 118070, geoms: 363, texs: 100 },
+  junctionEast:    { calls: 293, tris: 160474, geoms: 306, texs: 83 },
+  depotSpur:       { calls: 166, tris: 101131, geoms: 256, texs: 62 },
 };
 
 // Dist size budgets (bytes, decimal kB/MB as quoted for the current
@@ -46,6 +51,9 @@ const VIEWPOINTS = [
   { name: "tunnelInterior", frac: "0.67" },
   { name: "startChase", frac: "0.02", cam: "chase" },
   { name: "startTrackside", frac: "0.02", cam: "trackside" },
+  { name: "eastfield", frac: "branch:0.804", reportOnly: true },
+  { name: "junctionEast", frac: "0.32", reportOnly: true },
+  { name: "depotSpur", frac: "spur:0.55", reportOnly: true },
 ];
 
 function distSizes() {
@@ -219,7 +227,7 @@ for (const vp of VIEWPOINTS) {
   const newErrors = errors.slice(errBefore);
   if (newErrors.length) breaches.push(`errors: ${newErrors[0]}`);
   const ok = breaches.length === 0;
-  if (!ok && !REPORT_ONLY) failed = true;
+  if (!ok && !REPORT_ONLY && !vp.reportOnly) failed = true;
   rows.push({ name: vp.name, frac: vp.frac, perf, budget: REPORT_ONLY ? null : budget, breaches, readyMs });
   console.log(`${ok || REPORT_ONLY ? "OK  " : "FAIL"} ${vp.name.padEnd(18)} calls=${perf?.calls} tris=${perf?.tris} geoms=${perf?.geoms} texs=${perf?.texs} programs=${perf?.programs} fps=${perf?.fps} readyMs=${readyMs}${breaches.length ? "  << " + breaches.join("; ") : ""}`);
 }

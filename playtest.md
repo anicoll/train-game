@@ -245,3 +245,26 @@ the clearance sweep.
   serve ★+1, 5 passengers; marker visible in chase; zero page errors.
   Unverified: ABI4 WASM in-browser (mirror path; CI rebuilds), green
   marker colour row, real-GPU timing.
+
+## Phase 2b1: Eastfield switch branch + depot spur (2026-12-30)
+- Topology: J-East switch at master s≈717 (through via Riverton 548 m vs
+  diverge branch 449 m to rejoin s≈1264), Eastfield station on branch
+  (timetable:false; win follows explicit 4-station itinerary), branch
+  grade max 0.02, limit 18. Sunnybrook switch to 122.8 m depot spur
+  (buffer stop), reverse cap 2.5 m/s Blood-gated at standstill (±0.05 band).
+- Switch-aware walks proven numerically (locks at J−50/past+30, behind-
+  string rope across crossings and reverse-out to main edge s485.3,
+  optimistic vs selected distances). Blood 22/22 (switch/reverse/auto
+  truth tables; tg_switch/tg_rev feature-detected, abi stays 4).
+- Perf: first run breached start tris (207,506 > 203,800) + oakham from
+  branch geometry in view; fixed by halving tuft density within 650 m of
+  Sunnybrook (−11.5k tris at start), budgets untouched. Gate then passes
+  all viewpoints; branch viewpoints report-only (eastfield 213 calls/
+  105k tris, junctionEast 261/143k, depotSpur 148/90k). JS 209kB gzip.
+- Browser smoke (zero errors): branch viewpoint renders Eastfield
+  platform/track; route panel labels correct; diverge throw applied;
+  REVERSE button engages at standstill, lever-up drives u<0.
+  Unverified in-browser: full traversals (Eastfield stop+serve, Riverton
+  through stop, locked-throw in motion, timetable auto-through drive,
+  spur full cycle) — SwiftShader dilates ~16×; substituted with numeric
+  graph-walk + Blood evidence. Critic waves must drive these for real.

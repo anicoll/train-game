@@ -1,19 +1,35 @@
 import * as THREE from "three";
+import { canThrow as canThrowPure } from "./sim";
 
-// Track graph (Phase 2a, spec step A): the single closed loop split
-// into interval edges between station nodes (+ junction placeholder
-// nodes at the future J-East/rejoin mileposts). One shared master
-// CatmullRom curve backs every edge, so edge-local geometry is the
-// same closed curve as the Phase 1 scalar route. Runtime state is a
-// TrainLoc {edge, s (edge-local, canonical a->b), dir}; locAhead/
-// locBehind/distAlongPath walk edges (single cycle here; junction
-// selection arrives with the Eastfield branch in Phase 2b).
-// The legacy scalar route.* API (posAt(s), stations[].s, wrap,
-// distAhead, ...) remains as a shim for build-time callers only
-// (world track ribbons, scenery scatter, station construction).
+// Track graph (Phase 2b1): the main loop split into interval edges
+// between station/junction nodes, plus the Eastfield chord branch
+// (J-East -> Rejoin, kind "branch", limit 18) and the Sunnybrook
+// depot spur (Sunnybrook -> Buffer, kind "spur", dead end), each a
+// new CatmullRom curve starting/ending exactly at the node points
+// it joins. Main edges share the master CatmullRom curve, so loop
+// geometry is bit-identical to the scalar route. Runtime state is
+// TrainLoc {edge, s (edge-local, canonical a->b), dir (+1 in host
+// play; -1 only as a query facing for reverse travel on the spur)}.
+//
+// Switch successor semantics are per (incoming edge at node):
+// plain/merge nodes have a fixed exit; at a switch node the
+// designated incoming edge exits via the selected arm. locAhead
+// (positive) follows current selections; distAlongPath with
+// optimistic=true takes the shortest graph path (precomputed
+// node-distance matrices, O(1) per query). Negative locAhead /
+// locBehind walk the recorded travel history tail-ward (the rigid
+// train string along the path actually travelled), falling back to
+// the stateless inverse walk when the query loc is not the history
+// head. The host records motion via advanceWithHistory and calls
+// seedHistory on teleports/resets. The legacy scalar route.* API
+// (posAt(s), stations[].s, wrap, distAhead, ...) remains a main-loop
+// shim for build-time callers only (world ribbons, scenery scatter,
+// station construction, ?s= master mapping).
 
 export type NodeId = number;
 export type EdgeId = number;
+export type SwitchId = number;
+export type SwitchArm = "through" | "diverge";
 
 export interface Anchor {
   edge: EdgeId;
@@ -53,11 +69,26 @@ export interface TrackEdge {
   samples: TrackSample[];
 }
 
+// A switch at a node: when the train arrives via `incoming`, it
+// leaves via `through` or `diverge` (outgoing edge ids) per
+// `selected`. At Sunnybrook, through = next main edge and
+// diverge = spur; at J-East, through = J->Riverton main arm and
+// diverge = Eastfield branch.
+export interface SwitchDef {
+  id: SwitchId;
+  node: NodeId;
+  incoming: EdgeId;
+  through: EdgeId;
+  diverge: EdgeId;
+  selected: SwitchArm;
+}
+
 export interface StationDef {
   name: string;
   color: string;
   at: Anchor;
   side: 1 | -1;
+  timetable: boolean;
   frac: number;
   s: number;
 }
@@ -82,6 +113,13 @@ export interface TunnelDef {
 export interface JunctionAhead {
   node: NodeId;
   dist: number;
+  switchId: SwitchId;
+}
+
+interface HistSeg {
+  edge: EdgeId;
+  s0: number;
+  s1: number;
 }
 
 const PTS: Array<[number, number]> = [
@@ -97,15 +135,34 @@ export function heightAtU(u: number): number {
   return 3.0 * Math.sin(u * Math.PI * 4 + 0.6) + 1.1 * Math.sin(u * Math.PI * 12 + 2.0);
 }
 
+const HIST_KEEP = 280; // metres of travel history retained
+const SWITCH_LOCK_EXTENT = 84; // train length across a node locks it
+const SWITCH_THROW_RANGE = 300; // actionable window ahead (facing)
+
 class TrackGraph {
   curve: THREE.CatmullRomCurve3;
-  length: number;
+  length: number; // master (main-loop) length; scalar shim datum
+  graphSpan: number = 0; // sum of all edge lengths; unreachable sentinel
   nodes: TrackNode[] = [];
   edges: TrackEdge[] = [];
   stations: StationDef[] = [];
   crossings: CrossingDef[] = [];
+  switches: SwitchDef[] = [];
   tunnel: TunnelDef = { s0: 0, s1: 0, len: 0, edge: 0, s0l: 0, s1l: 0, a0: { edge: 0, s: 0 }, a1: { edge: 0, s: 0 } };
   samples: TrackSample[] = [];
+  jEastNode: NodeId = -1;
+  rejoinNode: NodeId = -1;
+  sunnybrookNode: NodeId = -1;
+  bufferNode: NodeId = -1;
+  branchEdge: EdgeId = -1;
+  spurEdge: EdgeId = -1;
+  private outEdges: EdgeId[][] = [];
+  private inEdges: EdgeId[][] = [];
+  private fwdNodeDist: number[][] = [];
+  private bwdNodeDist: number[][] = [];
+  private hist: HistSeg[] = [];
+  private histLen = 0;
+  private _sdFrom: TrainLoc = { edge: 0, s: 0, dir: 1 };
   // Exact spatial grid over the samples (see nearestTrack). Cell size and
   // ring cap bound the worst case at roughly one brute-force scan.
   private static readonly CELL = 64;
@@ -128,16 +185,23 @@ class TrackGraph {
     const names = ["Sunnybrook", "Oakham", "Riverton", "Hillcrest"];
     const colors = ["#14555a", "#9e2b25", "#2d5a3d", "#7a4a8c"];
     const fracs = [0.02, 0.27, 0.52, 0.785];
-    // Junction placeholder mileposts (spec step A): J-East u~0.34 and
-    // the branch rejoin u~0.60. No switch behaviour until Phase 2b.
+    // Junction mileposts: J-East u~0.34 and the branch rejoin u~0.60.
     const junctionFracs = [0.34, 0.6];
     const nodeSpecs: Array<{ s: number; stationIdx: number }> = [
       ...fracs.map((frac, i) => ({ s: frac * L, stationIdx: i })),
       ...junctionFracs.map((frac) => ({ s: frac * L, stationIdx: -1 })),
     ].sort((a, b) => a.s - b.s);
     this.nodes = nodeSpecs.map((n, id) => ({ id, s: n.s, stationIdx: n.stationIdx }));
-    const nN = this.nodes.length;
-    this.edges = this.nodes.map((node, id) => {
+    const sunnyNode = this.nodes.find((n) => n.stationIdx === 0)!;
+    const jNode = this.nodes[2];
+    const rejoinNode = this.nodes[4];
+    this.sunnybrookNode = sunnyNode.id;
+    this.jEastNode = jNode.id;
+    this.rejoinNode = rejoinNode.id;
+    this.bufferNode = this.nodes.length;
+    this.nodes.push({ id: this.bufferNode, s: sunnyNode.s, stationIdx: -1 });
+    const nN = nodeSpecs.length;
+    this.edges = this.nodes.slice(0, nN).map((node, id) => {
       const b = this.nodes[(id + 1) % nN];
       const len = id + 1 < nN ? b.s - node.s : b.s + L - node.s;
       const edge: TrackEdge = {
@@ -148,17 +212,116 @@ class TrackGraph {
       };
       return edge;
     });
+    const mainEdgeByEnds = (a: NodeId, b: NodeId): EdgeId =>
+      this.edges.find((e) => e.a === a && e.b === b)!.id;
+    const oakhamNode = this.nodes.find((n) => n.stationIdx === 1)!;
+    const rivertonNode = this.nodes.find((n) => n.stationIdx === 2)!;
+    const hillcrestNode = this.nodes.find((n) => n.stationIdx === 3)!;
+
+    // Eastfield chord branch: J-East point -> inside-loop control
+    // points -> rejoin point (endpoints exact). Height is a cosine
+    // blend of the endpoint master heights plus a gentle sine.
+    const sJ = jNode.s;
+    const sR = rejoinNode.s;
+    const pJ = this.posAtMasterS(sJ, new THREE.Vector3());
+    const pR = this.posAtMasterS(sR, new THREE.Vector3());
+    const hJ = heightAtU(sJ / L);
+    const hR = heightAtU(sR / L);
+    const branchPts: Array<[number, number]> = [
+      [pJ.x, pJ.z], [232, -118], [210, -60], [194, 60], [205, 150], [pR.x, pR.z],
+    ];
+    const branchCurve = new THREE.CatmullRomCurve3(
+      branchPts.map(([x, z]) => new THREE.Vector3(x, 0, z)), false, "catmullrom", 0.5,
+    );
+    const branchLen = branchCurve.getLength();
+    const branchHeightAt = (sLocal: number): number => {
+      const t = THREE.MathUtils.clamp(sLocal / branchLen, 0, 1);
+      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
+      return hJ + (hR - hJ) * blend + 1.0 * Math.sin(Math.PI * t) * Math.sin(2 * Math.PI * t + 0.6);
+    };
+    this.branchEdge = this.edges.length;
+    this.edges.push({
+      id: this.branchEdge, a: jNode.id, b: rejoinNode.id, s0: sJ, length: branchLen,
+      kind: "branch", speedLimit: 18, curve: branchCurve,
+      heightAt: branchHeightAt, samples: [],
+    });
+
+    // Depot spur: Sunnybrook point westward to the buffer node.
+    const pS = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
+    const hS = heightAtU(sunnyNode.s / L);
+    const spurPts: Array<[number, number]> = [
+      [pS.x, pS.z], [pS.x - 38, pS.z + 10], [pS.x - 78, pS.z + 22], [pS.x - 118, pS.z + 34],
+    ];
+    const spurCurve = new THREE.CatmullRomCurve3(
+      spurPts.map(([x, z]) => new THREE.Vector3(x, 0, z)), false, "catmullrom", 0.5,
+    );
+    const spurLen = spurCurve.getLength();
+    const spurHeightAt = (sLocal: number): number => {
+      const t = THREE.MathUtils.clamp(sLocal / spurLen, 0, 1);
+      return hS + 0.8 * Math.sin(Math.PI * t);
+    };
+    this.spurEdge = this.edges.length;
+    this.edges.push({
+      id: this.spurEdge, a: sunnyNode.id, b: this.bufferNode, s0: sunnyNode.s, length: spurLen,
+      kind: "spur", speedLimit: 30, curve: spurCurve,
+      heightAt: spurHeightAt, samples: [],
+    });
+    this.graphSpan = this.edges.reduce((acc, e) => acc + e.length, 0);
+
+    // Switches: J-East (through = main via Riverton, diverge =
+    // branch) and Sunnybrook (through = next main, diverge = spur).
+    this.switches = [
+      {
+        id: 0, node: jNode.id,
+        incoming: mainEdgeByEnds(oakhamNode.id, jNode.id),
+        through: mainEdgeByEnds(jNode.id, rivertonNode.id),
+        diverge: this.branchEdge, selected: "through",
+      },
+      {
+        id: 1, node: sunnyNode.id,
+        incoming: mainEdgeByEnds(hillcrestNode.id, sunnyNode.id),
+        through: mainEdgeByEnds(sunnyNode.id, oakhamNode.id),
+        diverge: this.spurEdge, selected: "through",
+      },
+    ];
+
+    // Incident edge lists in edge-id order (main edges first).
+    this.outEdges = this.nodes.map((n) => this.edges.filter((e) => e.a === n.id).map((e) => e.id));
+    this.inEdges = this.nodes.map((n) => this.edges.filter((e) => e.b === n.id).map((e) => e.id));
+    this.fwdNodeDist = this.computeNodeDist(false);
+    this.bwdNodeDist = this.computeNodeDist(true);
 
     this.stations = names.map((name, i) => {
       const node = this.nodes.find((n) => n.stationIdx === i)!;
       const at: Anchor = { edge: node.id, s: 0 };
-      const st: StationDef = { name, color: colors[i], at, side: 1, frac: 0, s: 0 };
+      const st: StationDef = { name, color: colors[i], at, side: 1, timetable: true, frac: 0, s: 0 };
       Object.defineProperties(st, {
         s: { enumerable: true, get: () => this.masterSOf(at) },
         frac: { enumerable: true, get: () => this.masterSOf(at) / L },
       });
       return st;
     });
+    // Eastfield: freeroam-only station mid-branch, nearest curve
+    // point in the mid range to the planned anchor (205, 150).
+    let eastS = branchLen * 0.5;
+    {
+      const tmp = new THREE.Vector3();
+      let bd = Infinity;
+      for (let sPos = branchLen * 0.35; sPos <= branchLen * 0.85; sPos += 2) {
+        const p = this.posAtEdgeS(this.branchEdge, sPos, tmp);
+        const d = (p.x - 205) * (p.x - 205) + (p.z - 150) * (p.z - 150);
+        if (d < bd) { bd = d; eastS = sPos; }
+      }
+    }
+    {
+      const at: Anchor = { edge: this.branchEdge, s: eastS };
+      const st: StationDef = { name: "Eastfield", color: "#b7791f", at, side: 1, timetable: false, frac: 0, s: 0 };
+      Object.defineProperties(st, {
+        s: { enumerable: true, get: () => this.masterSOf(at) },
+        frac: { enumerable: true, get: () => this.masterSOf(at) / L },
+      });
+      this.stations.push(st);
+    }
     this.crossings = [0.16, 0.4].map((frac) => {
       const at = this.locAtS(frac * L);
       const c: CrossingDef = { frac: 0, s: 0, at };
@@ -173,13 +336,11 @@ class TrackGraph {
       const s1m = 0.715 * L;
       const a0 = this.locAtS(s0m);
       const a1 = this.locAtS(s1m);
-      const edge = this.edges[a0.edge];
       this.tunnel = {
         s0: s0m, s1: s1m, len: s1m - s0m,
         edge: a0.edge, s0l: a0.s, s1l: a1.s,
         a0: { edge: a0.edge, s: a0.s }, a1: { edge: a1.edge, s: a1.s },
       };
-      void edge;
     }
 
     const n = 460;
@@ -189,6 +350,17 @@ class TrackGraph {
       const sample: TrackSample = { x: p.x, y: p.y, z: p.z, s: loc.s, loc };
       this.samples.push(sample);
       this.edges[loc.edge].samples.push(sample);
+    }
+    for (const e of this.edges) {
+      if (e.kind === "main") continue;
+      const cnt = Math.ceil(e.length / 4);
+      for (let i = 0; i < cnt; i++) {
+        const loc: TrainLoc = { edge: e.id, s: (i / cnt) * e.length, dir: 1 };
+        const p = this.posAtLoc(loc, new THREE.Vector3());
+        const sample: TrackSample = { x: p.x, y: p.y, z: p.z, s: loc.s, loc };
+        this.samples.push(sample);
+        e.samples.push(sample);
+      }
     }
     // Bucket samples into the spatial grid used by nearestTrack.
     const cell = TrackGraph.CELL;
@@ -211,6 +383,30 @@ class TrackGraph {
     });
   }
 
+  private computeNodeDist(backward: boolean): number[][] {
+    const N = this.nodes.length;
+    const dist: number[][] = Array.from({ length: N }, () => new Array<number>(N).fill(Infinity));
+    for (let src = 0; src < N; src++) {
+      const d = dist[src];
+      const done = new Array<boolean>(N).fill(false);
+      d[src] = 0;
+      for (let iter = 0; iter < N; iter++) {
+        let u = -1;
+        let best = Infinity;
+        for (let i = 0; i < N; i++) if (!done[i] && d[i] < best) { best = d[i]; u = i; }
+        if (u < 0) break;
+        done[u] = true;
+        const nexts = backward ? this.inEdges[u] : this.outEdges[u];
+        for (const eid of nexts) {
+          const e = this.edges[eid];
+          const v = backward ? e.a : e.b;
+          if (d[u] + e.length < d[v]) d[v] = d[u] + e.length;
+        }
+      }
+    }
+    return dist;
+  }
+
   wrap(s: number): number {
     const L = this.length;
     return ((s % L) + L) % L;
@@ -220,15 +416,19 @@ class TrackGraph {
     return this.wrap(s) / this.length;
   }
 
-  // Master (cycle) milepost of a location / anchor, in [0, length).
+  // Master (main-loop) milepost of a location. Exact for main
+  // edges; for branch/spur edges it interpolates from the a-node
+  // milepost (scalar shim only — runtime paths use locs).
   masterSOf(loc: Anchor): number {
     return this.wrap(this.edges[loc.edge].s0 + loc.s);
   }
 
-  // Location at a master milepost (scalar shim / ?s= mapping).
+  // Location at a master milepost on the main loop (scalar shim /
+  // ?s= mapping). Main edges only.
   locAtS(masterS: number, dir: 1 | -1 = 1): TrainLoc {
     const m = this.wrap(masterS);
     for (const e of this.edges) {
+      if (e.kind !== "main") continue;
       const d = this.wrap(m - e.s0);
       if (d < e.length) return { edge: e.id, s: d, dir };
     }
@@ -236,73 +436,419 @@ class TrackGraph {
     return { edge: e0.id, s: 0, dir };
   }
 
-  private succEdge(e: EdgeId): EdgeId {
-    return (e + 1) % this.edges.length;
+  edgeLocAt(edge: EdgeId, frac: number, dir: 1 | -1 = 1): TrainLoc {
+    const f = THREE.MathUtils.clamp(frac, 0, 1);
+    return { edge, s: f * this.edges[edge].length, dir };
   }
 
-  private predEdge(e: EdgeId): EdgeId {
-    return (e - 1 + this.edges.length) % this.edges.length;
+  switchById(id: SwitchId): SwitchDef {
+    return this.switches[id];
   }
 
-  // Advance dist metres in the facing direction (negative = behind).
-  // Walks edge transfers; landing exactly on a node normalises to the
-  // outgoing edge at s=0. Single cycle in 2a.
+  switchAtNode(node: NodeId): SwitchDef | null {
+    return this.switches.find((sw) => sw.node === node) ?? null;
+  }
+
+  setSwitch(id: SwitchId, arm: SwitchArm): void {
+    this.switches[id].selected = arm;
+  }
+
+  // Forward (canonical+) exit edge at e.b under current selections,
+  // or null at a dead end. At a switch node, arriving via the
+  // designated incoming edge exits via the selected arm.
+  private forwardExit(e: EdgeId): EdgeId | null {
+    const node = this.edges[e].b;
+    const outs = this.outEdges[node];
+    if (outs.length === 0) return null;
+    if (outs.length === 1) return outs[0];
+    const sw = this.switchAtNode(node);
+    if (sw && e === sw.incoming) return sw.selected === "through" ? sw.through : sw.diverge;
+    return outs.find((id) => this.edges[id].kind === "main") ?? outs[0];
+  }
+
+  // Backward (canonical-) exit edge at e.a: invert the forward
+  // mapping under current selections; merges fall back to the
+  // main incoming edge (edge-id order puts main first). The
+  // recorded travel history, not this, positions the real train
+  // string — this serves stateless queries and history seeding.
+  private backwardExit(e: EdgeId): EdgeId | null {
+    const node = this.edges[e].a;
+    const ins = this.inEdges[node];
+    if (ins.length === 0) return null;
+    if (ins.length === 1) return ins[0];
+    for (const f of ins) if (this.forwardExit(f) === e) return f;
+    return ins.find((id) => this.edges[id].kind === "main") ?? ins[0];
+  }
+
+  // Walk signed canonical metres from (edge, s) under current
+  // selections, clamping at dead ends. Writes into out.
+  private walkCanon(edge0: EdgeId, s0: number, delta: number, out: { edge: EdgeId; s: number }): void {
+    let e = edge0;
+    let s = s0;
+    let rem = delta;
+    for (let step = 0; step < this.edges.length * 3 + 8 && rem !== 0; step++) {
+      const E = this.edges[e];
+      const remain = rem > 0 ? E.length - s : s;
+      if (Math.abs(rem) <= remain) {
+        s += rem;
+        rem = 0;
+        break;
+      }
+      rem -= Math.sign(rem) * remain;
+      const nx = delta > 0 ? this.forwardExit(e) : this.backwardExit(e);
+      if (nx === null) {
+        s = delta > 0 ? E.length : 0;
+        rem = 0;
+        break;
+      }
+      e = nx;
+      s = delta > 0 ? 0 : this.edges[e].length;
+    }
+    // Normalise an exact node landing onto the outgoing edge.
+    if (delta > 0 && s >= this.edges[e].length - 1e-9) {
+      const nx = this.forwardExit(e);
+      if (nx !== null) { e = nx; s = 0; }
+    } else if (delta < 0 && s <= 1e-9) {
+      const nx = this.backwardExit(e);
+      if (nx !== null) { e = nx; s = this.edges[e].length; }
+    }
+    out.edge = e;
+    out.s = s;
+  }
+
+  // Advance dist metres in the facing direction (negative = tail-
+  // ward along the recorded travel history; see locBehindPath).
+  // Positive walks follow switch selections and clamp at the
+  // spur buffer dead end.
   locAhead(loc: TrainLoc, dist: number, out?: TrainLoc): TrainLoc {
+    if (dist < 0) return this.locBehindPath(loc, -dist, out);
     const r: TrainLoc = out ?? { edge: loc.edge, s: loc.s, dir: loc.dir };
-    let e = loc.edge;
-    let s = loc.s + loc.dir * dist;
-    let guard = 0;
-    while (s >= this.edges[e].length && guard++ < 10000) {
-      s -= this.edges[e].length;
-      e = this.succEdge(e);
-    }
-    guard = 0;
-    while (s < 0 && guard++ < 10000) {
-      e = this.predEdge(e);
-      s += this.edges[e].length;
-    }
-    r.edge = e; r.s = s; r.dir = loc.dir;
+    const tmp = { edge: loc.edge, s: loc.s };
+    this.walkCanon(loc.edge, loc.s, dist * loc.dir, tmp);
+    r.edge = tmp.edge;
+    r.s = tmp.s;
+    r.dir = loc.dir;
     return r;
   }
 
   locBehind(loc: TrainLoc, dist: number, out?: TrainLoc): TrainLoc {
-    return this.locAhead(loc, -dist, out);
+    return this.locBehindPath(loc, dist, out);
   }
 
-  // Forward distance along the facing direction from `from` to `to`.
-  // `optimistic` (assume the taken path) is accepted for the Phase 2b
-  // branch API; on the single 2a cycle there is only one path.
-  distAlongPath(from: TrainLoc, to: Anchor, optimistic = true): number {
-    void optimistic;
+  private atHistoryHead(loc: TrainLoc): boolean {
+    const last = this.hist[this.hist.length - 1];
+    return !!last && last.edge === loc.edge && Math.abs(last.s1 - loc.s) < 1e-6;
+  }
+
+  // Tail-ward distance metres from `loc` along the recorded
+  // travel history (the rigid train string). When loc is not the
+  // history head, falls back to the stateless facing-backward
+  // walk under current selections.
+  locBehindPath(loc: TrainLoc, dist: number, out?: TrainLoc): TrainLoc {
+    const r: TrainLoc = out ?? { edge: loc.edge, s: loc.s, dir: loc.dir };
+    if (dist <= 0) {
+      r.edge = loc.edge; r.s = loc.s; r.dir = loc.dir;
+      return r;
+    }
+    if (this.atHistoryHead(loc)) {
+      let rem = dist;
+      for (let i = this.hist.length - 1; i >= 0; i--) {
+        const seg = this.hist[i];
+        const segLen = Math.abs(seg.s1 - seg.s0);
+        if (rem <= segLen) {
+          const dirn = seg.s1 >= seg.s0 ? 1 : -1;
+          r.edge = seg.edge;
+          r.s = seg.s1 - dirn * rem;
+          r.dir = loc.dir;
+          return r;
+        }
+        rem -= segLen;
+      }
+      const seg0 = this.hist[0];
+      const tmp = { edge: seg0.edge, s: seg0.s0 };
+      this.walkCanon(seg0.edge, seg0.s0, -rem * loc.dir, tmp);
+      r.edge = tmp.edge; r.s = tmp.s; r.dir = loc.dir;
+      return r;
+    }
+    const tmp = { edge: loc.edge, s: loc.s };
+    this.walkCanon(loc.edge, loc.s, -dist * loc.dir, tmp);
+    r.edge = tmp.edge;
+    r.s = tmp.s;
+    r.dir = loc.dir;
+    return r;
+  }
+
+  private pushSeg(edge: EdgeId, s0: number, s1: number): void {
+    if (s0 === s1) return;
+    const last = this.hist[this.hist.length - 1];
+    if (last && last.edge === edge && Math.abs(last.s1 - s0) < 1e-9) {
+      last.s1 = s1;
+    } else {
+      this.hist.push({ edge, s0, s1 });
+    }
+    this.histLen += Math.abs(s1 - s0);
+  }
+
+  private trimHistory(): void {
+    while (this.histLen > HIST_KEEP && this.hist.length > 1) {
+      const seg = this.hist.shift()!;
+      this.histLen -= Math.abs(seg.s1 - seg.s0);
+    }
+  }
+
+  // Apply one travelled segment (loco fromS -> toS on edge) to
+  // the spatial rope (tail -> loco segments ending at the loco).
+  // Continuing within the head segment extends or shrinks its
+  // loco end (retracing shrinks it); retracting past the head
+  // segment's tail starts a fresh segment along the travelled
+  // path. This is what keeps coach offsets correct when the
+  // train reverses back over track it entered on.
+  private applySeg(edge: EdgeId, fromS: number, toS: number): void {
+    if (fromS === toS) return;
+    const last = this.hist[this.hist.length - 1];
+    if (last && last.edge === edge && Math.abs(last.s1 - fromS) < 1e-9) {
+      const dirn = Math.sign(last.s1 - last.s0) || Math.sign(toS - fromS);
+      if (Math.sign(toS - last.s0) === dirn || toS === last.s0) {
+        last.s1 = toS;
+        if (last.s1 === last.s0) this.hist.pop();
+        return;
+      }
+      this.hist.pop();
+      this.hist.push({ edge, s0: fromS, s1: toS });
+      return;
+    }
+    this.hist.push({ edge, s0: fromS, s1: toS });
+  }
+
+  // Recorded-history motion: advance loc by facingDist metres
+  // (signed), applying the traversed segments to the spatial
+  // rope the train string positions are walked from. The host
+  // calls this (not locAhead) for physics displacement.
+  advanceWithHistory(loc: TrainLoc, facingDist: number): TrainLoc {
+    if (facingDist === 0) return loc;
+    let rem = facingDist * loc.dir; // signed canonical metres
+    const canonSign = rem > 0 ? 1 : -1;
+    let e = loc.edge;
+    let s = loc.s;
+    let guard = 0;
+    while (rem !== 0 && guard++ < 32) {
+      const E = this.edges[e];
+      const remain = rem > 0 ? E.length - s : s;
+      if (Math.abs(rem) <= remain) {
+        this.applySeg(e, s, s + rem);
+        s += rem;
+        rem = 0;
+        break;
+      }
+      const bs = rem > 0 ? E.length : 0;
+      this.applySeg(e, s, bs);
+      rem -= canonSign * remain;
+      const nx = canonSign > 0 ? this.forwardExit(e) : this.backwardExit(e);
+      if (nx === null) {
+        s = bs;
+        rem = 0;
+        break;
+      }
+      e = nx;
+      s = canonSign > 0 ? 0 : this.edges[e].length;
+    }
+    loc.edge = e;
+    loc.s = s;
+    this.histLen = 0;
+    for (const sg of this.hist) this.histLen += Math.abs(sg.s1 - sg.s0);
+    this.trimHistory();
+    return loc;
+  }
+
+  // Seed the travel history ending at loc by walking the
+  // stateless facing-backward path (teleport/reset support).
+  seedHistory(loc: TrainLoc): void {
+    this.hist.length = 0;
+    this.histLen = 0;
+    const dir = loc.dir;
+    let e = loc.edge;
+    let s = loc.s;
+    let rem = HIST_KEEP;
+    const rev: HistSeg[] = [];
+    let guard = 0;
+    while (rem > 0 && guard++ < 64) {
+      const E = this.edges[e];
+      const remainBack = dir > 0 ? s : E.length - s;
+      if (remainBack <= 1e-9) {
+        const nx = dir > 0 ? this.backwardExit(e) : this.forwardExit(e);
+        if (nx === null) break;
+        e = nx;
+        s = dir > 0 ? this.edges[e].length : 0;
+        continue;
+      }
+      const take = Math.min(rem, remainBack);
+      rev.push({ edge: e, s0: s - dir * take, s1: s });
+      rem -= take;
+      s -= dir * take;
+      if (rem > 0 && take === remainBack) {
+        const nx = dir > 0 ? this.backwardExit(e) : this.forwardExit(e);
+        if (nx === null) break;
+        e = nx;
+        s = dir > 0 ? this.edges[e].length : 0;
+      }
+    }
+    rev.reverse();
+    for (const sg of rev) this.pushSeg(sg.edge, sg.s0, sg.s1);
+  }
+
+  // Forward distance along the facing direction from `from` to
+  // `to`. Selected mode (optimistic=false, default) follows the
+  // taken path under current switch selections and returns
+  // graphSpan when the target is not on that path (e.g. beyond
+  // the spur dead end). Optimistic mode takes the shortest graph
+  // path ignoring selections (precomputed node matrices).
+  distAlongPath(from: TrainLoc, to: Anchor, optimistic = false): number {
+    const fe = this.edges[from.edge];
+    const te = this.edges[to.edge];
+    if (optimistic) {
+      if (from.edge === to.edge) {
+        const d = from.dir > 0 ? to.s - from.s : from.s - to.s;
+        if (d >= 0) return d;
+      }
+      if (from.dir > 0) {
+        const mid = this.fwdNodeDist[fe.b][te.a];
+        if (!Number.isFinite(mid)) return this.graphSpan;
+        return fe.length - from.s + mid + to.s;
+      }
+      const mid = this.bwdNodeDist[fe.a][te.b];
+      if (!Number.isFinite(mid)) return this.graphSpan;
+      return from.s + mid + (te.length - to.s);
+    }
     let total = 0;
     let e = from.edge;
     let s = from.s;
     const dir = from.dir;
-    for (let step = 0; step <= this.edges.length + 1; step++) {
+    for (let step = 0; step < this.edges.length * 3 + 8; step++) {
+      const E = this.edges[e];
       if (e === to.edge) {
         const d = dir > 0 ? to.s - s : s - to.s;
         if (d >= 0) return total + d;
       }
-      const boundary = dir > 0 ? this.edges[e].length - s : s;
-      total += boundary;
-      e = dir > 0 ? this.succEdge(e) : this.predEdge(e);
+      total += dir > 0 ? E.length - s : s;
+      if (total > this.graphSpan) return this.graphSpan;
+      const nx = dir > 0 ? this.forwardExit(e) : this.backwardExit(e);
+      if (nx === null) return this.graphSpan;
+      e = nx;
       s = dir > 0 ? 0 : this.edges[e].length;
     }
-    return total;
+    return this.graphSpan;
   }
 
-  // Signed facing distance to `to`, wrapped to (-length/2, length/2]:
-  // positive when `to` is ahead. Matches the legacy scalar
-  // -wrapSigned(trainS - targetS) used by the station assist.
+  // Signed facing distance to `to` along the taken path:
+  // positive when ahead, negative (distance back along the path)
+  // when just past.
   signedDistTo(from: TrainLoc, to: Anchor): number {
-    const fwd = this.distAlongPath(from, to);
-    return fwd > this.length / 2 ? fwd - this.length : fwd;
+    const ahead = this.distAlongPath(from, to);
+    const sd = this._sdFrom;
+    sd.edge = to.edge; sd.s = to.s; sd.dir = from.dir;
+    const behind = this.distAlongPath(sd, { edge: from.edge, s: from.s });
+    return ahead <= behind ? ahead : -behind;
   }
 
-  // Phase 2b stub: no switch logic on the 2a cycle.
-  nextJunction(_loc: TrainLoc): JunctionAhead | null {
-    void _loc;
+  // Nearest station ahead on the facing path. Returns
+  // graphSpan when none is reachable (spur dead end facing).
+  nearestStationAhead(from: TrainLoc, optimistic = false): { idx: number; dist: number } {
+    let best = this.graphSpan;
+    let idx = -1;
+    for (let i = 0; i < this.stations.length; i++) {
+      const d = this.distAlongPath(from, this.stations[i].at, optimistic);
+      if (d < best) { best = d; idx = i; }
+    }
+    return { idx, dist: best };
+  }
+
+  // Nearest switch node ahead on the facing (selected) path.
+  nextJunction(loc: TrainLoc): JunctionAhead | null {
+    let total = 0;
+    let e = loc.edge;
+    let s = loc.s;
+    const dir = loc.dir;
+    for (let step = 0; step < this.edges.length + 2; step++) {
+      const E = this.edges[e];
+      const remain = dir > 0 ? E.length - s : s;
+      const nodeAtEnd = dir > 0 ? E.b : E.a;
+      const sw = this.switchAtNode(nodeAtEnd);
+      if (sw) return { node: nodeAtEnd, dist: total + remain, switchId: sw.id };
+      total += remain;
+      if (total > this.graphSpan) return null;
+      const nx = dir > 0 ? this.forwardExit(e) : this.backwardExit(e);
+      if (nx === null) return null;
+      e = nx;
+      s = dir > 0 ? 0 : this.edges[e].length;
+    }
     return null;
+  }
+
+  distToSwitchAhead(loc: TrainLoc, sw: SwitchDef): number {
+    return this.distAlongPath(loc, { edge: sw.incoming, s: this.edges[sw.incoming].length });
+  }
+
+  private historyDistToNode(loc: TrainLoc, node: NodeId): number {
+    if (!this.atHistoryHead(loc)) return Infinity;
+    let acc = 0;
+    for (let i = this.hist.length - 1; i >= 1; i--) {
+      const seg = this.hist[i];
+      acc += Math.abs(seg.s1 - seg.s0);
+      const E = this.edges[seg.edge];
+      const startNode = seg.s1 >= seg.s0 ? E.a : E.b;
+      if (startNode === node) return acc;
+    }
+    return Infinity;
+  }
+
+  // Tail-ward distance from loc back to the switch node along
+  // the travelled path (history; stateless fallback when loc is
+  // not the history head).
+  distPastSwitch(loc: TrainLoc, sw: SwitchDef): number {
+    const past = this.historyDistToNode(loc, sw.node);
+    if (Number.isFinite(past)) return past;
+    const fromNode: TrainLoc = { edge: sw.incoming, s: this.edges[sw.incoming].length, dir: loc.dir };
+    return this.distAlongPath(fromNode, { edge: loc.edge, s: loc.s });
+  }
+
+  // Locked over the node: the node lies within the 84 m train
+  // extent ahead of or behind the loco along the facing path.
+  isSwitchLocked(loc: TrainLoc, sw: SwitchDef): boolean {
+    if (this.distToSwitchAhead(loc, sw) < SWITCH_LOCK_EXTENT) return true;
+    return this.distPastSwitch(loc, sw) < SWITCH_LOCK_EXTENT;
+  }
+
+  // Throw gate primitives + mirror decision (the host prefers the
+  // Blood-backed BloodSim.canThrow over these two values).
+  // distAheadOk is true within 300 m ahead facing, or when the
+  // spur-entry switch is in context while on the spur.
+  tryThrowSwitch(loc: TrainLoc, id: SwitchId, distAheadOk: boolean, arm?: SwitchArm): boolean {
+    const sw = this.switchById(id);
+    if (!canThrowPure(this.isSwitchLocked(loc, sw), distAheadOk)) return false;
+    if (arm) sw.selected = arm;
+    return true;
+  }
+
+  switchThrowRange(): number {
+    return SWITCH_THROW_RANGE;
+  }
+
+  // Destination station name reached via one arm of a switch
+  // (optimistic nearest station from the arm's start; "Depot"
+  // when the arm reaches no station, i.e. the spur).
+  armDestination(id: SwitchId, arm: SwitchArm): string {
+    const sw = this.switchById(id);
+    const outEdge = arm === "through" ? sw.through : sw.diverge;
+    const fromLoc: TrainLoc = { edge: outEdge, s: 0, dir: 1 };
+    // Destination = next station strictly ahead of the arm start
+    // (a station anchored at the node itself is where you are).
+    let best = this.graphSpan;
+    let name = "Depot";
+    for (const st of this.stations) {
+      const d = this.distAlongPath(fromLoc, st.at, true);
+      if (d > 1 && d < best) { best = d; name = st.name; }
+    }
+    return name;
   }
 
   private posAtMasterS(m: number, out?: THREE.Vector3): THREE.Vector3 {
@@ -312,8 +858,20 @@ class TrackGraph {
     return p;
   }
 
+  // World point at edge-local s (canonical a->b). Main edges ride
+  // the master curve; branch/spur ride their own curves with the
+  // analytic edge height.
+  posAtEdgeS(edge: EdgeId, sLocal: number, out?: THREE.Vector3): THREE.Vector3 {
+    const e = this.edges[edge];
+    if (e.kind === "main") return this.posAtMasterS(e.s0 + sLocal, out);
+    const u = THREE.MathUtils.clamp(sLocal / e.length, 0, 1);
+    const p = e.curve.getPointAt(u, out);
+    p.y = e.heightAt(sLocal);
+    return p;
+  }
+
   posAtLoc(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3 {
-    return this.posAtMasterS(this.masterSOf(loc), out);
+    return this.posAtEdgeS(loc.edge, loc.s, out);
   }
 
   posAt(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3;
@@ -324,10 +882,15 @@ class TrackGraph {
 
   // Canonical (a->b) tangent, independent of facing dir.
   tanAtCanon(loc: TrainLoc, out?: THREE.Vector3): THREE.Vector3 {
-    const m = this.masterSOf(loc);
-    const a = this.posAtMasterS(m - 2, this._ta);
-    const b = this.posAtMasterS(m + 2, this._tb);
+    const e = this.edges[loc.edge];
+    const sA = Math.max(0, loc.s - 2);
+    const sB = Math.min(e.length, loc.s + 2);
+    const a = this.posAtEdgeS(loc.edge, sA, this._ta);
+    const b = this.posAtEdgeS(loc.edge, sB, this._tb);
     const r = out ?? new THREE.Vector3();
+    if (sB - sA < 1e-6) {
+      return r.copy(e.curve.getTangentAt(THREE.MathUtils.clamp(loc.s / e.length, 0, 1)));
+    }
     return r.copy(b).sub(a).normalize();
   }
 
@@ -358,10 +921,15 @@ class TrackGraph {
   gradeAt(loc: TrainLoc): number;
   gradeAt(s: number): number;
   gradeAt(x: TrainLoc | number): number {
-    // posAt(m).y is heightAtU(uAt(m)) by construction, so the grade
-    // needs no curve evaluations or allocations (physics substeps).
-    const m = typeof x === "number" ? x : this.masterSOf(x);
-    return (heightAtU(this.uAt(m + 3)) - heightAtU(this.uAt(m - 3))) / 6;
+    if (typeof x === "number") {
+      // posAt(m).y is heightAtU(uAt(m)) by construction, so the grade
+      // needs no curve evaluations or allocations (physics substeps).
+      return (heightAtU(this.uAt(x + 3)) - heightAtU(this.uAt(x - 3))) / 6;
+    }
+    const e = this.edges[x.edge];
+    const sA = Math.max(0, x.s - 3);
+    const sB = Math.min(e.length, x.s + 3);
+    return (e.heightAt(sB) - e.heightAt(sA)) / Math.max(1e-6, sB - sA);
   }
 
   // Legacy scalar shim (build-time / ?s= only; runtime uses loc forms).
@@ -394,14 +962,11 @@ class TrackGraph {
   }
 
   nearestTrack(x: number, z: number): { d: number; y: number; s: number; loc: TrainLoc } {
-    // Exact nearest sample via expanding grid rings. Ties keep the lowest
-    // sample index, matching a brute-force scan that only replaces on `<`.
-    // A ring stops the search once every unexplored cell is provably
-    // farther than the current best (strictly, so an equal-distance lower
-    // index outside cannot be missed). Queries still unresolved after
-    // MAX_RING fall back to a full scan, which bounds the worst case near
-    // the old brute-force cost; queries whose cell is more than MAX_RING
-    // cells outside the grid bounding box skip the rings entirely.
+    // Exact nearest sample via expanding grid rings (samples now
+    // cover main + branch + spur edges). Ties keep the lowest
+    // sample index, matching a brute-force scan that only
+    // replaces on `<`. The returned `s` is the scalar-shim
+    // milepost (masterSOf of the winning loc); `loc` is exact.
     const cell = TrackGraph.CELL;
     const samples = this.samples;
     const cx = Math.floor(x / cell);
@@ -449,7 +1014,7 @@ class TrackGraph {
       }
       if (settled) {
         const bp = samples[bi];
-        return { d: Math.sqrt(best), y: bp.y, s: (bi / samples.length) * this.length, loc: { ...bp.loc } };
+        return { d: Math.sqrt(best), y: bp.y, s: this.masterSOf(bp.loc), loc: { ...bp.loc } };
       }
     }
     for (let i = 0; i < samples.length; i++) {
@@ -460,9 +1025,10 @@ class TrackGraph {
       if (d < best || (d === best && i < bi)) { best = d; bi = i; }
     }
     const bp = samples[bi];
-    return { d: Math.sqrt(best), y: bp.y, s: (bi / samples.length) * this.length, loc: { ...bp.loc } };
+    return { d: Math.sqrt(best), y: bp.y, s: this.masterSOf(bp.loc), loc: { ...bp.loc } };
   }
 }
 
 export { TrackGraph };
 export const route = new TrackGraph();
+

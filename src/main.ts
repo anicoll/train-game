@@ -1,8 +1,8 @@
 import * as THREE from "three";
 import "./style.css";
 import { route } from "./track";
-import type { TrainLoc } from "./track";
-import { BloodSim, BRAKE_DECEL } from "./sim";
+import type { SwitchArm, SwitchDef, TrainLoc } from "./track";
+import { BloodSim, BRAKE_DECEL, autoRoute } from "./sim";
 import { gameCamera, type CamMode } from "./cameras";
 import { World } from "./world";
 import { Scenery } from "./scenery";
@@ -64,6 +64,49 @@ let u = 0;
 let accel = 0;
 let targetIdx = 1;
 let legStartLoc: TrainLoc = { ...loc };
+const jEastSwitch: SwitchDef = route.switches.find((s) => s.node === route.jEastNode)!;
+const sunnybrookSwitch: SwitchDef = route.switches.find((s) => s.node === route.sunnybrookNode)!;
+// Timetable itinerary: main-line stations only (Eastfield is
+// freeroam-only). Win condition follows this list, not all stations.
+const itinerary: number[] = route.stations.map((_, i) => i).filter((i) => route.stations[i].timetable);
+let itinPos = 0;
+let reverseMode = false;
+let prevEdge = loc.edge;
+const qLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
+
+// Facing path queries run against the motion direction while
+// reversing out of the spur (loc.dir itself stays canonical +1;
+// the travel-history rope positions the train string).
+function effectiveLoc(): TrainLoc {
+  qLoc.edge = loc.edge;
+  qLoc.s = loc.s;
+  qLoc.dir = reverseMode ? -1 : loc.dir;
+  return qLoc;
+}
+
+function onSpurEdge(): boolean {
+  return route.edges[loc.edge].kind === "spur";
+}
+
+function resetLegFlags(): void {
+  legStartLoc = { ...loc };
+  hornedThisLeg = false;
+  lightsUsedThisLeg = false;
+  approachSpeed = 99;
+  peakBrakeDecel = 0;
+}
+
+// Freeroam destination: nearest station ahead on the taken path.
+// Recomputed only on edge changes (destination fixes at node
+// crossings), never per-frame argmin.
+function recomputeFreeroamTarget(): void {
+  const near = route.nearestStationAhead(effectiveLoc());
+  if (near.idx < 0 || near.dist >= route.graphSpan) return;
+  if (near.idx !== targetIdx) {
+    targetIdx = near.idx;
+    resetLegFlags();
+  }
+}
 
 function speedNow(): number {
   return Math.abs(u);
@@ -124,16 +167,33 @@ function toast(text: string): void {
 
 const startParam = new URLSearchParams(location.search).get("s");
 const startRaw = startParam !== null ? Number(startParam) : NaN;
-const startLoc: TrainLoc = Number.isFinite(startRaw)
-  ? route.locAtS(startRaw < 2 ? startRaw * route.length : startRaw)
-  : { ...route.stations[0].at, dir: 1 };
+const startLoc: TrainLoc = startParam?.startsWith("branch:")
+  ? route.edgeLocAt(route.branchEdge, Number(startParam.slice(7)) || 0)
+  : startParam?.startsWith("spur:")
+    ? route.edgeLocAt(route.spurEdge, Number(startParam.slice(5)) || 0)
+    : Number.isFinite(startRaw)
+      ? route.locAtS(startRaw < 2 ? startRaw * route.length : startRaw)
+      : { ...route.stations[0].at, dir: 1 };
 if (startParam !== null) loc = { ...startLoc };
+prevEdge = loc.edge;
+route.seedHistory(loc);
 
 function resetRide(): void {
   loc = { ...startLoc };
   u = 0;
   accel = 0;
-  {
+  reverseMode = false;
+  prevEdge = loc.edge;
+  route.seedHistory(loc);
+  if (mode === "timetable") {
+    for (const sw of route.switches) route.setSwitch(sw.id, "through");
+    itinPos = 0;
+    let bd = Infinity;
+    itinerary.forEach((i, p) => {
+      const d = route.distAlongPath(loc, route.stations[i].at);
+      if (d > 5 && d < bd) { bd = d; itinPos = p; targetIdx = i; }
+    });
+  } else {
     let bd = Infinity;
     route.stations.forEach((stn, i) => {
       const d = route.distAlongPath(loc, stn.at);
@@ -244,12 +304,63 @@ function serveAt(idx: number): void {
 }
 
 function advanceTarget(fromIdx: number): void {
-  targetIdx = (fromIdx + 1) % route.stations.length;
-  legStartLoc = { ...loc };
-  hornedThisLeg = false;
-  lightsUsedThisLeg = false;
-  approachSpeed = 99;
-  peakBrakeDecel = 0;
+  if (mode === "timetable") {
+    const p = itinerary.indexOf(fromIdx);
+    if (p >= 0) itinPos = (p + 1) % itinerary.length;
+    targetIdx = itinerary[itinPos];
+  } else {
+    targetIdx = (fromIdx + 1) % route.stations.length;
+  }
+  resetLegFlags();
+}
+
+function actionableSwitch(): { sw: SwitchDef; onSpurCtx: boolean } | null {
+  if (onSpurEdge()) return { sw: sunnybrookSwitch, onSpurCtx: true };
+  const nj = route.nextJunction(loc);
+  if (nj && nj.dist <= route.switchThrowRange()) {
+    return { sw: route.switchById(nj.switchId), onSpurCtx: false };
+  }
+  return null;
+}
+
+// Throw request (HUD buttons / ArrowLeft / ArrowRight): applied
+// atomically between substeps by the track selection itself.
+// Timetable throws are toast-and-ignore; locked or out-of-range
+// throws never derail the train.
+function requestThrow(id: number, arm: SwitchArm): void {
+  if (phase !== "playing") return;
+  const sw = route.switchById(id);
+  if (sw.selected === arm) { audio.notch(); return; }
+  if (mode === "timetable") {
+    toast("Timetable service — the route is set automatically at junctions.");
+    return;
+  }
+  const onSpurCtx = onSpurEdge() && id === sunnybrookSwitch.id;
+  const aheadOk = onSpurCtx || route.distToSwitchAhead(loc, sw) <= route.switchThrowRange();
+  const locked = route.isSwitchLocked(loc, sw);
+  if (blood.canThrow(locked, aheadOk)) {
+    route.setSwitch(id, arm);
+    audio.ding();
+    toast(arm === "through" ? "Points set — main line." : `Points set — ${route.armDestination(id, arm)}.`);
+  } else if (locked) {
+    toast("Points locked — the train is over the junction!");
+  } else {
+    toast("Too far from the junction to change the points.");
+  }
+}
+
+// Spur reverse toggle: Blood-gated to standstill on the spur.
+// While active, lever-up power drives canonical-backward at the
+// 2.5 m/s reverse cap; the brake lever is unchanged.
+function toggleReverseMode(): void {
+  if (phase !== "playing" || !onSpurEdge()) return;
+  if (blood.reverseAllowed(2, u * loc.dir)) {
+    reverseMode = !reverseMode;
+    audio.notch();
+    toast(reverseMode ? "Reverse drive — lever up goes backwards. Brake to stop." : "Forward drive.");
+  } else {
+    toast("Stop the train first, then toggle REVERSE!");
+  }
 }
 
 function togglePause(): void {
@@ -275,13 +386,30 @@ function resetToLastStation(): void {
   const idx = servedSet.size ? [...servedSet][servedSet.size - 1] : 0;
   loc = { ...route.stations[idx].at, dir: 1 };
   u = 0;
+  reverseMode = false;
+  prevEdge = loc.edge;
+  route.seedHistory(loc);
   emergLatched = false;
   hud.setEmergency(false);
   doorsOpen = false;
   servedAtStation = -1;
   hud.resetLevers();
   hud.setDoors(false, false, false);
-  advanceTarget(idx);
+  if (mode === "timetable") {
+    const p = itinerary.indexOf(idx);
+    if (p >= 0) {
+      itinPos = (p + 1) % itinerary.length;
+      targetIdx = itinerary[itinPos];
+      resetLegFlags();
+    } else {
+      advanceTarget(idx);
+    }
+  } else {
+    const keep = targetIdx;
+    targetIdx = -1;
+    recomputeFreeroamTarget();
+    if (targetIdx < 0) { targetIdx = keep; resetLegFlags(); }
+  }
   toast(`Back at ${route.stations[idx].name}. Off you go!`);
 }
 
@@ -310,17 +438,21 @@ function buildHud(): Hud {
     if (kind === "power" && Math.abs(value - lastNotchPower) > 0.05) { lastNotchPower = value; audio.notch(); }
     if (kind === "brake" && Math.abs(value - lastNotchBrake) > 0.05) { lastNotchBrake = value; audio.notch(); }
   },
+  onThrowSwitch: (id, arm) => requestThrow(id, arm),
+  onToggleReverse: () => toggleReverseMode(),
   });
 }
 
 window.addEventListener("keydown", (e) => {
   audio.ensure();
-  if (["Space", "ArrowUp", "ArrowDown", "Enter"].includes(e.code)) e.preventDefault();
+  if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter"].includes(e.code)) e.preventDefault();
   if (e.code === "KeyP" || e.code === "Escape") { if (phase === "playing" || phase === "paused") togglePause(); return; }
   if (phase !== "playing") return;
   switch (e.code) {
     case "ArrowUp": hud.setLeverValue(hud.lever + 0.2); break;
     case "ArrowDown": hud.setLeverValue(hud.lever - 0.2); break;
+    case "ArrowLeft": { const a = actionableSwitch(); if (a) requestThrow(a.sw.id, "diverge"); break; }
+    case "ArrowRight": { const a = actionableSwitch(); if (a) requestThrow(a.sw.id, "through"); break; }
     case "Space": if (!e.repeat) { hornKey = true; setHorn(true); } break;
     case "KeyL": if (!e.repeat) toggleLights(); break;
     case "Enter": case "KeyD": if (!e.repeat) toggleDoors(); break;
@@ -361,9 +493,10 @@ function updateMarker(): void {
   const show = phase === "playing" && speedNow() >= 1;
   marker.visible = show;
   if (!show) return;
-  const stopDist = blood.stoppingDistance(speedNow(), route.gradeAt(loc) * loc.dir, 1.0);
-  const stopLoc = route.locAhead(loc, stopDist, markLoc);
-  const distT = route.distAlongPath(loc, route.stations[targetIdx].at);
+  const q = effectiveLoc();
+  const stopDist = blood.stoppingDistance(speedNow(), route.gradeAt(loc) * (reverseMode ? -1 : loc.dir), 1.0);
+  const stopLoc = route.locAhead(q, stopDist, markLoc);
+  const distT = route.distAlongPath(q, route.stations[targetIdx].at);
   const err = stopDist - distT;
   markerMat.color.setHex(Math.abs(err) <= 34 ? 0x53e06a : 0xffb03a);
   route.posAt(stopLoc, tmpMark);
@@ -385,7 +518,7 @@ function updateCoach(dt: number): void {
   let key = "none";
   const v = speedNow();
   const st = route.stations[targetIdx];
-  const distT = route.distAlongPath(loc, st.at);
+  const distT = onSpurEdge() ? Infinity : route.distAlongPath(loc, st.at);
   if (tutorialStep >= 0) {
     tutorialIdleT += dt;
     if (tutorialStep === 0) { text = "Push the lever UP to go!"; target = "power"; key = "t0"; }
@@ -429,11 +562,27 @@ function stepGame(dt: number): void {
     hud.setEmergency(false);
     toast("Emergency released — power restored!");
   }
+  // Timetable auto-route: set through well before arrival (never
+  // while locked over the node).
+  if (mode === "timetable" && autoRoute(true) === 0) {
+    const nj = route.nextJunction(loc);
+    if (nj && nj.dist < 600) {
+      const sw = route.switchById(nj.switchId);
+      if (sw.selected !== "through" && !route.isSwitchLocked(loc, sw)) {
+        route.setSwitch(sw.id, "through");
+      }
+    }
+  }
   let brakeCmd = 0;
   let powerCmd = 0;
   if (emergLatched) {
     brakeCmd = 1.5;
     powerCmd = 0;
+  } else if (onSpurEdge()) {
+    // No station assist on the spur: lever up is reverse power
+    // while reverseMode, brake lever unchanged.
+    brakeCmd = hud.brake;
+    powerCmd = hud.power;
   } else {
     assistInp.brake = hud.brake;
     assistInp.power = hud.power;
@@ -466,10 +615,12 @@ function stepGame(dt: number): void {
     let guard = 0;
     while (tLeft > 0 && guard++ < 4) {
       const edge = route.edges[loc.edge];
+      // Buffer stop absorbs forward motion at the spur dead end.
+      if (edge.kind === "spur" && u > 0 && loc.s >= edge.length - 1e-9) u = 0;
       const remMotion = u > 0 ? edge.length - loc.s : u < 0 ? loc.s : Infinity;
       const dtStep = Math.abs(u) > 0 ? Math.min(tLeft, remMotion / Math.abs(u)) : tLeft;
       if (dtStep <= 0) {
-        route.locAhead(loc, (u < 0 ? -1 : 1) * loc.dir * 1e-9, loc);
+        route.advanceWithHistory(loc, (u < 0 ? -1 : 1) * loc.dir * 1e-9);
         continue;
       }
       simInp.dt = dtStep;
@@ -477,15 +628,24 @@ function stepGame(dt: number): void {
       simInp.brake = brakeCmd;
       simInp.doors = doorsOpen;
       simInp.grade = route.gradeAt(loc);
-      simInp.reverse = false;
+      simInp.reverse = reverseMode;
       simInp.speedLimit = edge.speedLimit;
       simState.s = loc.s; simState.v = u; simState.accel = accel;
       blood.step(simInp, simState, 0, simOut);
       u = simOut.v;
       accel = simOut.accel;
       tLeft -= dtStep;
-      route.locAhead(loc, u * dtStep * loc.dir, loc);
+      route.advanceWithHistory(loc, u * dtStep * loc.dir);
     }
+  }
+
+  // Edge change = node crossing: reverseMode auto-clears back on
+  // mainline track (u clamps to 0 next physics step); the freeroam
+  // destination fixes to the nearest station on the taken path.
+  if (loc.edge !== prevEdge) {
+    prevEdge = loc.edge;
+    if (reverseMode && !onSpurEdge()) reverseMode = false;
+    if (mode === "free") recomputeFreeroamTarget();
   }
 
   const distT = route.distAlongPath(loc, route.stations[targetIdx].at);
@@ -500,7 +660,7 @@ function stepGame(dt: number): void {
   if (mode === "timetable") {
     const err = stationErr(targetIdx);
     if (servedSet.has(targetIdx) && !doorsOpen && err > 45) {
-      const done = servedSet.size >= route.stations.length;
+      const done = itinerary.every((i) => servedSet.has(i));
       advanceTarget(targetIdx);
       if (done && phase === "playing") {
         phase = "win";
@@ -517,11 +677,8 @@ function stepGame(dt: number): void {
       advanceTarget(targetIdx);
     }
   } else {
-    let bd = Infinity;
-    route.stations.forEach((stn, i) => {
-      const d = route.distAlongPath(loc, stn.at);
-      if (d < bd) { bd = d; targetIdx = i; }
-    });
+    // Freeroam destination fixes at edge changes (see above);
+    // no per-frame argmin.
     void near;
   }
 
@@ -622,12 +779,28 @@ function animate(): void {
   hud.setSpeed(kmh);
   const st = route.stations[targetIdx];
   const legLen = Math.max(1, route.distAlongPath(legStartLoc, st.at));
-  const distNow = route.distAlongPath(loc, st.at);
+  const distNow = route.distAlongPath(effectiveLoc(), st.at);
   const progress = mode === "free" ? 1 - Math.min(1, distNow / 500) : 1 - Math.min(1, distNow / legLen);
   const av = doorsAvailable();
   hud.setStation(st.name, progress, distNow, inZone(targetIdx), mode);
   hud.setDoors(doorsOpen, tutorialStep === 3 || (av.ok && servedAtStation !== av.idx), !av.ok && !doorsOpen);
   hud.setRainGlass(rainOn && camMode === 0 && phase !== "title");
+  hud.setReverseButton(phase === "playing" && onSpurEdge(), reverseMode);
+  const actSw = phase === "playing" ? actionableSwitch() : null;
+  if (actSw) {
+    const sw = actSw.sw;
+    hud.setRoutePanel({
+      visible: true,
+      title: sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
+      divergeLabel: actSw.onSpurCtx ? "Depot" : route.armDestination(sw.id, "diverge"),
+      throughLabel: actSw.onSpurCtx ? "Main line" : route.armDestination(sw.id, "through"),
+      selected: sw.selected,
+      disabled: mode === "timetable",
+      switchId: sw.id,
+    });
+  } else {
+    hud.setRoutePanel({ visible: false, title: "", divergeLabel: "", throughLabel: "", selected: "through", disabled: false, switchId: -1 });
+  }
 
   // The cab interior is only visible from the cab or from ahead of the
   // loco (through the windshield); hide it in chase/behind views.
@@ -692,7 +865,13 @@ async function init(): Promise<void> {
   train.pose(loc);
   updateCamera(0.016);
   hud.setPlayEnabled(true);
-  (window as unknown as { __trainGame?: unknown }).__trainGame = { renderer, scene, camera };
+  (window as unknown as { __trainGame?: unknown }).__trainGame = {
+    renderer, scene, camera, route,
+    getState: () => ({
+      edge: loc.edge, s: loc.s, dir: loc.dir, u, reverseMode, targetIdx,
+      switches: route.switches.map((s) => s.selected),
+    }),
+  };
   (window as unknown as { __trainAudio?: unknown }).__trainAudio = audio;
   animate();
 }

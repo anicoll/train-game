@@ -138,6 +138,7 @@ export class Scenery {
   rain!: THREE.Points;
   private crossings: CrossingRig[] = [];
   private _tailLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
+  private _flipLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private clouds: THREE.Sprite[] = [];
   private grassMeshes: THREE.InstancedMesh[] = [];
   private time = 0;
@@ -343,6 +344,11 @@ export class Scenery {
     const col = new THREE.Color();
     let placed = 0;
     let guard = 0;
+    // Start-viewpoint trim (Phase 2b1): the branch geometry in
+    // view from Sunnybrook/Oakham added ~3.7k tris over budget;
+    // tuft density within 650 m of Sunnybrook station is halved
+    // (hash-based, same placement sequence elsewhere).
+    const sunnyPos = route.posAt(route.stations[0].s);
     while (placed < COUNT && guard++ < COUNT * 6) {
       const sPos = rnd() * route.length;
       const pp = route.posAt(sPos);
@@ -352,6 +358,12 @@ export class Scenery {
       const z = pp.z + side.z * off;
       if (route.inTunnel(sPos) || inTunnelHill(x, z)) continue;
       if (this.onRoad(x, z)) continue;
+      const dx0 = x - sunnyPos.x;
+      const dz0 = z - sunnyPos.z;
+      if (dx0 * dx0 + dz0 * dz0 < 650 * 650) {
+        const hv = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
+        if (hv - Math.floor(hv) < 0.5) { placed++; continue; }
+      }
       const gy = approxGround(x, z);
       const sc = 0.55 + rnd() * 0.75;
       e.set(0, rnd() * Math.PI, 0);
@@ -598,7 +610,7 @@ export class Scenery {
   }
 
   private ringDiff(a: number, b: number): number {
-    const fwd = route.distAlongPath(route.locAtS(a), route.locAtS(b));
+    const fwd = route.distAlongPath(route.locAtS(a), route.locAtS(b), true);
     return Math.min(fwd, route.length - fwd);
   }
 
@@ -1090,8 +1102,12 @@ export class Scenery {
 
   nearbyMotion(trainLoc: TrainLoc): boolean {
     for (const rig of this.crossings) {
-      const fwdX = route.distAlongPath(trainLoc, rig.at);
-      if (Math.min(fwdX, route.length - fwdX) > 260) continue;
+      const fwdX = route.distAlongPath(trainLoc, rig.at, true);
+      this._flipLoc.edge = trainLoc.edge;
+      this._flipLoc.s = trainLoc.s;
+      this._flipLoc.dir = trainLoc.dir === 1 ? -1 : 1;
+      const bwdX = route.distAlongPath(this._flipLoc, rig.at, true);
+      if (Math.min(fwdX, bwdX) > 260) continue;
       if (rig.active) return true;
       const target = rig.active ? 0.06 : 1.35;
       if (Math.abs(rig.angle - target) > 0.01) return true;
@@ -1116,7 +1132,13 @@ export class Scenery {
     }
     for (const rig of this.crossings) {
       const fwdX = route.distAlongPath(trainLoc, rig.at);
-      const rd = Math.min(fwdX, route.length - fwdX);
+      this._flipLoc.edge = trainLoc.edge;
+      this._flipLoc.s = trainLoc.s;
+      this._flipLoc.dir = trainLoc.dir === 1 ? -1 : 1;
+      const rd = Math.min(
+        route.distAlongPath(trainLoc, rig.at, true),
+        route.distAlongPath(this._flipLoc, rig.at, true),
+      );
       const xvis = rd < 550;
       if (rig.group.visible !== xvis) rig.group.visible = xvis;
       const ahead = fwdX;

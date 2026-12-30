@@ -206,6 +206,52 @@ pub fn tg_emerg(v: f32, brake_cmd: f32, power_cmd: f32, latched: i32) -> i32 {
     0
 }
 
+// Switch throw gate (Phase 2b1, ABI stays 4, append-only exports):
+// a throw applies only when the train is not locked over the node
+// and the junction is actionable (within 300 m ahead in the facing
+// direction, or the spur-entry switch while on the spur — the host
+// folds that exception into dist_ahead_ok).
+pub fn can_throw(locked: bool, dist_ahead_ok: bool) -> bool {
+    !locked && dist_ahead_ok
+}
+
+// Reverse-mode gate: toggles only at standstill on spur edges.
+// edge_kind codes: 0 main, 1 branch, 2 spur. facing_speed is the
+// signed facing velocity (canonical velocity x facing dir).
+// Standstill band +-0.05 m/s (same tolerance as emergency_release):
+// under full brake on a downhill grade the physics creep clamp
+// oscillates around ~0.001 m/s and never sits at exact 0.0.
+pub fn reverse_allowed(edge_kind: i32, facing_speed: f64) -> bool {
+    edge_kind == 2 && facing_speed <= 0.05 && facing_speed >= -0.05
+}
+
+// Automatic routing choice: returns 0 = set through, -1 = manual.
+// Timetable mode auto-sets through well before arrival; freeroam is
+// manual only.
+pub fn auto_route(mode_timetable: bool) -> i32 {
+    if mode_timetable {
+        0
+    } else {
+        -1
+    }
+}
+
+@export("tg_switch")
+pub fn tg_switch(locked: i32, dist_ahead_ok: i32) -> i32 {
+    if can_throw(locked == 1, dist_ahead_ok == 1) {
+        return 1
+    }
+    0
+}
+
+@export("tg_rev")
+pub fn tg_rev(edge_kind: i32, facing_speed: f32) -> i32 {
+    if reverse_allowed(edge_kind, facing_speed.to_f64()) {
+        return 1
+    }
+    0
+}
+
 pub fn main() -> u8 {
     0
 }
@@ -374,6 +420,37 @@ test "harsh bands" {
     assert harsh_band(2.19) == 1
     assert harsh_band(2.2) == 2
     assert harsh_band(4.2) == 2
+}
+
+test "switch throw truth table" {
+    assert !can_throw(false, false)
+    assert can_throw(false, true)
+    assert !can_throw(true, false)
+    assert !can_throw(true, true)
+    assert tg_switch(0, 0) == 0
+    assert tg_switch(0, 1) == 1
+    assert tg_switch(1, 0) == 0
+    assert tg_switch(1, 1) == 0
+}
+
+test "reverse gate truth table" {
+    assert reverse_allowed(2, 0.0)
+    assert reverse_allowed(2, 0.04)
+    assert reverse_allowed(2, -0.04)
+    assert !reverse_allowed(2, 0.5)
+    assert !reverse_allowed(2, -1.0)
+    assert !reverse_allowed(0, 0.0)
+    assert !reverse_allowed(1, 0.0)
+    assert !reverse_allowed(0, 2.0)
+    assert tg_rev(2, 0.0) == 1
+    assert tg_rev(2, 0.25) == 0
+    assert tg_rev(0, 0.0) == 0
+    assert tg_rev(1, 0.0) == 0
+}
+
+test "auto route choice" {
+    assert auto_route(true) == 0
+    assert auto_route(false) == -1
 }
 
 test "emergency release truth table" {

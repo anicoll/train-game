@@ -129,6 +129,30 @@ export function stationStars(gentle: boolean, contextual: boolean): number {
   return 1 + (gentle ? 1 : 0) + (contextual ? 1 : 0);
 }
 
+// Switch throw gate (Phase 2b1): throw applies only when the train
+// is not locked over the node and the junction is actionable
+// (within 300 m ahead facing, or the spur-entry switch while on
+// the spur — the host folds that exception into distAheadOk).
+// Mirrors Blood can_throw/tg_switch.
+export function canThrow(locked: boolean, distAheadOk: boolean): boolean {
+  return !locked && distAheadOk;
+}
+
+// Reverse-mode gate: toggles only at standstill on spur edges.
+// edgeKind codes: 0 main, 1 branch, 2 spur. facingSpeed is the
+// signed facing velocity. Standstill band +-0.05 m/s (same
+// tolerance as emergencyRelease). Mirrors Blood
+// reverse_allowed/tg_rev.
+export function reverseAllowed(edgeKind: number, facingSpeed: number): boolean {
+  return edgeKind === 2 && facingSpeed <= 0.05 && facingSpeed >= -0.05;
+}
+
+// Automatic routing: 0 = set through, -1 = manual (freeroam).
+// Mirrors Blood auto_route.
+export function autoRoute(timetable: boolean): number {
+  return timetable ? 0 : -1;
+}
+
 type WasmExports = {
   memory: WebAssembly.Memory;
   blood_alloc: (len: number, align: number) => number;
@@ -141,6 +165,8 @@ type WasmExports = {
   tg_assist?: (ptr: number, len: number) => number;
   tg_harsh?: (peak: number) => number;
   tg_emerg?: (v: number, brakeCmd: number, powerCmd: number, latched: number) => number;
+  tg_switch?: (locked: number, dist_ahead_ok: number) => number;
+  tg_rev?: (edge_kind: number, facing_speed: number) => number;
   __wasm_call_ctors?: () => void;
   [k: string]: unknown;
 };
@@ -273,6 +299,28 @@ export class BloodSim {
       }
     }
     return emergencyRelease(v, brakeCmd, powerCmd, latched);
+  }
+
+  canThrow(locked: boolean, distAheadOk: boolean): boolean {
+    if (this.ex && typeof this.ex.tg_switch === "function") {
+      try {
+        return this.ex.tg_switch(locked ? 1 : 0, distAheadOk ? 1 : 0) === 1;
+      } catch {
+        this.faulted();
+      }
+    }
+    return canThrow(locked, distAheadOk);
+  }
+
+  reverseAllowed(edgeKind: number, facingSpeed: number): boolean {
+    if (this.ex && typeof this.ex.tg_rev === "function") {
+      try {
+        return this.ex.tg_rev(edgeKind, facingSpeed) === 1;
+      } catch {
+        this.faulted();
+      }
+    }
+    return reverseAllowed(edgeKind, facingSpeed);
   }
 
   step(inp: SimInput, st: SimState, trackLen: number, out?: SimState): SimState {
