@@ -8,7 +8,7 @@ function mergeGeoParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return mergeGeometries(parts)!;
 }
 import { route, MOUNTAIN_LAKE } from "./track";
-import { groundAt } from "./scenery";
+import { groundAt, hideFar } from "./scenery";
 import type { Anchor, StationDef, TrainLoc, TunnelSpan } from "./track";
 import { mulberry32, signTexture, glowTexture, speedSignTexture, waterfallTexture } from "./textures";
 
@@ -138,6 +138,7 @@ export class World {
   private rnd = mulberry32(99);
   private time = 0;
   passengersAnimating = false;
+  private sleepers: THREE.InstancedMesh[] = [];
   private tunnelGroup = new THREE.Group();
   private _tp = new THREE.Vector3();
   private _snap = new THREE.Vector3();
@@ -422,6 +423,7 @@ export class World {
     for (const bucket of buckets) {
       if (!bucket.length) continue;
       const inst = new THREE.InstancedMesh(sleeperGeo, sleeperMat, bucket.length);
+      this.sleepers.push(inst);
       bucket.forEach((it, i) => { inst.setMatrixAt(i, it.m); inst.setColorAt(i, it.c); });
       inst.receiveShadow = true;
       this.group.add(inst);
@@ -476,6 +478,7 @@ export class World {
       eBuckets.forEach((bucket, bi) => {
         if (!bucket.length) return;
         const inst = new THREE.InstancedMesh(sleeperGeo, sleeperMat, bucket.length);
+        this.sleepers.push(inst);
         bucket.forEach((it, i) => { inst.setMatrixAt(i, it.m); inst.setColorAt(i, it.c); });
         inst.computeBoundingSphere();
         inst.receiveShadow = true;
@@ -1689,6 +1692,7 @@ export class World {
     this.time += dt;
     this.updateTod(dt);
     const tp = route.posAt(trainLoc, this._tp);
+    hideFar(this.sleepers, 450, tp);
     for (const g of this.branchGate) {
       const dx = tp.x - g.x;
       const dz = tp.z - g.z;

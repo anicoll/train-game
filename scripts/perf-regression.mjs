@@ -15,6 +15,8 @@ import zlib from "node:zlib";
 import { spawn, spawnSync } from "node:child_process";
 
 const REPORT_ONLY = process.argv.includes("--report-only");
+// --only=a,b measures just those viewpoints (for quick local checks).
+const ONLY = process.argv.find((a) => a.startsWith("--only="))?.slice(7).split(",");
 const SCALE = Number(process.env.PERF_SCALE || 1);
 const DIST = path.resolve("dist");
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
@@ -83,7 +85,7 @@ const VIEWPOINTS = [
   { name: "tunnel2Interior", frac: "mtn:0.30", reportOnly: true },
   { name: "fallsHalt", frac: "mtn:0.76", reportOnly: true },
   { name: "junctionMtn", frac: "0.03", reportOnly: true },
-];
+].filter((v) => !ONLY || ONLY.includes(v.name));
 
 function distSizes() {
   let jsRaw = 0, jsGzip = 0, total = 0;
@@ -146,8 +148,8 @@ const errors = [];
 // CDP call is time-bounded instead of hanging the gate forever.
 let launchSeq = 0;
 async function launch() {
-  const DBG = 9333 + launchSeq;
-  const profile = `/tmp/perf-regression-profile-${launchSeq++}`;
+  const DBG = 10000 + (process.pid * 8 + launchSeq) % 20000; // unique, so runs can overlap
+  const profile = `/tmp/perf-regression-profile-${process.pid}-${launchSeq++}`;
   const chrome = spawn(exe, [
     "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--no-proxy-server",
     `--remote-debugging-port=${DBG}`, `--user-data-dir=${profile}`,
@@ -287,7 +289,7 @@ for (const vp of VIEWPOINTS) {
 
 // Report-only ladder sample: start viewpoint, CPU throttled 4x, ladder ON
 // (no ?perf=off, so the adaptive tiers can engage). Never fails the gate.
-{
+if (!ONLY) {
   const errBefore = errors.length;
   await send("Emulation.enable");
   await send("Emulation.setCPUThrottlingRate", { rate: 4 });
