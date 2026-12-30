@@ -310,3 +310,24 @@ the clearance sweep.
   City Central + viaduct visuals screenshotted. Unverified in-browser:
   full city traverse + timetable serve chain (numeric walks substitute;
   SwiftShader dilation). Blood 24/24 (no Blood changes).
+
+## Phase 3b: Seaside branch (2026-12-30)
+- Topology: J-Sea switch at master s=1900; seaside edge 805 m (limit 16)
+  J-Sea→Sunnybrook merge, grade max 0.0141, kink 17.1°, endpoints exact.
+  Pier Head (timetable:false) at (−700, −0.87, −5) apex, platform west,
+  wooden pier deck on posts over sand/water; lighthouse 99 m clear of
+  track (red/white bands, emissive lamp, boulder base). West terrain
+  slopes to a −3.5 seabed (mirrored in groundBase/approxGround), water +
+  sand planes. Beach passengers: sun hats, summer colours, red spade
+  (crop screenshot inspected).
+- Drives: J-Sea ArrowLeft throw proven (panel/banner/state + numeric
+  walk to Pier Head 413.8 m); doors serve at Pier Head TWICE in-browser
+  (HUD stars/pax 1/6 then 2/6). Full traverse unverified (SwiftShader
+  dilation; numeric substitute). Sand plane intersects low track bed as
+  a beach causeway look — flagged by implementer, accepted visually.
+- Perf: run 1 red only on startTrackside (Pier Head rig in view inside
+  the 450 m off-loop station gate: 419 calls/328 geoms); gate trimmed to
+  400 m → run 2 green all viewpoints (startTrackside 377/287 within
+  389/297; seasideApproach 156, pierHead 166, junctionSea 195 calls).
+  depotSpur report-only prints 169>166 calls (informational only, does
+  not fail gate). Blood 24/24, build ok.

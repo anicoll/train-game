@@ -1,13 +1,16 @@
 import * as THREE from "three";
 import { canThrow as canThrowPure } from "./sim";
 
-// Track graph (Phase 2b1 + 3a City): the main loop split into
-// interval edges between station/junction nodes, plus the Eastfield
-// chord branch (J-East -> Rejoin, kind "branch", limit 18), the
-// City branch (J-City -> Riverton, kind "branch", limit 22, NE
-// detour to City Central merging trailing at Riverton) and the
-// Sunnybrook depot spur (Sunnybrook -> Buffer, kind "spur", dead
-// end), each a new CatmullRom curve starting/ending exactly at the
+// Track graph (Phase 2b1 + 3a City + 3b Seaside): the main loop
+// split into interval edges between station/junction nodes, plus
+// the Eastfield chord branch (J-East -> Rejoin, kind "branch",
+// limit 18), the City branch (J-City -> Riverton, kind "branch",
+// limit 22, NE detour to City Central merging trailing at
+// Riverton), the Seaside branch (J-Sea -> Sunnybrook, kind
+// "branch", limit 16, west detour to Pier Head merging trailing
+// at Sunnybrook) and the Sunnybrook depot spur (Sunnybrook ->
+// Buffer, kind "spur", dead end), each a new CatmullRom curve
+// starting/ending exactly at the
 // node points it joins. Main edges share the master CatmullRom
 // curve, so loop
 // geometry is bit-identical to the scalar route. Runtime state is
@@ -155,11 +158,13 @@ class TrackGraph {
   samples: TrackSample[] = [];
   jEastNode: NodeId = -1;
   jCityNode: NodeId = -1;
+  jSeaNode: NodeId = -1;
   rejoinNode: NodeId = -1;
   sunnybrookNode: NodeId = -1;
   bufferNode: NodeId = -1;
   branchEdge: EdgeId = -1;
   cityEdge: EdgeId = -1;
+  seasideEdge: EdgeId = -1;
   spurEdge: EdgeId = -1;
   private outEdges: EdgeId[][] = [];
   private inEdges: EdgeId[][] = [];
@@ -191,11 +196,14 @@ class TrackGraph {
     const colors = ["#14555a", "#9e2b25", "#2d5a3d", "#7a4a8c"];
     const fracs = [0.02, 0.27, 0.52, 0.785];
     // Junction mileposts: J-City at master s=655 (splits the
-    // Oakham -> J-East main edge), J-East u~0.34, rejoin u~0.60.
+    // Oakham -> J-East main edge), J-East u~0.34, rejoin u~0.60,
+    // J-Sea at master s=1900 (splits the Hillcrest -> Sunnybrook
+    // main edge; probed position (-379, -2.88, 124)).
     const junctionSpecs: Array<{ s: number; stationIdx: number }> = [
       { s: 655, stationIdx: -1 },
       { s: 0.34 * L, stationIdx: -1 },
       { s: 0.6 * L, stationIdx: -1 },
+      { s: 1900, stationIdx: -1 },
     ];
     const nodeSpecs: Array<{ s: number; stationIdx: number }> = [
       ...fracs.map((frac, i) => ({ s: frac * L, stationIdx: i })),
@@ -206,9 +214,11 @@ class TrackGraph {
     const jCityNode = this.nodes.find((n) => Math.abs(n.s - 655) < 0.5)!;
     const jNode = this.nodes.find((n) => Math.abs(n.s - 0.34 * L) < 0.5)!;
     const rejoinNode = this.nodes.find((n) => Math.abs(n.s - 0.6 * L) < 0.5)!;
+    const jSeaNode = this.nodes.find((n) => Math.abs(n.s - 1900) < 0.5)!;
     this.sunnybrookNode = sunnyNode.id;
     this.jCityNode = jCityNode.id;
     this.jEastNode = jNode.id;
+    this.jSeaNode = jSeaNode.id;
     this.rejoinNode = rejoinNode.id;
     this.bufferNode = this.nodes.length;
     this.nodes.push({ id: this.bufferNode, s: sunnyNode.s, stationIdx: -1 });
@@ -294,6 +304,41 @@ class TrackGraph {
       heightAt: cityHeightAt, samples: [],
     });
 
+    // Seaside branch (Phase 3b): J-Sea -> Sunnybrook node,
+    // diverging west off the Hillcrest -> Sunnybrook main edge to
+    // the Pier Head apex and merging trailing at Sunnybrook
+    // (single outgoing main edge there for the seaside incoming,
+    // so its successor is automatic). Control points form one
+    // smooth west bulge through the apex (-680, 40) (numeric
+    // probe: length ~805 m, max tangent change ~17deg per 10 m,
+    // grade <=0.015, no self-intersection, bounds within the
+    // +-840 terrain). Height is a cosine blend of the endpoint
+    // master heights plus a gentle sine (<=1.2 m).
+    const pJSea = this.posAtMasterS(jSeaNode.s, new THREE.Vector3());
+    const hJSea = heightAtU(jSeaNode.s / L);
+    const pSun = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
+    const hSun = heightAtU(sunnyNode.s / L);
+    const seaCtrl: Array<[number, number]> = [
+      [-470, 105], [-560, 80], [-640, 55], [-680, 40], [-700, -10],
+      [-660, -70], [-560, -120], [-460, -130], [-380, -120],
+    ];
+    const seaCurve = new THREE.CatmullRomCurve3(
+      [[pJSea.x, pJSea.z], ...seaCtrl, [pSun.x, pSun.z]].map(([x, z]) => new THREE.Vector3(x, 0, z)),
+      false, "centripetal",
+    );
+    const seaLen = seaCurve.getLength();
+    const seaHeightAt = (sLocal: number): number => {
+      const t = THREE.MathUtils.clamp(sLocal / seaLen, 0, 1);
+      const blend = 0.5 - 0.5 * Math.cos(Math.PI * t);
+      return hJSea + (hSun - hJSea) * blend + 1.2 * Math.sin(Math.PI * t) * Math.sin(2 * Math.PI * t + 0.6);
+    };
+    this.seasideEdge = this.edges.length;
+    this.edges.push({
+      id: this.seasideEdge, a: jSeaNode.id, b: sunnyNode.id, s0: jSeaNode.s, length: seaLen,
+      kind: "branch", speedLimit: 16, curve: seaCurve,
+      heightAt: seaHeightAt, samples: [],
+    });
+
     // Depot spur: Sunnybrook point westward to the buffer node.
     const pS = this.posAtMasterS(sunnyNode.s, new THREE.Vector3());
     const hS = heightAtU(sunnyNode.s / L);
@@ -318,8 +363,9 @@ class TrackGraph {
 
     // Switches: J-East (through = main via Riverton, diverge =
     // Eastfield branch), Sunnybrook (through = next main, diverge =
-    // spur) and J-City (through = main toward J-East, diverge =
-    // City branch).
+    // spur), J-City (through = main toward J-East, diverge = City
+    // branch) and J-Sea (through = main toward Sunnybrook, diverge
+    // = Seaside branch).
     this.switches = [
       {
         id: 0, node: jNode.id,
@@ -329,7 +375,7 @@ class TrackGraph {
       },
       {
         id: 1, node: sunnyNode.id,
-        incoming: mainEdgeByEnds(hillcrestNode.id, sunnyNode.id),
+        incoming: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
         through: mainEdgeByEnds(sunnyNode.id, oakhamNode.id),
         diverge: this.spurEdge, selected: "through",
       },
@@ -338,6 +384,12 @@ class TrackGraph {
         incoming: mainEdgeByEnds(oakhamNode.id, jCityNode.id),
         through: mainEdgeByEnds(jCityNode.id, jNode.id),
         diverge: this.cityEdge, selected: "through",
+      },
+      {
+        id: 3, node: jSeaNode.id,
+        incoming: mainEdgeByEnds(hillcrestNode.id, jSeaNode.id),
+        through: mainEdgeByEnds(jSeaNode.id, sunnyNode.id),
+        diverge: this.seasideEdge, selected: "through",
       },
     ];
 
@@ -383,6 +435,20 @@ class TrackGraph {
         if (d < bd) { bd = d; eastS = sPos; }
       }
     }
+    // Pier Head: freeroam-only station at the seaside apex
+    // (~45% along, nearest curve point to (-695, -5) in the mid
+    // range; tangent there runs south so side -1 puts the
+    // platform due west, facing the water).
+    let pierS = seaLen * 0.45;
+    {
+      const tmp = new THREE.Vector3();
+      let bd = Infinity;
+      for (let sPos = seaLen * 0.35; sPos <= seaLen * 0.6; sPos += 2) {
+        const p = this.posAtEdgeS(this.seasideEdge, sPos, tmp);
+        const d = (p.x + 695) * (p.x + 695) + (p.z + 5) * (p.z + 5);
+        if (d < bd) { bd = d; pierS = sPos; }
+      }
+    }
     this.stations = [
       mkStation(names[0], colors[0], { edge: sunnyNode.id, s: 0 }, 1, true),
       mkStation(names[1], colors[1], { edge: oakhamNode.id, s: 0 }, 1, true),
@@ -390,6 +456,7 @@ class TrackGraph {
       mkStation(names[2], colors[2], { edge: rivertonNode.id, s: 0 }, 1, true),
       mkStation(names[3], colors[3], { edge: hillcrestNode.id, s: 0 }, 1, true),
       mkStation("Eastfield", "#b7791f", { edge: this.branchEdge, s: eastS }, 1, false),
+      mkStation("Pier Head", "#1b7f8e", { edge: this.seasideEdge, s: pierS }, -1, false),
     ];
     this.crossings = [0.16, 0.4].map((frac) => {
       const at = this.locAtS(frac * L);

@@ -42,6 +42,12 @@ const BUDGETS = {
   cityApproach:    { calls: 164, tris: 51365, geoms: 208, texs: 56 },
   cityCentral:     { calls: 103, tris: 31313, geoms: 206, texs: 54 },
   junctionCity:    { calls: 416, tris: 244718, geoms: 360, texs: 91 },
+  // Phase 3b seaside viewpoints (report-only): budgets = measured
+  // x1.12 from the 3b landing run (154/41698/276/61, 166/52726/195/42,
+  // 195/117124/228/71 before the off-loop station gate trim).
+  seasideApproach: { calls: 173, tris: 46702, geoms: 310, texs: 69 },
+  pierHead:        { calls: 186, tris: 59053, geoms: 219, texs: 48 },
+  junctionSea:     { calls: 219, tris: 131179, geoms: 256, texs: 80 },
 };
 
 // Dist size budgets (bytes, decimal kB/MB as quoted for the current
@@ -63,6 +69,9 @@ const VIEWPOINTS = [
   { name: "cityApproach", frac: "city:0.20", reportOnly: true },
   { name: "cityCentral", frac: "city:0.35", reportOnly: true },
   { name: "junctionCity", frac: "0.254", reportOnly: true },
+  { name: "seasideApproach", frac: "seaside:0.18", reportOnly: true },
+  { name: "pierHead", frac: "seaside:0.45", reportOnly: true },
+  { name: "junctionSea", frac: "0.854", reportOnly: true },
 ];
 
 function distSizes() {

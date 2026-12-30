@@ -20,9 +20,13 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 
-// Perf gate (Phase 3a fix): city furniture only draws within
-// 250 m of the train (track ahead of the cab always inside).
-const CITY_GATE_M = 250;
+// Perf gate (Phase 3a fix, generalised 3b): branch furniture
+// (city + seaside chunks/piers/signs/switches) only draws within
+// its gate radius of the train (track ahead of the cab always
+// inside). City/seaside track content uses 250 m; the pier-head
+// deck and lighthouse use 450 m (like station rigs); the water
+// and sand planes use 900 m (2 tris each, horizon scenery).
+const BRANCH_GATE_M = 250;
 
 
 interface PassengerAnim {
@@ -107,11 +111,12 @@ export class World {
   private _doorLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private _flipLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private switchRigs: SwitchRig[] = [];
-  // City track chunks, signs and switch rigs distance-gated in
-  // update() (like station rigs): the NE branch is in the start
-  // cab's forward frustum, and ungated city content breaches
+  // Branch track chunks, signs, switch rigs, piers, water/sand,
+  // pier deck and lighthouse distance-gated in update() (like
+  // station rigs): the NE and west branches are in the start
+  // cab's forward frustum, and ungated branch content breaches
   // the perf budgets at the start/Oakham/J-East viewpoints.
-  private cityGate: Array<{ o: THREE.Object3D; x: number; z: number }> = [];
+  private branchGate: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
   private pierMesh: THREE.InstancedMesh | null = null;
   private pierPos: Array<{ x: number; z: number }> = [];
   private lampGreenMat = new THREE.MeshStandardMaterial({ color: 0x0b3316, emissive: 0x2aff66, emissiveIntensity: 2.2, roughness: 0.4 });
@@ -223,16 +228,22 @@ export class World {
   // separate lofted mesh in buildTunnel). Shared with scenery.approxGround.
   private groundBase(x: number, z: number): { y: number; d: number } {
     const near = route.nearestTrack(x, z);
-    const h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
+    let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
       + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
       + 12 * smooth(480, 850, Math.hypot(x, z));
+    // Seaside shore: west terrain slopes down to a -3.5 seabed
+    // from x=-540 to -720 (water plane sits at -1.4 over it).
+    // Mirrors scenery.approxGround exactly.
+    const westT = smooth(-540, -720, x);
+    h = h * (1 - westT) + (-3.5) * westT;
     const flat = smooth(13, 42, near.d);
     let target = near.y - 0.06;
-    if (near.loc.edge === route.cityEdge) {
-      // City viaduct corridor: where the elevated city track runs
-      // well above natural ground, the terrain stays natural under
-      // it (piers bridge the gap) instead of being pulled up to the
-      // rail head. Mirrors scenery.approxGround exactly.
+    if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge) {
+      // City viaduct / seaside shore corridor: where the elevated
+      // track runs well above natural ground, the terrain stays
+      // natural under it (piers bridge the gap) instead of being
+      // pulled up to the rail head. Mirrors scenery.approxGround
+      // exactly.
       const clr = near.y - h;
       target -= smooth(1.5, 3.5, clr) * clr;
     }
@@ -390,7 +401,7 @@ export class World {
     const locScratch: TrainLoc = { edge: 0, s: 0, dir: 1 };
     const tanScratch = new THREE.Vector3();
     let shadeIdx = count;
-    for (const eid of [route.branchEdge, route.cityEdge, route.spurEdge]) {
+    for (const eid of [route.branchEdge, route.cityEdge, route.seasideEdge, route.spurEdge]) {
       const edge = route.edges[eid];
       const nChE = Math.max(1, Math.ceil(edge.length / edgeChunk));
       for (let c = 0; c < nChE; c++) {
@@ -408,9 +419,9 @@ export class World {
         rails.receiveShadow = true;
         this.group.add(rails);
         chunkMeshes.push(rails);
-        if (eid === route.cityEdge) {
+        if (eid === route.cityEdge || eid === route.seasideEdge) {
           const mid = route.posAtEdgeS(eid, (s0 + s1) / 2, new THREE.Vector3());
-          for (const m of chunkMeshes) this.cityGate.push({ o: m, x: mid.x, z: mid.z });
+          for (const m of chunkMeshes) this.branchGate.push({ o: m, x: mid.x, z: mid.z, r: BRANCH_GATE_M });
         }
       }
       const eBuckets: Array<Array<{ m: THREE.Matrix4; c: THREE.Color }>> = [];
@@ -437,13 +448,15 @@ export class World {
         inst.computeBoundingSphere();
         inst.receiveShadow = true;
         this.group.add(inst);
-        if (eid === route.cityEdge) {
+        if (eid === route.cityEdge || eid === route.seasideEdge) {
           const mid = route.posAtEdgeS(eid, Math.min(edge.length, bi * 100 + 50), new THREE.Vector3());
-          this.cityGate.push({ o: inst, x: mid.x, z: mid.z });
+          this.branchGate.push({ o: inst, x: mid.x, z: mid.z, r: BRANCH_GATE_M });
         }
       });
     }
     this.buildCityPiers();
+    this.buildSeasidePiers();
+    this.buildSeaside();
     this.buildSwitchVisuals();
     this.buildSpeedSigns();
     this.buildBufferStop();
@@ -532,6 +545,181 @@ export class World {
     this.pierPos = mats.map((m) => ({ x: m.elements[12], z: m.elements[14] }));
   }
 
+  // Causeway piers under the elevated seaside shore sections:
+  // one instanced box per pier (~14 m spacing, cap 48), only
+  // where the seaside track runs more than 1.4 m above the
+  // (corridor-adjusted) ground. Same groundBase formula as
+  // scenery.approxGround, so piers sit on the rendered terrain.
+  private buildSeasidePiers(): void {
+    const edge = route.edges[route.seasideEdge];
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mat = std(0x9aa0a3, 0.95, 0.0);
+    const mats: THREE.Matrix4[] = [];
+    const loc: TrainLoc = { edge: route.seasideEdge, s: 0, dir: 1 };
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler();
+    for (let s = 10; s < edge.length && mats.length < 48; s += 14) {
+      loc.s = s;
+      const p = route.posAtEdgeS(route.seasideEdge, s, new THREE.Vector3());
+      const gy = this.groundBase(p.x, p.z).y;
+      if (p.y - gy <= 1.4) continue;
+      const top = p.y - 0.05;
+      const bot = gy - 0.6;
+      const tan = route.tanAtCanon(loc, new THREE.Vector3());
+      e.set(0, Math.atan2(tan.x, tan.z), 0);
+      q.setFromEuler(e);
+      mats.push(new THREE.Matrix4().compose(
+        new THREE.Vector3(p.x, (top + bot) / 2, p.z), q,
+        new THREE.Vector3(5.6, top - bot, 1.8),
+      ));
+    }
+    if (!mats.length) return;
+    const inst = new THREE.InstancedMesh(geo, mat, mats.length);
+    mats.forEach((m, i) => inst.setMatrixAt(i, m));
+    inst.computeBoundingSphere();
+    inst.castShadow = true;
+    inst.receiveShadow = true;
+    this.group.add(inst);
+    const bs = inst.boundingSphere;
+    if (bs) this.branchGate.push({
+      o: inst, x: bs.center.x, z: bs.center.z, r: BRANCH_GATE_M + bs.radius,
+    });
+  }
+
+  // Seaside shore dressing (Phase 3b): one water plane (x<-600,
+  // y=-1.4) and one sand strip plane (y=-0.7, x -760..-560) whose
+  // surfaces the sloped terrain pokes through as the shoreline,
+  // the Pier Head wooden deck on instanced posts extending 30 m
+  // west from the platform over the shore, and the lighthouse at
+  // (-745, 115) with an instanced boulder cluster at its base.
+  // Shared materials throughout; the lamp is emissive only (no
+  // new light). All gated in update() via branchGate.
+  private buildSeaside(): void {
+    const waterMat = new THREE.MeshStandardMaterial({ color: 0x2f7fb8, roughness: 0.32, metalness: 0.0 });
+    this.wetMaterials.push(waterMat);
+    const water = new THREE.Mesh(new THREE.PlaneGeometry(275, 1750), waterMat);
+    water.geometry.rotateX(-Math.PI / 2);
+    water.position.set(-737.5, -1.4, 0);
+    water.frustumCulled = false;
+    this.group.add(water);
+    this.branchGate.push({ o: water, x: -737.5, z: 0, r: 900 });
+    const sandMat = std(0xd9c28f, 1.0, 0.0);
+    const sand = new THREE.Mesh(new THREE.PlaneGeometry(200, 1750), sandMat);
+    sand.geometry.rotateX(-Math.PI / 2);
+    sand.position.set(-660, -0.7, 0);
+    sand.frustumCulled = false;
+    sand.receiveShadow = true;
+    this.group.add(sand);
+    this.branchGate.push({ o: sand, x: -660, z: 0, r: 900 });
+
+    // Pier deck at Pier Head: local frame at the station anchor
+    // (local +Z = tangent, local +X = -sideAt = platform side for
+    // side -1), deck extends local +X (west) 30 m from the
+    // platform edge at platform-top height.
+    const st = route.stations.find((s) => s.name === "Pier Head")!;
+    const anchorLoc: TrainLoc = { edge: st.at.edge, s: st.at.s, dir: 1 };
+    const anchorP = route.posAt(anchorLoc, new THREE.Vector3());
+    const deckGrp = new THREE.Group();
+    deckGrp.position.copy(anchorP);
+    deckGrp.quaternion.copy(this.frameQuatLoc(anchorLoc, new THREE.Quaternion()));
+    const woodMat = std(0x8a6a48, 0.9, 0.0);
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(30, 0.3, 4.6), woodMat);
+    deck.position.set(20.3, 0.93, 0);
+    deck.castShadow = true;
+    deck.receiveShadow = true;
+    deckGrp.add(deck);
+    {
+      const postGeo = new THREE.CylinderGeometry(0.18, 0.18, 1, 8);
+      const postMat = std(0x6b4e33, 0.95, 0.0);
+      const postPos: Array<[number, number]> = [];
+      for (const px of [8, 14, 20, 26, 32]) for (const pz of [-1.9, 1.9]) postPos.push([px, pz]);
+      const posts = new THREE.InstancedMesh(postGeo, postMat, postPos.length);
+      const bottomY = -1.6 - anchorP.y;
+      const topY = 0.8;
+      const m4 = new THREE.Matrix4();
+      postPos.forEach(([px, pz], i) => {
+        m4.compose(
+          new THREE.Vector3(px, (topY + bottomY) / 2, pz),
+          new THREE.Quaternion(),
+          new THREE.Vector3(1, topY - bottomY, 1),
+        );
+        posts.setMatrixAt(i, m4);
+      });
+      posts.castShadow = true;
+      deckGrp.add(posts);
+    }
+    this.group.add(deckGrp);
+    this.branchGate.push({ o: deckGrp, x: anchorP.x, z: anchorP.z, r: 450 });
+
+    // Lighthouse at (-745, 115), ~99 m clear of the nearest track.
+    const lh = new THREE.Group();
+    const lhBaseY = -1.2;
+    lh.position.set(-745, lhBaseY, 115);
+    const whiteMat = std(0xf2efe8, 0.7, 0.0);
+    const redMat = std(0xc23b2e, 0.7, 0.0);
+    const darkMat = std(0x2b2f36, 0.65, 0.4);
+    const plinth = new THREE.Mesh(new THREE.CylinderGeometry(2.9, 3.3, 1.4, 14), darkMat);
+    plinth.position.y = 0.7;
+    plinth.castShadow = true; plinth.receiveShadow = true;
+    lh.add(plinth);
+    let ly = 1.4;
+    for (let i = 0; i < 4; i++) {
+      const rBot = 2.25 - i * 0.22;
+      const rTop = rBot - 0.22;
+      const band = new THREE.Mesh(
+        new THREE.CylinderGeometry(rTop, rBot, 3.1, 14),
+        i % 2 === 0 ? whiteMat : redMat,
+      );
+      band.position.y = ly + 1.55;
+      band.castShadow = true; band.receiveShadow = true;
+      lh.add(band);
+      ly += 3.1;
+    }
+    const gallery = new THREE.Mesh(new THREE.CylinderGeometry(1.95, 1.55, 0.55, 14), darkMat);
+    gallery.position.y = ly + 0.28;
+    gallery.castShadow = true;
+    lh.add(gallery);
+    const rail = new THREE.Mesh(new THREE.TorusGeometry(1.78, 0.07, 6, 20), darkMat);
+    rail.rotation.x = Math.PI / 2;
+    rail.position.y = ly + 1.25;
+    lh.add(rail);
+    const lamp = new THREE.Mesh(
+      new THREE.SphereGeometry(0.58, 14, 12),
+      new THREE.MeshStandardMaterial({ color: 0x59471a, emissive: 0xffe9a8, emissiveIntensity: 2.2, roughness: 0.35 }),
+    );
+    lamp.position.y = ly + 1.05;
+    lh.add(lamp);
+    const cap = new THREE.Mesh(new THREE.ConeGeometry(1.65, 1.3, 14), redMat);
+    cap.position.y = ly + 2.15;
+    cap.castShadow = true;
+    lh.add(cap);
+    {
+      const rockGeo = new THREE.IcosahedronGeometry(1, 0);
+      const rockMat = std(0x8d9299, 0.95, 0.0);
+      const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 10);
+      const rndR = mulberry32(745115);
+      const m4 = new THREE.Matrix4();
+      const q = new THREE.Quaternion();
+      const e = new THREE.Euler();
+      for (let i = 0; i < 10; i++) {
+        const a = rndR() * Math.PI * 2;
+        const rr = 3.4 + rndR() * 3.6;
+        const sc = 0.5 + rndR() * 1.1;
+        e.set(rndR() * 0.6, rndR() * Math.PI * 2, rndR() * 0.6);
+        q.setFromEuler(e);
+        m4.compose(
+          new THREE.Vector3(Math.cos(a) * rr, 0.5 * sc, Math.sin(a) * rr), q,
+          new THREE.Vector3(sc, sc * (0.6 + rndR() * 0.4), sc),
+        );
+        rocks.setMatrixAt(i, m4);
+      }
+      rocks.castShadow = true; rocks.receiveShadow = true;
+      lh.add(rocks);
+    }
+    this.group.add(lh);
+    this.branchGate.push({ o: lh, x: -745, z: 115, r: 450 });
+  }
+
   // Points at each switch node: two thin blade boxes rotating
   // +/-0.07 rad by selection, plus a lamp post whose sphere
   // swaps emissive material (green = through, amber = diverge).
@@ -567,7 +755,7 @@ export class World {
       g.add(lamp);
       this.group.add(g);
       this.switchRigs.push({ swId: sw.id, blade, lamp, lastSel: "" });
-      this.cityGate.push({ o: g, x: p.x, z: p.z });
+      this.branchGate.push({ o: g, x: p.x, z: p.z, r: BRANCH_GATE_M });
     }
     this.syncSwitchVisuals();
   }
@@ -602,7 +790,7 @@ export class World {
       board.rotation.y = Math.PI; // face back toward approaching trains
       g.add(board);
       this.group.add(g);
-      this.cityGate.push({ o: g, x: p.x, z: p.z });
+      this.branchGate.push({ o: g, x: p.x, z: p.z, r: BRANCH_GATE_M });
     };
     const jEast = route.switches.find((sw) => sw.node === route.jEastNode)!;
     const inEdge = route.edges[jEast.incoming];
@@ -639,6 +827,26 @@ export class World {
     const sdRiv = route.sideAt(rivOutLoc, new THREE.Vector3());
     const lat30Riv = ((cityEndP.x - rivP.x) * sdRiv.x + (cityEndP.z - rivP.z) * sdRiv.z >= 0 ? 1 : -1) * 4.4;
     addSign({ edge: rivOut.id, s: 35, dir: 1 }, lat30Riv, mkBoardMat("30"));
+    // Seaside branch (Phase 3b): '16' on the approach to J-Sea on
+    // the diverge side, '30' just past the Sunnybrook merge on
+    // the main line (seaside side; no such sign existed there).
+    // City 22/30 and Eastfield 18/30 signs above unchanged.
+    const jSea = route.switches.find((sw) => sw.node === route.jSeaNode)!;
+    const sInEdge = route.edges[jSea.incoming];
+    const sNodeLoc: TrainLoc = { edge: jSea.incoming, s: sInEdge.length, dir: 1 };
+    const sNodeP = route.posAtEdgeS(jSea.incoming, sInEdge.length, new THREE.Vector3());
+    const seaP = route.posAtEdgeS(route.seasideEdge, 12, new THREE.Vector3());
+    const sdJSea = route.sideAt(sNodeLoc, new THREE.Vector3());
+    const lat16 = ((seaP.x - sNodeP.x) * sdJSea.x + (seaP.z - sNodeP.z) * sdJSea.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: jSea.incoming, s: Math.max(0, sInEdge.length - 45), dir: 1 }, lat16, mkBoardMat("16"));
+    const sunOut = route.edges.find((e) => e.a === route.sunnybrookNode && e.kind === "main")!;
+    const sunOutLoc: TrainLoc = { edge: sunOut.id, s: 0, dir: 1 };
+    const sunP = route.posAtEdgeS(sunOut.id, 0, new THREE.Vector3());
+    const seaEdgeLen = route.edges[route.seasideEdge].length;
+    const seaEndP = route.posAtEdgeS(route.seasideEdge, seaEdgeLen - 12, new THREE.Vector3());
+    const sdSun = route.sideAt(sunOutLoc, new THREE.Vector3());
+    const lat30Sea = ((seaEndP.x - sunP.x) * sdSun.x + (seaEndP.z - sunP.z) * sdSun.z >= 0 ? 1 : -1) * 4.4;
+    addSign({ edge: sunOut.id, s: 35, dir: 1 }, lat30Sea, mkBoardMat("30"));
   }
 
   private syncSwitchVisuals(): void {
@@ -681,9 +889,11 @@ export class World {
     this.group.add(g);
   }
 
-  private figure(rnd: () => number): THREE.Group {
+  private figure(rnd: () => number, beach = false): THREE.Group {
     const g = new THREE.Group();
-    const coat = new THREE.Color().setHSL(rnd(), 0.55, 0.45);
+    const coat = beach
+      ? new THREE.Color().setHSL(rnd(), 0.75, 0.52 + rnd() * 0.14)
+      : new THREE.Color().setHSL(rnd(), 0.55, 0.45);
     const body = new THREE.Mesh(
       new THREE.CapsuleGeometry(0.21, 0.72, 3, 10),
       new THREE.MeshStandardMaterial({ color: coat, roughness: 0.85 }),
@@ -698,9 +908,38 @@ export class World {
     head.castShadow = true;
     g.add(body, head);
     if (rnd() > 0.55) {
-      const hat = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.2, 0.14, 12), std(0x33302c, 0.9));
-      hat.position.y = 1.66;
+      const hat = beach
+        ? new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.29, 0.06, 12), std(0xe8d28a, 0.9))
+        : new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.2, 0.14, 12), std(0x33302c, 0.9));
+      hat.position.y = beach ? 1.63 : 1.66;
       g.add(hat);
+    }
+    if (beach) {
+      // Beach props in hand positions (body capsule sides):
+      // a small bucket in the right hand, and most figures also
+      // carry a tiny spade (handle + blade) in the left hand.
+      const bucket = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.1, 0.075, 0.16, 10),
+        std(rnd() > 0.5 ? 0xd23b2a : 0x2f6fb8, 0.6),
+      );
+      bucket.position.set(0.33, 0.68, 0.06);
+      bucket.castShadow = true;
+      g.add(bucket);
+      if (rnd() > 0.3) {
+        const spade = new THREE.Group();
+        const grip = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.018, 0.018, 0.24, 6),
+          std(0xd9a441, 0.7),
+        );
+        grip.rotation.z = 0.5;
+        spade.add(grip);
+        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.15, 0.03), std(0xe85d4a, 0.6));
+        blade.position.set(-0.07, -0.16, 0);
+        blade.rotation.z = 0.5;
+        spade.add(blade);
+        spade.position.set(-0.33, 0.72, 0.06);
+        g.add(spade);
+      }
     }
     const sc = 0.82 + rnd() * 0.3;
     g.scale.setScalar(sc);
@@ -1050,7 +1289,7 @@ export class World {
     const waiting: THREE.Group[] = [];
     const nWait = 4 + ((rnd() * 4) | 0);
     for (let i = 0; i < nWait; i++) {
-      const fig = this.figure(rnd);
+      const fig = this.figure(rnd, st.name === "Pier Head");
       const dsPos = -72 + rnd() * 64;
       const l = locAt(dsPos);
       fig.position.copy(tp(l, 2.7 + rnd() * 2.1, 1.08));
@@ -1087,7 +1326,7 @@ export class World {
     rig.waiting = [];
     const nAlight = 3 + ((this.rnd() * 4) | 0);
     for (let i = 0; i < nAlight; i++) {
-      const fig = this.figure(this.rnd);
+      const fig = this.figure(this.rnd, route.stations[idx].name === "Pier Head");
       const dl = doorLocs[(this.rnd() * doorLocs.length) | 0];
       fig.position.copy(this.trackPointLoc(dl, 1.98 * sideSign, 1.08));
       fig.userData.baseY = fig.position.y;
@@ -1119,7 +1358,7 @@ export class World {
     const anchorLoc: TrainLoc = { edge: rig.at.edge, s: rig.at.s, dir: 1 };
     const locScratch: TrainLoc = { edge: 0, s: 0, dir: 1 };
     for (let i = 0; i < n; i++) {
-      const fig = this.figure(rnd);
+      const fig = this.figure(rnd, route.stations[idx].name === "Pier Head");
       const dsPos = -72 + rnd() * 64;
       const l = route.locAhead(anchorLoc, dsPos, locScratch);
       fig.position.copy(this.trackPointLoc(l, (2.7 + rnd() * 2.1) * route.stations[idx].side, 1.08));
@@ -1351,10 +1590,10 @@ export class World {
   update(dt: number, trainLoc: TrainLoc, targetStation: number, signalGreen = true): void {
     this.time += dt;
     const tp = route.posAt(trainLoc, this._tp);
-    for (const g of this.cityGate) {
+    for (const g of this.branchGate) {
       const dx = tp.x - g.x;
       const dz = tp.z - g.z;
-      const vis = dx * dx + dz * dz < CITY_GATE_M * CITY_GATE_M;
+      const vis = dx * dx + dz * dz < g.r * g.r;
       if (g.o.visible !== vis) g.o.visible = vis;
     }
     if (this.pierMesh) {
@@ -1362,7 +1601,7 @@ export class World {
       for (const pp of this.pierPos) {
         const dx = tp.x - pp.x;
         const dz = tp.z - pp.z;
-        if (dx * dx + dz * dz < CITY_GATE_M * CITY_GATE_M) { nearPier = true; break; }
+        if (dx * dx + dz * dz < BRANCH_GATE_M * BRANCH_GATE_M) { nearPier = true; break; }
       }
       if (this.pierMesh.visible !== nearPier) this.pierMesh.visible = nearPier;
     }
@@ -1383,15 +1622,18 @@ export class World {
         const fwdSt = route.wrap(rig.s - route.masterSOf(trainLoc));
         vis = Math.min(fwdSt, route.length - fwdSt) < 650;
       } else {
-        // Off-loop station (Eastfield): shortest graph distance
-        // either facing, tighter radius so it never draws from
-        // the start viewpoint.
+        // Off-loop station (Eastfield/Pier Head): shortest graph
+        // distance either facing, tighter radius so it never
+        // draws from the start viewpoint. 400 m keeps Pier Head
+        // (441 m flipped from Sunnybrook, with its beach figures)
+        // out of the start trackside frustum while Eastfield
+        // (~230 m flipped) is unaffected.
         this._flipLoc.edge = trainLoc.edge;
         this._flipLoc.s = trainLoc.s;
         this._flipLoc.dir = trainLoc.dir === 1 ? -1 : 1;
         const d1 = route.distAlongPath(trainLoc, rig.at, true);
         const d2 = route.distAlongPath(this._flipLoc, rig.at, true);
-        vis = Math.min(d1, d2) < 450;
+        vis = Math.min(d1, d2) < 400;
       }
       if (rig.group.visible !== vis) rig.group.visible = vis;
       if (rig.anims.length > 0) this.passengersAnimating = true;

@@ -14,18 +14,29 @@ const smooth = (a: number, b: number, x: number) => {
 
 export function approxGround(x: number, z: number): number {
   const near = route.nearestTrack(x, z);
-  const h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
+  let h = 5.5 * Math.sin(x * 0.011 + 1.7) * Math.cos(z * 0.009 + 0.4)
     + 2.4 * Math.sin(x * 0.031) * Math.sin(z * 0.027 + 2.0)
     + 12 * smooth(480, 850, Math.hypot(x, z));
+  // Seaside shore (mirrors world.groundBase identically): west
+  // terrain slopes down to a -3.5 seabed from x=-540 to -720.
+  const westT = smooth(-540, -720, x);
+  h = h * (1 - westT) + (-3.5) * westT;
   const flat = smooth(13, 42, near.d);
   let target = near.y - 0.06;
-  if (near.loc.edge === route.cityEdge) {
-    // City viaduct corridor (mirrors world.groundBase): terrain
-    // stays natural under elevated city sections so piers show.
+  if (near.loc.edge === route.cityEdge || near.loc.edge === route.seasideEdge) {
+    // City viaduct / seaside shore corridor (mirrors
+    // world.groundBase): terrain stays natural under elevated
+    // sections so piers and the beach show.
     const clr = near.y - h;
     target -= smooth(1.5, 3.5, clr) * clr;
   }
   return flat * h + (1 - flat) * target;
+}
+
+// Below-sea scatter cut: nothing grows on the west seabed
+// (x < -700 and ground under the -1.4 water plane).
+function inSea(x: number, gy: number): boolean {
+  return x < -700 && gy < -1.2;
 }
 
 const _tunMid = route.posAt((route.tunnel.s0 + route.tunnel.s1) / 2);
@@ -293,6 +304,7 @@ export class Scenery {
       if (this.onRoad(x, z)) continue;
       if (inOakCut(x, z) && oakHash(x, z) < 0.8) continue;
       const gy = approxGround(x, z);
+      if (inSea(x, gy)) continue;
       const sc = 1.0 + rnd() * 1.25;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
@@ -316,6 +328,7 @@ export class Scenery {
       if (this.onRoad(x, z)) continue;
       if (inOakCut(x, z) && oakHash(x, z) < 0.8) continue;
       const gy = approxGround(x, z);
+      if (inSea(x, gy)) continue;
       const sc = 1.0 + rnd() * 1.3;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
@@ -353,6 +366,7 @@ export class Scenery {
       if (near.d < 15 || this.onRoad(x, z) || inTunnelHill(x, z)) continue;
       if (inOakCutWide(x, z)) { pc++; continue; }
       const gy = approxGround(x, z);
+      if (inSea(x, gy)) { pc++; continue; }
       const sc = 0.9 + rnd() * 1.2;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
@@ -406,6 +420,7 @@ export class Scenery {
       }
       if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
+      if (inSea(x, gy)) { placed++; continue; }
       const sc = 0.55 + rnd() * 0.75;
       e.set(0, rnd() * Math.PI, 0);
       q.setFromEuler(e);
@@ -469,6 +484,7 @@ export class Scenery {
       if (route.distToTrack(x, z) < 13) continue;
       if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
+      if (inSea(x, gy)) { placed++; continue; }
       const sc = 0.85 + rnd() * 0.9;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);
@@ -724,6 +740,7 @@ export class Scenery {
       if (inTunnelHill(x, z, 175, 120)) continue;
       if (this.onRoad(x, z)) continue;
       if (Math.hypot(x - 820, z + 740) < 230 || Math.hypot(x + 780, z + 560) < 210) continue;
+      if (x < -620 && approxGround(x, z) < -1.0) continue;
       const w = 75 + rnd() * 55;
       const d = 55 + rnd() * 45;
       const geo = new THREE.PlaneGeometry(w, d, 5, 5);
@@ -799,6 +816,7 @@ export class Scenery {
       if (this.onRoad(x, z)) continue;
       if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
+      if (inSea(x, gy)) continue;
       const sc = 0.7 + rnd() * 1.5;
       e.set(0, rnd() * Math.PI * 2, 0);
       q.setFromEuler(e);

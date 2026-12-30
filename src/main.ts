@@ -179,6 +179,8 @@ const startLoc: TrainLoc = startParam?.startsWith("city:")
   ? route.edgeLocAt(route.cityEdge, Number(startParam.slice(5)) || 0)
   : startParam?.startsWith("branch:")
   ? route.edgeLocAt(route.branchEdge, Number(startParam.slice(7)) || 0)
+  : startParam?.startsWith("seaside:")
+  ? route.edgeLocAt(route.seasideEdge, Number(startParam.slice(8)) || 0)
   : startParam?.startsWith("spur:")
     ? route.edgeLocAt(route.spurEdge, Number(startParam.slice(5)) || 0)
     : Number.isFinite(startRaw)
@@ -820,7 +822,7 @@ function animate(): void {
     const sw = actSw.sw;
     hud.setRoutePanel({
       visible: true,
-      title: sw.node === route.jCityNode ? "City junction" : sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
+      title: sw.node === route.jCityNode ? "City junction" : sw.node === route.jSeaNode ? "Seaside junction" : sw.id === jEastSwitch.id ? "Eastfield junction" : "Sunnybrook depot points",
       divergeLabel: actSw.onSpurCtx ? "Depot" : route.armDestination(sw.id, "diverge"),
       throughLabel: actSw.onSpurCtx ? "Main line" : route.armDestination(sw.id, "through"),
       selected: sw.selected,
