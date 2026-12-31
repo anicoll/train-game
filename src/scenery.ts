@@ -629,53 +629,40 @@ export class Scenery {
   }
 
   private buildBoulders(): void {
-    // One known model (pre-decimated offline, 66k -> 1.6k tris), so its
-    // buffer is read directly: float positions, normals and uvs for 2747
-    // vertices, then 4839 32-bit indices, as listed in the .gltf beside it.
-    const base = `${import.meta.env.BASE_URL}models/boulder_01/`;
-    void fetch(`${base}boulder_01.bin`).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject())).then((buf) => {
-      const rnd = mulberry32(2718);
-      const geo = new THREE.BufferGeometry();
-      const f32 = (at: number, size: number) => new THREE.BufferAttribute(new Float32Array(buf, at, 2747 * size), size);
-      geo.setAttribute("position", f32(0, 3));
-      geo.setAttribute("normal", f32(32964, 3));
-      geo.setAttribute("uv", f32(65928, 2));
-      geo.setIndex(new THREE.BufferAttribute(new Uint32Array(buf, 87904, 4839), 1));
-      const tl = new THREE.TextureLoader();
-      const tex = (name: string) => {
-        const t = tl.load(`${base}textures/boulder_01_${name}_1k.jpg`);
-        t.flipY = false;
-        t.wrapS = t.wrapT = THREE.RepeatWrapping;
-        return t;
-      };
-      const map = tex("diff");
-      map.colorSpace = THREE.SRGBColorSpace;
-      const src = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-        map, normalMap: tex("nor_gl"), normalScale: new THREE.Vector2(1, -1),
-        roughnessMap: tex("arm"), metalness: 0, side: THREE.DoubleSide,
-      }));
-      src.castShadow = true;
-      src.receiveShadow = true;
-      let placed = 0;
-      let guard = 0;
-      while (placed < 7 && guard++ < 300) {
-        const sPos = rnd() * route.length;
-        const l = route.locAtS(sPos);
-        const [pp, side] = posSide(l);
-        const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
-        const x = pp.x + side.x * off;
-        const z = pp.z + side.z * off;
-        if (inTunnelHill(x, z)) continue;
-        if (this.onRoad(x, z)) continue;
-        const clone = src.clone();
-        const sc = 0.5 + rnd() * 1.1;
-        clone.scale.setScalar(sc);
-        clone.rotation.y = rnd() * Math.PI * 2;
-        clone.position.set(x, approxGround(x, z) - 0.12 * sc, z);
-        this.group.add(clone);
-        placed++;
-      }
-    }).catch(() => { /* boulders are dressing; absence is fine */ });
+    const rnd = mulberry32(2718);
+    // A lumpy, slightly squashed ball. Bumps depend only on direction, so
+    // corners shared by neighbouring faces move together and stay closed.
+    const geo = new THREE.IcosahedronGeometry(1, 2);
+    const pos = geo.attributes.position;
+    const v = new THREE.Vector3();
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i);
+      const r = 0.95 + 0.16 * Math.sin(v.x * 4.1 + 1) * Math.cos(v.z * 3.7) + 0.08 * Math.sin(v.y * 7.3 + v.x * 5.9);
+      pos.setXYZ(i, v.x * r * 1.15, v.y * r * 0.72 + 0.22, v.z * r);
+    }
+    geo.computeVertexNormals();
+    const src = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x7b766b, roughness: 0.95, flatShading: true }));
+    src.castShadow = true;
+    src.receiveShadow = true;
+    let placed = 0;
+    let guard = 0;
+    while (placed < 7 && guard++ < 300) {
+      const sPos = rnd() * route.length;
+      const l = route.locAtS(sPos);
+      const [pp, side] = posSide(l);
+      const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
+      const x = pp.x + side.x * off;
+      const z = pp.z + side.z * off;
+      if (inTunnelHill(x, z)) continue;
+      if (this.onRoad(x, z) || _d2t(x, z) < 7) continue;
+      const clone = src.clone();
+      const sc = 0.5 + rnd() * 1.1;
+      clone.scale.setScalar(sc);
+      clone.rotation.y = rnd() * Math.PI * 2;
+      clone.position.set(x, approxGround(x, z) - 0.12 * sc, z);
+      this.group.add(clone);
+      placed++;
+    }
   }
 
   private addAll(meshes: THREE.InstancedMesh[], shadow = false, small = false): void {

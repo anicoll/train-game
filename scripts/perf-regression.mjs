@@ -35,7 +35,7 @@ const BUDGETS = {
   startTrackside:  { calls: 389, tris: 202900, geoms: 297, texs: 89 },
   // Branch viewpoints (report-only, never gate failures): measured x1.12
   // after the track re-lay and branch dressing, capped at 380 calls and
-  // 240000 tris. cityCentral and fallsHalt still exceed the cap.
+  // 240000 tris.
   eastfield:       { calls: 303, tris: 192728, geoms: 432, texs: 106 },
   junctionEast:    { calls: 380, tris: 231976, geoms: 456, texs: 110 },
   depotSpur:       { calls: 137, tris: 51957, geoms: 170, texs: 46 },
