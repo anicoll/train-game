@@ -32,6 +32,11 @@ const smooth = (a: number, b: number, x: number) => {
 // buildTunnelSpan).
 const BRANCH_GATE_M = 250;
 
+// Shared build-time scratch (builders run sequentially).
+const m4 = new THREE.Matrix4();
+const q = new THREE.Quaternion();
+const e = new THREE.Euler();
+
 // Postcards (Phase 3f): five landmarks, mask bits 0..4 in order,
 // as [name, collect anchor, signed lateral offset along sideAt].
 // Station cards sit 2.4 m to the platform side at 2.4 m height,
@@ -51,12 +56,13 @@ export const POSTCARDS: Array<[string, Anchor, number]> = [
 // Time of day (Phase 3g, #35): preset rows are
 // [sunCol, sunI, sunWet, hemiSky, hemiGnd, hemiI, hemiWet, fogCol, fogD,
 // fogWet, zenith, horizon, groundGlow, phiDeg, thetaDeg, exposure, env, lampMul].
-// Row 0 is today's exact rig (buildSky + main rain lerp endpoints).
+// Row 0 is the daylight rig (buildSky reads this row; main rain
+// lerps from todSunI/todHemiI snapshots taken from it).
 type TodP = [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number];
 const TODP: TodP[] = [
-  [0xffdfae, 3.35, 1.15, 0xcfe0f2, 0x86a353, 0.34, 0.22, 0xd9dfd0, 0.0006, 0.0019, 0x204e8c, 0xdfe3d2, 0x9c9a68, 43, -128, 0.74, 0.55, 1],
+  [0xfff0d2, 3.4, 1.15, 0xcfe0f2, 0x86a353, 0.6, 0.22, 0xc9e0ef, 0.0006, 0.0019, 0x2f7bd6, 0xcfe7f7, 0xa9b98a, 43, -128, 0.95, 0.7, 1],
   [0xffb066, 2.5, 0.9, 0xf2c9a0, 0x8a7a52, 0.28, 0.16, 0xe8c9a8, 0.00085, 0.0021, 0x5a6fae, 0xf7c489, 0xb98a5e, 76, -112, 0.8, 0.48, 1.6],
-  [0x8fb0e8, 0.45, 0.2, 0x5a76b8, 0x2c3a34, 0.38, 0.24, 0x1c2a44, 0.0011, 0.0024, 0x0a1836, 0x35507e, 0x1c2a30, 58, -70, 1.05, 0.16, 3],
+  [0x8fb0e8, 0.45, 0.2, 0x5a76b8, 0x2c3a34, 0.38, 0.24, 0x1c2a44, 0.0011, 0.0024, 0x050d22, 0x1b2c4c, 0x1c2a30, 58, -70, 1.05, 0.16, 3],
 ];
 
 
@@ -141,6 +147,8 @@ export class World {
   private sleepers: THREE.InstancedMesh[] = [];
   private tunnelGroup = new THREE.Group();
   private _tp = new THREE.Vector3();
+  // NaN x/z: first-frame motion delta is NaN, which compares false.
+  private _prevTp = new THREE.Vector3(NaN, 0, NaN);
   private _snap = new THREE.Vector3();
   private _sd = new THREE.Vector3();
   private _doorLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
@@ -171,8 +179,8 @@ export class World {
   private todLamps: Array<[THREE.MeshStandardMaterial, number]> = [];
   private domeU: Record<string, THREE.IUniform> | null = null;
   todLamp = 1;
-  todSunI = 3.35; todSunWet = 1.15; todHemiI = 0.34; todHemiWet = 0.22;
-  todFogD = 0.0006; todFogWet = 0.0019; todEnv = 0.55;
+  todSunI = 3.4; todSunWet = 1.15; todHemiI = 0.6; todHemiWet = 0.22;
+  todFogD = 0.0006; todFogWet = 0.0019; todEnv = 0.7;
   private todT = 1;
   private _todFrom: TodP = TODP[0];
   private _todTo: TodP = TODP[0];
@@ -205,8 +213,9 @@ export class World {
   }
 
   private buildSky(scene: THREE.Scene, renderer: THREE.WebGLRenderer): void {
-    const phi = THREE.MathUtils.degToRad(90 - 47);
-    const theta = THREE.MathUtils.degToRad(-128);
+    const t0 = TODP[0];
+    const phi = THREE.MathUtils.degToRad(t0[13]);
+    const theta = THREE.MathUtils.degToRad(t0[14]);
     this.sunDir.setFromSphericalCoords(1, phi, theta).normalize();
     const makeSky = (scale: number): Sky => {
       const sky = new Sky();
@@ -229,17 +238,17 @@ export class World {
         uniforms: {
           uRain: this.rainSky,
           sunDir: { value: this.sunDir },
-          zenith: { value: new THREE.Color(0x204e8c) },
-          horizon: { value: new THREE.Color(0xdfe3d2) },
-          groundGlow: { value: new THREE.Color(0x9c9a68) },
+          zenith: { value: new THREE.Color(t0[10]) },
+          horizon: { value: new THREE.Color(t0[11]) },
+          groundGlow: { value: new THREE.Color(t0[12]) },
         },
         vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
         fragmentShader: `
           varying vec3 vDir; uniform vec3 sunDir; uniform vec3 zenith; uniform vec3 horizon; uniform vec3 groundGlow; uniform float uRain;
           void main(){
             float h = clamp(vDir.y, -1.0, 1.0);
-            vec3 zen = mix(zenith, vec3(0.36, 0.42, 0.48), uRain);
-            vec3 hor = mix(horizon, vec3(0.62, 0.68, 0.73), uRain);
+            vec3 zen = mix(zenith, vec3(0.107, 0.147, 0.196), uRain);
+            vec3 hor = mix(horizon, vec3(0.342, 0.420, 0.491), uRain);
             vec3 col = h > 0.0 ? mix(hor, zen, pow(h, 0.62)) : mix(hor, groundGlow, clamp(-h*3.0,0.0,1.0));
             float d = max(dot(vDir, sunDir), 0.0);
             float sunAmt = 1.0 - uRain * 0.88;
@@ -247,6 +256,7 @@ export class World {
             col += vec3(1.0, 0.92, 0.72) * pow(d, 24.0) * 0.36 * sunAmt;
             col += vec3(0.9, 0.88, 0.75) * pow(d, 3.0) * 0.08 * sunAmt;
             gl_FragColor = vec4(col, 1.0);
+            #include <colorspace_fragment>
           }`,
       }),
     );
@@ -263,13 +273,13 @@ export class World {
     envScene.add(groundDisc);
     const gen = new THREE.PMREMGenerator(renderer);
     scene.environment = gen.fromScene(envScene, 0.04).texture;
-    scene.environmentIntensity = 0.55;
+    scene.environmentIntensity = t0[16];
     gen.dispose();
-    renderer.toneMappingExposure = 0.74;
-    scene.fog = new THREE.FogExp2(0xd9dfd0, 0.0006);
-    this.hemi = new THREE.HemisphereLight(0xcfe0f2, 0x86a353, 0.34);
+    renderer.toneMappingExposure = t0[15];
+    scene.fog = new THREE.FogExp2(t0[7], t0[8]);
+    this.hemi = new THREE.HemisphereLight(t0[3], t0[4], t0[5]);
     scene.add(this.hemi);
-    this.sun = new THREE.DirectionalLight(0xffdfae, 3.35);
+    this.sun = new THREE.DirectionalLight(t0[0], t0[1]);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
     const sc = this.sun.shadow.camera;
@@ -405,9 +415,6 @@ export class World {
     const count = Math.floor(route.length / spacing);
     const sCount = 16;
     const buckets: Array<Array<{ m: THREE.Matrix4; c: THREE.Color }>> = Array.from({ length: sCount }, () => []);
-    const m4 = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const e = new THREE.Euler();
     for (let i = 0; i < count; i++) {
       const s = i * spacing;
       const l = route.locAtS(s);
@@ -497,7 +504,6 @@ export class World {
     const cityPiers = this.buildPiers(route.cityEdge, 15, route.edges[route.cityEdge].length, 30, 24, 2.5, 7.5, 2.4, false);
     if (cityPiers) {
       this.pierMesh = cityPiers;
-      const m4 = new THREE.Matrix4();
       this.pierPos = [];
       for (let i = 0; i < cityPiers.count; i++) {
         cityPiers.getMatrixAt(i, m4);
@@ -552,8 +558,6 @@ export class World {
     const mat = std(0x9aa0a3, 0.95, 0.0);
     const mats: THREE.Matrix4[] = [];
     const loc: TrainLoc = { edge: eid, s: 0, dir: 1 };
-    const q = new THREE.Quaternion();
-    const e = new THREE.Euler();
     for (let s = sStart; s < Math.min(edge.length, sEnd) && mats.length < cap; s += step) {
       loc.s = s;
       const p = route.posAtEdgeS(eid, s, new THREE.Vector3());
@@ -610,9 +614,6 @@ export class World {
     const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 10);
     {
       const rndR = mulberry32(555385);
-      const m4 = new THREE.Matrix4();
-      const q = new THREE.Quaternion();
-      const e = new THREE.Euler();
       for (let i = 0; i < 10; i++) {
         const lx = -11 + (i % 5) * 5.5 + (rndR() - 0.5) * 3;
         const ly = 3 + Math.floor(i / 5) * 13 + rndR() * 5;
@@ -705,7 +706,6 @@ export class World {
       const posts = new THREE.InstancedMesh(postGeo, postMat, postPos.length);
       const bottomY = -1.6 - anchorP.y;
       const topY = 0.8;
-      const m4 = new THREE.Matrix4();
       postPos.forEach(([px, pz], i) => {
         m4.compose(
           new THREE.Vector3(px, (topY + bottomY) / 2, pz),
@@ -766,9 +766,6 @@ export class World {
       const rockMat = std(0x8d9299, 0.95, 0.0);
       const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 10);
       const rndR = mulberry32(745115);
-      const m4 = new THREE.Matrix4();
-      const q = new THREE.Quaternion();
-      const e = new THREE.Euler();
       for (let i = 0; i < 10; i++) {
         const a = rndR() * Math.PI * 2;
         const rr = 3.4 + rndR() * 3.6;
@@ -1084,25 +1081,32 @@ export class World {
     const g = new THREE.Group();
     const coat = beach
       ? new THREE.Color().setHSL(rnd(), 0.75, 0.52 + rnd() * 0.14)
-      : new THREE.Color().setHSL(rnd(), 0.55, 0.45);
+      : new THREE.Color().setHSL(rnd(), 0.8, 0.55);
+    const lift = beach ? 0 : 0.12;
     const body = new THREE.Mesh(
       new THREE.CapsuleGeometry(0.21, 0.72, 3, 10),
       new THREE.MeshStandardMaterial({ color: coat, roughness: 0.85 }),
     );
-    body.position.y = 0.78;
+    body.position.y = 0.78 + lift;
     body.castShadow = true;
     const head = new THREE.Mesh(
       new THREE.SphereGeometry(0.165, 14, 12),
       std(new THREE.Color().setHSL(0.08, 0.45, 0.55 + rnd() * 0.2).getHex(), 0.7),
     );
-    head.position.y = 1.52;
+    head.position.y = 1.52 + lift;
     head.castShadow = true;
     g.add(body, head);
+    if (!beach) {
+      const legGeo = new THREE.BoxGeometry(0.13, 0.42, 0.15);
+      const legs = new THREE.Mesh(mergeGeoParts([legGeo.clone().translate(-0.1, 0.21, 0), legGeo.clone().translate(0.1, 0.21, 0)]), std(0x2b3446, 0.85));
+      legs.castShadow = true;
+      g.add(legs);
+    }
     if (rnd() > 0.55) {
       const hat = beach
         ? new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.29, 0.06, 12), std(0xe8d28a, 0.9))
         : new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.2, 0.14, 12), std(0x33302c, 0.9));
-      hat.position.y = beach ? 1.63 : 1.66;
+      hat.position.y = (beach ? 1.63 : 1.66) + lift;
       g.add(hat);
     }
     if (beach) {
@@ -1132,7 +1136,7 @@ export class World {
         g.add(spade);
       }
     }
-    const sc = 0.82 + rnd() * 0.3;
+    const sc = 1.05 + rnd() * 0.3;
     g.scale.setScalar(sc);
     return g;
   }
@@ -1164,7 +1168,6 @@ export class World {
     const brick = pbrMaterial("brick_4", { rx: 3, ry: 1.6, withRoughMap: false, rough: 0.92 });
     const fq = new THREE.Quaternion();
     const one = new THREE.Vector3(1, 1, 1);
-    const m4 = new THREE.Matrix4();
     const scratchLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
     const locAt = (ds: number): TrainLoc => route.locAhead(anchorLoc, ds, scratchLoc);
     // Honour StationDef.side: lat offsets mirror to the platform
@@ -1317,7 +1320,7 @@ export class World {
     const nWait = 4 + ((rnd() * 4) | 0);
     for (let i = 0; i < nWait; i++) {
       const fig = this.figure(rnd, st.name === "Pier Head");
-      const dsPos = -72 + rnd() * 64;
+      const dsPos = -46 + rnd() * 44;
       const l = locAt(dsPos);
       fig.position.copy(tp(l, 2.7 + rnd() * 2.1, 1.08));
       const sdW = route.sideAt(l);
@@ -1385,7 +1388,7 @@ export class World {
     const locScratch: TrainLoc = { edge: 0, s: 0, dir: 1 };
     for (let i = 0; i < n; i++) {
       const fig = this.figure(rnd, route.stations[idx].name === "Pier Head");
-      const dsPos = -72 + rnd() * 64;
+      const dsPos = -46 + rnd() * 44;
       const l = route.locAhead(anchorLoc, dsPos, locScratch);
       fig.position.copy(this.trackPointLoc(l, (2.7 + rnd() * 2.1) * route.stations[idx].side, 1.08));
       const sdW = route.sideAt(l);
@@ -1655,8 +1658,8 @@ export class World {
     return [
       this.sun.color.getHex(), this.todSunI, this.todSunWet,
       this.hemi.color.getHex(), this.hemi.groundColor.getHex(), this.todHemiI, this.todHemiWet,
-      fog ? fog.color.getHex() : 0xd9dfd0, this.todFogD, this.todFogWet,
-      uc("zenith", 0x204e8c), uc("horizon", 0xdfe3d2), uc("groundGlow", 0x9c9a68),
+      fog ? fog.color.getHex() : 0xc9e0ef, this.todFogD, this.todFogWet,
+      uc("zenith", 0x2f7bd6), uc("horizon", 0xcfe7f7), uc("groundGlow", 0xa9b98a),
       phi, th, this.renderer.toneMappingExposure, this.todEnv, this.todLamp,
     ];
   }
@@ -1702,6 +1705,10 @@ export class World {
     this.updateTod(dt);
     const tp = route.posAt(trainLoc, this._tp);
     hideFar(this.sleepers, 450, tp);
+    const mdx = tp.x - this._prevTp.x;
+    const mdz = tp.z - this._prevTp.z;
+    const trainMoving = mdx * mdx + mdz * mdz > 1e-8;
+    this._prevTp.copy(tp);
     for (const g of this.branchGate) {
       const dx = tp.x - g.x;
       const dz = tp.z - g.z;
@@ -1743,7 +1750,8 @@ export class World {
       this._flipLoc.dir = trainLoc.dir === 1 ? -1 : 1;
       const d1 = route.distAlongPath(trainLoc, rig.at, true);
       const d2 = route.distAlongPath(this._flipLoc, rig.at, true);
-      const vis = Math.min(d1, d2) < (route.edges[rig.at.edge].kind === "main" ? 650 : 400);
+      const dNear = Math.min(d1, d2);
+      const vis = dNear < (route.edges[rig.at.edge].kind === "main" ? 650 : 400);
       if (rig.group.visible !== vis) rig.group.visible = vis;
       if (rig.anims.length > 0) this.passengersAnimating = true;
       rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 * this.todLamp : 0.08;
@@ -1769,9 +1777,14 @@ export class World {
           rig.anims.splice(a, 1);
         }
       }
-      if (vis) for (let wi = 0; wi < rig.waiting.length; wi++) {
+      const nearTrain = dNear < 90;
+      for (let wi = 0; wi < rig.waiting.length; wi++) {
         const fig = rig.waiting[wi];
-        fig.position.y = (fig.userData.baseY as number) + Math.abs(Math.sin(this.time * 2 + wi * 1.7)) * 0.02;
+        fig.position.y = fig.userData.baseY as number;
+        if (nearTrain && trainMoving) {
+          fig.position.y += Math.abs(Math.sin(this.time * 5 + wi * 1.7)) * 0.13;
+          this.passengersAnimating = true;
+        }
       }
     }
   }
