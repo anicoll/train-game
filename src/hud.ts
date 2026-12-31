@@ -620,7 +620,7 @@ export class Hud {
     // so their labels sit on opposite sides.
     const LABELS: Record<string, [number, number, string]> = {
       Sunnybrook: [2, 20, "start"], Oakham: [12, 4, "start"],
-      "City Central": [-8, -16, "end"], Riverton: [0, 26, "middle"],
+      "City Central": [-10, -6, "end"], Riverton: [0, 26, "middle"],
       Eastfield: [-10, 4, "end"], "Pier Head": [0, 20, "middle"],
       Hillcrest: [0, 16, "middle"], "Falls Halt": [0, -12, "middle"],
       Depot: [-10, 4, "end"],

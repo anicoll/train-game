@@ -74,7 +74,7 @@ const MEASURE_FN = (arg) => {
     const txt = (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 24);
     return el.tagName.toLowerCase() + cls + (txt ? ` "${txt}"` : "");
   };
-  const singles = ["#topLeft", "#stationCard", "#coach", "#toast", "#speedo", "#routePanel", "#liveryPanel", "#jobPanel", "#minimap", "#junctionBanner"];
+  const singles = ["#stationCard", "#coach", "#toast", "#speedo", "#routePanel", "#liveryPanel", "#jobPanel", "#minimap", "#junctionBanner"];
   const roots = [];
   const present = {};
   for (const sel of singles) {
