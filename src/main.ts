@@ -304,7 +304,7 @@ function resetRide(): void {
   emergLatched = false;
   effBrake = 0;
   effPower = 0;
-  hud.setEmergency(false);
+  hud.setEmergency("off");
   doorsOpen = false;
   lightsOn = false;
   hud.resetLevers();
@@ -376,11 +376,23 @@ function toggleDoors(): void {
   serveAt(av.idx);
 }
 
-function triggerEmergency(): void {
-  if (phase !== "playing" || emergLatched) return;
-  emergLatched = true;
-  hud.setEmergency(true);
-  toast("Emergency brake! Power cut — stop, then release the brake lever.");
+// STOP latches the emergency brake; pressing it again once the train is
+// still releases it, with the lever back in the middle so nothing surges.
+function toggleEmergency(): void {
+  if (phase !== "playing") return;
+  if (!emergLatched) {
+    emergLatched = true;
+    hud.setEmergency("stopping");
+    toast("Emergency brake!", true);
+  } else if (blood.emergencyRelease(speedNow(), 0, 0, true)) {
+    emergLatched = false;
+    hud.setEmergency("off");
+    hud.resetLevers();
+    audio.ding();
+    toast("Brake released. Off we go!", true);
+  } else {
+    toast("Wait until the train has stopped, then press RELEASE.", true);
+  }
 }
 
 function serveAt(idx: number): void {
@@ -551,7 +563,7 @@ function resetToLastStation(): void {
   warnedSwitchId = -1;
   hud.setJunctionBanner(null);
   emergLatched = false;
-  hud.setEmergency(false);
+  hud.setEmergency("off");
   doorsOpen = false;
   servedAtStation = -1;
   hud.resetLevers();
@@ -594,7 +606,7 @@ function buildHud(): Hud {
   onHorn: (down) => { hornHud = down; if (phase === "playing") setHorn(down || hornKey); },
   onLights: () => { if (phase === "playing") toggleLights(); },
   onDoors: () => { if (phase === "playing") toggleDoors(); },
-  onEmergency: () => { if (phase === "playing") triggerEmergency(); },
+  onEmergency: toggleEmergency,
   onLever: (kind, value) => {
     if (kind === "power" && Math.abs(value - lastNotchPower) > 0.05) { lastNotchPower = value; audio.notch(); }
     if (kind === "brake" && Math.abs(value - lastNotchBrake) > 0.05) { lastNotchBrake = value; audio.notch(); }
@@ -641,7 +653,7 @@ window.addEventListener("keydown", (e) => {
     case "KeyC": if (!e.repeat) { camMode = (camMode + 1) % 3; toast(["Cab view", "Chase view", "Trackside view"][camMode]); } break;
     case "KeyW": if (!e.repeat) toggleRain(); break;
     case "KeyM": if (!e.repeat) { soundOn = !soundOn; audio.setMuted(!soundOn); hud.setSoundOn(soundOn); } break;
-    case "ShiftLeft": case "ShiftRight": if (!e.repeat) triggerEmergency(); break;
+    case "ShiftLeft": case "ShiftRight": if (!e.repeat) toggleEmergency(); break;
     case "KeyR": if (!e.repeat) resetToLastStation(); break;
   }
 });
@@ -699,13 +711,15 @@ function updateCamera(dt: number, docked = false): void {
 
 function updateCoach(dt: number): void {
   let text: string | null = null;
-  let target: "power" | "brake" | "doors" | "horn" | "lights" | null = null;
+  let target: "power" | "brake" | "doors" | "horn" | "lights" | "stop" | null = null;
   let key = "none";
   const v = speedNow();
   const st = route.stations[targetIdx];
   const distT = onSpurEdge() ? Infinity : route.distAlongPath(loc, st.at);
   const sd = blood.stoppingDistance(v, route.gradeAt(loc) * loc.dir, 1);
-  if (tutorialStep >= 0) {
+  if (emergLatched) {
+    if (v <= 0.05 && !doorsOpen) { text = "Press RELEASE to get going again!"; target = "stop"; key = "release"; }
+  } else if (tutorialStep >= 0) {
     tutorialIdleT += dt;
     if (tutorialStep === 0) { text = "Push the lever UP to go!"; target = "power"; key = "t0"; }
     else if (tutorialStep === 1) { text = "Push the lever up again — feel the speed!"; target = "power"; key = "t1"; }
@@ -742,11 +756,7 @@ const assistInp = { brake: 0, power: 0, v: 0, signedDist: 0, grade: 0 };
 const assistOut = { brake: 0, power: 0 };
 
 function stepGame(dt: number): void {
-  if (emergLatched && blood.emergencyRelease(speedNow(), hud.brake, hud.power, true)) {
-    emergLatched = false;
-    hud.setEmergency(false);
-    toast("Emergency released — power restored!");
-  }
+  if (emergLatched) hud.setEmergency(speedNow() <= 0.05 ? "stopped" : "stopping");
   // Timetable auto-route: Blood auto_route stays mode-only
   // (0 = automatic in timetable); the host picks the arm serving
   // the next unserved itinerary station by per-arm optimistic

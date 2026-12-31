@@ -127,6 +127,7 @@ export class Hud {
   private toastTimer = 0;
   private hornBtn!: HTMLButtonElement;
   private emergBtn!: HTMLButtonElement;
+  private emergState = "off";
   private lightsBtn!: HTMLButtonElement;
   private doorsBtn!: HTMLButtonElement;
   private rainGlass!: HTMLElement;
@@ -172,7 +173,7 @@ export class Hud {
   private toastEl!: HTMLElement;
   private routeVisible = false;
   private coachText: string | null = null;
-  private coachTarget: "power" | "brake" | "doors" | "horn" | "lights" | null = null;
+  private coachTarget: "power" | "brake" | "doors" | "horn" | "lights" | "stop" | null = null;
   private toastText: string | null = null;
   private toastDrawn: string | null = null;
   private minimapNext = "";
@@ -322,7 +323,7 @@ export class Hud {
     this.lightsBtn.id = "btnLights";
     this.doorsBtn = el("button", "verb", `<span class="glyph">${DOORS}</span><span>DOORS</span><span class="keyhint">Enter</span>`) as HTMLButtonElement;
     this.doorsBtn.id = "btnDoors";
-    this.emergBtn = el("button", "verb", `<span class="glyph">${STOP}</span><span>STOP</span><span class="keyhint">Shift</span>`) as HTMLButtonElement;
+    this.emergBtn = el("button", "verb", `<span class="glyph">${STOP}</span><span class="vlabel">STOP</span><span class="keyhint">Shift</span>`) as HTMLButtonElement;
     this.emergBtn.id = "btnEmergency";
     this.emergBtn.title = "Emergency brake (Shift)";
     const hornDown = (e: Event) => { e.preventDefault(); this.cb.onHorn(true); this.hornBtn.classList.add("active"); };
@@ -394,7 +395,7 @@ export class Hud {
         <span><b>${UP}</b><b>${DOWN}</b> arrow keys — or drag the lever with the mouse</span>
         <span><b>Space</b> horn when held</span>
         <span><b>L</b> lights in tunnels</span>
-        <span><b>Shift</b> emergency brake</span>
+        <span><b>Shift</b> emergency brake on / off</span>
         <span><b>Enter</b> open doors at stations</span>
         <span><b>C</b> camera</span>
       </div>
@@ -421,7 +422,7 @@ export class Hud {
             <b>${DOWN}</b> push lever back — brake<br/>
             <b>Space</b> hold to sound the horn<br/>
             <b>L</b> lights<br/>
-            <b>Shift</b> emergency brake<br/>
+            <b>Shift</b> emergency brake on / off<br/>
             <b>Enter</b>/<b>D</b> doors at stations<br/>
             <b>C</b> camera<br/>
             <b>W</b> rain on/off<br/>
@@ -549,7 +550,15 @@ export class Hud {
   }
   setCoreLabel(s: string): void { document.querySelector("#pauseCore")!.textContent = s; }
   setLightsOn(on: boolean): void { this.lightsBtn.classList.toggle("active", on); }
-  setEmergency(on: boolean): void { this.emergBtn.classList.toggle("active", on); }
+  // The STOP button doubles as its own release once the train is still.
+  setEmergency(state: "off" | "stopping" | "stopped"): void {
+    if (state === this.emergState) return;
+    this.emergState = state;
+    this.emergBtn.classList.toggle("active", state === "stopping");
+    this.emergBtn.classList.toggle("release", state === "stopped");
+    this.emergBtn.querySelector(".vlabel")!.textContent = { off: "STOP", stopping: "STOPPING", stopped: "RELEASE" }[state];
+    this.emergBtn.title = state === "off" ? "Emergency brake (Shift)" : "Release the emergency brake (Shift)";
+  }
   setHornActive(on: boolean): void { this.hornBtn.classList.toggle("active", on); }
   setDoors(open: boolean, needed: boolean, locked: boolean): void {
     const key = `${open ? 1 : 0}|${needed && !open ? 1 : 0}|${locked ? 1 : 0}`;
@@ -768,7 +777,7 @@ export class Hud {
     this.rainGlass.classList.toggle("on", on);
   }
 
-  coach(text: string | null, target: "power" | "brake" | "doors" | "horn" | "lights" | null): void {
+  coach(text: string | null, target: "power" | "brake" | "doors" | "horn" | "lights" | "stop" | null): void {
     this.coachText = text;
     this.coachTarget = target;
     this.refreshSlot();
@@ -796,7 +805,7 @@ export class Hud {
     document.querySelector(".highlight")?.classList.remove("highlight");
     if (occ === "coach" && this.coachTarget) {
       const sel = this.coachTarget === "power" || this.coachTarget === "brake" ? "#powerWrap .lever"
-        : this.coachTarget === "doors" ? "#btnDoors" : this.coachTarget === "horn" ? "#btnHorn" : "#btnLights";
+        : this.coachTarget === "doors" ? "#btnDoors" : this.coachTarget === "stop" ? "#btnEmergency" : this.coachTarget === "horn" ? "#btnHorn" : "#btnLights";
       document.querySelector(sel)?.classList.add("highlight");
     }
     if (occ === "banner" && this.bannerStored) {

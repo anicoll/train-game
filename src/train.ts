@@ -5,7 +5,6 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { trainDecalTexture, dashTexture, awsTexture, cctvTexture, glowTexture } from "./textures";
 import { route } from "./track";
 import type { TrainLoc } from "./track";
-import { BRAKE_DECEL } from "./sim";
 
 const LEN = 20.2;
 const HALF = LEN / 2;
@@ -176,7 +175,6 @@ export class Train {
   private screenTex: THREE.CanvasTexture;
   private screenTimer = 0;
   private time = 0;
-  private brakeShake = 0;
   private _poseP = new THREE.Vector3();
   private _poseT = new THREE.Vector3();
   private paint = paintMat(0x14555a);
@@ -713,16 +711,6 @@ export class Train {
       const side = Math.sign(d.home.x) || 1;
       d.mesh.position.x = d.home.x + side * this.doorOpenAmt * 0.09;
       d.mesh.position.z = d.home.z - this.doorOpenAmt * 1.05;
-    }
-    // Cab shake from harsh braking: scales with decel overage past the
-    // gentle band (1.4 m/s^2), decays smoothly, kept tiny.
-    const decel = brake * BRAKE_DECEL;
-    const over = Math.max(0, decel - 1.4);
-    this.brakeShake = Math.max(over * 0.004, this.brakeShake * Math.exp(-dt * 3));
-    if (this.cabGroup) {
-      const sh = this.brakeShake;
-      this.cabGroup.position.y = Math.sin(this.time * 47) * sh * 0.6;
-      this.cabGroup.rotation.z = Math.sin(this.time * 39) * sh;
     }
     if (this.powerLever) this.powerLever.rotation.x = -0.5 + power * 0.9;
     if (this.brakeLever) this.brakeLever.rotation.x = 0.5 - brake * 0.9;
