@@ -388,7 +388,7 @@ export class Scenery {
       const off = (10 + rnd() * 20) * (rnd() > 0.5 ? 1 : -1);
       const x = p.x + side.x * off;
       const z = p.z + side.z * off;
-      if (inTunnelHill(x, z)) continue;
+      if (inTunnelHill(x, z) || _d2t(x, z) < 8) continue;
       if (this.onRoad(x, z)) continue;
       if (inOakCut(x, z) && oakHash(x, z) < 0.8) continue;
       const gy = approxGround(x, z);
@@ -483,7 +483,7 @@ export class Scenery {
         const hv = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
         if (hv - Math.floor(hv) < 0.8) { placed++; continue; }
       }
-      if (inOakCutWide(x, z)) { placed++; continue; }
+      if (inOakCutWide(x, z) || _d2t(x, z) < 2.4) { placed++; continue; }
       const gy = approxGround(x, z);
       if (inSea(x, gy)) { placed++; continue; }
       const sc = 0.55 + rnd() * 0.75;
@@ -894,7 +894,7 @@ export class Scenery {
         if (_d2t(x, z) < 14) continue;
       }
       if (inTunnelHill(x, z)) continue;
-      if (this.onRoad(x, z)) continue;
+      if (this.onRoad(x, z) || _d2t(x, z) < 4) continue;
       if (inOakCutWide(x, z)) { placed++; continue; }
       const gy = approxGround(x, z);
       if (inSea(x, gy)) continue;
@@ -962,6 +962,7 @@ export class Scenery {
       const sd = route.sideAt(l);
       const x = p.x - sd.x * 7.4;
       const z = p.z - sd.z * 7.4;
+      if (_d2t(x, z) < 4) continue;
       const gy = approxGround(x, z);
       e.set(0, Math.atan2(-sd.z, sd.x), 0);
       q.setFromEuler(e);
@@ -1026,6 +1027,8 @@ export class Scenery {
         const tn = route.tanAtCanon(l);
         const x = p.x + sd.x * 5.4 * sign;
         const z = p.z + sd.z * 5.4 * sign;
+        // Another line is closer than our own: it leaves or joins here.
+        if (_d2t(x, z) < 4.9) { prev = null; continue; }
         const y = approxGround(x, z);
         e.set(0, Math.atan2(tn.x, tn.z), 0);
         q.setFromEuler(e);

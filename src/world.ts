@@ -667,9 +667,15 @@ export class World {
     this.group.add(water);
     this.branchGate.push({ o: water, x: -737.5, z: 0, r: 900 });
     const sandMat = std(0xd9c28f, 1.0, 0.0);
-    const sand = new THREE.Mesh(new THREE.PlaneGeometry(200, 1750), sandMat);
+    const sand = new THREE.Mesh(new THREE.PlaneGeometry(200, 1750, 25, 100), sandMat);
     sand.geometry.rotateX(-Math.PI / 2);
     sand.position.set(-660, -0.7, 0);
+    // Dip the beach under the railway so it never buries the rails.
+    const sandPos = sand.geometry.attributes.position;
+    for (let i = 0; i < sandPos.count; i++) {
+      const t = route.nearestTrack(sandPos.getX(i) - 660, sandPos.getZ(i));
+      if (t.d < 24) sandPos.setY(i, Math.min(0, t.y - 0.4));
+    }
     sand.frustumCulled = false;
     sand.receiveShadow = true;
     this.group.add(sand);
@@ -840,6 +846,9 @@ export class World {
     const addSign = (loc: TrainLoc, sideLat: number, mat: THREE.Material) => {
       const p = route.posAtEdgeS(loc.edge, loc.s, new THREE.Vector3());
       const tan = route.tanAtCanon(loc, new THREE.Vector3());
+      // Swap sides if another line runs where the sign would stand.
+      const sd = route.sideAt(loc, new THREE.Vector3());
+      if (route.nearestTrack(p.x + sd.x * sideLat, p.z + sd.z * sideLat).d < 3) sideLat = -sideLat;
       const g = new THREE.Group();
       g.position.copy(p);
       g.rotation.y = Math.atan2(tan.x, tan.z);
