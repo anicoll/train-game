@@ -3,7 +3,6 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 import { route, MOUNTAIN_LAKE } from "./track";
 import type { Anchor, CrossingDef, TrainLoc } from "./track";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture, leafCardTexture, crossingMarkingTexture } from "./textures";
 import { pbrMaterial } from "./pbr";
 
@@ -206,11 +205,21 @@ function instancedFromBuckets(buckets: Placed[][], geo: THREE.BufferGeometry, ma
 
 // Hides meshes further than limit metres from the viewer, for things
 // that are only a pixel or two tall by then.
-export function hideFar(meshes: THREE.InstancedMesh[], limit: number, eye: THREE.Vector3): void {
+export function hideFar(meshes: THREE.Mesh[], limit: number, eye: THREE.Vector3): void {
+  for (const m of meshes) m.visible = gapTo(m, eye) < limit;
+}
+
+function gapTo(m: THREE.Mesh, eye: THREE.Vector3): number {
+  const o = m instanceof THREE.InstancedMesh ? m : m.geometry;
+  if (!o.boundingSphere) o.computeBoundingSphere();
+  return o.boundingSphere!.center.distanceTo(eye) - o.boundingSphere!.radius;
+}
+
+// Draws fewer of a chunk's trees the further off it is, one at a time so
+// nothing pops: all of them within 400 m, down to 40% from 850 m.
+function thinFar(meshes: THREE.InstancedMesh[], eye: THREE.Vector3): void {
   for (const im of meshes) {
-    if (!im.boundingSphere) im.computeBoundingSphere();
-    const b = im.boundingSphere!;
-    im.visible = b.center.distanceTo(eye) - b.radius < limit;
+    im.count = Math.ceil(im.instanceMatrix.count * THREE.MathUtils.clamp(1 - (gapTo(im, eye) - 400) / 750, 0.4, 1));
   }
 }
 
@@ -246,7 +255,8 @@ export class Scenery {
   private _flipLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private clouds: THREE.Sprite[] = [];
   private grassMeshes: THREE.InstancedMesh[] = [];
-  private smallMeshes: THREE.InstancedMesh[] = []; // bushes, fences, thin trunks
+  private smallMeshes: THREE.InstancedMesh[] = []; // bushes, fences, poles, thin trunks
+  private woodMeshes: THREE.InstancedMesh[] = []; // canopies
   private grassLimit = 300;
   private cityBlocks: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
   private _gatePos = new THREE.Vector3();
@@ -619,19 +629,33 @@ export class Scenery {
   }
 
   private buildBoulders(): void {
-    const loader = new GLTFLoader();
-    const url = `${import.meta.env.BASE_URL}models/boulder_01/boulder_01_1k.gltf`;
-    loader.load(url, (gltf) => {
+    // One known model (pre-decimated offline, 66k -> 1.6k tris), so its
+    // buffer is read directly: float positions, normals and uvs for 2747
+    // vertices, then 4839 32-bit indices, as listed in the .gltf beside it.
+    const base = `${import.meta.env.BASE_URL}models/boulder_01/`;
+    void fetch(`${base}boulder_01.bin`).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject())).then((buf) => {
       const rnd = mulberry32(2718);
-      const src = gltf.scene;
-      // The shipped boulder asset is pre-decimated offline (66k -> 1.6k
-      // tris); the scanned original cost more than the rest of the scene.
-      src.traverse((o) => {
-        if (o instanceof THREE.Mesh) {
-          o.castShadow = true;
-          o.receiveShadow = true;
-        }
-      });
+      const geo = new THREE.BufferGeometry();
+      const f32 = (at: number, size: number) => new THREE.BufferAttribute(new Float32Array(buf, at, 2747 * size), size);
+      geo.setAttribute("position", f32(0, 3));
+      geo.setAttribute("normal", f32(32964, 3));
+      geo.setAttribute("uv", f32(65928, 2));
+      geo.setIndex(new THREE.BufferAttribute(new Uint32Array(buf, 87904, 4839), 1));
+      const tl = new THREE.TextureLoader();
+      const tex = (name: string) => {
+        const t = tl.load(`${base}textures/boulder_01_${name}_1k.jpg`);
+        t.flipY = false;
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        return t;
+      };
+      const map = tex("diff");
+      map.colorSpace = THREE.SRGBColorSpace;
+      const src = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+        map, normalMap: tex("nor_gl"), normalScale: new THREE.Vector2(1, -1),
+        roughnessMap: tex("arm"), metalness: 0, side: THREE.DoubleSide,
+      }));
+      src.castShadow = true;
+      src.receiveShadow = true;
       let placed = 0;
       let guard = 0;
       while (placed < 7 && guard++ < 300) {
@@ -643,7 +667,7 @@ export class Scenery {
         const z = pp.z + side.z * off;
         if (inTunnelHill(x, z)) continue;
         if (this.onRoad(x, z)) continue;
-        const clone = src.clone(true);
+        const clone = src.clone();
         const sc = 0.5 + rnd() * 1.1;
         clone.scale.setScalar(sc);
         clone.rotation.y = rnd() * Math.PI * 2;
@@ -651,12 +675,12 @@ export class Scenery {
         this.group.add(clone);
         placed++;
       }
-    }, undefined, () => { /* boulders are dressing; absence is fine */ });
+    }).catch(() => { /* boulders are dressing; absence is fine */ });
   }
 
   private addAll(meshes: THREE.InstancedMesh[], shadow = false, small = false): void {
     for (const im of meshes) im.receiveShadow = shadow;
-    if (small) this.smallMeshes.push(...meshes);
+    (small ? this.smallMeshes : this.woodMeshes).push(...meshes);
     this.group.add(...meshes);
   }
 
@@ -1006,7 +1030,7 @@ export class Scenery {
       }
       tops.push({ s, ends });
     }
-    this.addAll(instancedFromBuckets(buckets, poleGeo, mat, true));
+    this.addAll(instancedFromBuckets(buckets, poleGeo, mat, true), false, true);
     const pts: number[] = [];
     for (let i = 1; i < tops.length; i++) {
       const a = tops[i - 1];
@@ -1358,6 +1382,7 @@ export class Scenery {
     }
     hideFar(this.grassMeshes, this.grassLimit, camPos);
     hideFar(this.smallMeshes, 450, camPos);
+    thinFar(this.woodMeshes, camPos);
     let bellEdge = false;
     for (const cloud of this.clouds) {
       cloud.position.x += dt * 2.2;
