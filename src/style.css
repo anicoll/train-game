@@ -65,6 +65,15 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 #coach .dot { width: 15px; height: 15px; border-radius: 50%; background: var(--brass); animation: pulse 0.8s infinite alternate; flex: none; }
 #toast { z-index: 1; opacity: 0; visibility: hidden; transition: opacity 0.3s; }
 #toast.show { opacity: 1; visibility: visible; }
+#toast.arrive { background: var(--cream); color: var(--navy); border-color: var(--navy); padding: 16px 34px 18px; }
+.arrTitle { font-size: 36px; }
+.arrStars { display: flex; justify-content: center; gap: 22px; margin: 8px 0 10px; }
+.arrStars span { width: 128px; color: #cdbf9f; animation: starPop 0.45s cubic-bezier(0.2, 1.6, 0.4, 1) both; }
+.arrStars span.on { color: var(--brass); }
+.arrStars .ic { display: block; width: 72px; height: 72px; margin: 0 auto; fill: currentColor; }
+.arrStars i { display: block; font-style: normal; font-size: 18px; color: var(--navy); opacity: 0.6; }
+.arrStars .on i { opacity: 1; }
+.arrNote { font-size: 22px; }
 #junctionBanner { z-index: 2; display: none; align-items: center; gap: 12px; }
 #junctionBanner.show { display: flex; }
 #junctionBanner .glyph .ic { width: 32px; height: 32px; }
@@ -258,6 +267,7 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 
 @keyframes pulse { from { transform: scale(1); opacity: 1; } to { transform: scale(1.5); opacity: 0.55; } }
 @keyframes ringpulse { from { outline: 4px solid rgba(233,180,76,.95); outline-offset: 2px; } to { outline: 4px solid rgba(233,180,76,0); outline-offset: 10px; } }
+@keyframes starPop { from { opacity: 0; transform: scale(0.2) rotate(-40deg); } to { opacity: 1; transform: none; } }
 @keyframes hudCoachIn { from { opacity: 0; transform: translateY(-12px) scale(0.94); } to { opacity: 1; transform: none; } }
 @keyframes hudWinPop { from { opacity: 0; transform: scale(0.82) translateY(16px); } to { opacity: 1; transform: scale(1) translateY(0); } }
 #winScreen.show .card { animation: hudWinPop 0.5s cubic-bezier(0.2, 1.35, 0.4, 1) both; }
@@ -265,6 +275,6 @@ button:focus-visible { outline: 3px solid #ffd166; outline-offset: 2px; }
 @keyframes neededPulse { from { outline-offset: 3px; } to { outline-offset: 8px; } }
 
 @media (prefers-reduced-motion: reduce) {
-  #stationCard.inzone, #btnDoors.needed, #coach.show, #coach .dot, #winScreen.show .card, .highlight { animation: none !important; }
+  #stationCard.inzone, #btnDoors.needed, #coach.show, #coach .dot, #winScreen.show .card, .arrStars span, .highlight { animation: none !important; }
   #toast, #rainGlass, .verb, .iconbtn, .bigbtn, .leverEnd, .routeBtn { transition: none !important; }
 }

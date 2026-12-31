@@ -1,3 +1,5 @@
+import { STAR_STEP_S } from "./hud";
+
 // Fully synthesized WebAudio: horn, engine, clickety-clack, bell, dings, rain.
 export class TrainAudio {
   private ctx: AudioContext | null = null;
@@ -245,7 +247,36 @@ export class TrainAudio {
     this.blip(220, 0.08, "square", 0.05);
   }
 
-  celebrate(): void {
-    [523, 659, 784, 1047].forEach((f, i) => this.blip(f, 0.45, "triangle", 0.16, i * 0.13));
+  // One rising note per star, a flourish for all three, and applause.
+  celebrate(stars = 3): void {
+    for (let i = 0; i < stars; i++) this.blip([659, 784, 1047][i], 0.5, "triangle", 0.17, 0.15 + i * STAR_STEP_S);
+    if (stars === 3) [1047, 1319, 1568, 2093].forEach((f, i) => this.blip(f, 0.5, "triangle", 0.1, 1.2 + i * 0.09));
+    this.applause(0.6 + stars * 0.5);
+  }
+
+  private applause(dur: number): void {
+    if (!this.ctx || !this.master) return;
+    const t0 = this.ctx.currentTime + 0.3;
+    const band = this.ctx.createBiquadFilter();
+    band.type = "bandpass";
+    band.frequency.value = 1500;
+    band.Q.value = 0.9;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t0);
+    for (let t = 0; t < dur; t += 0.03 + Math.random() * 0.05) {
+      g.gain.setValueAtTime((0.05 + Math.random() * 0.08) * (1 - t / dur), t0 + t);
+      g.gain.exponentialRampToValueAtTime(0.002, t0 + t + 0.028);
+    }
+    g.gain.setValueAtTime(0, t0 + dur + 0.05);
+    const src = this.noiseSource();
+    src.loop = true;
+    src.connect(band).connect(g).connect(this.master);
+    src.start(t0);
+    src.stop(t0 + dur + 0.1);
+  }
+
+  // A passenger stepping aboard; each one sounds a step higher.
+  hopOn(nth: number): void {
+    this.blip(523 * Math.pow(2, [0, 2, 4, 7, 9, 12, 14, 16][nth % 8] / 12), 0.18, "sine", 0.1);
   }
 }
