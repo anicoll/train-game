@@ -336,7 +336,7 @@ class TrackGraph {
       S(126.29), ...curveEls(200, 48, 75), S(99.14),
       [1, 48, 220, -1], [2, 33.55, 220, -1],
     ];
-    this.seasideEdge = addEdge(elsS, sJSeaS, sSunnyS, nJSea, nSunny, "branch", 16, 1.5);
+    this.seasideEdge = addEdge(elsS, sJSeaS, sSunnyS, nJSea, nSunny, "branch", 16, 3);
     // Mountain outer loop: tangent off J-Mtn, tunnel-2 straight,
     // lake viaduct, Falls Halt, tangent into Oakham.
     const elsM: El[] = [

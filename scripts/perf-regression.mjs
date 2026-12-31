@@ -33,30 +33,22 @@ const BUDGETS = {
   tunnelInterior:  { calls: 349, tris: 206200, geoms: 324, texs: 100 },
   startChase:      { calls: 407, tris: 239800, geoms: 249, texs: 81 },
   startTrackside:  { calls: 389, tris: 202900, geoms: 297, texs: 89 },
-  // Phase 2b1 branch viewpoints (report-only): budgets are
-  // measured x1.12 from the 2b1 landing run, never gate failures.
-  eastfield:       { calls: 239, tris: 118070, geoms: 363, texs: 100 },
-  junctionEast:    { calls: 293, tris: 160474, geoms: 306, texs: 83 },
-  depotSpur:       { calls: 166, tris: 101131, geoms: 256, texs: 62 },
-  // Phase 3a city viewpoints (report-only): budgets = measured
-  // x1.12 from the 3a landing run (147/45862/186/50, 92/27958/184/49,
-  // 372/218499/322/82 before the start-view tuft trim + city gate).
-  cityApproach:    { calls: 164, tris: 51365, geoms: 208, texs: 56 },
-  cityCentral:     { calls: 103, tris: 31313, geoms: 206, texs: 54 },
-  junctionCity:    { calls: 416, tris: 244718, geoms: 360, texs: 91 },
-  // Phase 3b seaside viewpoints (report-only): budgets = measured
-  // x1.12 from the 3b landing run (154/41698/276/61, 166/52726/195/42,
-  // 195/117124/228/71 before the off-loop station gate trim).
-  seasideApproach: { calls: 173, tris: 46702, geoms: 310, texs: 69 },
-  pierHead:        { calls: 186, tris: 59053, geoms: 219, texs: 48 },
-  junctionSea:     { calls: 219, tris: 131179, geoms: 256, texs: 80 },
-  // Phase 3c mountain viewpoints (report-only): budgets =
-  // measured x1.12 from the 3c landing run (174/54112/189/58,
-  // 147/48386/188/57, 83/21132/178/38, 304/144025/248/86).
-  mountainApproach:{ calls: 194, tris: 60605, geoms: 211, texs: 64 },
-  tunnel2Interior: { calls: 164, tris: 54192, geoms: 210, texs: 63 },
-  fallsHalt:       { calls: 92, tris: 23667, geoms: 199, texs: 42 },
-  junctionMtn:     { calls: 340, tris: 161308, geoms: 277, texs: 96 },
+  // Branch viewpoints (report-only, never gate failures): measured x1.12
+  // after the track re-lay and branch dressing, capped at 380 calls and
+  // 240000 tris. cityCentral and fallsHalt still exceed the cap.
+  eastfield:       { calls: 303, tris: 192728, geoms: 432, texs: 106 },
+  junctionEast:    { calls: 380, tris: 231976, geoms: 456, texs: 110 },
+  depotSpur:       { calls: 137, tris: 51957, geoms: 170, texs: 46 },
+  cityApproach:    { calls: 99, tris: 61630, geoms: 191, texs: 60 },
+  cityCentral:     { calls: 380, tris: 240000, geoms: 441, texs: 110 },
+  junctionCity:    { calls: 264, tris: 181678, geoms: 407, texs: 78 },
+  seasideApproach: { calls: 166, tris: 73558, geoms: 309, texs: 78 },
+  pierHead:        { calls: 273, tris: 124668, geoms: 341, texs: 68 },
+  junctionSea:     { calls: 197, tris: 141267, geoms: 244, texs: 74 },
+  mountainApproach:{ calls: 203, tris: 124444, geoms: 218, texs: 67 },
+  tunnel2Interior: { calls: 121, tris: 52938, geoms: 165, texs: 55 },
+  fallsHalt:       { calls: 380, tris: 240000, geoms: 400, texs: 96 },
+  junctionMtn:     { calls: 301, tris: 227147, geoms: 272, texs: 80 },
 };
 
 // Dist size budgets (bytes, decimal kB/MB as quoted for the current
