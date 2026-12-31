@@ -73,6 +73,8 @@ export interface RoutePanelState {
 }
 
 const ic = (p: string) => `<svg class="ic" viewBox="0 0 24 24">${p}</svg>`;
+// Seconds between stars popping in on the arrival card.
+export const STAR_STEP_S = 0.4;
 const STAR = ic('<path d="M12 3l2.6 5.6 6.1.8-4.4 4.3 1 6.1L12 17l-5.3 2.8 1-6.1L3.3 9.4l6.1-.8z"/>');
 const PAX = ic('<circle cx="12" cy="8" r="3.4"/><path d="M5 20c1-3.6 3.6-5.6 7-5.6s6 2 7 5.6"/>');
 const UMBRELLA = ic('<path d="M12 3a8 8 0 0 1 8 8H4a8 8 0 0 1 8-8z"/><path d="M12 11v5.5a2.5 2.5 0 0 0 5 0"/>');
@@ -172,6 +174,7 @@ export class Hud {
   private coachText: string | null = null;
   private coachTarget: "power" | "brake" | "doors" | "horn" | "lights" | null = null;
   private toastText: string | null = null;
+  private toastDrawn: string | null = null;
   private minimapNext = "";
   private stationDots = new Map<string, SVGElement>();
   private speedoEl!: HTMLElement;
@@ -526,6 +529,24 @@ export class Hud {
 
   setStars(n: number): void { this.starsEl.textContent = String(n); }
   setPassengers(n: number): void { this.paxEl.textContent = String(n); }
+
+  // Little bounce on a chip when its number goes up.
+  bumpChip(which: "stars" | "pax"): void {
+    const chip = (which === "stars" ? this.starsEl : this.paxEl).parentElement!;
+    chip.getAnimations().forEach((a) => a.cancel());
+    chip.animate([{ transform: "scale(1)" }, { transform: "scale(1.18)" }, { transform: "scale(1)" }], 260);
+  }
+
+  // The card shown when the doors open at a station. Star i pops in
+  // STAR_STEP_S * i after the first, in time with audio.celebrate.
+  arrive(won: [boolean, boolean, boolean], note: string): void {
+    const n = won.filter(Boolean).length;
+    const label = ["Stopped", "Gentle", "Horn or lights"];
+    this.toastText = `<div class="arrTitle">${["You made it!", "Great stop!", "Perfect stop!"][n - 1]}</div>
+      <div class="arrStars">${won.map((w, i) => `<span class="${w ? "on" : ""}" style="animation-delay:${0.15 + i * STAR_STEP_S}s">${STAR}<i>${label[i]}</i></span>`).join("")}</div>
+      <div class="arrNote">${note}</div>`;
+    this.refreshSlot();
+  }
   setCoreLabel(s: string): void { document.querySelector("#pauseCore")!.textContent = s; }
   setLightsOn(on: boolean): void { this.lightsBtn.classList.toggle("active", on); }
   setEmergency(on: boolean): void { this.emergBtn.classList.toggle("active", on); }
@@ -784,10 +805,16 @@ export class Hud {
     }
     this.bannerEl.classList.toggle("show", occ === "banner");
     if (occ === "toast" && this.toastText) {
-      if (this.toastEl.textContent !== this.toastText) this.toastEl.textContent = this.toastText;
+      const card = this.toastText.startsWith("<");
+      if (this.toastDrawn !== this.toastText) {
+        this.toastDrawn = this.toastText;
+        this.toastEl.classList.toggle("arrive", card);
+        if (card) this.toastEl.innerHTML = this.toastText;
+        else this.toastEl.textContent = this.toastText;
+      }
       this.toastEl.classList.add("show");
       window.clearTimeout(this.toastTimer);
-      this.toastTimer = window.setTimeout(() => { this.toastText = null; this.refreshSlot(); }, 2600);
+      this.toastTimer = window.setTimeout(() => { this.toastText = this.toastDrawn = null; this.refreshSlot(); }, card ? 5000 : 2600);
     } else {
       this.toastEl.classList.remove("show");
       window.clearTimeout(this.toastTimer);

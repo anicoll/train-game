@@ -116,6 +116,8 @@ function speedNow(): number {
 }
 let stars = 0;
 let passengers = 0;
+let paxShown = 0; // what the HUD counter reads while people are still boarding
+let boardedHere = 0;
 let bestStars = Number(localStorage.getItem("tg_best_stars") || 0);
 let bestPax = Number(localStorage.getItem("tg_best_pax") || 0);
 // Depot livery (Phase 3d): persisted palette index, loaded at
@@ -289,7 +291,7 @@ function resetRide(): void {
   }
   legStartLoc = { ...loc };
   stars = 0;
-  passengers = 0;
+  passengers = paxShown = 0;
   servedSet.clear();
   jobState.ld = -1; jobState.od = -1; jobState.sc = 0; jobState.prev = -1; jobState.org = -1;
   train.setCrates(false);
@@ -392,7 +394,7 @@ function serveAt(idx: number): void {
   stars += got;
   const counts = world.serveStation(idx, loc);
   passengers += counts.boarded;
-  let jobSuffix = "";
+  let jobDone = "";
   if (mode === "free") {
     if (jobState.ld === idx) {
       const r = blood.job({ op: 1, ev: 2, at: true, ld: jobState.ld, od: jobState.od }, jobResult);
@@ -403,7 +405,7 @@ function serveAt(idx: number): void {
         passengers += 1;
         train.setCrates(false);
         audio.ding();
-        jobSuffix = ` Job done — ${jobNoun(jobState.org)} done!`;
+        jobDone = `Delivered: ${jobNoun(jobState.org)}!`;
       }
     } else if (jobState.ld < 0 && jobState.od < 0) {
       const r = blood.job({ op: 0, sc: jobState.sc, org: idx, prev: jobState.prev, n: route.stations.length, ld: -1, od: -1 }, jobResult);
@@ -417,19 +419,25 @@ function serveAt(idx: number): void {
   }
   servedSet.add(idx);
   hud.setStars(stars);
-  hud.setPassengers(passengers);
-  audio.celebrate();
-  toast(`${route.stations[idx].name}! ★ +${got} — ${counts.boarded} passengers aboard!${jobSuffix}${harsh === 2 ? " Bit harsh — ease off the brake next time!" : ""}`);
-  // Stamp book: first serve at a station stamps it (persisted
-  // bitmask). Direct hud.toast bypasses the shared 1.2 s throttle
-  // that the station toast above just consumed.
+  // The count ticks up as each passenger actually steps aboard.
+  paxShown = passengers - counts.boarded;
+  boardedHere = 0;
+  hud.setPassengers(paxShown);
+  hud.bumpChip("stars");
+  audio.celebrate(got);
+  world.celebrate(loc, route.stations[idx].side, got);
+  let note = `${counts.boarded} passengers are hopping aboard!`;
+  if (harsh === 2) note += "<br>Ease off the brake for a gentle star!";
+  if (jobDone) note += `<br>${jobDone}`;
+  // Stamp book: first serve at a station stamps it (persisted bitmask).
   const sn = blood.coll(1, stampMask, idx);
   if (sn) {
     stampMask = sn;
     localStorage.setItem(SK, String(sn));
     hud.setStamps(sn, stampNames);
-    hud.toast(`Stamped ${stampNames[idx]}! (${pop(sn)}/8)`);
+    note += `<br>New stamp: ${stampNames[idx]}! (${pop(sn)}/8)`;
   }
+  hud.arrive([true, gentle, contextual], note);
   if (tutorialStep === 3) tutorialStep = -1;
 }
 
@@ -683,7 +691,8 @@ function updateCamera(dt: number, docked = false): void {
     title: phase === "title",
     mode: camMode,
     docked,
-    dockSide: route.stations[targetIdx].side,
+    // The target has already moved on to the next stop once doors open.
+    dockSide: route.stations[servedAtStation >= 0 ? servedAtStation : targetIdx].side,
     cabWorld: (out) => train.cabWorld(out),
   });
 }
@@ -814,7 +823,7 @@ function stepGame(dt: number): void {
       }
       simInp.dt = dtStep;
       simInp.power = power;
-      simInp.brake = brakeCmd;
+      simInp.brake = doorsOpen ? 1 : brakeCmd; // open doors hold the train, even on a slope
       simInp.doors = doorsOpen;
       simInp.grade = route.gradeAt(loc);
       simInp.reverse = reverseMode;
@@ -1156,6 +1165,12 @@ async function init(): Promise<void> {
   await nextFrame();
 
   world = new World(scene, renderer);
+  world.onBoard = () => {
+    paxShown = Math.min(passengers, paxShown + 1);
+    hud.setPassengers(paxShown);
+    hud.bumpChip("pax");
+    audio.hopOn(boardedHere++);
+  };
   await world.build(nextFrame);
   scene.add(world.group);
   world.setCards(postMask);

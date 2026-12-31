@@ -27,7 +27,7 @@ const TASKS = [
   { name: "free-depot", query: "s=spur:0.55", play: "#playFree" },
   { name: "timetable", query: "s=0.02", play: "#playTime", overlays: true },
 ];
-const TRANSIENTS = ["toast", "coach", "banner", "job"];
+const TRANSIENTS = ["toast", "arrive", "coach", "banner", "job"];
 
 const grouped = new Map();
 function fail(scenario, vp, rule, details) {
@@ -126,7 +126,7 @@ const MEASURE_FN = (arg) => {
   };
   const force = ([mode, freeMode]) => {
     const hideTransients = () => {
-      const t = document.querySelector("#toast"); if (t) t.classList.remove("show");
+      const t = document.querySelector("#toast"); if (t) t.classList.remove("show", "arrive");
       const c = document.querySelector("#coach"); if (c) { c.classList.remove("show"); c.innerHTML = ""; }
       const b = document.querySelector("#junctionBanner"); if (b) b.classList.remove("show");
       const j = document.querySelector("#jobPanel"); if (j) j.style.display = "none";
@@ -144,6 +144,16 @@ const MEASURE_FN = (arg) => {
     if (mode === "toast") {
       const t = document.querySelector("#toast");
       if (t) { t.textContent = "Free roam! Visit any station you like."; t.classList.add("show"); }
+    } else if (mode === "arrive") {
+      // The tallest arrival card hud.arrive() can draw: a four-line note.
+      const t = document.querySelector("#toast");
+      const star = document.querySelector(".starIc").innerHTML;
+      if (t) {
+        t.innerHTML = '<div class="arrTitle">Perfect stop!</div><div class="arrStars">'
+          + ["Stopped", "Gentle", "Horn or lights"].map((l) => `<span class="on" style="animation:none">${star}<i>${l}</i></span>`).join("")
+          + '</div><div class="arrNote">7 passengers are hopping aboard!<br>Ease off the brake for a gentle star!<br>Delivered: milk crates!<br>New stamp: City Central! (3/8)</div>';
+        t.classList.add("show", "arrive");
+      }
     } else if (mode === "coach") {
       const c = document.querySelector("#coach");
       if (c) { c.innerHTML = '<span class="dot"></span><span>Crossing ahead — sound the HORN!</span>'; c.classList.add("show"); }
@@ -160,7 +170,7 @@ const MEASURE_FN = (arg) => {
     }
   };
   const out = { baseline: collect() };
-  for (const m of ["toast", "coach", "banner", "job"]) { force([m, arg.free]); out[m] = collect(); }
+  for (const m of ["toast", "arrive", "coach", "banner", "job"]) { force([m, arg.free]); out[m] = collect(); }
   force(["__none__", arg.free]);
   return out;
 };

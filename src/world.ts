@@ -145,6 +145,10 @@ export class World {
   private rnd = mulberry32(99);
   private time = 0;
   passengersAnimating = false;
+  onBoard: (() => void) | null = null; // a passenger has stepped aboard
+  private confetti!: THREE.InstancedMesh;
+  private confettiBits: Array<{ p: THREE.Vector3; v: THREE.Vector3; spin: number }> = [];
+  private confettiT = Infinity;
   private sleepers: THREE.Mesh[] = []; // and rails
   private tunnelGroup = new THREE.Group();
   private _tp = new THREE.Vector3();
@@ -1379,7 +1383,55 @@ export class World {
     return { boarded, alighted: nAlight };
   }
 
+  // Paper confetti ahead of the windscreen (seen from the cab) and
+  // along the platform (seen from outside). More stars, more paper.
+  celebrate(loc: TrainLoc, side: number, stars: number): void {
+    if (!this.confetti) {
+      const mat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+      this.confetti = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.24, 0.15), mat, 180);
+      this.confetti.frustumCulled = false;
+      const hues = [0xf2c230, 0xe5483a, 0x2f9e5b, 0x2f7bd6, 0xf27fb0, 0xffffff];
+      const c = new THREE.Color();
+      for (let i = 0; i < 180; i++) this.confetti.setColorAt(i, c.setHex(hues[(i >> 2) % hues.length]));
+      this.scene.add(this.confetti);
+    }
+    const from = [[15, 2], [15, -2], [-8, 3.2], [-30, 3.2]].map(([ds, lat]) => this.trackPointLoc(route.locAhead(loc, ds), lat * side, 1.2));
+    this.confettiBits = [];
+    for (let i = 0; i < stars * 60; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const out = 0.4 + Math.random() * 2;
+      this.confettiBits.push({
+        p: from[i % 4].clone(),
+        v: new THREE.Vector3(Math.cos(a) * out, 5 + Math.random() * 4.5, Math.sin(a) * out),
+        spin: 3 + Math.random() * 8,
+      });
+    }
+    this.confetti.count = this.confettiBits.length;
+    this.confettiT = 0;
+  }
+
+  private updateConfetti(dt: number): void {
+    if (this.confettiT > 5) {
+      if (this.confetti) this.confetti.visible = false;
+      return;
+    }
+    this.confettiT += dt;
+    this.confetti.visible = true;
+    this.passengersAnimating = true;
+    const sc = new THREE.Vector3().setScalar(Math.min(1, (5 - this.confettiT) * 1.5));
+    this.confettiBits.forEach((b, i) => {
+      // Paper: shoots up, then drag holds it to a slow flutter down.
+      b.v.y = Math.max(-1.3, b.v.y - 7 * dt);
+      b.p.addScaledVector(b.v, dt);
+      const t = this.confettiT * b.spin + i;
+      e.set(t, t * 0.7, i);
+      this.confetti.setMatrixAt(i, m4.compose(b.p, q.setFromEuler(e), sc));
+    });
+    this.confetti.instanceMatrix.needsUpdate = true;
+  }
+
   resetStations(): void {
+    this.confettiT = Infinity;
     for (let i = 0; i < this.stations.length; i++) {
       const rig = this.stations[i];
       for (const fig of rig.waiting) rig.group.remove(fig);
@@ -1754,6 +1806,7 @@ export class World {
     // of the skyline from anywhere on the loop and distance-gating it
     // popped the whole mountain in/out.
     this.passengersAnimating = false;
+    this.updateConfetti(dt);
     this.syncSwitchVisuals();
     for (let i = 0; i < this.stations.length; i++) {
       const rig = this.stations[i];
@@ -1794,6 +1847,7 @@ export class World {
           an.active = false;
           rig.group.remove(an.fig);
           rig.anims.splice(a, 1);
+          if (an.mode === "board") this.onBoard?.();
         }
       }
       const nearTrain = dNear < 90;
