@@ -3,7 +3,6 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 import { route, MOUNTAIN_LAKE } from "./track";
 import type { Anchor, CrossingDef, TrainLoc } from "./track";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mulberry32, skylineTexture, cloudTexture, glowTexture, leafTexture, grassBladeTexture, leafCardTexture, crossingMarkingTexture } from "./textures";
 import { pbrMaterial } from "./pbr";
 
@@ -206,11 +205,21 @@ function instancedFromBuckets(buckets: Placed[][], geo: THREE.BufferGeometry, ma
 
 // Hides meshes further than limit metres from the viewer, for things
 // that are only a pixel or two tall by then.
-export function hideFar(meshes: THREE.InstancedMesh[], limit: number, eye: THREE.Vector3): void {
+export function hideFar(meshes: THREE.Mesh[], limit: number, eye: THREE.Vector3): void {
+  for (const m of meshes) m.visible = gapTo(m, eye) < limit;
+}
+
+function gapTo(m: THREE.Mesh, eye: THREE.Vector3): number {
+  const o = m instanceof THREE.InstancedMesh ? m : m.geometry;
+  if (!o.boundingSphere) o.computeBoundingSphere();
+  return o.boundingSphere!.center.distanceTo(eye) - o.boundingSphere!.radius;
+}
+
+// Draws fewer of a chunk's trees the further off it is, one at a time so
+// nothing pops: all of them within 400 m, down to 40% from 850 m.
+function thinFar(meshes: THREE.InstancedMesh[], eye: THREE.Vector3): void {
   for (const im of meshes) {
-    if (!im.boundingSphere) im.computeBoundingSphere();
-    const b = im.boundingSphere!;
-    im.visible = b.center.distanceTo(eye) - b.radius < limit;
+    im.count = Math.ceil(im.instanceMatrix.count * THREE.MathUtils.clamp(1 - (gapTo(im, eye) - 400) / 750, 0.4, 1));
   }
 }
 
@@ -246,7 +255,8 @@ export class Scenery {
   private _flipLoc: TrainLoc = { edge: 0, s: 0, dir: 1 };
   private clouds: THREE.Sprite[] = [];
   private grassMeshes: THREE.InstancedMesh[] = [];
-  private smallMeshes: THREE.InstancedMesh[] = []; // bushes, fences, thin trunks
+  private smallMeshes: THREE.InstancedMesh[] = []; // bushes, fences, poles, thin trunks
+  private woodMeshes: THREE.InstancedMesh[] = []; // canopies
   private grassLimit = 300;
   private cityBlocks: Array<{ o: THREE.Object3D; x: number; z: number; r: number }> = [];
   private _gatePos = new THREE.Vector3();
@@ -619,44 +629,45 @@ export class Scenery {
   }
 
   private buildBoulders(): void {
-    const loader = new GLTFLoader();
-    const url = `${import.meta.env.BASE_URL}models/boulder_01/boulder_01_1k.gltf`;
-    loader.load(url, (gltf) => {
-      const rnd = mulberry32(2718);
-      const src = gltf.scene;
-      // The shipped boulder asset is pre-decimated offline (66k -> 1.6k
-      // tris); the scanned original cost more than the rest of the scene.
-      src.traverse((o) => {
-        if (o instanceof THREE.Mesh) {
-          o.castShadow = true;
-          o.receiveShadow = true;
-        }
-      });
-      let placed = 0;
-      let guard = 0;
-      while (placed < 7 && guard++ < 300) {
-        const sPos = rnd() * route.length;
-        const l = route.locAtS(sPos);
-        const [pp, side] = posSide(l);
-        const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
-        const x = pp.x + side.x * off;
-        const z = pp.z + side.z * off;
-        if (inTunnelHill(x, z)) continue;
-        if (this.onRoad(x, z)) continue;
-        const clone = src.clone(true);
-        const sc = 0.5 + rnd() * 1.1;
-        clone.scale.setScalar(sc);
-        clone.rotation.y = rnd() * Math.PI * 2;
-        clone.position.set(x, approxGround(x, z) - 0.12 * sc, z);
-        this.group.add(clone);
-        placed++;
-      }
-    }, undefined, () => { /* boulders are dressing; absence is fine */ });
+    const rnd = mulberry32(2718);
+    // A lumpy, slightly squashed ball. Bumps depend only on direction, so
+    // corners shared by neighbouring faces move together and stay closed.
+    const geo = new THREE.IcosahedronGeometry(1, 2);
+    const pos = geo.attributes.position;
+    const v = new THREE.Vector3();
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i);
+      const r = 0.95 + 0.16 * Math.sin(v.x * 4.1 + 1) * Math.cos(v.z * 3.7) + 0.08 * Math.sin(v.y * 7.3 + v.x * 5.9);
+      pos.setXYZ(i, v.x * r * 1.15, v.y * r * 0.72 + 0.22, v.z * r);
+    }
+    geo.computeVertexNormals();
+    const src = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x7b766b, roughness: 0.95, flatShading: true }));
+    src.castShadow = true;
+    src.receiveShadow = true;
+    let placed = 0;
+    let guard = 0;
+    while (placed < 7 && guard++ < 300) {
+      const sPos = rnd() * route.length;
+      const l = route.locAtS(sPos);
+      const [pp, side] = posSide(l);
+      const off = (16 + rnd() * 55) * (rnd() > 0.5 ? 1 : -1);
+      const x = pp.x + side.x * off;
+      const z = pp.z + side.z * off;
+      if (inTunnelHill(x, z)) continue;
+      if (this.onRoad(x, z) || _d2t(x, z) < 7) continue;
+      const clone = src.clone();
+      const sc = 0.5 + rnd() * 1.1;
+      clone.scale.setScalar(sc);
+      clone.rotation.y = rnd() * Math.PI * 2;
+      clone.position.set(x, approxGround(x, z) - 0.12 * sc, z);
+      this.group.add(clone);
+      placed++;
+    }
   }
 
   private addAll(meshes: THREE.InstancedMesh[], shadow = false, small = false): void {
     for (const im of meshes) im.receiveShadow = shadow;
-    if (small) this.smallMeshes.push(...meshes);
+    (small ? this.smallMeshes : this.woodMeshes).push(...meshes);
     this.group.add(...meshes);
   }
 
@@ -1006,7 +1017,7 @@ export class Scenery {
       }
       tops.push({ s, ends });
     }
-    this.addAll(instancedFromBuckets(buckets, poleGeo, mat, true));
+    this.addAll(instancedFromBuckets(buckets, poleGeo, mat, true), false, true);
     const pts: number[] = [];
     for (let i = 1; i < tops.length; i++) {
       const a = tops[i - 1];
@@ -1358,6 +1369,7 @@ export class Scenery {
     }
     hideFar(this.grassMeshes, this.grassLimit, camPos);
     hideFar(this.smallMeshes, 450, camPos);
+    thinFar(this.woodMeshes, camPos);
     let bellEdge = false;
     for (const cloud of this.clouds) {
       cloud.position.x += dt * 2.2;

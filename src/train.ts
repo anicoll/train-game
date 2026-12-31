@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { fuse } from "./fuse";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { trainDecalTexture, dashTexture, awsTexture, cctvTexture, glowTexture } from "./textures";
@@ -504,6 +505,7 @@ export class Train {
     knob.position.y = 0.6;
     knob.castShadow = true;
     g.add(gaiter, stick, knob);
+    fuse(g);
     return g;
   }
 
@@ -679,6 +681,7 @@ export class Train {
     cab.add(armrest);
     this.cabAnchor.position.set(0.5, 2.78, HALF - 3.45);
     cab.add(this.cabAnchor);
+    fuse(cab);
     const cabLight = new THREE.PointLight(0xffe0b8, 2.6, 5.5, 1.8);
     cabLight.position.set(0, 3.3, HALF - 2.2);
     car.add(cabLight);

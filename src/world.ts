@@ -3,6 +3,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 import { Sky } from "three/addons/objects/Sky.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { pbrMaterial, pbrSet } from "./pbr";
+import { fuse } from "./fuse";
 
 function mergeGeoParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   return mergeGeometries(parts)!;
@@ -144,7 +145,7 @@ export class World {
   private rnd = mulberry32(99);
   private time = 0;
   passengersAnimating = false;
-  private sleepers: THREE.InstancedMesh[] = [];
+  private sleepers: THREE.Mesh[] = []; // and rails
   private tunnelGroup = new THREE.Group();
   private _tp = new THREE.Vector3();
   // NaN x/z: first-frame motion delta is NaN, which compares false.
@@ -408,6 +409,7 @@ export class World {
       );
       rails.receiveShadow = true;
       this.group.add(rails);
+      this.sleepers.push(rails);
     }
     const sleeperGeo = new THREE.BoxGeometry(2.6, 0.14, 0.25);
     const sleeperMat = pbrMaterial("concrete", { rough: 0.95 });
@@ -463,7 +465,7 @@ export class World {
         if (eid === route.cityEdge || eid === route.seasideEdge || eid === route.mountainEdge) {
           const mid = route.posAtEdgeS(eid, (s0 + s1) / 2, new THREE.Vector3());
           for (const m of chunkMeshes) this.branchGate.push({ o: m, x: mid.x, z: mid.z, r: BRANCH_GATE_M });
-        }
+        } else this.sleepers.push(rails);
       }
       const eBuckets: Array<Array<{ m: THREE.Matrix4; c: THREE.Color }>> = [];
       const cntE = Math.floor(edge.length / spacing);
@@ -1132,10 +1134,12 @@ export class World {
         blade.position.set(-0.07, -0.16, 0);
         blade.rotation.z = 0.5;
         spade.add(blade);
+        fuse(spade);
         spade.position.set(-0.33, 0.72, 0.06);
         g.add(spade);
       }
     }
+    fuse(g);
     const sc = 1.05 + rnd() * 0.3;
     g.scale.setScalar(sc);
     return g;
@@ -1233,18 +1237,22 @@ export class World {
       g.add(new THREE.Mesh(mergeGeoParts(lampParts), slMat));
     }
     const signMat = new THREE.MeshStandardMaterial({ map: signTexture(st.name, st.color), roughness: 0.6 });
+    const signParts: THREE.BufferGeometry[] = [];
     for (const ds of [-14, -58]) {
-      const sign = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
+      const sign = new THREE.Object3D();
       sign.position.copy(tp(locAt(ds), 2.1, 2.9));
       const lookT = tp(locAt(ds), -4, 2.9, new THREE.Vector3());
       sign.lookAt(lookT.x, lookT.y, lookT.z);
-      g.add(sign);
-      const back = new THREE.Mesh(new THREE.PlaneGeometry(7.5, 1.15), signMat);
+      const back = new THREE.Object3D();
       back.position.copy(tp(locAt(ds), 4.35, 2.9));
       const lookB = tp(locAt(ds), 10, 2.9, new THREE.Vector3());
       back.lookAt(lookB.x, lookB.y, lookB.z);
-      g.add(back);
+      for (const o of [sign, back]) {
+        o.updateMatrix();
+        signParts.push(new THREE.PlaneGeometry(7.5, 1.15).applyMatrix4(o.matrix));
+      }
     }
+    g.add(new THREE.Mesh(mergeGeoParts(signParts), signMat));
     {
       const bGrp = new THREE.Group();
       bGrp.position.copy(tp(locAt(-40), 9.3, 1.8));
@@ -1307,7 +1315,9 @@ export class World {
     };
     const sigGreenMat = mkLamp(3.68, 0x2aff66);
     const sigRedMat = mkLamp(3.24, 0xff2a1a);
+    fuse(sigGroup);
     g.add(sigGroup);
+    fuse(g, [roofMat]);
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(0.95, 1.3, 40),
       new THREE.MeshBasicMaterial({ color: 0x7fe388, transparent: true, opacity: 0.0, side: THREE.DoubleSide }),
@@ -1424,6 +1434,11 @@ export class World {
       this.tunnelGroup.add(o);
       if (gateSpan) this.branchGate.push({ o, x: gateMid.x, z: gateMid.z, r: 300 });
     };
+    // Ribs and lamps only show from inside or at a portal.
+    const addInner = (o: THREE.Object3D) => {
+      this.tunnelGroup.add(o);
+      this.branchGate.push({ o, x: gateMid.x, z: gateMid.z, r: (s1 - s0) / 2 + 200 });
+    };
     const edgeLen = route.edges[span.edge].length;
     const pts: THREE.Vector3[] = [];
     const steps = 24;
@@ -1457,27 +1472,30 @@ export class World {
         ringParts.push(ringGeo);
       }
       const rings = new THREE.Mesh(mergeGeoParts(ringParts), std(0x3f454e, 0.95));
-      addTun(rings);
+      addInner(rings);
     }
     const glowTex = glowTexture();
+    const lampParts: THREE.BufferGeometry[] = [];
     for (let s = s0 + 14; s < s1 - 8; s += 25) {
       const loc: TrainLoc = { edge: span.edge, s, dir: 1 };
-      const lamp = new THREE.Mesh(
-        new THREE.BoxGeometry(1.5, 0.16, 0.5),
-        new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffb46b, emissiveIntensity: 2.4 }),
-      );
+      const lamp = new THREE.Object3D();
       lamp.position.copy(this.trackPointLoc(loc, -4.3, 3.95, new THREE.Vector3()));
       const tanL = route.tanAtCanon(loc, new THREE.Vector3());
       lamp.rotation.y = Math.atan2(tanL.x, tanL.z) + Math.PI / 2;
-      addTun(lamp);
+      lamp.updateMatrix();
+      lampParts.push(new THREE.BoxGeometry(1.5, 0.16, 0.5).applyMatrix4(lamp.matrix));
       const sp = new THREE.Sprite(new THREE.SpriteMaterial({
         map: glowTex, color: 0xffbe78, transparent: true, opacity: 0.55,
         blending: THREE.AdditiveBlending, depthWrite: false,
       }));
       sp.scale.setScalar(7);
       sp.position.copy(lamp.position);
-      addTun(sp);
+      addInner(sp);
     }
+    addInner(new THREE.Mesh(
+      mergeGeoParts(lampParts),
+      new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffb46b, emissiveIntensity: 2.4 }),
+    ));
     // Hill over the bore: a lofted shell following the curve, ending in
     // vertical earth curtains at the portal planes (skipping the bore
     // opening). The heightfield terrain alone cannot form a portal face —
@@ -1757,6 +1775,7 @@ export class World {
       rig.sigGreen.emissiveIntensity = signalGreen ? 2.8 * this.todLamp : 0.08;
       rig.sigRed.emissiveIntensity = signalGreen ? 0.08 : 2.8 * this.todLamp;
       const ringMat = rig.ring.material as THREE.MeshBasicMaterial;
+      rig.ring.visible = i === targetStation;
       ringMat.opacity = i === targetStation ? 0.55 + 0.4 * Math.sin(this.time * 4) : 0.0;
       const sc = 1 + (i === targetStation ? 0.12 * Math.sin(this.time * 4) : 0);
       rig.ring.scale.set(sc, sc, 1);
