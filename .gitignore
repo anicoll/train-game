@@ -5,6 +5,12 @@ blood/.blood-store/
 .DS_Store
 *.log
 public/sim.wasm
+dist-threeblood/
+third_party/threeblood/.tools/
+.route-export.json
+.route-export-bundle*
+.browsers/
+.tools/
 .npm-cache/
 .blood-browser/
 .bb-deps/
