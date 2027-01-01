@@ -1,0 +1,430 @@
+namespace three
+
+// Action side of the PRD-013 interpolants: samples one keyframe track directly
+// into a PropertyMixer buffer with r188's prefix/endpoint and interval-cache
+// rules. See LICENSE-three.
+//
+// Per action, tracks live in one flat word block: a hot 8-word record per track
+// (one cache line) followed by a cold 10-word record used only by cubic and
+// bezier tracks. Sampling reads and updates fields in place, no struct copy.
+
+priv const W_MIXER: u64 = 0
+priv const W_BUFFER: u64 = 1
+priv const W_TIMES: u64 = 2
+priv const W_VALUES: u64 = 3
+priv const W_TIMES_LEN: u64 = 4
+priv const W_VALUE_SIZE: u64 = 5
+priv const W_CACHED: u64 = 6
+priv const W_KIND_INTERP: u64 = 7
+priv const TRACK_BYTES: u64 = 64
+priv const COLD_BYTES: u64 = 80
+
+priv const C_VALUES_LEN: u64 = 0
+priv const C_TAN_IN_AT: u64 = 1
+priv const C_TAN_IN_LEN: u64 = 2
+priv const C_TAN_OUT_AT: u64 = 3
+priv const C_TAN_OUT_LEN: u64 = 4
+priv const C_HAS_TAN: u64 = 5
+priv const C_W_PREV: u64 = 6
+priv const C_O_PREV: u64 = 7
+priv const C_W_NEXT: u64 = 8
+priv const C_O_NEXT: u64 = 9
+
+@inline(always) priv fn loadF32(at: u64) -> f64 { std.web.load<f32>(at).to_f64() }
+@inline(always) priv fn trackTimeAddr(timesAt: u64, i: u64) -> f64 { loadF32(timesAt + i * 4) }
+@inline(always) priv fn trackValueAddr(valuesAt: u64, i: u64) -> f64 { loadF32(valuesAt + i * 4) }
+@inline(always) priv fn hotAt(tr: u64, w: u64) -> u64 { std.web.load<u64>(tr + w * 8) }
+@inline(always) priv fn coldU64(cold: u64, w: u64) -> u64 { std.web.load<u64>(cold + w * 8) }
+@inline(always) priv fn coldF64(cold: u64, w: u64) -> f64 { std.web.load<f64>(cold + w * 8) }
+@inline(always) priv fn coldSetF64(cold: u64, w: u64, v: f64) { std.web.store<f64>(cold + w * 8, v) }
+
+pub fn actionTracksAlloc(count: u64) -> u64 {
+    if count == 0 { return 0 }
+    std.web.cells<u64>(count * (TRACK_BYTES / 8 + COLD_BYTES / 8))
+}
+pub fn actionTracksCold(tracksAt: u64, count: u64) -> u64 { tracksAt + count * TRACK_BYTES }
+pub fn actionTrackSetMixer(tracksAt: u64, i: u64, pmAt: u64, bufferAt: u64) {
+    let tr = tracksAt + i * TRACK_BYTES
+    std.web.store<u64>(tr + W_MIXER * 8, pmAt)
+    std.web.store<u64>(tr + W_BUFFER * 8, bufferAt)
+}
+@inline(always) pub fn actionTrackMixerAt(tracksAt: u64, i: u64) -> u64 { hotAt(tracksAt + i * TRACK_BYTES, W_MIXER) }
+@inline(always) pub fn actionTrackBufferAt(tracksAt: u64, i: u64) -> u64 { hotAt(tracksAt + i * TRACK_BYTES, W_BUFFER) }
+@inline(always) pub fn actionTrackSizeAt(tracksAt: u64, i: u64) -> u64 { hotAt(tracksAt + i * TRACK_BYTES, W_VALUE_SIZE) }
+pub fn actionTrackSetBuffer(tracksAt: u64, i: u64, bufferAt: u64) {
+    std.web.store<u64>(tracksAt + i * TRACK_BYTES + W_BUFFER * 8, bufferAt)
+}
+pub fn actionTrackPmKind(tracksAt: u64, i: u64) -> u64 {
+    let packed = hotAt(tracksAt + i * TRACK_BYTES, W_KIND_INTERP)
+    let kind = (packed & 0xffffffff).to_u32()
+    if kind == 4 { 1 } else if kind == 5 { 2 } else if kind == 6 { 3 } else { 0 }
+}
+pub fn actionTrackBufferBytes(tracksAt: u64, i: u64) -> u64 {
+    let size = actionTrackSizeAt(tracksAt, i)
+    let kind = actionTrackPmKind(tracksAt, i)
+    mixerBufferLen(kind, size) * 8
+}
+pub fn actionArenaBindingRaw(arenaAt: u64, count: u64, i: u64) -> u64 { arenaAt + i * 72 }
+pub fn actionArenaBindingSection(count: u64) -> u64 {
+    let n = count * 72
+    ((n + 63) / 64) * 64
+}
+pub fn actionArenaPmAt(arenaAt: u64, count: u64, i: u64) -> u64 { arenaAt + actionArenaBindingSection(count) + i * 64 }
+pub fn actionArenaBuffersAt(arenaAt: u64, count: u64) -> u64 { arenaAt + actionArenaBindingSection(count) + count * 64 }
+pub fn actionTrackResetCaches(tracksAt: u64, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        std.web.store<u64>(tracksAt + i * TRACK_BYTES + W_CACHED * 8, 0)
+        i += 1
+    }
+}
+pub fn actionTrackFill(tracksAt: u64, coldAt: u64, i: u64, track: KeyframeTrack) {
+    let tr = tracksAt + i * TRACK_BYTES
+    let cold = coldAt + i * COLD_BYTES
+    trackRef(track).edit { t =>
+        let timesLen = t.times.len()
+        let strings = t.kind == 6
+        let valuesLen = if strings { t.stringIds.len() } else { t.values.len() }
+        let timesAt = if timesLen == 0 { 0 } else { std.web.address(t.times.view_of()) }
+        let valuesAt = if strings {
+            if valuesLen == 0 { 0 } else { std.web.address(t.stringIds.view_of()) }
+        } else {
+            if valuesLen == 0 { 0 } else { std.web.address(t.values.view_of()) }
+        }
+        // setTimes() can add times without strings. The sampler reads the strings without a bounds check.
+        assert !strings || valuesLen >= timesLen
+        let valueSize = if strings { 1 } else if timesLen == 0 { 1 } else { valuesLen / timesLen }
+        let inAt: u64 = 0
+        let inLen: u64 = 0
+        let outAt: u64 = 0
+        let outLen: u64 = 0
+        inLen = t.tangentIn.len()
+        outLen = t.tangentOut.len()
+        if inLen > 0 { inAt = std.web.address(t.tangentIn.view_of()) }
+        if outLen > 0 { outAt = std.web.address(t.tangentOut.view_of()) }
+        std.web.store<u64>(tr + W_MIXER * 8, 0)
+        std.web.store<u64>(tr + W_BUFFER * 8, 0)
+        std.web.store<u64>(tr + W_TIMES * 8, timesAt)
+        std.web.store<u64>(tr + W_VALUES * 8, valuesAt)
+        std.web.store<u64>(tr + W_TIMES_LEN * 8, if valuesLen < valueSize { 0 } else { timesLen })
+        std.web.store<u64>(tr + W_VALUE_SIZE * 8, valueSize)
+        std.web.store<u64>(tr + W_CACHED * 8, 0)
+        // A quaternion track of another width has no four numbers to slerp.
+        let kind = if t.kind == TRACK_QUATERNION && valueSize != 4 { TRACK_NUMBER } else { t.kind }
+        let packed: u64 = kind.to_u64() | (t.interpolation.to_u64() << 32)
+        std.web.store<u64>(tr + W_KIND_INTERP * 8, packed)
+        std.web.store<u64>(cold + C_VALUES_LEN * 8, valuesLen)
+        std.web.store<u64>(cold + C_TAN_IN_AT * 8, inAt)
+        std.web.store<u64>(cold + C_TAN_IN_LEN * 8, inLen)
+        std.web.store<u64>(cold + C_TAN_OUT_AT * 8, outAt)
+        std.web.store<u64>(cold + C_TAN_OUT_LEN * 8, outLen)
+        std.web.store<u64>(cold + C_HAS_TAN * 8, if t.hasTangents { 1 } else { 0 })
+        coldSetF64(cold, C_W_PREV, 0.0)
+        std.web.store<u64>(cold + C_O_PREV * 8, 0)
+        coldSetF64(cold, C_W_NEXT, 0.0)
+        std.web.store<u64>(cold + C_O_NEXT * 8, 0)
+    }
+}
+
+@inline(always) priv fn copyValueRaw(dst: u64, valuesAt: u64, index: u64, size: u64, kind: u32) {
+    if kind == 6 {
+        let handle = std.web.load<u64>(valuesAt + index * 8)
+        std.web.store<f64>(dst, handle.to_f64())
+        return
+    }
+    let base = index * size
+    if size == 3 {
+        std.web.store<f64>(dst, trackValueAddr(valuesAt, base))
+        std.web.store<f64>(dst + 8, trackValueAddr(valuesAt, base + 1))
+        std.web.store<f64>(dst + 16, trackValueAddr(valuesAt, base + 2))
+    } else if size == 4 {
+        std.web.store<f64>(dst, trackValueAddr(valuesAt, base))
+        std.web.store<f64>(dst + 8, trackValueAddr(valuesAt, base + 1))
+        std.web.store<f64>(dst + 16, trackValueAddr(valuesAt, base + 2))
+        std.web.store<f64>(dst + 24, trackValueAddr(valuesAt, base + 3))
+    } else {
+        let i: u64 = 0
+        while i < size {
+            std.web.store<f64>(dst + i * 8, trackValueAddr(valuesAt, base + i))
+            i += 1
+        }
+    }
+}
+
+@inline(always) priv fn sampleSlerpF32(valuesAt: u64, off0: u64, off1: u64, dst: u64, t: f64) {
+    let x0 = loadF32(valuesAt + off0 * 4)
+    let y0 = loadF32(valuesAt + (off0 + 1) * 4)
+    let z0 = loadF32(valuesAt + (off0 + 2) * 4)
+    let w0 = loadF32(valuesAt + (off0 + 3) * 4)
+    let x1 = loadF32(valuesAt + off1 * 4)
+    let y1 = loadF32(valuesAt + (off1 + 1) * 4)
+    let z1 = loadF32(valuesAt + (off1 + 2) * 4)
+    let w1 = loadF32(valuesAt + (off1 + 3) * 4)
+    if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1 {
+        let dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+        let ax = x1
+        let ay = y1
+        let az = z1
+        let aw = w1
+        if dot < 0.0 {
+            ax = -x1
+            ay = -y1
+            az = -z1
+            aw = -w1
+            dot = -dot
+        }
+        let s = 1.0 - t
+        let ox = x0
+        let oy = y0
+        let oz = z0
+        let ow = w0
+        if dot < 0.9995 {
+            let theta = std.f64.acos(dot)
+            let sin = std.f64.sin(theta)
+            let s0 = std.f64.sin(s * theta) / sin
+            let tt = std.f64.sin(t * theta) / sin
+            ox = x0 * s0 + ax * tt
+            oy = y0 * s0 + ay * tt
+            oz = z0 * s0 + az * tt
+            ow = w0 * s0 + aw * tt
+        } else {
+            ox = x0 * s + ax * t
+            oy = y0 * s + ay * t
+            oz = z0 * s + az * t
+            ow = w0 * s + aw * t
+            let f = 1.0 / std.f64.sqrt(ox * ox + oy * oy + oz * oz + ow * ow)
+            ox = ox * f
+            oy = oy * f
+            oz = oz * f
+            ow = ow * f
+        }
+        x0 = ox
+        y0 = oy
+        z0 = oz
+        w0 = ow
+    }
+    std.web.store<f64>(dst, x0)
+    std.web.store<f64>(dst + 8, y0)
+    std.web.store<f64>(dst + 16, z0)
+    std.web.store<f64>(dst + 24, w0)
+}
+
+@inline(always) priv fn cubicBezierValue(s: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
+    let k = 1.0 - s
+    k * k * k * p0 + 3.0 * k * k * s * p1 + 3.0 * k * s * s * p2 + s * s * s * p3
+}
+
+priv fn sampleCubicChangedRaw(cold: u64, timesAt: u64, n: u64, size: u64, i1: u64, t0: f64, t1: f64, endingStart: u32, endingEnd: u32) {
+    let iPrev = if i1 >= 2 { i1 - 2 } else { 0 }
+    let hasPrev = i1 >= 2
+    let iNext = i1 + 1
+    let hasNext = iNext < n
+    let tPrev = if hasPrev { trackTimeAddr(timesAt, iPrev) } else { 0.0 }
+    let tNext = if hasNext { trackTimeAddr(timesAt, iNext) } else { 0.0 }
+    let mutPrev = hasPrev
+    let mutNext = hasNext
+    if !hasPrev {
+        if endingStart == 2401 {
+            iPrev = i1
+            mutPrev = true
+            tPrev = 2.0 * t0 - t1
+        } else if endingStart == 2402 {
+            iPrev = if n >= 2 { n - 2 } else { 0 }
+            mutPrev = n >= 2
+            tPrev = t0 + trackTimeAddr(timesAt, iPrev) - trackTimeAddr(timesAt, iPrev + 1)
+        } else {
+            iPrev = i1
+            mutPrev = true
+            tPrev = t1
+        }
+    }
+    if !hasNext {
+        if endingEnd == 2401 {
+            iNext = i1
+            mutNext = true
+            tNext = 2.0 * t1 - t0
+        } else if endingEnd == 2402 {
+            iNext = 1
+            mutNext = n >= 2
+            tNext = t1 + trackTimeAddr(timesAt, 1) - trackTimeAddr(timesAt, 0)
+        } else {
+            iNext = i1 - 1
+            mutNext = true
+            tNext = t0
+        }
+    }
+    let halfDt = (t1 - t0) * 0.5
+    coldSetF64(cold, C_W_PREV, if mutPrev { halfDt / (t0 - tPrev) } else { 0.0 })
+    coldSetF64(cold, C_W_NEXT, if mutNext { halfDt / (tNext - t1) } else { 0.0 })
+    std.web.store<u64>(cold + C_O_PREV * 8, iPrev * size)
+    std.web.store<u64>(cold + C_O_NEXT * 8, iNext * size)
+}
+
+@inline(always) priv fn trackTangentAddr(atp: u64, len: u64, i: u64) -> f64 {
+    if atp == 0 || i >= len { 0.0 } else { loadF32(atp + i * 4) }
+}
+
+@inline(always) priv fn linear3(at: u64, dst: u64, weight: f64) {
+    let left = 1.0-weight
+    std.web.store<f64>(dst, loadF32(at)*left + loadF32(at+12)*weight)
+    std.web.store<f64>(dst+8, loadF32(at+4)*left + loadF32(at+16)*weight)
+    std.web.store<f64>(dst+16, loadF32(at+8)*left + loadF32(at+20)*weight)
+}
+
+@inline(always) priv fn sampleActionTrackRaw(tr: u64, cold: u64, dst: u64, t: f64, endingStart: u32, endingEnd: u32) {
+    let n = hotAt(tr, W_TIMES_LEN)
+    if n == 0 { return }
+    let size = hotAt(tr, W_VALUE_SIZE)
+    let timesAt = hotAt(tr, W_TIMES)
+    let valuesAt = hotAt(tr, W_VALUES)
+    let packed = hotAt(tr, W_KIND_INTERP)
+    let kind = (packed & 0xffffffff).to_u32()
+    let interp = ((packed >> 32) & 0xffffffff).to_u32()
+    let first = trackTimeAddr(timesAt, 0)
+    if t < first {
+        std.web.store<u64>(tr + W_CACHED * 8, 0)
+        copyValueRaw(dst, valuesAt, 0, size, kind)
+        return
+    }
+    let last = trackTimeAddr(timesAt, n - 1)
+    if !(t < last) {
+        std.web.store<u64>(tr + W_CACHED * 8, n)
+        copyValueRaw(dst, valuesAt, n - 1, size, kind)
+        return
+    }
+    if n < 2 {
+        std.web.store<u64>(tr + W_CACHED * 8, 0)
+        copyValueRaw(dst, valuesAt, 0, size, kind)
+        return
+    }
+    // Two linear vector keys have only one interval. The endpoint tests above already found it.
+    if n == 2 && interp == 2301 && size == 3 {
+        linear3(valuesAt, dst, (t-first)/(last-first))
+        return
+    }
+    let cached = hotAt(tr, W_CACHED)
+    let i1 = cached
+    let valid = false
+    if i1 >= 1 && i1 < n {
+        let a = trackTimeAddr(timesAt, i1 - 1)
+        let b = trackTimeAddr(timesAt, i1)
+        if !(t < a) && t < b { valid = true }
+    }
+    if !valid {
+        let lo: u64 = 1
+        let hi: u64 = n - 1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if t < trackTimeAddr(timesAt, mid) { hi = mid } else { lo = mid + 1 }
+        }
+        i1 = lo
+    }
+    if i1 != cached {
+        std.web.store<u64>(tr + W_CACHED * 8, i1)
+        if interp == 2302 {
+            let t0 = trackTimeAddr(timesAt, i1 - 1)
+            let t1 = trackTimeAddr(timesAt, i1)
+            sampleCubicChangedRaw(cold, timesAt, n, size, i1, t0, t1, endingStart, endingEnd)
+        }
+    }
+    let t0 = trackTimeAddr(timesAt, i1 - 1)
+    let t1 = trackTimeAddr(timesAt, i1)
+    let o0 = (i1 - 1) * size
+    let o1 = i1 * size
+    if kind == 6 {
+        copyValueRaw(dst, valuesAt, i1 - 1, size, kind)
+    } else if interp == 2300 {
+        copyValueRaw(dst, valuesAt, i1 - 1, size, kind)
+    } else if interp == 2301 && kind == 4 {
+        let alpha = (t - t0) / (t1 - t0)
+        let off = o1
+        let end = o1 + size
+        let d = dst
+        while off < end {
+            sampleSlerpF32(valuesAt, off - 4, off, d, alpha)
+            off += 4
+            d += 32
+        }
+    } else if interp == 2302 {
+        let p = (t - t0) / (t1 - t0)
+        let pp = p * p
+        let ppp = pp * p
+        let wP = coldF64(cold, C_W_PREV)
+        let wN = coldF64(cold, C_W_NEXT)
+        let sP = -wP * ppp + 2.0 * wP * pp - wP * p
+        let s0 = (1.0 + wP) * ppp + (-1.5 - 2.0 * wP) * pp + (-0.5 + wP) * p + 1.0
+        let s1 = (-1.0 - wN) * ppp + (1.5 + wN) * pp + 0.5 * p
+        let sN = wN * ppp - wN * pp
+        let oP = coldU64(cold, C_O_PREV)
+        let oN = coldU64(cold, C_O_NEXT)
+        let i: u64 = 0
+        while i < size {
+            std.web.store<f64>(dst + i * 8, sP * trackValueAddr(valuesAt, oP + i) + s0 * trackValueAddr(valuesAt, o0 + i) + s1 * trackValueAddr(valuesAt, o1 + i) + sN * trackValueAddr(valuesAt, oN + i))
+            i += 1
+        }
+    } else if interp == 2303 && coldU64(cold, C_HAS_TAN) != 0 {
+        let tstride = size * 2
+        let i0 = i1 - 1
+        let tanOutAt = coldU64(cold, C_TAN_OUT_AT)
+        let tanOutLen = coldU64(cold, C_TAN_OUT_LEN)
+        let tanInAt = coldU64(cold, C_TAN_IN_AT)
+        let tanInLen = coldU64(cold, C_TAN_IN_LEN)
+        let i: u64 = 0
+        while i < size {
+            let v0 = trackValueAddr(valuesAt, o0 + i)
+            let v1 = trackValueAddr(valuesAt, o1 + i)
+            let oot = i0 * tstride + i * 2
+            let c0x = trackTangentAddr(tanOutAt, tanOutLen, oot)
+            let c0y = trackTangentAddr(tanOutAt, tanOutLen, oot + 1)
+            let iot = i1 * tstride + i * 2
+            let c1x = trackTangentAddr(tanInAt, tanInLen, iot)
+            let c1y = trackTangentAddr(tanInAt, tanInLen, iot + 1)
+            let s = solveBezierParameter(t, t0, c0x, c1x, t1)
+            std.web.store<f64>(dst + i * 8, cubicBezierValue(s, v0, c0y, c1y, v1))
+            i += 1
+        }
+    } else {
+        let weight1 = (t - t0) / (t1 - t0)
+        let weight0 = 1.0 - weight1
+        if size == 3 {
+            linear3(valuesAt+o0*4, dst, weight1)
+        } else if size == 4 {
+            std.web.store<f64>(dst, trackValueAddr(valuesAt, o0) * weight0 + trackValueAddr(valuesAt, o1) * weight1)
+            std.web.store<f64>(dst + 8, trackValueAddr(valuesAt, o0 + 1) * weight0 + trackValueAddr(valuesAt, o1 + 1) * weight1)
+            std.web.store<f64>(dst + 16, trackValueAddr(valuesAt, o0 + 2) * weight0 + trackValueAddr(valuesAt, o1 + 2) * weight1)
+            std.web.store<f64>(dst + 24, trackValueAddr(valuesAt, o0 + 3) * weight0 + trackValueAddr(valuesAt, o1 + 3) * weight1)
+        } else {
+            let i: u64 = 0
+            while i < size {
+                std.web.store<f64>(dst + i * 8, trackValueAddr(valuesAt, o0 + i) * weight0 + trackValueAddr(valuesAt, o1 + i) * weight1)
+                i += 1
+            }
+        }
+    }
+}
+
+@inline(always) pub fn actionTrackSample(tracksAt: u64, coldAt: u64, index: u64, dst: u64, t: f64, start: u32, end: u32) {
+    sampleActionTrackRaw(tracksAt + index * TRACK_BYTES, coldAt + index * COLD_BYTES, dst, t, start, end)
+}
+
+// Control interpolants (weight and timeScale): Float32Array times/values and
+// Float32Array result like r188 AnimationMixer's control interpolant pool.
+priv fn controlLend(at: u64) {
+    let active = std.web.load<u64>(at + 64)
+    let total = std.web.load<u64>(at + 72)
+    let next = active + 1
+    std.web.store<u64>(at + 64, next)
+    if next > total { std.web.store<u64>(at + 72, next) }
+}
+priv fn controlTake(at: u64) {
+    let active = std.web.load<u64>(at + 64)
+    if active > 0 { std.web.store<u64>(at + 64, active - 1) }
+}
+priv fn f32Round(v: f64) -> f64 { v.to_f32().to_f64() }
+@inline(always) priv fn controlEval(t0: f64, t1: f64, v0: f64, v1: f64, time: f64) -> f64 {
+    if time < t0 { return f32Round(v0) }
+    if !(time < t1) { return f32Round(v1) }
+    let w1 = (time - t0) / (t1 - t0)
+    let w0 = 1.0 - w1
+    f32Round(v0 * w0 + v1 * w1)
+}

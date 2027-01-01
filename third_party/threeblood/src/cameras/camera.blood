@@ -1,0 +1,199 @@
+// Port of three r188 Camera and the state that every camera class shares. See LICENSE-three.
+namespace three
+
+// Camera state bits, read by object.blood for type() and duplicate().
+priv const ARRAY: u32 = 1048576
+priv const CUBE: u32 = 2097152
+priv const ORTHO: u32 = 4194304
+priv const PERSPECTIVE: u32 = 8388608
+
+// PART words: 0 fov, 1 zoom, 2 aspect, 3 near, 4 far, 5 projectionMatrix, its inverse at 21,
+// matrixWorldInverse at 37, 53 focus, 54 filmGauge, 55 filmOffset, 56 left, 57 right, 58 top,
+// 59 bottom, 60 coordinateSystem, 61 reversedDepth, 62 hasView, 63..69 view {enabled, fullWidth,
+// fullHeight, offsetX, offsetY, width, height}, 70 hasViewport, 71..74 viewport, 75 ArrayCamera
+// cameras list, 76 perCameraFrustumCulled.
+priv const CAMERA_WORDS: u64 = 77
+
+// r188 camera.view: null, or this window into a larger frustum.
+pub struct CameraView {
+    enabled: bool
+    fullWidth: f64
+    fullHeight: f64
+    offsetX: f64
+    offsetY: f64
+    width: f64
+    height: f64
+}
+
+// camera.viewport and the boxes of a RenderTarget: a live Vector4 whose four f64 start at v.at. A target has no node.
+@derive(Copy, Eq) pub struct Vector4Ref { priv at: u64, priv node: Object3D }
+@inline(always) priv fn Vector4Ref.check(v: Vector4Ref) { if v.node.page != 0 { check(v.node) } }
+pub fn Vector4Ref.x(v: Vector4Ref) -> f64 { v.check(); std.web.load<f64>(v.at) }
+pub fn Vector4Ref.y(v: Vector4Ref) -> f64 { v.check(); std.web.load<f64>(v.at+8) }
+pub fn Vector4Ref.z(v: Vector4Ref) -> f64 { v.check(); std.web.load<f64>(v.at+16) }
+pub fn Vector4Ref.w(v: Vector4Ref) -> f64 { v.check(); std.web.load<f64>(v.at+24) }
+pub fn Vector4Ref.setX(v: Vector4Ref, x: f64) { v.check(); std.web.store<f64>(v.at, x) }
+pub fn Vector4Ref.setY(v: Vector4Ref, y: f64) { v.check(); std.web.store<f64>(v.at+8, y) }
+pub fn Vector4Ref.setZ(v: Vector4Ref, z: f64) { v.check(); std.web.store<f64>(v.at+16, z) }
+pub fn Vector4Ref.setW(v: Vector4Ref, w: f64) { v.check(); std.web.store<f64>(v.at+24, w) }
+pub fn Vector4Ref.get(v: Vector4Ref) -> Vector4 {
+    Vector4 { x: v.x(), y: v.y(), z: v.z(), w: v.w() }
+}
+pub fn Vector4Ref.put(v: Vector4Ref, value: Vector4) { let _ = v.set(value.x, value.y, value.z, value.w) }
+pub fn Vector4Ref.set(v: Vector4Ref, x: f64, y: f64, z: f64, w: f64) -> Vector4Ref {
+    v.setX(x)
+    v.setY(y)
+    v.setZ(z)
+    v.setW(w)
+    v
+}
+
+pub fn Camera.new() -> Object3D {
+    let camera = openNode(CAMERA)
+    openCamera(camera)
+    camera
+}
+priv fn openCamera(o: Object3D) {
+    let at = std.web.cells<f64>(CAMERA_WORDS)
+    for i: u64 in 0..CAMERA_WORDS { std.web.store<f64>(at+i*8, 0.0) }
+    for base in [5u64, 21, 37] { for i: u64 in 0..16 { std.web.store<f64>(at+(base+i)*8, if i % 5 == 0 { 1.0 } else { 0.0 }) } }
+    std.web.store<f64>(at+0*8, 50.0)
+    std.web.store<f64>(at+1*8, 1.0)
+    std.web.store<f64>(at+2*8, 1.0)
+    std.web.store<f64>(at+3*8, 0.1)
+    std.web.store<f64>(at+4*8, 2000.0)
+    std.web.store<f64>(at+53*8, 10.0)
+    std.web.store<f64>(at+54*8, 35.0)
+    std.web.store<f64>(at+55*8, 0.0)
+    std.web.store<f64>(at+56*8, -1.0)
+    std.web.store<f64>(at+57*8, 1.0)
+    std.web.store<f64>(at+58*8, 1.0)
+    std.web.store<f64>(at+59*8, -1.0)
+    std.web.store<f64>(at+60*8, WebGLCoordinateSystem.to_f64())
+    put64(cell(o, PART, 8), at)
+    setFlags(o, HOOK)
+}
+// r188 Camera.copy copies the matrices, coordinateSystem and (Perspective/Orthographic) view. The camera
+// keeps its own reversedDepth, viewport, ArrayCamera list and perCameraFrustumCulled.
+priv fn copyCamera(to: u64, from: u64) {
+    for i: u64 in 0..70 { if i != 61 { put64(to+i*8, get64(from+i*8)) } }
+}
+
+pub fn Object3D.isCamera(object: Object3D) -> bool { hasState(object, CAMERA) }
+priv fn cameraAt(o: Object3D) -> u64 { partOf(o, CAMERA) }
+priv fn cameraValue(o: Object3D, word: u64) -> f64 { std.web.load<f64>(partOf(o, CAMERA)+word*8) }
+priv fn setCameraValue(o: Object3D, word: u64, value: f64) { std.web.store<f64>(partOf(o, CAMERA)+word*8, value) }
+
+pub fn Object3D.zoom(camera: Object3D) -> f64 { cameraValue(camera, 1) }
+pub fn Object3D.setZoom(camera: Object3D, zoom: f64) { setCameraValue(camera, 1, zoom) }
+pub fn Object3D.near(camera: Object3D) -> f64 { cameraValue(camera, 3) }
+pub fn Object3D.setNear(camera: Object3D, near: f64) { setCameraValue(camera, 3, near) }
+pub fn Object3D.far(camera: Object3D) -> f64 { cameraValue(camera, 4) }
+pub fn Object3D.setFar(camera: Object3D, far: f64) { setCameraValue(camera, 4, far) }
+
+priv fn cameraMatrix(o: Object3D, word: u64) -> Matrix4Ref { Matrix4Ref { at: cameraAt(o)+word*8, node: o, bits: 0 } }
+pub fn Object3D.projectionMatrix(camera: Object3D) -> Matrix4Ref { cameraMatrix(camera, 5) }
+pub fn Object3D.setProjectionMatrix(camera: Object3D, value: Matrix4) { camera.projectionMatrix().put(value) }
+pub fn Object3D.projectionMatrixInverse(camera: Object3D) -> Matrix4Ref { cameraMatrix(camera, 21) }
+pub fn Object3D.setProjectionMatrixInverse(camera: Object3D, value: Matrix4) { camera.projectionMatrixInverse().put(value) }
+pub fn Object3D.matrixWorldInverse(camera: Object3D) -> Matrix4Ref { cameraMatrix(camera, 37) }
+pub fn Object3D.setMatrixWorldInverse(camera: Object3D, value: Matrix4) { camera.matrixWorldInverse().put(value) }
+
+// A CubeCamera's coordinateSystem starts null in r188 and a Camera's is always a number; the shared
+// Object3D member tells them apart by the record, so null reads as .None.
+pub fn Object3D.coordinateSystem(camera: Object3D) -> Option<u32> {
+    let value = if hasState(camera, CUBE) { std.web.load<f64>(cubeAt(camera)+8) } else { cameraValue(camera, 60) }
+    if value == 0.0 { .None } else { .Some(value.to_u32()) }
+}
+pub fn Object3D.setCoordinateSystem(camera: Object3D, coordinateSystem: Option<u32>) {
+    let raw = if coordinateSystem is .Some(value) { value.to_f64() } else { 0.0 }
+    if hasState(camera, CUBE) { std.web.store<f64>(cubeAt(camera)+8, raw) } else { setCameraValue(camera, 60, raw) }
+}
+pub fn Object3D.reversedDepth(camera: Object3D) -> bool { cameraValue(camera, 61) != 0.0 }
+pub fn Object3D.setReversedDepth(camera: Object3D, reversedDepth: bool) { setCameraValue(camera, 61, if reversedDepth { 1.0 } else { 0.0 }) }
+
+// A WebGPU projection already maps clip depth to 0..1, and so does a reversed depth projection.
+priv fn depthMapped(camera: Object3D) -> bool {
+    camera.coordinateSystem() == .Some(WebGPUCoordinateSystem) || camera.reversedDepth()
+}
+
+priv fn viewportAt(o: Object3D) -> u64 { cameraAt(o)+70*8 }
+pub fn Object3D.viewport(camera: Object3D) -> Option<Vector4Ref> {
+    let at = viewportAt(camera)
+    if get64(at) == 0 { .None } else { .Some(Vector4Ref { at: at+8, node: camera }) }
+}
+pub fn Object3D.setViewport(camera: Object3D, viewport: Option<Vector4>) {
+    let at = viewportAt(camera)
+    if viewport is .Some(value) {
+        put64(at, 1)
+        let _ = Vector4Ref { at: at+8, node: camera }.put(value)
+    } else { put64(at, 0) }
+}
+
+pub fn Object3D.view(camera: Object3D) -> Option<CameraView> {
+    let at = cameraAt(camera)
+    if get64(at+62*8) == 0 { return .None }
+    .Some(CameraView {
+        enabled: get64(at+63*8) != 0,
+        fullWidth: std.web.load<f64>(at+64*8),
+        fullHeight: std.web.load<f64>(at+65*8),
+        offsetX: std.web.load<f64>(at+66*8),
+        offsetY: std.web.load<f64>(at+67*8),
+        width: std.web.load<f64>(at+68*8),
+        height: std.web.load<f64>(at+69*8),
+    })
+}
+
+// r188 PerspectiveCamera.setViewOffset also sets the aspect; OrthographicCamera's does not.
+pub fn Object3D.setViewOffset(camera: Object3D, fullWidth: f64, fullHeight: f64, x: f64, y: f64, width: f64, height: f64) {
+    if !hasState(camera, ORTHO) { camera.setAspect(fullWidth / fullHeight) }
+    let at = cameraAt(camera)
+    put64(at+62*8, 1)
+    put64(at+63*8, 1)
+    std.web.store<f64>(at+64*8, fullWidth)
+    std.web.store<f64>(at+65*8, fullHeight)
+    std.web.store<f64>(at+66*8, x)
+    std.web.store<f64>(at+67*8, y)
+    std.web.store<f64>(at+68*8, width)
+    std.web.store<f64>(at+69*8, height)
+    camera.updateProjectionMatrix()
+}
+pub fn Object3D.clearViewOffset(camera: Object3D) {
+    let at = cameraAt(camera)
+    if get64(at+62*8) != 0 { put64(at+63*8, 0) }
+    camera.updateProjectionMatrix()
+}
+pub fn Object3D.setView(camera: Object3D, value: Option<CameraView>) {
+    let at = cameraAt(camera)
+    match value {
+        .Some(view) => {
+            put64(at+62*8, 1)
+            put64(at+63*8, if view.enabled { 1 } else { 0 })
+            std.web.store<f64>(at+64*8, view.fullWidth)
+            std.web.store<f64>(at+65*8, view.fullHeight)
+            std.web.store<f64>(at+66*8, view.offsetX)
+            std.web.store<f64>(at+67*8, view.offsetY)
+            std.web.store<f64>(at+68*8, view.width)
+            std.web.store<f64>(at+69*8, view.height)
+        }
+        .None => { put64(at+62*8, 0); put64(at+63*8, 0) }
+    }
+    camera.updateProjectionMatrix()
+}
+
+pub fn Object3D.updateProjectionMatrix(camera: Object3D) {
+    if hasState(camera, ORTHO) { updateOrthographic(camera) } else { updatePerspective(camera) }
+}
+
+// The world update calls this for each camera. world and part are addresses in the store.
+// r188 drops the scale of the camera from its view matrix, to be glTF conform.
+priv fn updateView(world: u64, part: u64) {
+    let m = std.web.load<Matrix4>(world)
+    let position = Vector3 {}
+    let quaternion = Quaternion {}
+    let scale = Vector3 {}
+    m.decompose(mut position, mut quaternion, mut scale)
+    if scale.x != 1.0 || scale.y != 1.0 || scale.z != 1.0 { m.compose(position, quaternion, Vector3.new(1.0, 1.0, 1.0)) }
+    m.invert()
+    std.web.store<M16>(part+37*8, M16 { e: m.elements })
+}

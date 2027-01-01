@@ -1,0 +1,270 @@
+// Port of three r188 Vector2. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Vector2 { x: f64 = 0.0, y: f64 = 0.0 }
+
+pub fn Vector2.new(x: f64 = 0.0, y: f64 = 0.0) -> Vector2 { Vector2 { x, y } }
+
+pub fn Vector2.width(v: Vector2) -> f64 { v.x }
+pub fn Vector2.setWidth(mut v: Vector2, value: f64) -> view Vector2 from { v } { v.x = value; v }
+pub fn Vector2.height(v: Vector2) -> f64 { v.y }
+pub fn Vector2.setHeight(mut v: Vector2, value: f64) -> view Vector2 from { v } { v.y = value; v }
+
+pub fn Vector2.isVector2(v: Vector2) -> bool { let _ = v; true }
+
+pub fn Vector2.set(mut v: Vector2, x: f64, y: f64) -> view Vector2 from { v } {
+    v.x = x
+    v.y = y
+    v
+}
+
+pub fn Vector2.setScalar(mut v: Vector2, scalar: f64) -> view Vector2 from { v } {
+    v.x = scalar
+    v.y = scalar
+    v
+}
+
+pub fn Vector2.setX(mut v: Vector2, x: f64) -> view Vector2 from { v } { v.x = x; v }
+pub fn Vector2.setY(mut v: Vector2, y: f64) -> view Vector2 from { v } { v.y = y; v }
+
+pub fn Vector2.setComponent(mut v: Vector2, index: u64, value: f64) -> view Vector2 from { v } {
+    assert index < 2
+    if index == 0 { v.x = value } else { v.y = value }
+    v
+}
+
+pub fn Vector2.getComponent(v: Vector2, index: u64) -> f64 {
+    assert index < 2
+    if index == 0 { v.x } else { v.y }
+}
+
+pub fn Vector2.add(mut vec: Vector2, v: Vector2) -> view Vector2 from { vec } {
+    vec.x += v.x
+    vec.y += v.y
+    vec
+}
+
+pub fn Vector2.addScalar(mut v: Vector2, s: f64) -> view Vector2 from { v } {
+    v.x += s
+    v.y += s
+    v
+}
+
+pub fn Vector2.addVectors(mut v: Vector2, a: Vector2, b: Vector2) -> view Vector2 from { v } {
+    v.x = a.x + b.x
+    v.y = a.y + b.y
+    v
+}
+
+pub fn Vector2.addScaledVector(mut vec: Vector2, v: Vector2, s: f64) -> view Vector2 from { vec } {
+    vec.x += v.x * s
+    vec.y += v.y * s
+    vec
+}
+
+pub fn Vector2.sub(mut vec: Vector2, v: Vector2) -> view Vector2 from { vec } {
+    vec.x -= v.x
+    vec.y -= v.y
+    vec
+}
+
+pub fn Vector2.subScalar(mut v: Vector2, s: f64) -> view Vector2 from { v } {
+    v.x -= s
+    v.y -= s
+    v
+}
+
+pub fn Vector2.subVectors(mut v: Vector2, a: Vector2, b: Vector2) -> view Vector2 from { v } {
+    v.x = a.x - b.x
+    v.y = a.y - b.y
+    v
+}
+
+pub fn Vector2.multiply(mut vec: Vector2, v: Vector2) -> view Vector2 from { vec } {
+    vec.x *= v.x
+    vec.y *= v.y
+    vec
+}
+
+pub fn Vector2.multiplyScalar(mut v: Vector2, scalar: f64) -> view Vector2 from { v } {
+    v.x *= scalar
+    v.y *= scalar
+    v
+}
+
+pub fn Vector2.divide(mut vec: Vector2, v: Vector2) -> view Vector2 from { vec } {
+    vec.x /= v.x
+    vec.y /= v.y
+    vec
+}
+
+pub fn Vector2.divideScalar(mut v: Vector2, scalar: f64) -> view Vector2 from { v } {
+    v.multiplyScalar(1.0 / scalar)
+}
+
+pub fn Vector2.applyMatrix3(mut v: Vector2, m: Matrix3) -> view Vector2 from { v } {
+    let x = v.x
+    let y = v.y
+    let e = m.elements
+    v.x = e[0] * x + e[3] * y + e[6]
+    v.y = e[1] * x + e[4] * y + e[7]
+    v
+}
+
+pub fn Vector2.min(mut vec: Vector2, v: Vector2) -> view Vector2 from { vec } {
+    vec.x = mathMin(vec.x, v.x)
+    vec.y = mathMin(vec.y, v.y)
+    vec
+}
+
+pub fn Vector2.max(mut vec: Vector2, v: Vector2) -> view Vector2 from { vec } {
+    vec.x = mathMax(vec.x, v.x)
+    vec.y = mathMax(vec.y, v.y)
+    vec
+}
+
+pub fn Vector2.clamp(mut v: Vector2, min: Vector2, max: Vector2) -> view Vector2 from { v } {
+    v.x = mathClamp(v.x, min.x, max.x)
+    v.y = mathClamp(v.y, min.y, max.y)
+    v
+}
+
+pub fn Vector2.clampScalar(mut v: Vector2, minVal: f64, maxVal: f64) -> view Vector2 from { v } {
+    v.x = mathClamp(v.x, minVal, maxVal)
+    v.y = mathClamp(v.y, minVal, maxVal)
+    v
+}
+
+pub fn Vector2.clampLength(mut v: Vector2, min: f64, max: f64) -> view Vector2 from { v } {
+    let length = v.length()
+    let d = if length != 0.0 && length == length { length } else { 1.0 }
+    v.divideScalar(d)
+    v.multiplyScalar(mathClamp(length, min, max))
+}
+
+pub fn Vector2.floor(mut v: Vector2) -> view Vector2 from { v } {
+    v.x = std.f64.floor(v.x)
+    v.y = std.f64.floor(v.y)
+    v
+}
+
+pub fn Vector2.ceil(mut v: Vector2) -> view Vector2 from { v } {
+    v.x = std.f64.ceil(v.x)
+    v.y = std.f64.ceil(v.y)
+    v
+}
+
+pub fn Vector2.round(mut v: Vector2) -> view Vector2 from { v } {
+    v.x = mathRound(v.x)
+    v.y = mathRound(v.y)
+    v
+}
+
+pub fn Vector2.roundToZero(mut v: Vector2) -> view Vector2 from { v } {
+    v.x = mathTrunc(v.x)
+    v.y = mathTrunc(v.y)
+    v
+}
+
+pub fn Vector2.negate(mut v: Vector2) -> view Vector2 from { v } {
+    v.x = -v.x
+    v.y = -v.y
+    v
+}
+
+pub fn Vector2.dot(vec: Vector2, v: Vector2) -> f64 { vec.x * v.x + vec.y * v.y }
+
+pub fn Vector2.cross(vec: Vector2, v: Vector2) -> f64 { vec.x * v.y - vec.y * v.x }
+
+pub fn Vector2.lengthSq(v: Vector2) -> f64 { v.x * v.x + v.y * v.y }
+
+pub fn Vector2.length(v: Vector2) -> f64 { std.f64.sqrt(v.x * v.x + v.y * v.y) }
+
+pub fn Vector2.manhattanLength(v: Vector2) -> f64 { std.f64.abs(v.x) + std.f64.abs(v.y) }
+
+pub fn Vector2.normalize(mut v: Vector2) -> view Vector2 from { v } {
+    let n = v.length()
+    let d = if n != 0.0 && n == n { n } else { 1.0 }
+    v.divideScalar(d)
+}
+
+pub fn Vector2.angle(v: Vector2) -> f64 {
+    std.f64.atan2(-v.y, -v.x) + std.f64.PI
+}
+
+pub fn Vector2.angleTo(vec: Vector2, v: Vector2) -> f64 {
+    let denominator = std.f64.sqrt(vec.lengthSq() * v.lengthSq())
+    if denominator == 0.0 { return std.f64.PI / 2.0 }
+    let theta = vec.dot(v) / denominator
+    std.f64.acos(mathClamp(theta, -1.0, 1.0))
+}
+
+pub fn Vector2.distanceTo(vec: Vector2, v: Vector2) -> f64 {
+    std.f64.sqrt(vec.distanceToSquared(v))
+}
+
+pub fn Vector2.distanceToSquared(vec: Vector2, v: Vector2) -> f64 {
+    let dx = vec.x - v.x
+    let dy = vec.y - v.y
+    dx * dx + dy * dy
+}
+
+pub fn Vector2.manhattanDistanceTo(vec: Vector2, v: Vector2) -> f64 {
+    std.f64.abs(vec.x - v.x) + std.f64.abs(vec.y - v.y)
+}
+
+pub fn Vector2.setLength(mut v: Vector2, length: f64) -> view Vector2 from { v } {
+    v.normalize()
+    v.multiplyScalar(length)
+}
+
+pub fn Vector2.lerp(mut vec: Vector2, v: Vector2, alpha: f64) -> view Vector2 from { vec } {
+    vec.x += (v.x - vec.x) * alpha
+    vec.y += (v.y - vec.y) * alpha
+    vec
+}
+
+pub fn Vector2.lerpVectors(mut v: Vector2, v1: Vector2, v2: Vector2, alpha: f64) -> view Vector2 from { v } {
+    v.x = v1.x + (v2.x - v1.x) * alpha
+    v.y = v1.y + (v2.y - v1.y) * alpha
+    v
+}
+
+pub fn Vector2.equals(vec: Vector2, v: Vector2) -> bool {
+    v.x == vec.x && v.y == vec.y
+}
+
+pub fn Vector2.fromArray(mut v: Vector2, array: [f64], offset: u64 = 0) -> view Vector2 from { v } {
+    v.x = array[offset]
+    v.y = array[offset + 1]
+    v
+}
+
+pub fn Vector2.toArray(v: Vector2, mut array: [f64], offset: u64 = 0) -> [f64] {
+    array[offset] = v.x
+    array[offset + 1] = v.y
+    array
+}
+
+pub fn Vector2.fromBufferAttribute<T: BufferAttributeLike>(mut v: Vector2, attribute: T, index: u64) -> view Vector2 from { v } {
+    v.x = attribute.getX(index)
+    v.y = attribute.getY(index)
+    v
+}
+
+pub fn Vector2.rotateAround(mut v: Vector2, center: Vector2, angle: f64) -> view Vector2 from { v } {
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    let x = v.x - center.x
+    let y = v.y - center.y
+    v.x = x * c - y * s + center.x
+    v.y = x * s + y * c + center.y
+    v
+}
+
+pub fn Vector2.random(mut v: Vector2) -> view Vector2 from { v } {
+    v.x = random01()
+    v.y = random01()
+    v
+}

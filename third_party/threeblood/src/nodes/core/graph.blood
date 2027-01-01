@@ -1,0 +1,597 @@
+// The node graph of r188 src/nodes as rows in one arena. See ../../core/LICENSE-three.
+namespace tsl
+
+// An index in the arena. Copies name the same node.
+@derive(Copy, Eq) pub struct Node { priv id: u32 = 0 }
+pub fn Node.index(node: Node) -> u32 { node.id }
+pub fn Node.at(id: u32) -> Node { Node { id } }
+// No node: the value of an argument that the caller leaves out.
+pub const NONE: Node = Node { id: 0 }
+
+@derive(Copy, Eq, std.arena.Ordinal) pub enum Op {
+    None, Const, Uniform, UniformArray, Attribute, Builtin, Varying, Property, Var, Operator, Math, Join, Convert, Split, Element, Member
+    Select, Array, Struct, Texture, Compare, Param, LoopIndex, Function, Call, Flow, Block, Error
+    // One of two nodes, chosen while the program is built. See `when`.
+    When
+    // Statements. `next` links them in one block.
+    Declare, Assign, If, Loop, Range, Break, Continue, Return, Discard, Run
+    // Compute. A storage buffer, a workgroup array, an atomic, a barrier, a subgroup call, a dispatch.
+    Storage, Workgroup, Atomic, Barrier, Subgroup, Compute
+    // A rotation of a vec2 or a vec3 position: the position's type picks the matrix. d names the order.
+    Rotate
+    // One of several candidates: pairs of a node and the type it is for. a is the value whose type picks.
+    Overload, Raw, Snippet
+}
+
+// The meaning of a to d depends on the operation. Row.reads says which ones are nodes.
+@derive(Copy) pub struct Row {
+    op: Op = .None
+    flags: u32 = 0
+    type: u32 = 0
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    d: u32 = 0
+    next: u32 = 0
+    block: u32 = 0
+}
+// An implicit number takes the type of the other operands.
+pub const WEAK: u32 = 1
+pub const ASSIGNED: u32 = 2
+// Math: the operands become floats.
+pub const FLOATS: u32 = 4
+// Function: a WGSL function instead of inline code.
+pub const LAYOUT: u32 = 8
+// Texture: one texel, without a filter.
+const LOAD: u32 = 32
+// Texture: a storage texture, and what the shader does with it. Without a flag it writes. d is the value that it writes.
+const IMAGE: u32 = 64
+const IMAGE_READS: u32 = 4
+const IMAGE_BOTH: u32 = 8
+// Texture: four texels around the coordinate. c is the channel, or the compare value of a depth texture.
+const GATHER: u32 = 128
+// Texture: a depth texture compared with c. d is the texel offset of a gather, of a compare or of a sample.
+const COMPARE: u32 = 256
+// Texture: d is a texel offset for the coordinate.
+const OFFSET: u32 = 512
+// Texture: next holds a Fn parameter node until the call inlines the source texture in a.
+const PARAM_SOURCE: u32 = 1024
+// Texture: c and d are the gradients of the coordinate along x and y.
+const GRAD: u32 = 2048
+// Compare without a depth: the fragment stage samples the layer with the mip level of the derivatives.
+const LAYER: u32 = 2048
+// Storage: a single struct binding, not an array of elements.
+const STRUCT_BUFFER: u32 = 256
+
+// Bits 0 to 3: a to d are nodes. Bit 4: b and c are a range of links.
+pub fn Row.reads(row: Row) -> u32 {
+    match row.op {
+        .Var | .Varying | .Convert | .Split | .Member | .LoopIndex | .Declare | .Discard | .Run | .Compute => 1
+        .Property => 2
+        .Operator | .Element | .Assign | .Flow | .Atomic | .Subgroup | .Rotate => 3
+        .Math | .Select | .If | .Range | .Loop => 7
+        .When => 6
+        .Texture | .Compare => 14
+        .Join | .Array | .Struct | .Raw => 16
+        .Call | .Overload => 17
+        _ => 0
+    }
+}
+
+// The uniforms, textures and storage buffers that the nodes read, also in the branches that no shader takes.
+pub fn inputsOf(nodes: Vec<Node>) -> Vec<u32> {
+    let found: Vec<u32> = []
+    edit { g =>
+        let seen: Map<u32, bool> = Map.new<u32, bool>()
+        let stack: Vec<u32> = [n.id for n in nodes]
+        while stack.len() > 0 {
+            let id = stack.pop() ?? 0
+            if id == 0 || seen.get_cloned(id) is .Some(_) { continue }
+            seen.insert(id, true)
+            let row = g.rows[id.to_u64()]
+            if row.op == Op.Uniform || row.op == Op.UniformArray || row.op == Op.Storage
+                || (row.op == Op.Texture || row.op == Op.Compare) && row.a >= APP_TEXTURE && row.a < BUILTIN_TEXTURE_SOURCE { found.push(id) }
+            let reads = row.reads()
+            if reads & 1 != 0 || row.op == Op.Function { stack.push(row.a) }
+            if reads & 2 != 0 || row.op == Op.Function { stack.push(row.b) }
+            if reads & 4 != 0 { stack.push(row.c) }
+            if reads & 8 != 0 { stack.push(row.d) }
+            if reads & 16 != 0 { for i: u32 in 0..row.c { stack.push(g.links[(row.b + i).to_u64()]) } }
+            if row.op == Op.Block { let s = row.a; while s != 0 { stack.push(s); s = g.rows[s.to_u64()].next } }
+        }
+    }
+    found
+}
+
+pub struct StructType { names: Vec<u32>, types: Vec<u32>, atomic: Vec<bool> }
+
+// ponytail: nodes live as long as the app, like the r188 module constants. Add a free list when a game makes
+// materials without end.
+pub struct Graph {
+    rows: Vec<Row> = []
+    links: Vec<u32> = []
+    // Components of constants and uniforms.
+    values: Vec<f64> = []
+    names: Vec<str> = []
+    name_ids: Map<str, u32> = Map.new<str, u32>()
+    structs: Vec<StructType> = []
+    // The block that receives statements. 0 is outside of every Fn.
+    block: u32 = 0
+    // The first mistake that no node can carry. The next build reports it.
+    mistake: str = ""
+    cache: Cache = Cache {}
+    // The scene inputs of ../library/scene/math.blood by their index.
+    marks: Vec<u32> = []
+    kept: Vec<Node> = []
+    // The ViewportShare of ../../tsl/output.blood, or 0.
+    screens: u64 = 0
+    // The textures with a sample() in a Fn. r188 runs the Fn for each shader, and each run makes another texture node.
+    resampled: Vec<u32> = []
+    // The environments, see ../../environment/sky.blood. They are not in GpuCache, because its own code reads them.
+    skies: u64 = 0
+    // The textures of tsl.texture(), each with the uniform for its matrix. A source number starts at APP_TEXTURE.
+    textures: Vec<three.Texture> = []
+    matrices: Vec<Node> = []
+    // The uniforms of ../../tsl/watched.blood.
+    watched: Vec<Watched> = []
+    liveMatrices: Vec<(Node, three.Matrix4Ref)> = []
+    liveVectors: Vec<(Node, three.Vector3Ref)> = []
+    // The nodes of varyingProperty(), the attribute copies and the number of range() calls. See ../../tsl/inputs.blood.
+    passed: Vec<Node> = []
+    copies: Vec<AttributeCopy> = []
+    ranges: u32 = 0
+    past: Option<PastNodes> = .None
+    // highpModelViewMatrix, and the context of renderer.highPrecision.
+    precise: Node = NONE
+    objectInputs: Node = NONE
+    preciseContext: Node = NONE
+    // The textures of textureMatrix(): a shader can read the matrix and not the texture.
+    read_matrices: Vec<u32> = []
+    // The nodes of sample() with their functions.
+    samples: Vec<(Node, FnNode)> = []
+    // The uvNode of a node of sample(), for the effects that read it.
+    sampleUVs: Vec<(Node, Node)> = []
+    // The nodes of context(), see ../../tsl/context.blood.
+    contexts: Vec<ContextData> = []
+    // LightShadow.filterNode and biasNode of all lights, and the context that has them. See three.shadowKey().
+    shadowNodes: Vec<(Node, Node)> = []
+    shadowContext: Node = NONE
+    // Nodes that stand for an object: an MRTNode or a LightsNode of a material. Then all LightsNodes.
+    stands: Vec<(Node, u64)> = []
+    // The nodes that read the depth of the drawn point, for the getViewZ of a context.
+    viewZs: Vec<Node> = []
+    // The textures without coordinates of their own, for the getUV of a context.
+    plainTextures: Vec<Node> = []
+    light_lists: Vec<u64> = []
+}
+// The numbers of texture sources: the ones of the renderer, then the maps of a material, then the textures of the app.
+pub const MAP_TEXTURE: u32 = 16
+// Value.type of a texture. Its data has the parts of the handle.
+const TEXTURE_VALUE: u32 = 0xffffffff
+pub const APP_TEXTURE: u32 = 64
+
+pub fn edit<R>(apply: (mut Graph) -> R from { apply }) -> R {
+    let ptr = std.web.root(4)
+    if ptr == 0 {
+        ptr = std.web.cells<Graph>(1)
+        let graph = Graph {}
+        seed(mut graph)
+        std.web.store<Graph>(ptr, move graph)
+        std.web.setRoot(4, ptr)
+        turnNormals()
+    }
+    std.web.Ref.from_id<Graph>(ptr).edit(apply)
+}
+
+// normalView and normalWorld of r188 turn with the side of the material, and are flat with material.flatShading.
+priv fn turnNormals() {
+    let front = edit { g => { let row = g.rows[28]; g.push(row) } }
+    let turned = whenMap(FLAT, 0, when(VERTEX_STAGE, front, scene.normalFlat()), scene.negateOnBackSide(front))
+    edit { g => g.rows[28] = g.rows[turned.index().to_u64()] }
+}
+pub fn Graph.push(mut g: Graph, row: Row) -> Node {
+    let id = g.rows.len().to_u32()
+    g.rows.push(Row { block: g.block, ..row })
+    Node { id }
+}
+pub fn Graph.name(mut g: Graph, text: str) -> u32 {
+    if g.name_ids.get_cloned(text) is .Some(id) { return id }
+    let id = g.names.len().to_u32()
+    g.names.push(text.clone())
+    g.name_ids.insert(text.clone(), id)
+    id
+}
+pub fn name_of(id: u32) -> str { edit { g => g.names[id.to_u64()].clone() } }
+pub fn Graph.fail(mut g: Graph, text: str) -> Node {
+    if g.mistake.is_empty() { g.mistake = text.clone() }
+    let a = g.name(text)
+    g.push(Row { op: .Error, a })
+}
+pub fn Graph.link(mut g: Graph, nodes: [Node]) -> u32 {
+    let start = g.links.len().to_u32()
+    for node in nodes { g.links.push(node.id) }
+    start
+}
+pub fn push(row: Row) -> Node { edit { g => g.push(row) } }
+
+// The question that a `when` row asks while the program is built, in Row.a. Row.d is its attribute name.
+// r188 decides these in its builders: shader stage, the attributes of the geometry, material.side and the
+// kind of camera.
+pub const VERTEX_STAGE: u32 = 0
+pub const HAS_ATTRIBUTE: u32 = 1
+pub const BACK_SIDE: u32 = 2
+pub const DOUBLE_SIDE: u32 = 3
+pub const ORTHOGRAPHIC: u32 = 4
+// A fragment shader behind a custom vertex position (Shader.vertex).
+pub const MOVED_FRAGMENT: u32 = 5
+// The renderer has a logarithmic depth buffer.
+pub const LOGARITHMIC: u32 = 6
+// The material has the map with the number Row.d. CHANNEL: Row.d is that number times 4 plus the uv channel of the map.
+// FLAT: material.flatShading. The answer is the same in both stages, so only one branch joins the shape: see Graph.pick.
+pub const HAS_MAP: u32 = 16
+pub const CHANNEL: u32 = 17
+pub const FLAT: u32 = 18
+// The mesh of the draw is a SkinnedMesh or an InstancedMesh.
+pub const SKINNED_MESH: u32 = 19
+pub const INSTANCED_MESH: u32 = 20
+pub const MORPHED_MESH: u32 = 21
+pub const OBJECT_ROWS: u32 = 22
+pub const ALPHA_TO_COVERAGE: u32 = 23
+pub fn whenMap(condition: u32, detail: u32, thenNode: Node, elseNode: Node) -> Node {
+    push(Row { op: .When, a: condition, b: thenNode.id, c: elseNode.id, d: detail })
+}
+// One of two nodes, chosen at build time. Only the chosen branch is generated in each stage, as r188 does.
+pub fn when(condition: u32, thenNode: Node, elseNode: Node, name: str = "") -> Node {
+    edit { g => g.push(Row { op: .When, a: condition, b: thenNode.id, c: elseNode.id, d: g.name(name) }) }
+}
+
+// ---------- values ----------
+// Numbers of one constant or uniform. Matrices are in column order.
+@derive(Copy) pub struct Value { storage: Node = NONE, type: u32 = 0, weak: bool = false, data: [f64; 16] = [0.0; 16] }
+
+// Everything that r188 accepts in place of a node.
+pub trait IntoNode {
+    fn node(v: Self) -> Node
+    fn value(v: Self) -> Value
+}
+pub fn scalar(type: u32, x: f64, weak: bool = false) -> Value {
+    let v = Value { type, weak }
+    v.data[0] = x
+    v
+}
+pub fn triple(type: u32, x: f64, y: f64, z: f64) -> Value {
+    let v = Value { type }
+    v.data[0] = x
+    v.data[1] = y
+    v.data[2] = z
+    v
+}
+pub fn Graph.constant(mut g: Graph, v: Value) -> Node {
+    let a = g.values.len().to_u32()
+    for i: u64 in 0..type_length(v.type).to_u64() { g.values.push(v.data[i]) }
+    g.push(Row { op: .Const, type: v.type, a, flags: if v.weak { WEAK } else { 0 } })
+}
+pub fn constant(v: Value) -> Node { edit { g => g.constant(v) } }
+pub fn Graph.value_of(g: Graph, node: Node) -> Value {
+    let row = g.rows[node.id.to_u64()]
+    if row.op == Op.Storage { return Value { storage: node } }
+    let v = Value { type: row.type, weak: row.flags & WEAK != 0 }
+    if row.op == Op.Const || row.op == Op.Uniform {
+        for i: u64 in 0..type_length(row.type).to_u64() { v.data[i] = g.values[row.a.to_u64() + i] }
+        v
+    } else if row.op == Op.Join {
+        // vec3(1, 2, 3) and color(r, g, b) are constants when each part is one.
+        let at: u64 = 0
+        for i: u64 in 0..row.c.to_u64() {
+            let part = g.value_of(Node { id: g.links[row.b.to_u64() + i] })
+            if part.type == 0 { return Value {} }
+            for j: u64 in 0..type_length(part.type).to_u64() { if at < 16 { v.data[at] = part.data[j]; at += 1 } }
+        }
+        v
+    } else if row.op == Op.Convert {
+        let part = g.value_of(Node { id: row.a })
+        if part.type == 0 { return Value {} }
+        v.data = part.data
+        if type_length(part.type) == 1 { for i: u64 in 1..type_length(row.type).to_u64() { v.data[i] = part.data[0] } }
+        v
+    } else { Value {} }
+}
+
+impl IntoNode for Node {
+    fn node(v: Node) -> Node { v }
+    fn value(v: Node) -> Value { edit { g => g.value_of(v) } }
+}
+impl IntoNode for Value {
+    fn node(v: Value) -> Node { constant(v) }
+    fn value(v: Value) -> Value { v }
+}
+impl IntoNode for f64 {
+    fn node(v: f64) -> Node { constant(scalar(FLOAT, v, true)) }
+    fn value(v: f64) -> Value { scalar(FLOAT, v, true) }
+}
+impl IntoNode for f32 {
+    fn node(v: f32) -> Node { constant(scalar(FLOAT, v.to_f64(), true)) }
+    fn value(v: f32) -> Value { scalar(FLOAT, v.to_f64(), true) }
+}
+impl IntoNode for u64 {
+    fn node(v: u64) -> Node { constant(scalar(FLOAT, v.to_f64(), true)) }
+    fn value(v: u64) -> Value { scalar(FLOAT, v.to_f64(), true) }
+}
+impl IntoNode for i64 {
+    fn node(v: i64) -> Node { constant(scalar(FLOAT, v.to_f64(), true)) }
+    fn value(v: i64) -> Value { scalar(FLOAT, v.to_f64(), true) }
+}
+impl IntoNode for u32 {
+    fn node(v: u32) -> Node { constant(scalar(FLOAT, v.to_f64(), true)) }
+    fn value(v: u32) -> Value { scalar(FLOAT, v.to_f64(), true) }
+}
+impl IntoNode for i32 {
+    fn node(v: i32) -> Node { constant(scalar(FLOAT, v.to_f64(), true)) }
+    fn value(v: i32) -> Value { scalar(FLOAT, v.to_f64(), true) }
+}
+impl IntoNode for bool {
+    fn node(v: bool) -> Node { constant(scalar(BOOL, if v { 1.0 } else { 0.0 })) }
+    fn value(v: bool) -> Value { scalar(BOOL, if v { 1.0 } else { 0.0 }) }
+}
+// A type name stands for its zero, as in uniform("vec3"). Other text is a CSS color.
+impl IntoNode for str {
+    fn node(v: str) -> Node {
+        let known = v.value()
+        if known.type == 0 { edit { g => g.fail("TSL: \"$v\" is not a type or a color") } } else { constant(known) }
+    }
+    fn value(v: str) -> Value {
+        let type = type_from_name(v)
+        if type != 0 { return Value { type } }
+        // color("#ffa575"): setStyle keeps the old color when it cannot read the text, so two different old colors tell.
+        let a = three.Color { r: 0.0, g: 0.0, b: 0.0 }
+        let b = three.Color {}
+        let _ = a.setStyle(v)
+        let _ = b.setStyle(v)
+        if a.r == b.r && a.g == b.g && a.b == b.b { triple(VEC3, a.r, a.g, a.b) } else { Value {} }
+    }
+}
+// A function without a result.
+impl IntoNode for () {
+    fn node(v: ()) -> Node { NONE }
+    fn value(v: ()) -> Value { Value {} }
+}
+impl IntoNode for three.Vector2 {
+    fn node(v: three.Vector2) -> Node { constant(triple(VEC2, v.x, v.y, 0.0)) }
+    fn value(v: three.Vector2) -> Value { triple(VEC2, v.x, v.y, 0.0) }
+}
+impl IntoNode for three.Vector3 {
+    fn node(v: three.Vector3) -> Node { constant(triple(VEC3, v.x, v.y, v.z)) }
+    fn value(v: three.Vector3) -> Value { triple(VEC3, v.x, v.y, v.z) }
+}
+impl IntoNode for three.Vector4 {
+    fn node(v: three.Vector4) -> Node {
+        let value = Value { type: VEC4 }
+        value.data[0] = v.x; value.data[1] = v.y; value.data[2] = v.z; value.data[3] = v.w
+        constant(value)
+    }
+    fn value(v: three.Vector4) -> Value {
+        let value = Value { type: VEC4 }
+        value.data[0] = v.x; value.data[1] = v.y; value.data[2] = v.z; value.data[3] = v.w
+        value
+    }
+}
+impl IntoNode for three.Color {
+    fn node(v: three.Color) -> Node { constant(triple(VEC3, v.r, v.g, v.b)) }
+    fn value(v: three.Color) -> Value { triple(VEC3, v.r, v.g, v.b) }
+}
+impl IntoNode for three.Texture {
+    fn node(value: three.Texture) -> Node {
+        edit { g =>
+            for i: u64 in 0..g.textures.len() { if g.textures[i] == value { return g.push(Row { op: .Texture, a: APP_TEXTURE + i.to_u32() }) } }
+            let v = Value { type: MAT3 }
+            for i: u64 in 0..3 { v.data[i * 4] = 1.0 }
+            let matrix = g.uniform(v, MATERIAL)
+            g.textures.push(value)
+            g.matrices.push(matrix)
+            g.push(Row { op: .Texture, a: APP_TEXTURE + (g.textures.len() - 1).to_u32() })
+        }
+    }
+    fn value(value: three.Texture) -> Value { let v = Value { type: TEXTURE_VALUE }; v.data[0] = value.page.to_f64(); v.data[1] = value.slot.to_f64(); v.data[2] = value.generation.to_f64(); v }
+}
+impl IntoNode for three.Matrix4 {
+    fn node(v: three.Matrix4) -> Node { constant(Value { type: MAT4, data: v.elements }) }
+    fn value(v: three.Matrix4) -> Value { Value { type: MAT4, data: v.elements } }
+}
+
+// ---------- uniform values ----------
+// The property `value` of a uniform. A write does not change the graph, so the pipeline stays.
+pub fn Node.value(node: Node) -> Value { edit { g => g.value_of(node) } }
+pub fn Node.setValue<V: IntoNode>(node: Node, value: V) {
+    let v = value.value()
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        // textureNode.value = texture.
+        // ponytail: the nodes of one texture share its place, so all of them change. Give each node a place when an app needs two.
+        if row.op == Op.Texture && v.type == TEXTURE_VALUE && row.a >= APP_TEXTURE {
+            g.textures[(row.a - APP_TEXTURE).to_u64()] = three.Texture { page: v.data[0].to_u64(), slot: v.data[1].to_u32(), generation: v.data[2].to_u32() }
+            return
+        }
+        assert row.op == Op.Uniform
+        if g.write(row.a, row.type, v) { g.rows[node.id.to_u64()].d += 1 }
+    }
+}
+// The property `array` of a uniformArray. As in r188 the length stays: more values than at first are ignored.
+pub fn Node.setArray<V: IntoNode>(node: Node, array: [V]) {
+    let list: Vec<Value> = [v.value() for v in array]
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        assert row.op == Op.UniformArray
+        let changed = false
+        for i: u32 in 0..std.num.min(list.len().to_u32(), row.b) {
+            if g.write(row.a + i * type_length(row.type), row.type, list[i.to_u64()]) { changed = true }
+        }
+        if changed { g.rows[node.id.to_u64()].d += 1 }
+    }
+}
+// Returns true when a number changed.
+priv fn Graph.write(mut g: Graph, a: u32, type: u32, v: Value) -> bool {
+    let changed = false
+    for i: u64 in 0..type_length(type).to_u64() {
+        let at = a.to_u64() + i
+        if g.values[at] != v.data[i] { g.values[at] = v.data[i]; changed = true }
+    }
+    changed
+}
+// Counts the changes of a uniform, so that a renderer uploads only new values.
+pub fn Node.version(node: Node) -> u32 { edit { g => g.rows[node.id.to_u64()].d } }
+
+// ---------- nodes that always exist ----------
+priv const ZERO: Node = Node { id: 1 }
+priv const ONE: Node = Node { id: 2 }
+pub const positionGeometry: Node = Node { id: 3 }
+pub const positionLocal: Node = Node { id: 4 }
+pub const normalGeometry: Node = Node { id: 5 }
+pub const normalLocal: Node = Node { id: 6 }
+pub const vertexIndex: Node = Node { id: 7 }
+pub const instanceIndex: Node = Node { id: 8 }
+pub const output: Node = Node { id: 9 }
+pub const time: Node = Node { id: 10 }
+pub const cameraProjectionMatrix: Node = Node { id: 11 }
+pub const cameraViewMatrix: Node = Node { id: 12 }
+pub const cameraPosition: Node = Node { id: 13 }
+pub const modelWorldMatrix: Node = Node { id: 14 }
+pub const modelNormalMatrix: Node = Node { id: 15 }
+pub const modelViewMatrix: Node = Node { id: 16 }
+pub const positionWorld: Node = Node { id: 19 }
+pub const positionView: Node = Node { id: 22 }
+pub const normalView: Node = Node { id: 28 }
+pub const normalWorld: Node = Node { id: 32 }
+pub const CLIP: Node = Node { id: 34 }
+pub const PROJECTION_INVERSE: Node = Node { id: 43 }
+// Math constants that always exist: EPSILON, INFINITY, HALF_PI, PI, PI2, TWO_PI.
+pub const EPSILON: Node = Node { id: 50 }
+pub const INFINITY: Node = Node { id: 51 }
+pub const HALF_PI: Node = Node { id: 52 }
+pub const PI: Node = Node { id: 53 }
+pub const PI2: Node = Node { id: 54 }
+pub const TWO_PI: Node = Node { id: 55 }
+// Nodes below this number mean the same in every graph.
+pub const FIXED: u32 = 56
+
+// Uniform groups, from the least to the most frequent change.
+pub const RENDER: u32 = 0
+pub const MATERIAL: u32 = 1
+pub const OBJECT: u32 = 2
+
+// The operator codes of Row.d.
+pub const ADD: u32 = 0
+pub const SUB: u32 = 1
+pub const MUL: u32 = 2
+pub const DIV: u32 = 3
+pub const MOD: u32 = 4
+pub const EQUAL: u32 = 5
+pub const NOT_EQUAL: u32 = 6
+pub const LESS: u32 = 7
+pub const GREATER: u32 = 8
+pub const LESS_EQUAL: u32 = 9
+pub const GREATER_EQUAL: u32 = 10
+pub const AND: u32 = 11
+pub const OR: u32 = 12
+pub const XOR: u32 = 13
+pub const NOT: u32 = 14
+pub const BIT_AND: u32 = 15
+pub const BIT_OR: u32 = 16
+pub const BIT_XOR: u32 = 17
+pub const BIT_NOT: u32 = 18
+pub const SHIFT_LEFT: u32 = 19
+pub const SHIFT_RIGHT: u32 = 20
+
+// The result of a Math row, in Row.type.
+pub const SAME: u32 = 0
+
+pub fn Graph.uniform(mut g: Graph, v: Value, group: u32) -> Node {
+    let a = g.values.len().to_u32()
+    for i: u64 in 0..type_length(v.type).to_u64() { g.values.push(v.data[i]) }
+    g.push(Row { op: .Uniform, type: v.type, a, c: group })
+}
+pub fn swizzle(text: [u8]) -> u32 {
+    let code = text.len().to_u32() << 8
+    for i: u64 in 0..text.len() {
+        let c: u32 = match text[i] { 'x' | 'r' | 's' => 0, 'y' | 'g' | 't' => 1, 'z' | 'b' | 'p' => 2, _ => 3 }
+        code |= c << (2 * i.to_u32())
+    }
+    code
+}
+
+priv fn seed(mut g: Graph) {
+    let xyz = swizzle("xyz")
+    let identity = Value { type: MAT4 }
+    for i: u64 in 0..4 { identity.data[i * 5] = 1.0 }
+    let identity3 = Value { type: MAT3 }
+    for i: u64 in 0..3 { identity3.data[i * 4] = 1.0 }
+    let _ = g.name("")
+    g.push(Row {})
+    g.constant(scalar(FLOAT, 0.0, true))
+    g.constant(scalar(FLOAT, 1.0, true))
+    g.push(Row { op: .Attribute, a: g.name("position"), type: VEC3 })
+    g.push(Row { op: .Varying, a: 3 })
+    g.push(Row { op: .Attribute, a: g.name("normal"), type: VEC3 })
+    g.push(Row { op: .Var, a: 5 })
+    g.push(Row { op: .Builtin, a: g.name("vertex_index"), type: UINT })
+    g.push(Row { op: .Builtin, a: g.name("instance_index"), type: UINT })
+    g.push(Row { op: .Property, a: g.name("Output"), type: VEC4 })
+    g.uniform(scalar(FLOAT, 0.0), RENDER)
+    g.uniform(identity, RENDER)
+    g.uniform(identity, RENDER)
+    g.uniform(Value { type: VEC3 }, RENDER)
+    g.uniform(identity, OBJECT)
+    g.uniform(identity3, OBJECT)
+    g.push(Row { op: .Operator, a: 12, b: 14, d: MUL })
+    // positionWorld
+    g.push(Row { op: .Operator, a: 14, b: 4, d: MUL })
+    g.push(Row { op: .Split, a: 17, b: xyz })
+    g.push(Row { op: .Varying, a: 18 })
+    // positionView
+    g.push(Row { op: .Operator, a: 16, b: 4, d: MUL })
+    g.push(Row { op: .Split, a: 20, b: xyz })
+    g.push(Row { op: .When, a: MOVED_FRAGMENT, b: 48, c: 49 })
+    // normalView of a front side. r188 transformNormalToView. See turnNormals().
+    let normalize = g.name("normalize")
+    g.push(Row { op: .Operator, a: 15, b: 6, d: MUL })
+    let direction = g.link([Node { id: 23 }, ZERO])
+    g.push(Row { op: .Join, b: direction, c: 2, type: VEC4 })
+    g.push(Row { op: .Operator, a: 12, b: 24, d: MUL })
+    g.push(Row { op: .Split, a: 25, b: xyz })
+    g.push(Row { op: .Varying, a: 33 })
+    g.push(Row { op: .Math, a: 27, d: normalize, flags: FLOATS })
+    // normalWorld
+    let view = g.link([Node { id: 28 }, ZERO])
+    g.push(Row { op: .Join, b: view, c: 2, type: VEC4 })
+    g.push(Row { op: .Operator, a: 29, b: 12, d: MUL })
+    g.push(Row { op: .Split, a: 30, b: xyz })
+    g.push(Row { op: .Math, a: 31, d: normalize, flags: FLOATS })
+    g.push(Row { op: .Math, a: 26, d: normalize, flags: FLOATS })
+    // The clip position without a vertexNode.
+    g.push(Row { op: .Operator, a: 11, b: 21, d: MUL })
+    // The compute builtins. See ../../../tsl/compute.blood.
+    g.push(Row { op: .Builtin, a: g.name("global_id"), type: vector(2, 3) })
+    g.push(Row { op: .Builtin, a: g.name("local_id"), type: vector(2, 3) })
+    g.push(Row { op: .Builtin, a: g.name("workgroup_id"), type: vector(2, 3) })
+    g.push(Row { op: .Builtin, a: g.name("num_workgroups"), type: vector(2, 3) })
+    g.push(Row { op: .Builtin, a: g.name("subgroup_size"), type: UINT })
+    g.push(Row { op: .Builtin, a: g.name("invocation_local_index"), type: UINT })
+    g.push(Row { op: .Builtin, a: g.name("subgroup_invocation_id"), type: UINT })
+    g.push(Row { op: .Builtin, a: g.name("subgroup_id"), type: UINT })
+    // r188 positionView of a fragment behind a vertexNode: cameraProjectionMatrixInverse * clipSpace, over w.
+    g.uniform(identity, RENDER)
+    g.push(Row { op: .Builtin, a: g.name("clip_space"), type: VEC4 })
+    g.push(Row { op: .Operator, a: 43, b: 44, d: MUL })
+    g.push(Row { op: .Split, a: 45, b: xyz })
+    g.push(Row { op: .Split, a: 45, b: swizzle("w") })
+    g.push(Row { op: .Operator, a: 46, b: 47, d: DIV })
+    g.push(Row { op: .Varying, a: 21 })
+    // Math constants of MathNode.js, as constant nodes.
+    g.constant(scalar(FLOAT, 1e-6))
+    g.constant(scalar(FLOAT, 1e6))
+    let half = g.constant(scalar(FLOAT, 1.5707963267948966))
+    let pi = g.constant(scalar(FLOAT, 3.141592653589793))
+    let two = g.constant(scalar(FLOAT, 6.283185307179586))
+    g.constant(scalar(FLOAT, 6.283185307179586))
+    assert half.index() == 52 && pi.index() == 53 && two.index() == 54
+    assert g.rows.len() == FIXED.to_u64()
+}

@@ -1,0 +1,93 @@
+#!/bin/sh
+# tools/native/setup [linux-x64 | windows-x64 | macos-arm64 | android-arm64 | ios-sim-arm64 | ios-arm64]
+# Gets the libraries of the native host for one target into .tools/native-<target>/, with pinned checksums:
+#   wgpu-native 29.0.1.1 for the GPU and SDL 3.4.22 for the window, the input and the sound device. Windows also gets the
+#   DirectX shader compiler.
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd)
+target=${1:-linux-x64}
+gpu=https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1
+sdl=https://github.com/libsdl-org/SDL/releases/download/release-3.4.22
+out=$root/.tools/native-$target
+key=$(cat "$root/tools/native/setup" "$root"/tools/native/bind/*.blood | $(command -v sha256sum || echo shasum -a 256) | cut -c1-12)
+[ "$(cat "$out/key" 2>/dev/null)" != "$key" ] || exit 0
+mkdir -p "$root/.tools/downloads"
+cd "$root/.tools/downloads"
+sum="$(command -v sha256sum || echo shasum -a 256) -c -"
+fetch() { # <url> <checksum>
+    file=${1##*/}
+    [ -f "$file" ] || { curl -fsSL --retry 3 "$1" -o "$file.part" && mv "$file.part" "$file"; }
+    echo "$2  $file" | $sum >/dev/null || { echo "checksum of $file" >&2; exit 1; }
+}
+sdl_source() { fetch $sdl/SDL3-3.4.22.tar.gz 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427; }
+case $target in
+linux-x64)
+    fetch $gpu/wgpu-linux-x86_64-release.zip 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a; gpu_file=$file
+    sdl_source ;;
+windows-x64)
+    fetch $gpu/wgpu-windows-x86_64-msvc-release.zip 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132; gpu_file=$file
+    fetch https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113
+    fetch $sdl/SDL3-devel-3.4.22-VC.zip 8e2abf2c6a0d91593b1cc9af6da5368f916da7fc8defae1bb1921247ba30954b ;;
+macos-arm64)
+    fetch $gpu/wgpu-macos-aarch64-release.zip a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e; gpu_file=$file
+    sdl_source ;;
+android-arm64)
+    fetch $gpu/wgpu-android-aarch64-release.zip 721741f1b05a20c1738166bedf7a5efb2ba4b382da689526d3fc33de22bdd573; gpu_file=$file
+    fetch $sdl/SDL3-devel-3.4.22-android.zip 803fe14168ce74c638b16a1188d845e893cc52f934795af4cd934861907c3907 ;;
+ios-sim-arm64 | ios-arm64)
+    # A real iPhone takes the library of the device, the simulator its own.
+    gpu_zip=wgpu-ios-aarch64-simulator-release.zip gpu_sum=750e706765bef3744313745194774d095c916fc21d2a0e7d4d7b0bc4d0c92789
+    [ $target != ios-arm64 ] || gpu_zip=wgpu-ios-aarch64-release.zip gpu_sum=e36c9913b9e5095a530fa9121c50b16a4e3dd020e1eebf601f2f47ce24d56941
+    fetch $gpu/$gpu_zip $gpu_sum; gpu_file=$file
+    sdl_source ;;
+*) echo "unknown target $target" >&2; exit 2 ;;
+esac
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/out/lib"
+unzip -q "$gpu_file" -d "$work/gpu"
+case $target in
+linux-x64)
+    cp "$work/gpu/lib/libwgpu_native.a" "$work/out/lib/" ;;
+windows-x64)
+    cp "$work/gpu/lib/wgpu_native.dll" "$work/out/"
+    # This archive has Windows separators. unzip corrects them and exits with 1.
+    unzip -q -j dxc_2026_11_26.zip '*x64*dxcompiler.dll' '*x64*dxil.dll' -d "$work/out" || [ $? = 1 ]
+    unzip -q -j dxc_2026_11_26.zip LICENSE-LLVM.txt LICENSE-MS.txt LICENCE-MIT.txt -d "$work/dxc" || [ $? = 1 ]
+    cat "$work"/dxc/* > "$work/out/LICENSE-DirectXShaderCompiler"
+    cp "$work/gpu/lib/wgpu_native.dll.lib" "$work/out/lib/wgpu_native.lib"
+    unzip -q SDL3-devel-3.4.22-VC.zip -d "$work/sdl"
+    cp "$work/sdl/SDL3-3.4.22/lib/x64/SDL3.dll" "$work/out/"
+    cp "$work/sdl/SDL3-3.4.22/lib/x64/SDL3.lib" "$work/out/lib/" ;;
+android-arm64)
+    cp "$work/gpu/lib/libwgpu_native.so" "$work/out/lib/"
+    unzip -q SDL3-devel-3.4.22-android.zip -d "$work/sdl"
+    cp "$work/sdl/SDL3-3.4.22.aar" "$work/out/SDL3.aar"
+    unzip -q -o -j "$work/out/SDL3.aar" prefab/modules/SDL3-shared/libs/android.arm64-v8a/libSDL3.so -d "$work/out/lib" ;;
+*) cp "$work/gpu/lib/libwgpu_native.a" "$work/out/lib/" ;;
+esac
+# SDL has no download with a static library for these systems.
+case $target in linux-x64 | macos-arm64 | ios-sim-arm64 | ios-arm64)
+    tar xf SDL3-3.4.22.tar.gz -C "$work"
+    more=
+    sysroot=
+    [ $target != ios-sim-arm64 ] || sysroot=iphonesimulator
+    [ $target != ios-arm64 ] || sysroot=iphoneos
+    [ -z "$sysroot" ] || more="-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=$sysroot -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4"
+    [ $target != macos-arm64 ] || more='-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0'
+    cmake -S "$work/SDL3-3.4.22" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF \
+        -DSDL_EXAMPLES=OFF -DSDL_RENDER=OFF -DSDL_GPU=OFF -DSDL_CAMERA=OFF $more > "$work/sdl.log" 2>&1 \
+        && cmake --build "$work/build" -j "${JOBS:-8}" >> "$work/sdl.log" 2>&1 || { tail -40 "$work/sdl.log" >&2; exit 1; }
+    cp "$work/build/libSDL3.a" "$work/out/lib/" ;;
+esac
+# The Blood side of webgpu.h.
+blood=${BLOOD:-"$root/.tools/blood"}
+mkdir "$work/bind"
+cp -R "$root/.tools/blood-037eb2aa20363c98c916fedfe5dfd4d4d20b1e56/std" "$root/tools/native/bind" "$work/bind/"
+echo 'Workspace { members: ["std", "bind"] }' > "$work/bind/workspace.blood"
+(cd "$work/bind" && "$blood" build --db "$work/bind/.store" --dev bind.main -o bind.bin) > "$work/bind.log" 2>&1 || { cat "$work/bind.log" >&2; exit 1; }
+"$work/bind/bind.bin" "$work/gpu/include/webgpu/webgpu.h" > "$work/out/webgpu.blood"
+echo "$key" > "$work/out/key"
+rm -rf "$out"
+mv "$work/out" "$out"
+echo "native libraries for $target in $out"

@@ -1,0 +1,6 @@
+Package {
+    name: "threeblood-lower"
+    entry: "lower.main"
+    caps: [.Net, .Stdio, .Fs, .Env]
+    deps: [Dep { name: "blood", caps: [.Net] }]
+}

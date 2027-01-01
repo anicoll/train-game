@@ -1,0 +1,124 @@
+// Port of three r188 LightProbeGridHelper. See ../core/LICENSE-three.
+namespace three
+
+priv const HK_PROBE_GRID: u32 = 18
+
+priv struct ProbeGridHelperData { probes: Object3D, resolution: tsl.Node, place: u32 }
+
+priv fn probeGridData(helper: Object3D) -> std.web.Ref<ProbeGridHelperData> {
+    std.web.Ref.from_id(get64(hdata(helper)+H_OBJECT))
+}
+priv fn releaseProbeGridHelper(id: u64) {
+    if id != 0 { std.web.Ref.from_id<ProbeGridHelperData>(id).free() }
+}
+
+priv fn probeGridSlice(atlas: tsl.Node, uvw: tsl.Node, base: tsl.Node, padded: tsl.Node, depth: tsl.Node, t: f64) -> tsl.Node {
+    atlas.sample(tsl.vec3(uvw.xy(), base.add(padded.mul(t)).div(depth))).level(0f64)
+}
+priv fn probeGridColorNode(atlas: tsl.Node, resolution: tsl.Node) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let uvw = tsl.attribute("instanceUVW", "vec3").toVar()
+        tsl.vec4(gridIrradiance(atlas, resolution, uvw, tsl.normalWorld), tsl.float(1f64))
+    }).call()
+}
+priv fn gridIrradiance(atlas: tsl.Node, resolution: tsl.Node, uvw: tsl.Node, normal: tsl.Node) -> tsl.Node {
+    let nz = resolution.z().toVar()
+    let padded = nz.add(2f64).toVar()
+    let depth = padded.mul(7f64).toVar()
+    let base = uvw.z().mul(nz).add(1f64).toVar()
+    let s0 = probeGridSlice(atlas, uvw, base, padded, depth, 0.0).toVar()
+    let s1 = probeGridSlice(atlas, uvw, base, padded, depth, 1.0).toVar()
+    let s2 = probeGridSlice(atlas, uvw, base, padded, depth, 2.0).toVar()
+    let s3 = probeGridSlice(atlas, uvw, base, padded, depth, 3.0).toVar()
+    let s4 = probeGridSlice(atlas, uvw, base, padded, depth, 4.0).toVar()
+    let s5 = probeGridSlice(atlas, uvw, base, padded, depth, 5.0).toVar()
+    let s6 = probeGridSlice(atlas, uvw, base, padded, depth, 6.0).toVar()
+    let sh = tsl.array([
+        s0.xyz(),
+        tsl.vec3(s0.w(), s1.x(), s1.y()),
+        tsl.vec3(s1.z(), s1.w(), s2.x()),
+        s2.yzw(),
+        s3.xyz(),
+        tsl.vec3(s3.w(), s4.x(), s4.y()),
+        tsl.vec3(s4.z(), s4.w(), s5.x()),
+        s5.yzw(),
+        s6.xyz()
+    ])
+    tsl.getShIrradianceAt(normal, sh).max(tsl.vec3(0f64))
+}
+
+pub fn LightProbeGridHelper.new(probes: Object3D, sphereSize: f64 = 0.12) -> Object3D {
+    let geometry = SphereGeometry.new(sphereSize, 16.0, 16.0)
+    let material = NodeMaterial.new()
+    let res = probes.resolution().get()
+    let count = (res.x*res.y*res.z).to_u32()
+    let helper = InstancedMesh.new(geometry, material, count)
+    let h = helperAttach(helper, HK_PROBE_GRID)
+    helper.setType("LightProbeGridHelper")
+    let resolution = tsl.uniform(Vector3 {})
+    let slot = tsl.textureSlot(gridTarget(probes).texture())
+    let atlas = tsl.texture3D(slot.0)
+    material.setColorNode(.Some(probeGridColorNode(atlas, resolution)))
+    put64(h+H_OBJECT, std.web.Ref.new(ProbeGridHelperData { probes, resolution, place: slot.1 }).id())
+    lightProbeGridHelperUpdate(helper)
+    helper
+}
+
+pub fn LightProbeGridHelper.probes(helper: Object3D) -> Object3D { probeGridData(helper).edit { d => d.probes } }
+pub fn LightProbeGridHelper.setProbes(helper: Object3D, probes: Object3D) { probeGridData(helper).edit { d => d.probes = probes } }
+pub fn Object3D.probes(helper: Object3D) -> Object3D { LightProbeGridHelper.probes(helper) }
+pub fn Object3D.setProbes(helper: Object3D, probes: Object3D) { LightProbeGridHelper.setProbes(helper, probes) }
+
+// r188 replaces instanceMatrix when the number of probes changes. The new matrix buffer is zeroed, as a Float32Array is.
+priv fn resizeProbeGridInstances(helper: Object3D, count: u32) {
+    let at = partOf(helper, INSTANCED)
+    let held = get64(at+16)
+    if held != 0 { release(3u32, held) }
+    let old = get64(at)
+    if old != 0 { std.web.drop(old) }
+    let rows = rowsOf(at)
+    if rows != 0 { std.web.drop(rows) }
+    put64(at+INSTANCE_ROWS, 0)
+    let total = std.num.max(count.to_u64()*16u64, 1u64)
+    let mats = std.web.cells<f32>(total)
+    for i: u64 in 0..total { std.web.store<f32>(mats+i*4u64, 0.0f32) }
+    put64(at, mats)
+    put64(at+8, count.to_u64())
+    put64(at+16, 0)
+    put64(at+24, 1)
+    put64(at+152, get64(at+152)+1)
+}
+
+priv fn lightProbeGridHelperUpdate(helper: Object3D) {
+    let probes = helper.probes()
+    let res = probes.resolution().get()
+    let count = (res.x*res.y*res.z).to_u32()
+    if helper.count() != count { resizeProbeGridInstances(helper, count) }
+    helper.setCount(count)
+    let uvw = Vec.with_capacity<f32>(count.to_u64()*3u64)
+    let matrix = Matrix4.new()
+    let probePos = Vector3 {}
+    let nx = res.x.to_u64()
+    let ny = res.y.to_u64()
+    let nz = res.z.to_u64()
+    let i: u64 = 0
+    for iz: u64 in 0..nz {
+        for iy: u64 in 0..ny {
+            for ix: u64 in 0..nx {
+                uvw.push(((ix.to_f64()+0.5)/res.x).to_f32())
+                uvw.push(((iy.to_f64()+0.5)/res.y).to_f32())
+                uvw.push(((iz.to_f64()+0.5)/res.z).to_f32())
+                let _ = probes.getProbePosition(ix.to_f64(), iy.to_f64(), iz.to_f64(), mut probePos)
+                let _ = matrix.makeTranslation(probePos.x, probePos.y, probePos.z)
+                let _ = helper.setMatrixAt(i.to_u32(), matrix)
+                i += 1u64
+            }
+        }
+    }
+    helper.instanceMatrix().setNeedsUpdate(true)
+    let _ = helper.geometry().setAttribute("instanceUVW", InstancedBufferAttribute.new(uvw, 3.0, false, 1.0))
+    probeGridData(helper).edit { d =>
+        tsl.setTextureSlot(d.place, gridTarget(probes).texture())
+        d.resolution.setValue(res)
+    }
+}

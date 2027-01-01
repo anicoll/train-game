@@ -1,0 +1,431 @@
+namespace three
+
+// Action update path and mixer events, ported from r188 AnimationAction and
+// EventDispatcher. See LICENSE-three.
+
+pub struct AnimationEvent {
+    pub type: str = ""
+    pub action: AnimationAction = AnimationAction {}
+    pub loopDelta: f64 = 0.0
+    pub direction: i32 = 0
+    pub target: Option<AnimationMixer> = .None
+}
+
+priv struct MixerListener { type: str = "", listener: fn(AnimationEvent) -> () }
+priv struct MixerEvents { listeners: Vec<MixerListener> = Vec.new() }
+priv struct EventHeld { listener: fn(AnimationEvent) -> () }
+
+priv fn mixerEventsRef(eventsId: u64) -> std.web.Ref<MixerEvents> { std.web.Ref.from_id<MixerEvents>(eventsId) }
+priv fn eventsIdOf(mixer: AnimationMixer) -> u64 { mixerRef(mixer).edit { m => m.eventsId } }
+
+priv fn sameMixerListener(a: fn(AnimationEvent) -> (), b: fn(AnimationEvent) -> ()) -> bool {
+    let size = std.mem.size_of<EventHeld>()
+    let at = std.web.cells<EventHeld>(2)
+    std.web.store<EventHeld>(at, EventHeld { listener: a })
+    std.web.store<EventHeld>(at + size, EventHeld { listener: b })
+    let same = true
+    for i: u64 in 0..size / 4 {
+        if std.web.load<u32>(at + i * 4) != std.web.load<u32>(at + size + i * 4) { same = false }
+    }
+    std.web.drop(at)
+    same
+}
+
+priv fn mixerEventsAdd(eventsId: u64, kind: str, listener: fn(AnimationEvent) -> ()) {
+    mixerEventsRef(eventsId).edit { e =>
+        let found = false
+        for entry in e.listeners {
+            if entry.type == kind && sameMixerListener(entry.listener, listener) { found = true }
+        }
+        if !found { e.listeners.push(MixerListener { type: kind.clone(), listener }) }
+    }
+}
+priv fn mixerEventsRemove(eventsId: u64, kind: str, listener: fn(AnimationEvent) -> ()) {
+    mixerEventsRef(eventsId).edit { e =>
+        let kept: Vec<MixerListener> = Vec.new()
+        for entry in e.listeners {
+            if entry.type != kind || !sameMixerListener(entry.listener, listener) {
+                kept.push(MixerListener { type: entry.type.clone(), listener: entry.listener })
+            }
+        }
+        e.listeners = kept
+    }
+}
+priv fn mixerEventsHas(eventsId: u64, kind: str, listener: fn(AnimationEvent) -> ()) -> bool {
+    mixerEventsRef(eventsId).edit { e =>
+        let found = false
+        for entry in e.listeners {
+            if entry.type == kind && sameMixerListener(entry.listener, listener) { found = true }
+        }
+        found
+    }
+}
+priv fn mixerEventsHeard(eventsId: u64, type: str) -> bool {
+    mixerEventsRef(eventsId).edit { e =>
+        for entry in e.listeners { if entry.type == type { return true } }
+        false
+    }
+}
+priv fn mixerEventsDispatch(eventsId: u64, mixer: AnimationMixer, event: AnimationEvent) {
+    let calls: Vec<fn(AnimationEvent) -> ()> = Vec.new()
+    mixerEventsRef(eventsId).edit { e =>
+        for entry in e.listeners {
+            if entry.type == event.type { calls.push(entry.listener) }
+        }
+    }
+    if calls.len() == 0 { return }
+    let sent = AnimationEvent {
+        type: event.type.clone(),
+        action: event.action,
+        loopDelta: event.loopDelta,
+        direction: event.direction,
+        target: .Some(mixer),
+    }
+    let i = 0
+    while i < calls.len() {
+        let call = calls[i]
+        call(sent)
+        i += 1
+    }
+}
+
+priv struct TimeResult {
+    time: f64 = 0.0
+    eventKind: u32 = 0
+    loopDelta: f64 = 0.0
+    direction: i32 = 0
+}
+priv struct ActionUpdateStart {
+    skip: bool = false
+    clipTime: f64 = 0.0
+    eventKind: u32 = 0
+    loopDelta: f64 = 0.0
+    direction: i32 = 0
+}
+
+priv fn actionSetEndings(mut d: ActionData, atStart: bool, atEnd: bool, pingPong: bool) {
+    let start: u32 = 2400
+    let end: u32 = 2400
+    if pingPong {
+        start = 2401
+        end = 2401
+    } else {
+        if atStart { start = if d.zeroSlopeAtStart { 2401 } else { 2400 } } else { start = 2402 }
+        if atEnd { end = if d.zeroSlopeAtEnd { 2401 } else { 2400 } } else { end = 2402 }
+    }
+    if d.endingStart != start || d.endingEnd != end {
+        d.endingStart = start
+        d.endingEnd = end
+        actionTrackResetCaches(d.tracksAt, d.trackCount)
+    }
+}
+
+priv fn actionAdvanceTime(mut d: ActionData, deltaTime: f64) -> TimeResult {
+    let duration = clipRef(d.clip).edit { c => c.duration }
+    let mode = d.loopMode
+    let time = d.timeVal + deltaTime
+    let loopCount = d.loopCount
+    let pingPong = mode == LoopPingPong
+    if deltaTime == 0.0 {
+        if loopCount == -1 { return TimeResult { time, eventKind: 0, loopDelta: 0.0, direction: 0 } }
+        let out = if pingPong && (loopCount & 1) == 1 { duration - time } else { time }
+        return TimeResult { time: out, eventKind: 0, loopDelta: 0.0, direction: 0 }
+    }
+    if mode == LoopOnce {
+        if loopCount == -1 {
+            d.loopCount = 0
+            actionSetEndings(mut d, true, true, false)
+        }
+        if time >= duration || time < 0.0 {
+            let clamped = if time >= duration { duration } else { 0.0 }
+            if d.clampWhenFinished { d.paused = true } else { d.enabled = false }
+            d.timeVal = clamped
+            return TimeResult { time: clamped, eventKind: 2, loopDelta: 0.0, direction: if deltaTime < 0.0 { -1 } else { 1 } }
+        }
+        d.timeVal = time
+        return TimeResult { time, eventKind: 0, loopDelta: 0.0, direction: 0 }
+    }
+    if loopCount == -1 {
+        if deltaTime >= 0.0 {
+            d.loopCount = 0
+            actionSetEndings(mut d, true, d.repetitionsVal == 0.0, pingPong)
+        } else {
+            actionSetEndings(mut d, d.repetitionsVal == 0.0, true, pingPong)
+        }
+    }
+    let counted = d.loopCount
+    if time >= duration || time < 0.0 {
+        let loopDelta = std.f64.floor(time / duration)
+        let wrapped = time - duration * loopDelta
+        let steps = std.f64.abs(loopDelta).to_i64()
+        let nextCount = counted + steps
+        let pending = d.repetitionsVal - nextCount.to_f64()
+        if pending <= 0.0 {
+            if d.clampWhenFinished { d.paused = true } else { d.enabled = false }
+            let clamped = if deltaTime > 0.0 { duration } else { 0.0 }
+            d.timeVal = clamped
+            let out = if pingPong && (nextCount & 1) == 1 { duration - clamped } else { clamped }
+            return TimeResult { time: out, eventKind: 2, loopDelta: 0.0, direction: if deltaTime > 0.0 { 1 } else { -1 } }
+        }
+        if pending == 1.0 {
+            let atStart = deltaTime < 0.0
+            actionSetEndings(mut d, atStart, !atStart, pingPong)
+        } else {
+            actionSetEndings(mut d, false, false, pingPong)
+        }
+        d.loopCount = nextCount
+        d.timeVal = wrapped
+        let out = if pingPong && (nextCount & 1) == 1 { duration - wrapped } else { wrapped }
+        return TimeResult { time: out, eventKind: 1, loopDelta, direction: 0 }
+    }
+    d.loopCount = counted
+    d.timeVal = time
+    let out = if pingPong && (counted & 1) == 1 { duration - time } else { time }
+    TimeResult { time: out, eventKind: 0, loopDelta: 0.0, direction: 0 }
+}
+
+priv fn actionUpdateWeight(mut d: ActionData, time: f64) -> f64 {
+    let weight = 0.0
+    if d.enabled {
+        weight = d.weightVal
+        if d.weightActive {
+            let iv = controlEval(d.weightTimes0, d.weightTimes1, d.weightValues0, d.weightValues1, time)
+            weight *= iv
+            if time > d.weightTimes1 {
+                controlTake(d.controlAt)
+                d.weightActive = false
+                if iv == 0.0 { d.enabled = false }
+            }
+        }
+    }
+    d.effectiveWeight = weight
+    weight
+}
+
+priv fn actionUpdateTimeScale(mut d: ActionData, time: f64) -> f64 {
+    let ts = 0.0
+    if !d.paused {
+        ts = d.timeScaleVal
+        if d.timeScaleActive {
+            let iv = controlEval(d.timeScaleTimes0, d.timeScaleTimes1, d.timeScaleValues0, d.timeScaleValues1, time)
+            ts *= iv
+            if time > d.timeScaleTimes1 {
+                if ts == 0.0 {
+                    d.paused = true
+                } else {
+                    if d.restoreTimeScale is .Some(r) { ts = r }
+                    d.timeScaleVal = ts
+                }
+                controlTake(d.controlAt)
+                d.timeScaleActive = false
+                d.restoreTimeScale = .None
+            }
+        }
+    }
+    d.effectiveTimeScale = ts
+    ts
+}
+
+priv fn actionUpdateStartData(mut d: ActionData, time: f64, deltaIn: f64, timeDirection: f64) -> ActionUpdateStart {
+    if !d.enabled {
+        let _ = actionUpdateWeight(mut d, time)
+        return ActionUpdateStart { skip: true, clipTime: 0.0, eventKind: 0, loopDelta: 0.0, direction: 0 }
+    }
+    let delta = deltaIn
+    if d.startTime is .Some(st) {
+        let tr = (time - st) * timeDirection
+        if tr < 0.0 || timeDirection == 0.0 {
+            delta = 0.0
+        } else {
+            d.startTime = .None
+            delta = timeDirection * tr
+        }
+    }
+    let ts = actionUpdateTimeScale(mut d, time)
+    delta *= ts
+    let res = actionAdvanceTime(mut d, delta)
+    ActionUpdateStart {
+        skip: false,
+        clipTime: res.time,
+        eventKind: res.eventKind,
+        loopDelta: res.loopDelta,
+        direction: res.direction,
+    }
+}
+
+priv fn actionUpdateStart(a: AnimationAction, time: f64, deltaIn: f64, timeDirection: f64) -> ActionUpdateStart {
+    actionRef(a).edit { d => resetPose(mut d); actionUpdateStartData(mut d, time, deltaIn, timeDirection) }
+}
+
+priv fn actionUpdateTracksRaw(mut d: ActionData, weight: f64, clipTime: f64, accuIndex: u64) {
+    if weight <= 0.0 { return }
+    let blend = d.blendMode
+    let start = d.endingStart
+    let end = d.endingEnd
+    let count = d.trackCount
+    let tracksAt = d.tracksAt
+    let coldAt = actionTracksCold(tracksAt, count)
+    let j: u64 = 0
+    while j < count {
+        let pmAt = actionTrackMixerAt(tracksAt, j)
+        if pmAt != 0 {
+            let size = actionTrackSizeAt(tracksAt, j)
+            let buffer = actionTrackBufferAt(tracksAt, j)
+            let pm = PropertyMixer { at: pmAt }
+            if blend == 2501 {
+                actionTrackSample(tracksAt, coldAt, j, buffer, clipTime, start, end)
+                pmAccumulateAdditiveRaw(pm, weight)
+            } else if pmLoadF64(pm, PM_CUM) == 0.0 {
+                let target = buffer + (accuIndex * size + size) * 8
+                actionTrackSample(tracksAt, coldAt, j, target, clipTime, start, end)
+                pmStoreF64(pm, PM_CUM, weight)
+            } else {
+                actionTrackSample(tracksAt, coldAt, j, buffer, clipTime, start, end)
+                pmAccumulateRaw(pm, accuIndex, weight)
+            }
+        }
+        j += 1
+    }
+}
+
+priv fn actionUpdateSample(a: AnimationAction, time: f64, clipTime: f64, accuIndex: u64) {
+    actionRef(a).edit { d =>
+        let weight = actionUpdateWeight(mut d, time)
+        actionUpdateTracksRaw(mut d, weight, clipTime, accuIndex)
+    }
+}
+
+@inline(always) priv fn directChanged(tptr: u64, pptr: u64, size: u64) -> bool {
+    if size == 3 {
+        std.web.load<f64>(tptr) != std.web.load<f64>(pptr) || std.web.load<f64>(tptr + 8) != std.web.load<f64>(pptr + 8) || std.web.load<f64>(tptr + 16) != std.web.load<f64>(pptr + 16)
+    } else if size == 4 {
+        std.web.load<f64>(tptr) != std.web.load<f64>(pptr) || std.web.load<f64>(tptr + 8) != std.web.load<f64>(pptr + 8) || std.web.load<f64>(tptr + 16) != std.web.load<f64>(pptr + 16) || std.web.load<f64>(tptr + 24) != std.web.load<f64>(pptr + 24)
+    } else {
+        let changed = false
+        let i: u64 = 0
+        while i < size {
+            if std.web.load<f64>(tptr + i * 8) != std.web.load<f64>(pptr + i * 8) { changed = true; break }
+            i += 1
+        }
+        changed
+    }
+}
+
+priv fn actionTracksDirect(mut d: ActionData, clipTime: f64, accuIndex: u64) {
+    let start = d.endingStart
+    let end = d.endingEnd
+    let count = d.trackCount
+    let tracksAt = d.tracksAt
+    let coldAt = actionTracksCold(tracksAt, count)
+    let baseIndex = accuIndex & 1
+    let prevIndex = (baseIndex ^ 1) & 1
+    let j: u64 = 0
+    while j < count {
+        let pmAt = actionTrackMixerAt(tracksAt, j)
+        if pmAt != 0 {
+            let size = actionTrackSizeAt(tracksAt, j)
+            let buffer = actionTrackBufferAt(tracksAt, j)
+            let targetOff = baseIndex * size + size
+            let prevOff = prevIndex * size + size
+            let tptr = buffer + targetOff * 8
+            actionTrackSample(tracksAt, coldAt, j, tptr, clipTime, start, end)
+            if directChanged(tptr, buffer + prevOff * 8, size) {
+                bindingSetBoundRaw(pmBindingRawAt(pmAt), buffer, targetOff)
+            }
+        }
+        j += 1
+    }
+}
+
+priv struct SingleUpdate {
+    skip: bool = false
+    eventKind: u32 = 0
+    loopDelta: f64 = 0.0
+    direction: i32 = 0
+    fast: bool = false
+    eventOnly: bool = false
+    clipTime: f64 = 0.0
+}
+
+priv fn dispatchActionEvent(mixer: AnimationMixer, a: AnimationAction, eventKind: u32, loopDelta: f64, direction: i32) {
+    let eventsId = actionRef(a).edit { d => d.eventsId }
+    let ev = if eventKind == 1 {
+        AnimationEvent { type: "loop", action: a, loopDelta: loopDelta, direction: 0, target: .None }
+    } else {
+        AnimationEvent { type: "finished", action: a, loopDelta: 0.0, direction: direction, target: .None }
+    }
+    mixerEventsDispatch(eventsId, mixer, ev)
+}
+
+priv fn actionUpdateSingle(mixer: AnimationMixer, a: AnimationAction, time: f64, deltaTime: f64, timeDirection: f64, accuIndex: u64, activeBindings: u64) -> bool {
+    let st = actionRef(a).edit { d =>
+        let start = actionUpdateStartData(mut d, time, deltaTime, timeDirection)
+        // Without a listener a loop is a frame like any other, and the crowd keeps its retained poses.
+        if start.eventKind == 1 && !mixerEventsHeard(d.eventsId, "loop") {
+            start.eventKind = 0
+            retryRig(mut d)
+        }
+        if start.skip || start.eventKind != 0 { resetPose(mut d) }
+        if start.skip {
+            SingleUpdate { skip: true, eventKind: 0, loopDelta: 0.0, direction: 0, fast: false, eventOnly: false, clipTime: 0.0 }
+        } else if start.eventKind != 0 {
+            SingleUpdate { skip: false, eventKind: start.eventKind, loopDelta: start.loopDelta, direction: start.direction, fast: false, eventOnly: true, clipTime: start.clipTime }
+        } else {
+            let weight = actionUpdateWeight(mut d, time)
+            if d.enabled && d.blendMode == 2500 && weight == 1.0 && d.trackCount == activeBindings {
+                if !samplePose(mut d, start.clipTime, accuIndex) {
+                    actionTracksDirect(mut d, start.clipTime, accuIndex)
+                }
+                SingleUpdate { skip: false, eventKind: 0, loopDelta: 0.0, direction: 0, fast: true, eventOnly: false, clipTime: start.clipTime }
+            } else {
+                resetPose(mut d)
+                actionUpdateTracksRaw(mut d, weight, start.clipTime, accuIndex)
+                SingleUpdate { skip: false, eventKind: 0, loopDelta: 0.0, direction: 0, fast: false, eventOnly: false, clipTime: start.clipTime }
+            }
+        }
+    }
+    if st.skip { return false }
+    if st.eventOnly {
+        dispatchActionEvent(mixer, a, st.eventKind, st.loopDelta, st.direction)
+        if mixerEnded(mixer) { return true }
+        actionUpdateSample(a, time, st.clipTime, accuIndex)
+        return false
+    }
+    st.fast
+}
+
+// False when a listener disposed the mixer.
+priv fn actionUpdate(mixer: AnimationMixer, a: AnimationAction, time: f64, deltaTime: f64, timeDirection: f64, accuIndex: u64) -> bool {
+    let info = actionUpdateStart(a, time, deltaTime, timeDirection)
+    if info.skip { return true }
+    if info.eventKind != 0 {
+        dispatchActionEvent(mixer, a, info.eventKind, info.loopDelta, info.direction)
+        if mixerEnded(mixer) { return false }
+    }
+    actionUpdateSample(a, time, info.clipTime, accuIndex)
+    true
+}
+
+pub fn AnimationAction.play(a: AnimationAction) -> AnimationAction {
+    let mixer = actionRef(a).edit { d => d.mixer }
+    mixerActivateAction(mixer, a)
+    a
+}
+pub fn AnimationAction.stop(a: AnimationAction) -> AnimationAction {
+    let mixer = actionRef(a).edit { d => d.mixer }
+    mixerDeactivateAction(mixer, a)
+    let _ = a.reset()
+    a
+}
+pub fn AnimationAction.isRunning(a: AnimationAction) -> bool {
+    let mixer = actionRef(a).edit { d => d.mixer }
+    let enabled = actionRef(a).edit { d => d.enabled }
+    let paused = actionRef(a).edit { d => d.paused }
+    let ts = actionRef(a).edit { d => d.timeScaleVal }
+    let startNone = actionRef(a).edit { d => d.startTime is .None }
+    enabled && !paused && ts != 0.0 && startNone && mixerIsActiveAction(mixer, a)
+}
+pub fn AnimationAction.isScheduled(a: AnimationAction) -> bool {
+    let mixer = actionRef(a).edit { d => d.mixer }
+    mixerIsActiveAction(mixer, a)
+}

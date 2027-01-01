@@ -1,0 +1,271 @@
+// The look of a material: what its pipeline and its shader need besides the values. Materials with the same maps, state
+// and nodes share one look, so they share the pipelines. Look 0 has no maps, no nodes and the default state: the renderer
+// draws it from one array of materials. See r188 WebGPUPipelineUtils.js and NodeMaterial.js.
+namespace three
+
+// The light model of a material.
+priv const L_BASIC: u32 = 0
+priv const L_PHYSICAL: u32 = 1
+priv const L_LAMBERT: u32 = 2
+priv const L_PHONG: u32 = 3
+priv const L_TOON: u32 = 4
+priv const L_NORMAL: u32 = 5
+priv const L_MATCAP: u32 = 6
+// ShadowMaterial draws only the shadows that it receives.
+priv const L_SHADOW: u32 = 7
+// VolumeNodeMaterial: a ray through the box of the geometry.
+priv const L_VOLUME: u32 = 8
+
+// Look.flags.
+priv const LOOK_FLAT: u32 = 1
+priv const LOOK_ALPHA_HASH: u32 = 2
+priv const LOOK_COVERAGE: u32 = 4
+priv const LOOK_PREMULTIPLIED: u32 = 8
+priv const LOOK_NO_COLOR: u32 = 16
+priv const LOOK_NO_DEPTH_TEST: u32 = 32
+priv const LOOK_NO_DEPTH_WRITE: u32 = 64
+priv const LOOK_STENCIL: u32 = 128
+priv const LOOK_OFFSET: u32 = 256
+// A transparent material with two sides draws its back faces first.
+priv const LOOK_TWO_PASS: u32 = 512
+priv const LOOK_MIRRORED: u32 = 1024
+// MeshPhysicalMaterial, and its layers that are on.
+priv const LOOK_PHYSICAL: u32 = 2048
+priv const LOOK_CLEARCOAT: u32 = 4096
+priv const LOOK_SHEEN: u32 = 8192
+priv const LOOK_IRIDESCENCE: u32 = 16384
+priv const LOOK_ANISOTROPY: u32 = 32768
+priv const LOOK_RETRO: u32 = 65536
+priv const LOOK_ROUGH_DIFFUSE: u32 = 131072
+// material.lights = false: the color without light.
+priv const LOOK_UNLIT: u32 = 262144
+// PointsMaterial, which gives a sprite or a mesh a size in pixels.
+priv const LOOK_POINTS: u32 = 524288
+// MeshPhysicalMaterial that shows the picture behind it, and one that splits the colors.
+priv const LOOK_TRANSMISSION: u32 = 1048576
+priv const LOOK_DISPERSION: u32 = 2097152
+// The environment map of a material without a physical model: a refraction, and material.combine.
+priv const LOOK_REFRACTS: u32 = 4194304
+priv const LOOK_ENV_MIX: u32 = 8388608
+priv const LOOK_ENV_ADD: u32 = 16777216
+// A scene has an environmentNode, which can read textures and uniforms of the app.
+priv const LOOK_SKY_NODE: u32 = 33554432
+// The runs of a draw: both sides one after the other, or only the back or the front.
+priv const BOTH_HALVES: u32 = 0
+priv const BACK_HALF: u32 = 1
+priv const FRONT_HALF: u32 = 2
+
+@derive(std.Default) struct Look {
+    model: u32 = 0
+    maps: u64 = 0
+    channels: u64 = 0
+    // Two bits for each map: the components that its format has not.
+    thin: u64 = 0
+    flags: u32 = 0
+    side: u32 = 0
+    blending: u32 = 1
+    depthFunc: u32 = 3
+    // CustomBlending: source, destination and equation of the color, then of the alpha.
+    blend: [u32; 6] = [0; 6]
+    // Function, reference, function mask, write mask, then the three operations.
+    stencil: [u32; 7] = [0; 7]
+    offset: [f64; 2] = [0.0; 2]
+    // The blend constant of CustomBlending.
+    constant: [f64; 4] = [0.0; 4]
+    nodes: Vec<tsl.Node> = []
+    // L_VOLUME: the corners of the box, and the steps of a ray.
+    // ponytail: the shader has the box as constants, so a box that changes makes another shader. An app with such a box needs an object uniform.
+    box: [f64; 7] = [0.0; 7]
+}
+priv fn sameLook(a: Look, b: Look) -> bool {
+    a.model == b.model && a.maps == b.maps && a.channels == b.channels && a.thin == b.thin && a.flags == b.flags && a.side == b.side && a.blending == b.blending && a.depthFunc == b.depthFunc
+        && a.blend == b.blend && a.stencil == b.stencil && a.offset == b.offset && a.constant == b.constant && a.nodes == b.nodes && a.box == b.box
+}
+priv fn modelOf(material: Material) -> u32 {
+    if material.isMeshStandardMaterial() || material.isMeshStandardNodeMaterial() { return L_PHYSICAL }
+    let kind = matKindOf(material)
+    if kind == K_MESH_LAMBERT_MATERIAL || kind == K_MESH_LAMBERT_NODE_MATERIAL { L_LAMBERT }
+    else if kind == K_MESH_PHONG_MATERIAL || kind == K_MESH_PHONG_NODE_MATERIAL { L_PHONG }
+    else if kind == K_MESH_TOON_MATERIAL || kind == K_MESH_TOON_NODE_MATERIAL { L_TOON }
+    else if kind == K_MESH_NORMAL_MATERIAL || kind == K_MESH_NORMAL_NODE_MATERIAL { L_NORMAL }
+    else if kind == K_MESH_MATCAP_MATERIAL || kind == K_MESH_MATCAP_NODE_MATERIAL { L_MATCAP }
+    else if kind == K_SHADOW_MATERIAL || kind == K_SHADOW_NODE_MATERIAL { L_SHADOW }
+    else if kind == K_VOLUME_NODE_MATERIAL { L_VOLUME }
+    else { L_BASIC }
+}
+// A layer is on when its amount is above zero or a node gives the amount.
+priv fn layered(material: Material, amount: f64, node: u32) -> bool { amount > 0.0 || matNode(material, node) != tsl.NONE }
+// r188 RenderList.push: these go to the transparent list, because they read the picture behind them.
+priv fn seesThrough(material: Material) -> bool { material.transmission() > 0.0 || matNode(material, N_TRANSMISSION) != tsl.NONE || matNode(material, N_BACKDROP) != tsl.NONE }
+priv fn lookOf(material: Material, mirrored: bool, context: tsl.Node = tsl.NONE) -> Look {
+    let look = Look { model: modelOf(material), side: material.side(), blending: material.blending(), depthFunc: material.depthFunc() }
+    for map: u32 in 0..MAPS {
+        let texture = matMapAt(material, map)
+        if texture == (Texture {}) { continue }
+        look.maps |= 1u64 << map.to_u64()
+        look.channels |= std.num.min(texture.channel(), 3).to_u64() << (map*2).to_u64()
+        look.thin |= (4-formatWidth(texture)).to_u64() << (map*2).to_u64()
+    }
+    // r188 turns the bump map off for a wireframe.
+    if material.wireframe() { look.maps &= ~(1u64 << M_BUMP_MAP.to_u64()) }
+    if look.maps & (1u64 << M_NORMAL_MAP.to_u64()) != 0 {
+        if material.normalMapType() == ObjectSpaceNormalMap { look.maps |= 1u64 << scene.OBJECT_NORMALS.to_u64() }
+        if matMapAt(material, M_NORMAL_MAP).format() == RGFormat { look.maps |= 1u64 << scene.PACKED_NORMALS.to_u64() }
+    }
+    let blended = material.transparent()
+    look.flags = (if material.flatShading() { LOOK_FLAT } else { 0 }) | (if material.alphaHash() { LOOK_ALPHA_HASH } else { 0 }) | (if material.alphaToCoverage() { LOOK_COVERAGE } else { 0 })
+        | (if material.premultipliedAlpha() { LOOK_PREMULTIPLIED } else { 0 }) | (if material.colorWrite() { 0 } else { LOOK_NO_COLOR }) | (if material.depthTest() { 0 } else { LOOK_NO_DEPTH_TEST })
+        | (if material.depthWrite() { 0 } else { LOOK_NO_DEPTH_WRITE }) | (if material.stencilWrite() { LOOK_STENCIL } else { 0 }) | (if material.polygonOffset() { LOOK_OFFSET } else { 0 })
+        | (if blended && look.side == DoubleSide && !material.forceSinglePass() { LOOK_TWO_PASS } else { 0 }) | (if mirrored { LOOK_MIRRORED } else { 0 })
+        | (if material.lights() || look.model == L_NORMAL || look.model == L_MATCAP || look.model == L_BASIC && !look.has(M_AO_MAP) && !look.has(M_LIGHT_MAP) { 0 } else { LOOK_UNLIT }) | (if material.isPointsNodeMaterial() || material.isPointsMaterial() { LOOK_POINTS } else { 0 })
+    if look.model == L_PHYSICAL && hasSkyNodes() { look.flags |= LOOK_SKY_NODE }
+    let around = matMapAt(material, M_ENV_MAP)
+    let own = matNode(material, N_ENV)
+    if around != (Texture {}) || own != tsl.NONE {
+        let physical = look.model == L_PHYSICAL
+        wantSky(around, if physical { SKY_PMREM } else { SKY_CUBE })
+        let mapping = if own != tsl.NONE && tsl.isTextureNode(own) { tsl.textureOf(own).mapping() } else if around != (Texture {}) { around.mapping() } else { 0u32 }
+        if !physical { look.flags |= (if mapping == CubeRefractionMapping || mapping == EquirectangularRefractionMapping { LOOK_REFRACTS } else { 0 }) | (if material.combine() == MixOperation { LOOK_ENV_MIX } else if material.combine() == AddOperation { LOOK_ENV_ADD } else { 0 }) }
+    }
+    if look.blending == CustomBlending {
+        look.blend = [material.blendSrc(), material.blendDst(), material.blendEquation(), material.blendSrcAlpha() ?? material.blendSrc(), material.blendDstAlpha() ?? material.blendDst(), material.blendEquationAlpha() ?? material.blendEquation()]
+        let k = material.blendColor().get()
+        look.constant = [k.r, k.g, k.b, material.blendAlpha()]
+    }
+    if material.stencilWrite() {
+        look.stencil = [material.stencilFunc(), material.stencilRef(), material.stencilFuncMask(), material.stencilWriteMask(), material.stencilFail(), material.stencilZFail(), material.stencilZPass()]
+    }
+    if material.polygonOffset() { look.offset = [material.polygonOffsetFactor(), material.polygonOffsetUnits()] }
+    if look.model == L_PHYSICAL && (matKindOf(material) == K_MESH_PHYSICAL_MATERIAL || matKindOf(material) == K_MESH_PHYSICAL_NODE_MATERIAL || matKindOf(material) == K_MESH_SSS_NODE_MATERIAL) {
+        look.flags |= LOOK_PHYSICAL | (if layered(material, material.clearcoat(), N_CLEARCOAT) { LOOK_CLEARCOAT } else { 0 }) | (if layered(material, material.sheen(), N_SHEEN) { LOOK_SHEEN } else { 0 })
+            | (if layered(material, material.iridescence(), N_IRIDESCENCE) { LOOK_IRIDESCENCE } else { 0 }) | (if layered(material, material.anisotropy(), N_ANISOTROPY) { LOOK_ANISOTROPY } else { 0 })
+            | (if layered(material, material.retroreflectivity(), N_RETROREFLECTIVITY) { LOOK_RETRO } else { 0 }) | (if layered(material, material.transmission(), N_TRANSMISSION) { LOOK_TRANSMISSION | (if layered(material, material.dispersion(), N_DISPERSION) { LOOK_DISPERSION } else { 0 }) | (if look.side == DoubleSide && !material.forceSinglePass() { LOOK_TWO_PASS } else { 0 }) } else { 0 })
+            | (if layered(material, material.diffuseRoughness(), N_DIFFUSE_ROUGHNESS) { LOOK_ROUGH_DIFFUSE } else { 0 })
+    }
+    // Without the empty places at the end.
+    let nodes = matNodes(material)
+    let own = modelIn(nodes)
+    if own.id != 0 { look.flags &= ~own.layersOff() }
+    // r188 setupLighting: a list with lights also lights a material whose `lights` is false. LightingModel and lightsNode can both ask for it.
+    if material.lightsNode() is .Some(list) { if list.hasLights() { look.flags &= ~LOOK_UNLIT } else if !material.lights() { look.flags |= LOOK_UNLIT } }
+    addContext(mut nodes, context, material.transparent())
+    let count = nodes.len()
+    while count != 0 && nodes[count-1] == tsl.NONE { count -= 1 }
+    for i: u64 in 0..count { look.nodes.push(nodes[i]) }
+    look
+}
+// r188 blends into a half float target, where a color above 1 meets its alpha. The canvas cuts a color at 1 before the blend, so there
+// the shader multiplies with the alpha.
+// With a linear output r188 also draws to the canvas itself.
+// A plain color without light stays below 1 and needs no multiply.
+// ponytail: not for CustomBlending with SrcAlphaFactor, and a later layer over a sum above 1 is a bit darker than in r188.
+fn Look.multiplies(look: Look, key: u64, surface: bool) -> bool { key & V_LINEAR == 0 && look.flags & LOOK_PREMULTIPLIED == 0 && (look.blending == NormalBlending && key & V_TRANSPARENT != 0 && (surface || key & V_STANDARD != 0) || look.blending == AdditiveBlending) }
+fn Look.blendState(look: Look, transparent: bool) -> Option<gpu.BlendState> {
+    if look.blending == NoBlending || (look.blending == NormalBlending && !transparent) { return .None }
+    if look.blending != CustomBlending { return gpu.blending(look.blending, look.flags & LOOK_PREMULTIPLIED != 0) }
+    let b = look.blend
+    .Some(gpu.BlendState { color: gpu.blendComponent(b[0], b[1], b[2]), alpha: gpu.blendComponent(b[3], b[4], b[5]) })
+}
+// A reversed depth buffer turns the comparison around.
+fn Look.compare(look: Look, reversed: bool) -> str {
+    if look.flags & LOOK_NO_DEPTH_TEST != 0 { return "always" }
+    let f = look.depthFunc
+    gpu.depthCompare(if !reversed { f } else if f == LessDepth { GreaterDepth } else if f == GreaterDepth { LessDepth } else if f == LessEqualDepth { GreaterEqualDepth } else if f == GreaterEqualDepth { LessEqualDepth } else { f })
+}
+// True when the order of the opaque draws shows in the picture.
+fn Look.layers(look: Look) -> bool { look.flags & (LOOK_NO_DEPTH_TEST | LOOK_NO_DEPTH_WRITE | LOOK_STENCIL) != 0 || look.blending != NormalBlending || look.depthFunc != LessEqualDepth }
+// True when an opaque draw leaves the depth below one at every pixel it paints, so a background drawn after it
+// with the depth test keeps the picture of r188.
+fn Look.hides(look: Look) -> bool { !look.layers() && look.flags & LOOK_NO_COLOR == 0 }
+// A look with textures or nodes has its own buffer and bind group for each material.
+// The lighting model of an app, or one with the id 0.
+fn Look.hooks(look: Look) -> LightingModel { modelIn(look.nodes) }
+fn Look.single(look: Look) -> bool { look.maps != 0 || look.nodes.len() != 0 || look.flags & (LOOK_PHYSICAL | LOOK_SKY_NODE) != 0 }
+fn Look.node(look: Look, index: u32) -> tsl.Node { if index.to_u64() < look.nodes.len() { look.nodes[index.to_u64()] } else { tsl.NONE } }
+// The nodes of the app in place of the values of lines, sprites and points.
+fn Look.replaces(look: Look, n: ShaderNodes) -> ShaderNodes {
+    let mine = n
+    mine.rotation = look.own(N_ROTATION, n.rotation).toFloat()
+    mine.lineScale = look.own(N_DASH_SCALE, n.lineScale).toFloat()
+    mine.dashSize = look.own(N_DASH_SIZE, n.dashSize).toFloat()
+    mine.gapSize = look.own(N_GAP_SIZE, n.gapSize).toFloat()
+    mine.dashOffset = look.own(N_OFFSET, n.dashOffset).toFloat()
+    mine.color = look.own(N_COLOR, n.color).toVec3()
+    mine.opacity = look.own(N_OPACITY, n.opacity).toFloat()
+    mine
+}
+fn Look.has(look: Look, map: u32) -> bool { (look.maps >> map.to_u64()) & 1 == 1 }
+// True when a shadow map needs the shader of the look: some pixels are open, or the vertices move.
+fn Look.cuts(look: Look, tested: bool) -> bool {
+    if look.has(M_DISPLACEMENT_MAP) || look.flags & (LOOK_ALPHA_HASH | LOOK_MIRRORED) != 0 || (tested && look.single()) { return true }
+    for index in [N_ALPHA_TEST, N_MASK, N_MASK_SHADOW, N_POSITION, N_CAST_SHADOW_POSITION, N_VERTEX] { if look.node(index) != tsl.NONE { return true } }
+    false
+}
+// What the nodes of a caster read and can change without a change of the object, and a hash of its values in one render call.
+struct LookInputs { known: bool = false, ids: Vec<u32> = [], call: u32 = 0, hash: u64 = 0 }
+// 0 for a look whose nodes always give the same result, so its shadow stays.
+@overflow(wrap) fn GpuCache.inputsHash(mut c: GpuCache, look: u64, f: Frame) -> u64 {
+    while c.inputs.len() < c.looks.len() { c.inputs.push(LookInputs {}) }
+    if !c.inputs[look].known {
+        let nodes: Vec<tsl.Node> = []
+        for index in [N_MASK, N_MASK_SHADOW, N_POSITION, N_CAST_SHADOW, N_CAST_SHADOW_POSITION, N_VERTEX] {
+            let node = c.looks[look].node(index)
+            if node != tsl.NONE { nodes.push(node) }
+        }
+        // A shadow map gives these three the values of its own camera.
+        let own = [tsl.cameraProjectionMatrix.id, tsl.cameraViewMatrix.id, tsl.cameraPosition.id]
+        c.inputs[look].ids = [id for id in tsl.inputsOf(nodes) if id != own[0] && id != own[1] && id != own[2]]
+        c.inputs[look].known = true
+        if c.inputs[look].ids.len() != 0 { c.changeable = true }
+    }
+    if c.inputs[look].ids.len() == 0 { return 0 }
+    if c.inputs[look].call == f.call { return c.inputs[look].hash }
+    let hash: u64 = 11
+    for id in c.inputs[look].ids.clone() {
+        let row = tsl.edit { g => g.rows[id.to_u64()] }
+        if row.op == tsl.Op.Storage { hash = blend(hash, c.storageState(row.a, f.number)) }
+        else if row.op == tsl.Op.Texture || row.op == tsl.Op.Compare {
+            let t = tsl.edit { g => g.textures[(row.a-tsl.APP_TEXTURE).to_u64()] }
+            let s = getSlot(t)
+            // A render draws into these, and a compute pass writes into one with a storage view.
+            let drawn = if t.renderTarget() is .Some(_) { f.number } else if s.flags & F_FRAMEBUFFER != 0 { f.number } else if s.gpuStore != 0 { c.computed } else { 0 }
+            hash = blend(blend(blend(hash, t.page), t.slot.to_u64() | t.generation.to_u64() << 32), blend(s.version.to_u64(), drawn))
+        } else if scene.inputOf(id) >= scene.U_MATERIAL { hash = blend(hash, c.changes.to_u64()) }
+        else {
+            let count = tsl.type_length(row.type)*(if row.op == tsl.Op.UniformArray { row.b } else { 1 })
+            hash = tsl.edit { g => { let h = hash; for i: u32 in 0..count { h = blend(h, g.values[(row.a+i).to_u64()].to_bits()) }; h } }
+        }
+    }
+    c.inputs[look].call = f.call
+    c.inputs[look].hash = hash | 1
+    hash | 1
+}
+// The number of a look.
+// Vertex colors that the vertex buffer of look 0 does not have: of a skinned or morphed mesh, or with an alpha that shows.
+const LOOK_TINTED: u32 = 1 << 26
+const LOOK_OVERRIDE: u32 = 1 << 27
+fn GpuCache.look(mut c: GpuCache, look: Look) -> u32 {
+    if c.looks.len() == 0 {
+        c.looks.push(Look {})
+        c.halves.push([0, 0])
+    }
+    // The models of look 0 have their own bit in a pipeline key.
+    let plain = look.clone()
+    if plain.model == L_PHYSICAL { plain.model = 0 }
+    if sameLook(plain, c.looks[0]) { return 0 }
+    // ponytail: a linear search, and only after a change of a material. Hash the looks when an app has thousands of them.
+    for i: u64 in 1..c.looks.len() { if sameLook(c.looks[i], look) { return i.to_u32() } }
+    let index = c.looks.len()
+    c.looks.push(look.clone())
+    c.halves.push([0, 0])
+    if look.flags & LOOK_TWO_PASS != 0 {
+        let one = look.clone()
+        one.flags &= ~LOOK_TWO_PASS
+        one.side = BackSide
+        let back = c.look(one)
+        one.side = FrontSide
+        let front = c.look(one)
+        c.halves[index] = [back, front]
+    }
+    index.to_u32()
+}

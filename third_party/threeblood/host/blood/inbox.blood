@@ -1,0 +1,128 @@
+namespace host
+
+// Records for the next frame input of the app. src/gpu/stream.blood lists them.
+
+const INPUT_MARK: u32 = 0x4e494254
+const SHADER: u32 = 1
+const VALIDATION: u32 = 2
+const LOST: u32 = 3
+const READ: u32 = 4
+
+// The kind, the number of words with these two, the payload, and the file or the picture that the last words point at.
+struct Record { words: Vec<u32>, bytes: Vec<u8> }
+
+struct Inbox {
+    records: Vec<Record>
+    // The files of the last frame input. The app can read them until the next one.
+    given: Vec<Vec<u8>>
+    // The kind and the object of each error that the app knows.
+    reported: Vec<(u32, u32)>
+    // The object of the write that runs now, or 0. wgpu does not name it in each message.
+    current: u32
+    lost: bool
+    // A test reads the records that the app gets.
+    logged: bool
+}
+
+fn Inbox.new(logged: bool = false) -> Inbox {
+    Inbox { records: [], given: [], reported: [], current: 0, lost: false, logged }
+}
+
+fn Inbox.push(mut inbox: Inbox, kind: u32, payload: [u32]) {
+    let words = Vec.with_capacity<u32>(payload.len() + 2)
+    words.push(kind)
+    words.push(payload.len().to_u32() + 2)
+    for word in payload { words.push(word) }
+    inbox.records.push(Record { words, bytes: [] })
+}
+
+// A record whose last words are the address of bytes.
+fn Inbox.give(mut inbox: Inbox, kind: u32, move payload: Vec<u32>, move bytes: Vec<u8>) {
+    pushAddress(mut payload, if bytes.len() == 0 { 0 } else { std.web.address(bytes.view_of()) })
+    inbox.push(kind, payload.view_of())
+    let last = inbox.records.len() - 1
+    inbox.records[last].bytes = move bytes
+}
+
+fn pushAddress(mut words: Vec<u32>, address: u64) {
+    words.push((address & 0xffffffff).to_u32())
+    words.push((address >> 32).to_u32())
+}
+fn pushReal(mut words: Vec<u32>, value: f64) { pushAddress(mut words, value.to_bits()) }
+// A byte count, then the bytes in words.
+fn pushText(mut words: Vec<u32>, text: str) {
+    let bytes: [u8] = text
+    words.push(bytes.len().to_u32())
+    for i: u64 in 0..(bytes.len() + 3) / 4 {
+        let word: u32 = 0
+        for j: u64 in 0..4 {
+            if i * 4 + j < bytes.len() { word = word | (bytes[i * 4 + j].to_u32() << (j * 8).to_u32()) }
+        }
+        words.push(word)
+    }
+}
+// The start of a long message, without a cut character.
+fn short(text: str) -> str {
+    if text.len() <= 1000 { return text.clone() }
+    text[..text.floor_char_boundary(1000)].clone()
+}
+
+// An invalid object fails again in each frame. One report is enough.
+fn Inbox.report(mut inbox: Inbox, kind: u32, id: u32, message: str) needs { std.sys.Stdio } {
+    for one in inbox.reported { if one.0 == kind && one.1 == id { return } }
+    inbox.reported.push((kind, id))
+    let name = if kind == SHADER { "shader error" } else { if kind == VALIDATION { "validation error" } else { "device lost" } }
+    log("WebGPU $name, object $id: $message")
+    let payload: Vec<u32> = [id]
+    pushText(mut payload, short(message))
+    inbox.push(kind, payload.view_of())
+}
+
+// An error outside a create call. Labels are "#id", and wgpu puts them in most messages.
+fn Inbox.fault(mut inbox: Inbox, message: str) needs { std.sys.Stdio } {
+    let id = inbox.current
+    let at = std.text.find(message, "'#") ?? message.len()
+    if at < message.len() {
+        let end = std.text.find_from(message, "'", at + 2) ?? message.len()
+        id = (std.num.parse_u64(message[at + 2..end]) ?? id.to_u64()).to_u32()
+    }
+    inbox.report(VALIDATION, id, message)
+}
+
+fn Inbox.deviceLost(mut inbox: Inbox, message: str) needs { std.sys.Stdio } {
+    inbox.lost = true
+    inbox.report(LOST, 0, message)
+}
+
+// A new object can have the ID of an old one, with its own errors.
+fn Inbox.forget(mut inbox: Inbox, id: u32) {
+    if inbox.reported.len() > 0 { inbox.reported.retain { one => one.1 != id || one.0 == LOST } }
+}
+
+// The output buffer carries the input into the frame call, so a frame stays one call.
+fn Inbox.feed(mut inbox: Inbox, mut out: [u32]) needs { std.sys.Stdio } {
+    inbox.given.clear()
+    if inbox.records.len() == 0 { return }
+    let at: u64 = 2
+    let sent: u64 = 0
+    while sent < inbox.records.len() && at + inbox.records[sent].words.len() <= out.len() {
+        let line: str = "record"
+        for i: u64 in 0..inbox.records[sent].words.len() {
+            let word = inbox.records[sent].words[i]
+            out[at] = word
+            at += 1
+            if inbox.logged && i != 1 { line.push(" $word") }
+        }
+        if inbox.logged { log(line) }
+        sent += 1
+    }
+    out[0] = INPUT_MARK
+    out[1] = at.to_u32()
+    let rest: Vec<Record> = []
+    let i: u64 = 0
+    for record in move std.mem.take(mut inbox.records) {
+        if i < sent { inbox.given.push(move record.bytes) } else { rest.push(move record) }
+        i += 1
+    }
+    inbox.records = move rest
+}

@@ -1,0 +1,55 @@
+// Port of three r188 Line, LineSegments and LineLoop. See LICENSE-three.
+// PRD-023 part b.
+namespace three
+
+pub fn Line.new(geometry: BufferGeometry = BufferGeometry {}, material: Option<Material> = .None) -> Object3D {
+    lineObject(0, geometry, material)
+}
+pub fn LineSegments.new(geometry: BufferGeometry = BufferGeometry {}, material: Option<Material> = .None) -> Object3D {
+    lineObject(1, geometry, material)
+}
+pub fn LineLoop.new(geometry: BufferGeometry = BufferGeometry {}, material: Option<Material> = .None) -> Object3D {
+    lineObject(2, geometry, material)
+}
+priv fn lineObject(chain: u64, geometry: BufferGeometry, material: Option<Material>) -> Object3D {
+    let actual = if geometry.ptr == 0 { BufferGeometry.new() } else { geometry }
+    let object = openNode(LINE)
+    put64(cell(object, PART, 8), chain)
+    std.web.store<BufferGeometry>(cell(object, GEOMETRY, 64), actual)
+    std.web.store<Material>(cell(object, MATERIAL, 8), material ?? LineBasicMaterial.new())
+    object.updateMorphTargets()
+    object
+}
+pub fn Object3D.isLine(object: Object3D) -> bool { hasState(object, LINE) }
+pub fn Object3D.isLineSegments(object: Object3D) -> bool { hasState(object, LINE) && get64(cell(object, PART, 8)) == 1 }
+pub fn Object3D.isLineLoop(object: Object3D) -> bool { hasState(object, LINE) && get64(cell(object, PART, 8)) == 2 }
+
+priv fn lineVertex(position: BufferAttribute, i: u64) -> Vector3 {
+    let at = i.to_f64()
+    Vector3.new(position.getX(at), position.getY(at), position.getZ(at))
+}
+
+pub fn Object3D.computeLineDistances(object: Object3D) -> Object3D {
+    if object.isLineSegments2() { return wideLineComputeDistances(object) }
+    let geometry = object.geometry()
+    if geometry.getIndex() is .Some(_) { return object }
+    let position = geometry.getAttribute("position") ?? return object
+    let count = position.count().to_u64()
+    let distances: Vec<f32> = Vec.with_capacity<f32>(count)
+    if object.isLineSegments() {
+        let d = 0.0f64
+        for i: u64 in 0..count {
+            // Each pair starts where the pair before it ends.
+            if i % 2 == 1 { d += lineVertex(position,i-1).distanceTo(lineVertex(position,i)) }
+            distances.push(d.to_f32())
+        }
+    } else {
+        let total = 0.0f64
+        for i: u64 in 0..count {
+            if i > 0 { total += lineVertex(position,i-1).distanceTo(lineVertex(position,i)) }
+            distances.push(total.to_f32())
+        }
+    }
+    let _ = geometry.setAttribute("lineDistance", Float32BufferAttribute.new(distances, 1.0, false))
+    object
+}

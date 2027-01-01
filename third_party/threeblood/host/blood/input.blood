@@ -1,0 +1,601 @@
+namespace host
+
+// Keyboard, pointer and wheel events for the next frame input. Kinds 16 to 27 match host/web/input.js. SDL event fields are read at the byte offsets of SDL_events.h.
+
+struct Input {
+    // Physical pixels per CSS pixel.
+    scale: f64,
+    // Physical pixels per SDL window coordinate.
+    density: f64,
+    // Window size in CSS units.
+    width: f64,
+    height: f64,
+    // Last pointer position in CSS units.
+    cursorX: f64,
+    cursorY: f64,
+    // DOM modifier bits: 1 ctrl, 2 shift, 4 alt, 8 meta.
+    modifiers: u32,
+    // 0 free, 1 confined, 2 locked.
+    mode: u32,
+    focused: bool,
+    // (name, key) for each held key. name is its code, or its key when the code is empty.
+    keys: Vec<(str, str)>,
+    // Buttons that are down.
+    buttons: Vec<i32>,
+    // Buttons that a blur released. Their release is not a second one.
+    taken: Vec<i32>,
+}
+
+fn Input.new() -> Input {
+    Input {
+        scale: 1.0,
+        density: 1.0,
+        width: 0.0,
+        height: 0.0,
+        cursorX: 0.0,
+        cursorY: 0.0,
+        modifiers: 0,
+        mode: 0,
+        focused: true,
+        keys: [],
+        buttons: [],
+        taken: [],
+    }
+}
+
+fn pushElementBox(mut inbox: Inbox, width: f64, height: f64) {
+    let payload = Vec.with_capacity<u32>(13)
+    payload.push(1)
+    pushReal(mut payload, 0.0)
+    pushReal(mut payload, 0.0)
+    pushReal(mut payload, width)
+    pushReal(mut payload, height)
+    pushReal(mut payload, width)
+    pushReal(mut payload, height)
+    inbox.push(16, payload.view_of())
+}
+
+fn pushPointer(
+    mut inbox: Inbox,
+    kind: u32,
+    id: u32,
+    pointerType: u32,
+    button: i32,
+    modifiers: u32,
+    x: f64,
+    y: f64,
+) {
+    let payload = Vec.with_capacity<u32>(12)
+    payload.push(id)
+    payload.push(pointerType)
+    payload.push(button.to_u32())
+    payload.push(modifiers)
+    pushReal(mut payload, x)
+    pushReal(mut payload, y)
+    pushReal(mut payload, x)
+    pushReal(mut payload, y)
+    inbox.push(kind, payload.view_of())
+}
+
+fn pushKeyRecord(mut inbox: Inbox, kind: u32, modifiers: u32, repeat: bool, code: str, key: str) {
+    let payload = Vec.with_capacity<u32>(2 + 1 + (code.len() + 3) / 4 + 1 + (key.len() + 3) / 4)
+    payload.push(modifiers)
+    payload.push(if repeat { 1 } else { 0 })
+    pushText(mut payload, code)
+    pushText(mut payload, key)
+    inbox.push(kind, payload.view_of())
+}
+
+fn pushMotion(mut inbox: Inbox, dx: f64, dy: f64) {
+    let payload = Vec.with_capacity<u32>(4)
+    pushReal(mut payload, dx)
+    pushReal(mut payload, dy)
+    inbox.push(25, payload.view_of())
+}
+
+fn Input.created(mut input: Input, width: u32, height: u32, scale: f64, density: f64, mut inbox: Inbox) {
+    let chosen = if scale > 0.0 { scale } else { 1.0 }
+    input.scale = chosen
+    input.density = if density > 0.0 { density } else { 1.0 }
+    input.width = width.to_f64() / chosen
+    input.height = height.to_f64() / chosen
+    pushElementBox(mut inbox, input.width, input.height)
+}
+
+fn Input.pointerMode(mut input: Input, mode: u32) {
+    input.mode = mode
+}
+
+fn Input.scaled(mut input: Input, scale: f64, density: f64, mut inbox: Inbox) {
+    if density > 0.0 { input.density = density }
+    if scale > 0.0 && scale != input.scale {
+        // The physical size is unchanged; the CSS size is not.
+        input.width = input.width * input.scale / scale
+        input.height = input.height * input.scale / scale
+        input.scale = scale
+        pushElementBox(mut inbox, input.width, input.height)
+    }
+}
+
+// SDL_Keymod to DOM modifier bits.
+fn domainModifiers(modifiers: u32) -> u32 {
+    let out: u32 = 0
+    if modifiers & 0x00c0 != 0 { out = out | 1 } // SDL_KMOD_CTRL
+    if modifiers & 0x0003 != 0 { out = out | 2 } // SDL_KMOD_SHIFT
+    if modifiers & 0x0300 != 0 { out = out | 4 } // SDL_KMOD_ALT
+    if modifiers & 0x0c00 != 0 { out = out | 8 } // SDL_KMOD_GUI
+    out
+}
+
+// DOM KeyboardEvent.code for an SDL scancode.
+fn codeName(scancode: u32) -> str {
+    if scancode >= 4 && scancode <= 29 {
+        let text: str = "Key"
+        text.push_scalar(65 + scancode - 4)
+        return text
+    }
+    if scancode >= 30 && scancode <= 39 {
+        let text: str = "Digit"
+        let digit = if scancode == 39 { 0 } else { scancode - 29 }
+        text.push_u64(digit.to_u64())
+        return text
+    }
+    if scancode >= 58 && scancode <= 69 {
+        let text: str = "F"
+        text.push_u64((scancode - 57).to_u64())
+        return text
+    }
+    if scancode >= 89 && scancode <= 97 {
+        let text: str = "Numpad"
+        text.push_u64((scancode - 88).to_u64())
+        return text
+    }
+    if scancode >= 104 && scancode <= 115 {
+        let text: str = "F"
+        text.push_u64((scancode - 91).to_u64())
+        return text
+    }
+    match scancode {
+        0 => "",
+        40 => "Enter",
+        41 => "Escape",
+        42 => "Backspace",
+        43 => "Tab",
+        44 => "Space",
+        45 => "Minus",
+        46 => "Equal",
+        47 => "BracketLeft",
+        48 => "BracketRight",
+        49 => "Backslash",
+        50 => "IntlHash",
+        51 => "Semicolon",
+        52 => "Quote",
+        53 => "Backquote",
+        54 => "Comma",
+        55 => "Period",
+        56 => "Slash",
+        57 => "CapsLock",
+        70 => "PrintScreen",
+        71 => "ScrollLock",
+        72 => "Pause",
+        73 => "Insert",
+        74 => "Home",
+        75 => "PageUp",
+        76 => "Delete",
+        77 => "End",
+        78 => "PageDown",
+        79 => "ArrowRight",
+        80 => "ArrowLeft",
+        81 => "ArrowDown",
+        82 => "ArrowUp",
+        83 => "NumLock",
+        84 => "NumpadDivide",
+        85 => "NumpadMultiply",
+        86 => "NumpadSubtract",
+        87 => "NumpadAdd",
+        88 => "NumpadEnter",
+        98 => "Numpad0",
+        99 => "NumpadDecimal",
+        100 => "IntlBackslash",
+        101 => "ContextMenu",
+        102 => "Power",
+        103 => "NumpadEqual",
+        116 => "Execute",
+        117 => "Help",
+        118 => "ContextMenu",
+        119 => "Select",
+        120 => "Stop",
+        121 => "Again",
+        122 => "Undo",
+        123 => "Cut",
+        124 => "Copy",
+        125 => "Paste",
+        126 => "Find",
+        127 => "AudioVolumeMute",
+        128 => "AudioVolumeUp",
+        129 => "AudioVolumeDown",
+        133 => "NumpadComma",
+        134 => "NumpadEqual",
+        135 => "IntlRo",
+        136 => "KanaMode",
+        137 => "IntlYen",
+        138 => "Convert",
+        139 => "NonConvert",
+        144 => "Lang1",
+        145 => "Lang2",
+        146 => "Lang3",
+        147 => "Lang4",
+        148 => "Lang5",
+        153 => "EraseEof",
+        154 => "PrintScreen",
+        155 => "Cancel",
+        156 => "Clear",
+        157 => "PageUp",
+        158 => "Enter",
+        162 => "NumpadClear",
+        163 => "CrSel",
+        164 => "ExSel",
+        182 => "NumpadParenLeft",
+        183 => "NumpadParenRight",
+        186 => "Tab",
+        187 => "NumpadBackspace",
+        204 => "NumpadHash",
+        205 => "Space",
+        208 => "NumpadMemoryStore",
+        209 => "NumpadMemoryRecall",
+        210 => "NumpadMemoryClear",
+        211 => "NumpadMemoryAdd",
+        212 => "NumpadMemorySubtract",
+        216 => "NumpadClear",
+        217 => "NumpadClearEntry",
+        220 => "NumpadDecimal",
+        224 => "ControlLeft",
+        225 => "ShiftLeft",
+        226 => "AltLeft",
+        227 => "MetaLeft",
+        228 => "ControlRight",
+        229 => "ShiftRight",
+        230 => "AltRight",
+        231 => "MetaRight",
+        258 => "Sleep",
+        259 => "WakeUp",
+        262 => "MediaPlay",
+        263 => "MediaPause",
+        264 => "MediaRecord",
+        265 => "MediaFastForward",
+        266 => "MediaRewind",
+        267 => "MediaTrackNext",
+        268 => "MediaTrackPrevious",
+        269 => "MediaStop",
+        270 => "Eject",
+        271 => "MediaPlayPause",
+        272 => "MediaSelect",
+        273 => "New",
+        274 => "Open",
+        275 => "Close",
+        276 => "Exit",
+        277 => "Save",
+        278 => "Print",
+        279 => "Props",
+        280 => "BrowserSearch",
+        281 => "BrowserHome",
+        282 => "BrowserBack",
+        283 => "BrowserForward",
+        284 => "BrowserStop",
+        285 => "BrowserRefresh",
+        286 => "BrowserFavorites",
+        287 => "SoftLeft",
+        288 => "SoftRight",
+        289 => "Call",
+        290 => "EndCall",
+        _ => "",
+    }
+}
+
+// DOM KeyboardEvent.key for an SDL keycode.
+fn keyName(keycode: u32) -> str {
+    if keycode < 0x40000000 {
+        if keycode == 0 { return "Unidentified" }
+        if keycode == 0x08 { return "Backspace" }
+        if keycode == 0x09 { return "Tab" }
+        if keycode == 0x0d { return "Enter" }
+        if keycode == 0x1b { return "Escape" }
+        if keycode == 0x7f { return "Delete" }
+        if keycode >= 0x20 && keycode <= 0x10ffff && !(keycode >= 0xd800 && keycode <= 0xdfff) {
+            if keycode >= 0x80 && keycode <= 0x9f { return "Unidentified" }
+            return std.text.from_scalar(keycode)
+        }
+        return "Unidentified"
+    }
+    if keycode >= 0x4000003a && keycode <= 0x40000045 {
+        let text: str = "F"
+        text.push_u64((keycode - 0x40000039).to_u64())
+        return text
+    }
+    if keycode >= 0x40000068 && keycode <= 0x40000073 {
+        let text: str = "F"
+        text.push_u64((keycode - 0x40000068 + 13).to_u64())
+        return text
+    }
+    if keycode >= 0x40000090 && keycode <= 0x40000094 {
+        let text: str = "Lang"
+        text.push_u64((keycode - 0x4000008f).to_u64())
+        return text
+    }
+    match keycode {
+        0x40000039 => "CapsLock",
+        0x40000046 => "PrintScreen",
+        0x40000047 => "ScrollLock",
+        0x40000048 => "Pause",
+        0x40000049 => "Insert",
+        0x4000004a => "Home",
+        0x4000004b => "PageUp",
+        0x4000004d => "End",
+        0x4000004e => "PageDown",
+        0x4000004f => "ArrowRight",
+        0x40000050 => "ArrowLeft",
+        0x40000051 => "ArrowDown",
+        0x40000052 => "ArrowUp",
+        0x40000053 => "NumLock",
+        0x40000054 => "/",
+        0x40000055 => "*",
+        0x40000056 => "-",
+        0x40000057 => "+",
+        0x40000058 => "Enter",
+        0x40000059 => "1",
+        0x4000005a => "2",
+        0x4000005b => "3",
+        0x4000005c => "4",
+        0x4000005d => "5",
+        0x4000005e => "6",
+        0x4000005f => "7",
+        0x40000060 => "8",
+        0x40000061 => "9",
+        0x40000062 => "0",
+        0x40000063 => ".",
+        0x40000065 => "ContextMenu",
+        0x40000066 => "Power",
+        0x40000067 => "=",
+        0x40000074 => "Execute",
+        0x40000075 => "Help",
+        0x40000076 => "ContextMenu",
+        0x40000077 => "Select",
+        0x40000078 => "Stop",
+        0x40000079 => "Again",
+        0x4000007a => "Undo",
+        0x4000007b => "Cut",
+        0x4000007c => "Copy",
+        0x4000007d => "Paste",
+        0x4000007e => "Find",
+        0x4000007f => "AudioVolumeMute",
+        0x40000080 => "AudioVolumeUp",
+        0x40000081 => "AudioVolumeDown",
+        0x40000085 => ",",
+        0x40000086 => "=",
+        0x4000009a => "PrintScreen",
+        0x4000009b => "Cancel",
+        0x4000009c => "Clear",
+        0x4000009d => "PageUp",
+        0x4000009e => "Enter",
+        0x400000b6 => "(",
+        0x400000b7 => ")",
+        0x400000b8 => "{",
+        0x400000b9 => "}",
+        0x400000ba => "Tab",
+        0x400000bb => "Backspace",
+        0x400000d8 => "Clear",
+        0x400000d9 => "Clear",
+        0x400000dc => ".",
+        0x400000e0 | 0x400000e4 => "Control",
+        0x400000e1 | 0x400000e5 => "Shift",
+        0x400000e2 | 0x400000e6 => "Alt",
+        0x400000e3 | 0x400000e7 => "Meta",
+        0x40000101 => "AltGraph",
+        0x40000102 => "Sleep",
+        0x40000103 => "WakeUp",
+        0x40000106 => "MediaPlay",
+        0x40000107 => "MediaPause",
+        0x40000108 => "MediaRecord",
+        0x40000109 => "MediaFastForward",
+        0x4000010a => "MediaRewind",
+        0x4000010b => "MediaTrackNext",
+        0x4000010c => "MediaTrackPrevious",
+        0x4000010d => "MediaStop",
+        0x4000010e => "Eject",
+        0x4000010f => "MediaPlayPause",
+        0x40000110 => "MediaSelect",
+        0x40000111 => "New",
+        0x40000112 => "Open",
+        0x40000113 => "Close",
+        0x40000114 => "Exit",
+        0x40000115 => "Save",
+        0x40000116 => "Print",
+        0x40000117 => "Props",
+        0x40000118 => "BrowserSearch",
+        0x40000119 => "BrowserHome",
+        0x4000011a => "BrowserBack",
+        0x4000011b => "BrowserForward",
+        0x4000011c => "BrowserStop",
+        0x4000011d => "BrowserRefresh",
+        0x4000011e => "BrowserFavorites",
+        0x40000121 => "Call",
+        0x40000122 => "EndCall",
+        _ => "Unidentified",
+    }
+}
+
+fn buttonNumber(button: u32) -> i32 {
+    if button == 1 { 0 }
+    else if button == 2 { 1 }
+    else if button == 3 { 2 }
+    else if button == 4 { 3 }
+    else if button == 5 { 4 }
+    else { button.to_i32() - 1 }
+}
+
+fn keyEvent(mut input: Input, event: Event, mut inbox: Inbox) needs { Sdl } {
+    // SDL_KeyboardEvent: scancode u32 at 24, mod u16 at 32, down bool at 36, repeat bool at 37.
+    let rawMod = (event.u(32) & 0xffff).to_u16()
+    let modifiers = domainModifiers(rawMod.to_u32())
+    input.modifiers = modifiers
+    let scancode = event.u(24)
+    let code = codeName(scancode)
+    let key = keyName(Sdl.getKeyFromScancode(scancode, rawMod, false))
+    let name = if code.len() == 0 { key.clone() } else { code.clone() }
+    input.keys.retain { pair => pair.0 != name }
+    let down = event.kind() == KEY_DOWN
+    if down { input.keys.push((name, key.clone())) }
+    let repeat = event.byte(37) != 0
+    pushKeyRecord(mut inbox, if down { 22 } else { 23 }, modifiers, repeat, code, key)
+}
+
+fn mouseMotion(mut input: Input, event: Event, mut inbox: Inbox) {
+    // SDL_MouseMotionEvent: which u32 at 20, x f32 at 28, y f32 at 32, xrel f32 at 36, yrel f32 at 40.
+    if event.u(20) == 0xffffffff { return } // SDL_TOUCH_MOUSEID
+    let xrel = event.f(36)
+    let yrel = event.f(40)
+    if input.mode == 2 {
+        // A locked pointer keeps its position; the raw motion gives a move there and the delta.
+        pushPointer(mut inbox, 18, 1, 0, -1, input.modifiers, input.cursorX, input.cursorY)
+        pushMotion(mut inbox, xrel, yrel)
+        return
+    }
+    let x = event.f(28) * input.density / input.scale
+    let y = event.f(32) * input.density / input.scale
+    input.cursorX = x
+    input.cursorY = y
+    pushPointer(mut inbox, 18, 1, 0, -1, input.modifiers, x, y)
+    if input.mode != 0 { pushMotion(mut inbox, xrel, yrel) }
+}
+
+fn mouseButton(mut input: Input, event: Event, mut inbox: Inbox) {
+    // SDL_MouseButtonEvent: which u32 at 20, button u8 at 24, down bool at 25, x f32 at 28, y f32 at 32.
+    if event.u(20) == 0xffffffff { return } // SDL_TOUCH_MOUSEID
+    let rawX = event.f(28)
+    let rawY = event.f(32)
+    if rawX != 0.0 || rawY != 0.0 {
+        input.cursorX = rawX * input.density / input.scale
+        input.cursorY = rawY * input.density / input.scale
+    }
+    let down = event.kind() == MOUSE_BUTTON_DOWN
+    let button = buttonNumber(event.byte(24))
+    let wasTaken = input.taken.contains(button)
+    if wasTaken { input.taken.retain { one => one != button } }
+    input.buttons.retain { one => one != button }
+    if down { input.buttons.push(button) }
+    if wasTaken && !down { return }
+    pushPointer(
+        mut inbox,
+        if down { 17 } else { 19 },
+        1,
+        0,
+        button,
+        input.modifiers,
+        input.cursorX,
+        input.cursorY,
+    )
+}
+
+fn mouseWheel(mut input: Input, event: Event, mut inbox: Inbox) {
+    // SDL_MouseWheelEvent: which u32 at 20, x f32 at 24, y f32 at 28, direction i32 at 32,
+    // mouse_x f32 at 36, mouse_y f32 at 40.
+    if event.u(20) == 0xffffffff { return } // SDL_TOUCH_MOUSEID
+    let rawMouseX = event.f(36)
+    let rawMouseY = event.f(40)
+    if rawMouseX != 0.0 || rawMouseY != 0.0 {
+        input.cursorX = rawMouseX * input.density / input.scale
+        input.cursorY = rawMouseY * input.density / input.scale
+    }
+    let rawX = event.f(24)
+    let rawY = event.f(28)
+    // SDL and the DOM have x positive to the right. SDL has y positive up, and the DOM down.
+    // A natural scroll direction stays, as in a browser.
+    let payload = Vec.with_capacity<u32>(12)
+    payload.push(input.modifiers)
+    payload.push(1)
+    pushReal(mut payload, rawX)
+    pushReal(mut payload, 0.0 - rawY)
+    pushReal(mut payload, 0.0)
+    pushReal(mut payload, input.cursorX)
+    pushReal(mut payload, input.cursorY)
+    inbox.push(21, payload.view_of())
+}
+
+fn touchEvent(mut input: Input, event: Event, mut inbox: Inbox) {
+    // SDL_TouchFingerEvent: fingerID u64 at 24, x f32 at 32, y f32 at 36.
+    let kind = event.kind()
+    let pointerKind = if kind == FINGER_DOWN { 17 }
+        else if kind == FINGER_MOTION { 18 }
+        else if kind == FINGER_UP { 19 }
+        else { 20 }
+    let button = if kind == FINGER_MOTION { -1 } else { 0 }
+    let id = event.u(24)
+    let x = event.f(32) * input.width
+    let y = event.f(36) * input.height
+    pushPointer(mut inbox, pointerKind, id, 2, button, input.modifiers, x, y)
+}
+
+fn sortKeys(mut keys: Vec<(str, str)>) {
+    let n = keys.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && std.text.cmp(keys[j - 1].0, keys[j].0) is Ordering.Greater {
+            keys.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn focusEvent(mut input: Input, focused: bool, mut inbox: Inbox) {
+    if !focused {
+        let cx = input.cursorX
+        let cy = input.cursorY
+        sortKeys(mut input.keys)
+        for pair in move std.mem.take(mut input.keys) {
+            pushKeyRecord(mut inbox, 23, 0, false, pair.0, pair.1)
+        }
+        for button in move std.mem.take(mut input.buttons) {
+            pushPointer(mut inbox, 20, 1, 0, button, 0, cx, cy)
+            input.taken.push(button)
+        }
+        input.modifiers = 0
+    }
+    if focused != input.focused {
+        input.focused = focused
+        if focused { inbox.push(27, [1]) } else { inbox.push(27, [0]) }
+    }
+}
+
+fn resized(mut input: Input, event: Event, mut inbox: Inbox) {
+    // SDL_WindowEvent: data1 i32 at 20, data2 i32 at 24.
+    let width = event.i(20).to_f64() / input.scale
+    let height = event.i(24).to_f64() / input.scale
+    if width != input.width || height != input.height {
+        input.width = width
+        input.height = height
+        pushElementBox(mut inbox, width, height)
+    }
+}
+
+fn Input.event(mut input: Input, event: Event, mut inbox: Inbox) needs { Sdl } {
+    let kind = event.kind()
+    if kind == KEY_DOWN || kind == KEY_UP {
+        keyEvent(mut input, event, mut inbox)
+    } else if kind == MOUSE_MOTION {
+        mouseMotion(mut input, event, mut inbox)
+    } else if kind == MOUSE_BUTTON_DOWN || kind == MOUSE_BUTTON_UP {
+        mouseButton(mut input, event, mut inbox)
+    } else if kind == MOUSE_WHEEL {
+        mouseWheel(mut input, event, mut inbox)
+    } else if kind == FINGER_DOWN || kind == FINGER_UP || kind == FINGER_MOTION || kind == FINGER_CANCELED {
+        touchEvent(mut input, event, mut inbox)
+    } else if kind == WINDOW_FOCUS_LOST {
+        focusEvent(mut input, false, mut inbox)
+    } else if kind == WINDOW_FOCUS_GAINED {
+        focusEvent(mut input, true, mut inbox)
+    } else if kind == WINDOW_PIXEL_SIZE_CHANGED {
+        resized(mut input, event, mut inbox)
+    }
+}

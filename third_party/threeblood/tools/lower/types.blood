@@ -1,0 +1,225 @@
+// What the lowering knows about declarations. A type is its full name with arguments, for example
+// Vec<three.Object3D>. "" is an unknown type and "int" is an integer literal without a type.
+namespace lower
+
+struct Param { name: str, ty: str, edits: bool = false }
+// whole: the generic parameter takes plain numbers as u32, such as color.set(0xff0000) and setIndex([0, 1, 2]).
+struct Fun { params: Vec<Param>, ret: str, generics: Vec<str>, whole: bool = false }
+struct Shape { fields: Vec<Param> }
+struct Table {
+    names: Map<str, bool> = Map.new()
+    funs: Map<str, Fun> = Map.new()
+    shapes: Map<str, Shape> = Map.new()
+    values: Map<str, str> = Map.new()
+    items: Map<str, str> = Map.new()
+    listeners: Map<str, bool> = Map.new()
+}
+const LISTENER: str = "fn(three.Event)->()"
+
+fn sub(s: str, lo: u64, hi: u64) -> str { s[lo..hi].clone() }
+fn startsUpper(s: str) -> bool { s.len != 0 && std.text.is_ascii_upper(s.byte(0)) }
+fn capital(s: str) -> str {
+    if s.len == 0 { return "" }
+    let out = ""
+    let first = s.byte(0)
+    out.push_byte(if first >= 97 && first <= 122 { first-32 } else { first })
+    out.push(s[1..s.len])
+    out
+}
+
+// Head of a type: Vec<T> gives Vec.
+fn head(ty: str) -> str { for i: u64 in 0..ty.len { if ty.byte(i) == '<' { return sub(ty, 0, i) } }; ty.clone() }
+// Splits "A,B<C,D>" on its outer commas.
+fn split(list: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let depth: u64 = 0
+    let from: u64 = 0
+    for i: u64 in 0..list.len {
+        let b = list.byte(i)
+        if b == '<' || b == '(' { depth += 1 }
+        else if b == ')' || (b == '>' && (i == 0 || list.byte(i-1) != '-')) { depth -= 1 }
+        else if b == ',' && depth == 0 {
+            out.push(sub(list, from, i))
+            from = i+1
+        }
+    }
+    if from < list.len { out.push(sub(list, from, list.len)) }
+    out
+}
+// The nth argument of head<...>, or "".
+fn argument(ty: str, name: str, index: u64) -> str {
+    let n = name.len
+    if ty.len < n+2 || !ty.starts_with(name) || ty.byte(n) != '<' { return "" }
+    let all = split(ty[n+1..ty.len-1])
+    if index < all.len() { all[index].clone() } else { "" }
+}
+fn element(ty: str) -> str { argument(ty, "Vec", 0) }
+fn option(ty: str) -> str { argument(ty, "Option", 0) }
+// fn(A,B)->R
+fn callParams(ty: str) -> Vec<str> {
+    if !ty.starts_with("fn(") { return Vec.new() }
+    let depth: u64 = 0
+    for i: u64 in 2..ty.len {
+        if ty.byte(i) == '(' { depth += 1 }
+        if ty.byte(i) == ')' {
+            depth -= 1
+            if depth == 0 { return split(ty[3..i]) }
+        }
+    }
+    Vec.new()
+}
+fn callResult(ty: str) -> str {
+    if !ty.starts_with("fn(") { return "" }
+    let depth: u64 = 0
+    for i: u64 in 2..ty.len {
+        if ty.byte(i) == '(' { depth += 1 }
+        if ty.byte(i) == ')' {
+            depth -= 1
+            if depth == 0 { return sub(ty, i+3, ty.len) }
+        }
+    }
+    ""
+}
+
+fn Table.resolve(d: Table, name: str, ns: str) -> str {
+    if d.names.contains("$ns.$name") { return "$ns.$name" }
+    if name.starts_with("std.") {
+        let short = sub(name, 4, name.len)
+        if short == "Vec" || short == "Option" || short == "Map" { return short }
+    }
+    name.clone()
+}
+fn Table.typeOf(d: Table, t: blood.Surface, id: blood.SurfaceTyId, ns: str) -> str {
+    match t.types[id.index()].kind {
+        .Unit => "()"
+        .Path { name, args } => {
+            let out = d.resolve(name, ns)
+            if args.len() == 0 { return out }
+            out.push("<")
+            for i: u64 in 0..args.len() {
+                if i != 0 { out.push(",") }
+                out.push(d.typeOf(t, args[i], ns))
+            }
+            out.push(">")
+            out
+        }
+        .Slice { elem } => "Vec<${d.typeOf(t, elem, ns)}>"
+        .Array { elem, .. } => "Vec<${d.typeOf(t, elem, ns)}>"
+        .View { elem } => d.typeOf(t, elem, ns)
+        .Any { ty } => d.typeOf(t, ty, ns)
+        .Tuple { items } => {
+            let out = "("
+            for i: u64 in 0..items.len() {
+                if i != 0 { out.push(",") }
+                out.push(d.typeOf(t, items[i], ns))
+            }
+            out.push(")")
+            out
+        }
+        .Fn { params, ret } => d.callType(t, params, ret, ns)
+        .Closure { params, ret, .. } => d.callType(t, params, ret, ns)
+        _ => ""
+    }
+}
+priv fn Table.callType(d: Table, t: blood.Surface, params: Vec<blood.SurfaceTypeArg>, ret: Option<blood.SurfaceTyId>, ns: str) -> str {
+    let out = "fn("
+    for i: u64 in 0..params.len() {
+        if i != 0 { out.push(",") }
+        out.push(d.typeOf(t, params[i].ty, ns))
+    }
+    out.push(")->")
+    if ret is .Some(id) { out.push(d.typeOf(t, id, ns)) } else { out.push("()") }
+    out
+}
+
+fn itemNs(t: blood.Surface, item: blood.SurfaceItem) -> str { if item.ns != "" { item.ns.clone() } else { t.ns.clone() } }
+fn fullName(d: Table, ns: str, name: str) -> str {
+    // Three forms: f in this namespace, Type.f of this namespace, and a name with its namespace.
+    if name.starts_with("std.") || (name.contains(".") && d.names.contains(name)) { name.clone() } else { "$ns.$name" }
+}
+
+fn Table.learnNames(mut d: Table, t: blood.Surface) {
+    for item in t.items {
+        if item.kind is .Struct { .. } || item.kind is .Enum { .. } || item.kind is .Trait { .. } || item.kind is .Alias { .. } {
+            d.names.insert("${itemNs(t, item)}.${item.name}", true)
+        }
+    }
+}
+// An app does not see the private members of the engine.
+fn Table.learn(mut d: Table, t: blood.Surface, engine: bool) {
+    for item in t.items {
+        if engine && item.private_item { continue }
+        let ns = itemNs(t, item)
+        let full = fullName(d, ns, item.name)
+        match item.kind {
+            .Struct { fields } => {
+                let shape = Shape { fields: Vec.new() }
+                for f in fields { if !engine || !f.private { shape.fields.push(Param { name: f.name.clone(), ty: d.typeOf(t, f.ty, ns) }) } }
+                d.shapes.insert(full, move shape)
+            }
+            .Enum { variants } => {
+                for v in variants {
+                    let shape = Shape { fields: Vec.new() }
+                    for f in v.fields { shape.fields.push(Param { name: f.name.clone(), ty: d.typeOf(t, f.ty, ns) }) }
+                    d.shapes.insert("$full.${v.name}", move shape)
+                }
+            }
+            .Const { ty, .. } => { d.values.insert(full, d.typeOf(t, ty, ns)) }
+            .Fn { .. } => {
+                let f = d.signature(t, item, ns)
+                if !engine && functionType(.Some(f.clone())) == LISTENER { d.listeners.insert(full.clone(), true) }
+                d.funs.insert(full, move f)
+            }
+            .Impl { trait_ty, for_ty, .. } => {
+                let trait = d.typeOf(t, trait_ty, ns)
+                if trait.starts_with("std.Iter<") { d.items.insert(d.typeOf(t, for_ty, ns), sub(trait, 9, trait.len-1)) }
+            }
+            _ => {}
+        }
+    }
+}
+fn Table.signature(d: Table, t: blood.Surface, item: blood.SurfaceItem, ns: str) -> Fun {
+    let out = Fun { params: Vec.new(), ret: "()", generics: Vec.new() }
+    if item.kind is .Fn { generics, params, ret, .. } {
+        for g in generics {
+            out.generics.push(g.name.clone())
+            for bound in g.bounds {
+                let name = d.typeOf(t, bound, ns)
+                if name.ends_with("ColorSource") || name.ends_with("BufferIndexSource") { out.whole = true }
+            }
+        }
+        for p in params { out.params.push(Param { name: p.name.clone(), ty: d.typeOf(t, p.ty, ns), edits: p.binder is .Mut }) }
+        if ret is .Some(id) { out.ret = d.typeOf(t, id, ns) }
+    }
+    out
+}
+
+fn Table.method(d: Table, ty: str, name: str) -> Option<Fun> {
+    if ty == "" { return .None }
+    let f = d.funs.get_cloned("${head(ty)}.$name") ?? return .None
+    // The receiver gives the type parameter: take() of a LoaderRequest<Font> gives an Option<Font>.
+    let given = argument(ty, head(ty), 0)
+    if f.generics.len() == 1 && given != "" { f.ret = if f.ret == f.generics[0] { given } else { std.text.replace(f.ret, "<${f.generics[0]}>", "<$given>") } }
+    .Some(f)
+}
+fn Table.has(d: Table, ty: str, name: str) -> bool { ty != "" && d.funs.contains("${head(ty)}.$name") }
+fn Table.field(d: Table, ty: str, name: str) -> Option<str> {
+    if ty.starts_with("(") {
+        let all = split(ty[1..ty.len-1])
+        for i: u64 in 0..all.len() { if name == "$i" { return .Some(all[i].clone()) } }
+        return .None
+    }
+    let shape = d.shapes.get_cloned(head(ty)) ?? return .None
+    for f in shape.fields { if f.name == name { return .Some(f.ty.clone()) } }
+    .None
+}
+// A ref has get and put. This is the type of its value.
+fn Table.valueOf(d: Table, ty: str) -> str {
+    if !d.has(ty, "put") { return "" }
+    if d.method(ty, "get") is .Some(f) { f.ret.clone() } else { "" }
+}
+// The type that a loop over ty gives.
+fn Table.itemOf(d: Table, ty: str) -> str {
+    let e = element(ty)
+    if e != "" { e } else { d.items.get_cloned(ty) ?? "" }
+}

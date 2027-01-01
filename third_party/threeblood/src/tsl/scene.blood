@@ -1,0 +1,244 @@
+// The scene names of three/tsl: r188 src/nodes/accessors, display, fog and geometry (part b of PRD-021).
+// A node value in r188 (cameraNear, screenUV and so on) is a function here, because a Blood constant
+// cannot record a graph row. The implementations are in src/nodes/library/scene/.
+namespace tsl
+
+// ---------- color adjustment (r188 ColorAdjustment.js) ----------
+pub fn workingLuminanceCoefficients() -> Node { scene.workingLuminanceCoefficients() }
+pub fn luminance<C: IntoNode>(color: C, luminanceCoefficients: Node = NONE) -> Node {
+    scene.luminance(color.node(), luminanceCoefficients)
+}
+pub fn grayscale<C: IntoNode>(color: C, luminanceCoefficients: Node = NONE) -> Node {
+    scene.grayscale(color.node(), luminanceCoefficients)
+}
+pub fn saturation<C: IntoNode>(color: C, adjustment: Node = NONE, luminanceCoefficients: Node = NONE) -> Node {
+    scene.saturation(color.node(), adjustment, luminanceCoefficients)
+}
+pub fn vibrance<C: IntoNode>(color: C, adjustment: Node = NONE) -> Node { scene.vibrance(color.node(), adjustment) }
+pub fn hue<C: IntoNode>(color: C, adjustment: Node = NONE) -> Node { scene.hue(color.node(), adjustment) }
+pub fn posterize<S: IntoNode, T: IntoNode>(sourceNode: S, stepsNode: T) -> Node { scene.posterize(sourceNode.node(), stepsNode.node()) }
+pub fn cdl<C: IntoNode>(color: C, slope: Node = NONE, offset: Node = NONE, power: Node = NONE, saturation: Node = NONE, luminanceCoefficients: Node = NONE) -> Node {
+    scene.cdl(color.node(), slope, offset, power, saturation, luminanceCoefficients)
+}
+
+// ---------- blend modes (r188 BlendModes.js) ----------
+pub fn blendBurn<A: IntoNode, B: IntoNode>(base: A, blend: B) -> Node { scene.blendBurn(base.node(), blend.node()) }
+pub fn blendDodge<A: IntoNode, B: IntoNode>(base: A, blend: B) -> Node { scene.blendDodge(base.node(), blend.node()) }
+pub fn blendScreen<A: IntoNode, B: IntoNode>(base: A, blend: B) -> Node { scene.blendScreen(base.node(), blend.node()) }
+pub fn blendOverlay<A: IntoNode, B: IntoNode>(base: A, blend: B) -> Node { scene.blendOverlay(base.node(), blend.node()) }
+pub fn blendColor<A: IntoNode, B: IntoNode>(base: A, blend: B) -> Node { scene.blendColor(base.node(), blend.node()) }
+
+// ---------- color space (r188 ColorSpaceFunctions.js) ----------
+pub fn sRGBTransferEOTF<C: IntoNode>(color: C) -> Node { scene.sRGBTransferEOTF(color.node()) }
+pub fn sRGBTransferOETF<C: IntoNode>(color: C) -> Node { scene.sRGBTransferOETF(color.node()) }
+
+// ---------- premultiplied alpha (r188 PremultiplyAlphaFunctions.js) ----------
+pub fn premultiplyAlpha<C: IntoNode>(color: C) -> Node { scene.premultiplyAlpha(color.node()) }
+pub fn unpremultiplyAlpha<C: IntoNode>(color: C) -> Node { scene.unpremultiplyAlpha(color.node()) }
+
+// ---------- dither (r188 DitherFunctions.js) ----------
+pub fn dither<C: IntoNode>(color: C) -> Node { scene.dither(color.node()) }
+
+// ---------- tone mapping (r188 ToneMappingFunctions.js) ----------
+pub fn linearToneMapping<C: IntoNode, E: IntoNode>(color: C, exposure: E) -> Node { scene.linearToneMapping(color.node(), exposure.node()) }
+pub fn reinhardToneMapping<C: IntoNode, E: IntoNode>(color: C, exposure: E) -> Node { scene.reinhardToneMapping(color.node(), exposure.node()) }
+pub fn cineonToneMapping<C: IntoNode, E: IntoNode>(color: C, exposure: E) -> Node { scene.cineonToneMapping(color.node(), exposure.node()) }
+pub fn acesFilmicToneMapping<C: IntoNode, E: IntoNode>(color: C, exposure: E) -> Node { scene.acesFilmicToneMapping(color.node(), exposure.node()) }
+pub fn agxToneMapping<C: IntoNode, E: IntoNode>(color: C, exposure: E) -> Node { scene.agxToneMapping(color.node(), exposure.node()) }
+pub fn neutralToneMapping<C: IntoNode, E: IntoNode>(color: C, exposure: E) -> Node { scene.neutralToneMapping(color.node(), exposure.node()) }
+
+// ---------- fog (r188 Fog.js) ----------
+pub fn rangeFogFactor<N: IntoNode, F: IntoNode>(near: N, far: F) -> Node { scene.rangeFogFactor(near.node(), far.node()) }
+pub fn densityFogFactor<D: IntoNode>(density: D) -> Node { scene.densityFogFactor(density.node()) }
+pub fn exponentialHeightFogFactor<D: IntoNode, H: IntoNode>(density: D, height: H) -> Node {
+    scene.exponentialHeightFogFactor(density.node(), height.node())
+}
+pub fn fog<C: IntoNode, F: IntoNode>(color: C, factor: F) -> Node { scene.fog(color.node(), factor.node()) }
+
+// ---------- time (r188 Timer.js) and background (r188 SceneProperties.js) ----------
+pub fn deltaTime() -> Node { scene.deltaTime() }
+pub fn frameId() -> Node { scene.frameId() }
+pub fn backgroundBlurriness() -> Node { scene.backgroundBlurriness() }
+pub fn backgroundIntensity() -> Node { scene.backgroundIntensity() }
+pub fn backgroundRotation() -> Node { scene.backgroundRotation() }
+
+// ---------- screen (r188 ScreenNode.js) ----------
+pub fn screenDPR() -> Node { scene.screenDPR() }
+pub fn screenSize() -> Node { scene.screenSize() }
+pub fn screenCoordinate() -> Node { scene.screenCoordinate() }
+pub fn screenUV() -> Node { scene.screenUV() }
+pub fn viewport() -> Node { scene.viewport() }
+pub fn viewportSize() -> Node { scene.viewportSize() }
+pub fn viewportCoordinate() -> Node { scene.viewportCoordinate() }
+pub fn viewportUV() -> Node { scene.viewportUV() }
+
+// ---------- camera (r188 Camera.js) ----------
+pub fn cameraIndex() -> Node { scene.cameraIndex() }
+pub fn cameraNear() -> Node { scene.cameraNear() }
+pub fn cameraFar() -> Node { scene.cameraFar() }
+pub fn cameraWorldMatrix() -> Node { scene.cameraWorldMatrix() }
+pub fn cameraNormalMatrix() -> Node { scene.cameraNormalMatrix() }
+pub fn cameraProjectionMatrixInverse() -> Node { scene.cameraProjectionMatrixInverse() }
+pub fn cameraViewport() -> Node { scene.cameraViewport() }
+
+// ---------- model (r188 ModelNode.js) ----------
+pub fn modelPosition() -> Node { scene.modelPosition() }
+pub fn modelScale() -> Node { scene.modelScale() }
+pub fn modelDirection() -> Node { scene.modelDirection() }
+const OBJECT_INPUTS: u32 = 0xfffffffb
+priv fn objectInputs() -> Node {
+    let known = edit { g => g.objectInputs }
+    if known != NONE { return known }
+    let made = storageRow(VEC2, OBJECT_INPUTS).element(objectId())
+    edit { g => g.objectInputs = made }
+    made
+}
+pub fn modelRadius() -> Node { whenMap(OBJECT_ROWS, 0, objectInputs().x(), scene.modelRadius()) }
+pub fn modelViewPosition() -> Node { scene.modelViewPosition() }
+pub fn modelWorldMatrixInverse() -> Node { scene.modelWorldMatrixInverse() }
+pub fn mediumpModelViewMatrix() -> Node { scene.mediumpModelViewMatrix() }
+pub fn highpModelViewMatrix() -> Node { scene.highpModelViewMatrix() }
+pub fn highpModelNormalViewMatrix() -> Node { scene.highpModelNormalViewMatrix() }
+
+// ---------- position (r188 Position.js) ----------
+pub fn clipSpace() -> Node { scene.clipSpace() }
+pub fn positionPrevious() -> Node { scene.positionPrevious() }
+pub fn positionWorldDirection() -> Node { scene.positionWorldDirection() }
+pub fn positionViewDirection() -> Node { scene.positionViewDirection() }
+
+// ---------- model view projection (r188 ModelViewProjectionNode.js) ----------
+pub fn modelViewProjection() -> Node { scene.modelViewProjection() }
+
+// ---------- front facing (r188 FrontFacingNode.js) ----------
+pub fn frontFacing() -> Node { scene.frontFacing() }
+pub fn faceDirection() -> Node { scene.faceDirection() }
+pub fn directionToFaceDirection<V: IntoNode>(vector: V) -> Node { scene.directionToFaceDirection(vector.node()) }
+pub fn negateOnBackSide<V: IntoNode>(vector: V) -> Node { scene.negateOnBackSide(vector.node()) }
+
+// ---------- normal (r188 Normal.js) ----------
+pub fn normalFlat() -> Node { scene.normalFlat() }
+pub fn normalViewGeometry() -> Node { scene.normalViewGeometry() }
+pub fn normalWorldGeometry() -> Node { scene.normalWorldGeometry() }
+pub fn clearcoatNormalView() -> Node { scene.clearcoatNormalView() }
+pub fn transformNormal<N: IntoNode>(normal: N, matrix: Node = NONE) -> Node { scene.transformNormal(normal.node(), matrix) }
+pub fn transformNormalToView<N: IntoNode>(normal: N) -> Node { scene.transformNormalToView(normal.node()) }
+
+// ---------- tangent and bitangent (r188 Tangent.js, Bitangent.js, TangentUtils.js) ----------
+pub fn vertexColor(index: u32 = 0) -> Node { scene.vertexColor(index) }
+pub fn tangentGeometry() -> Node { scene.tangentGeometry() }
+pub fn tangentLocal() -> Node { scene.tangentLocal() }
+pub fn tangentView() -> Node { scene.tangentView() }
+pub fn tangentWorld() -> Node { scene.tangentWorld() }
+pub fn bitangentGeometry() -> Node { scene.bitangentGeometry() }
+pub fn bitangentLocal() -> Node { scene.bitangentLocal() }
+pub fn bitangentView() -> Node { scene.bitangentView() }
+pub fn bitangentWorld() -> Node { scene.bitangentWorld() }
+pub fn tangentViewFrame() -> Node { scene.tangentViewFrame() }
+pub fn bitangentViewFrame() -> Node { scene.bitangentViewFrame() }
+
+// ---------- reflect and refract (r188 ReflectVector.js) ----------
+pub fn reflectView() -> Node { scene.reflectView() }
+pub fn refractView() -> Node { scene.refractView() }
+pub fn reflectVector() -> Node { scene.reflectVector() }
+pub fn refractVector() -> Node { scene.refractVector() }
+
+// ---------- accessors utils (r188 AccessorsUtils.js) ----------
+pub fn TBNViewMatrix() -> Node { scene.TBNViewMatrix() }
+pub fn parallaxDirection() -> Node { scene.parallaxDirection() }
+pub fn parallaxUV<U: IntoNode, S: IntoNode>(uv: U, scale: S) -> Node { scene.parallaxUV(uv.node(), scale.node()) }
+
+// ---------- material properties (r188 MaterialProperties.js) ----------
+pub fn materialRefractionRatio() -> Node { scene.materialRefractionRatio() }
+pub fn materialEnvIntensity() -> Node { scene.materialEnvIntensity() }
+pub fn materialEnvRotation() -> Node { scene.materialEnvRotation() }
+
+// ---------- material (r188 MaterialNode.js) ----------
+pub fn materialAlphaTest() -> Node { scene.materialAlphaTest() }
+pub fn materialColor() -> Node { scene.materialColor() }
+pub fn materialShininess() -> Node { scene.materialShininess() }
+pub fn materialEmissive() -> Node { scene.materialEmissive() }
+pub fn materialOpacity() -> Node { scene.materialOpacity() }
+pub fn materialSpecular() -> Node { scene.materialSpecular() }
+pub fn materialSpecularIntensity() -> Node { scene.materialSpecularIntensity() }
+pub fn materialSpecularColor() -> Node { scene.materialSpecularColor() }
+pub fn materialSpecularStrength() -> Node { scene.materialSpecularStrength() }
+pub fn materialReflectivity() -> Node { scene.materialReflectivity() }
+pub fn materialRoughness() -> Node { scene.materialRoughness() }
+pub fn materialDiffuseRoughness() -> Node { scene.materialDiffuseRoughness() }
+pub fn materialMetalness() -> Node { scene.materialMetalness() }
+pub fn materialNormal() -> Node { scene.materialNormal() }
+pub fn materialClearcoat() -> Node { scene.materialClearcoat() }
+pub fn materialClearcoatRoughness() -> Node { scene.materialClearcoatRoughness() }
+pub fn materialClearcoatNormal() -> Node { scene.materialClearcoatNormal() }
+pub fn materialRotation() -> Node { scene.materialRotation() }
+pub fn materialSheen() -> Node { scene.materialSheen() }
+pub fn materialSheenRoughness() -> Node { scene.materialSheenRoughness() }
+pub fn materialAnisotropy() -> Node { scene.materialAnisotropy() }
+pub fn materialAnisotropyVector() -> Node { scene.materialAnisotropyVector() }
+pub fn materialIridescence() -> Node { scene.materialIridescence() }
+pub fn materialIridescenceIOR() -> Node { scene.materialIridescenceIOR() }
+pub fn materialIridescenceThickness() -> Node { scene.materialIridescenceThickness() }
+pub fn materialTransmission() -> Node { scene.materialTransmission() }
+pub fn materialThickness() -> Node { scene.materialThickness() }
+pub fn materialIOR() -> Node { scene.materialIOR() }
+pub fn materialAttenuationDistance() -> Node { scene.materialAttenuationDistance() }
+pub fn materialAttenuationColor() -> Node { scene.materialAttenuationColor() }
+pub fn materialLineScale() -> Node { scene.materialLineScale() }
+pub fn materialLineDashSize() -> Node { scene.materialLineDashSize() }
+pub fn materialLineGapSize() -> Node { scene.materialLineGapSize() }
+pub fn materialLineWidth() -> Node { scene.materialLineWidth() }
+pub fn materialLineDashOffset() -> Node { scene.materialLineDashOffset() }
+pub fn materialPointSize() -> Node { scene.materialPointSize() }
+pub fn materialDispersion() -> Node { scene.materialDispersion() }
+pub fn materialRetroreflectivity() -> Node { scene.materialRetroreflectivity() }
+pub fn materialLightMap() -> Node { scene.materialLightMap() }
+pub fn materialAO() -> Node { scene.materialAO() }
+
+// ---------- depth from view z (r188 ViewportDepthNode.js) ----------
+pub fn viewZToOrthographicDepth<V: IntoNode, N: IntoNode, F: IntoNode>(viewZ: V, near: N, far: F) -> Node {
+    scene.viewZToOrthographicDepth(viewZ.node(), near.node(), far.node())
+}
+pub fn viewZToReversedOrthographicDepth<V: IntoNode, N: IntoNode, F: IntoNode>(viewZ: V, near: N, far: F) -> Node {
+    scene.viewZToReversedOrthographicDepth(viewZ.node(), near.node(), far.node())
+}
+pub fn viewZToPerspectiveDepth<V: IntoNode, N: IntoNode, F: IntoNode>(viewZ: V, near: N, far: F) -> Node {
+    scene.viewZToPerspectiveDepth(viewZ.node(), near.node(), far.node())
+}
+pub fn viewZToReversedPerspectiveDepth<V: IntoNode, N: IntoNode, F: IntoNode>(viewZ: V, near: N, far: F) -> Node {
+    scene.viewZToReversedPerspectiveDepth(viewZ.node(), near.node(), far.node())
+}
+pub fn viewZToLogarithmicDepth<V: IntoNode, N: IntoNode, F: IntoNode>(viewZ: V, near: N, far: F) -> Node {
+    scene.viewZToLogarithmicDepth(viewZ.node(), near.node(), far.node())
+}
+pub fn logarithmicDepthToViewZ<D: IntoNode, N: IntoNode, F: IntoNode>(depth: D, near: N, far: F) -> Node {
+    scene.logarithmicDepthToViewZ(depth.node(), near.node(), far.node())
+}
+
+// ---------- texture (r188 TextureNode.js) ----------
+// r188: texture( value, uv ).level( level ). Blood's texture() takes the level node itself.
+pub fn textureLevel<T: IntoNode, U: IntoNode, L: IntoNode>(value: T, uv: U, level: L) -> Node {
+    texture(value, uv.node(), level.node())
+}
+
+// NormalMapNode.js and BumpMapNode.js share the material perturbation math.
+pub fn normalMap(node: Node, scaleNode: Node = NONE) -> Node {
+    scene.tangentNormal(node.xyz().mul(2f64).sub(1f64), scaleNode)
+}
+pub fn bumpMap(textureNode: Node, scaleNode: Node = NONE, normalNode: Node = NONE) -> Node {
+    let scale = if scaleNode == NONE { float(1f64) } else { scaleNode }
+    let normal = if normalNode == NONE { scene.normalView() } else { normalNode }
+    if isTextureNode(textureNode) { return scene.bumpNormal(scale, normal, textureNode.uvNode(), { at => textureNode.sample(at).x() }) }
+    // Any other node: each texture in it reads its own coordinates, moved by one pixel.
+    scene.bumpSlope(scale, normal, textureNode.toFloat(), movedTextures(textureNode, { at => dFdx(at) }).toFloat(), movedTextures(textureNode, { at => dFdy(at) }).toFloat())
+}
+
+pub fn builtin(name: str) -> Node { expression(name, "float") }
+pub fn mx_frame() -> Node { frameId() }
+priv fn transitionWeight() -> Node { objectInputs().y() }
+pub fn lodTransitionState() -> Node { scene.kept(2, transitionWeight) }
+pub fn lodTransition() -> Node { lodTransitionState().abs() }
+pub fn lodDither(noise: Node = NONE) -> Node {
+    let n = if noise == NONE { interleavedGradientNoise(screenCoordinate().xy()) } else { noise }
+    let state = lodTransitionState()
+    state.greaterThanEqual(0f64).select(n.lessThan(state), n.greaterThanEqual(state.add(1f64)))
+}

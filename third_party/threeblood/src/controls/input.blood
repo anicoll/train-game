@@ -1,0 +1,212 @@
+// Frame input records for the controls. host/web/input.js and host/blood/input.blood write
+// kinds 16 to 24; src/gpu/stream.blood reserves 16 to 31 for the input modules.
+//   16 element box: elementId, left, top, width, height, clientWidth, clientHeight (f64 pairs)
+//   17 pointerdown, 18 pointermove, 19 pointerup, 20 pointercancel:
+//      pointerId, pointerType(0 mouse 1 pen 2 touch), button(i32), modifiers, clientX, clientY,
+//      pageX, pageY (f64 pairs). Bit 0 ctrl, 1 shift, 2 alt, 3 meta.
+//   21 wheel: modifiers, deltaMode, deltaX, deltaY, deltaZ, clientX, clientY (f64 pairs)
+//   22 keydown, 23 keyup: modifiers, repeat, text code, text key
+//   24 contextmenu: modifiers, clientX, clientY (f64 pairs)
+namespace three
+
+priv fn ctlWordF64(r: gpu.Record, index: u64) -> f64 {
+    let low = r.word(index).to_u64()
+    let high = r.word(index + 1u64).to_u64()
+    std.f64.from_bits(low | (high << 32u64))
+}
+
+priv fn ctlInputElement(r: gpu.Record) {
+    let box = ElementBox {
+        left: ctlWordF64(r, 1u64),
+        top: ctlWordF64(r, 3u64),
+        width: ctlWordF64(r, 5u64),
+        height: ctlWordF64(r, 7u64),
+        clientWidth: ctlWordF64(r, 9u64),
+        clientHeight: ctlWordF64(r, 11u64),
+    }
+    if r.word(0) == 1u32 { ctlSetElement(box) }
+}
+
+priv fn ctlInputPointer(kind: u32, r: gpu.Record) {
+    let p = HostPointer {
+        id: r.word(0),
+        kind: r.word(1),
+        button: r.word(2).to_i32(),
+        modifiers: r.word(3),
+        clientX: ctlWordF64(r, 4u64),
+        clientY: ctlWordF64(r, 6u64),
+        pageX: ctlWordF64(r, 8u64),
+        pageY: ctlWordF64(r, 10u64),
+    }
+    let root = ctlRoot()
+    let count = root.count.to_u64()
+    let i: u64 = 0
+    if kind == 17u32 {
+        // Element listeners: pointerdown.
+        while i < count {
+            if root.kinds[i] == CTL_ORBIT { ocOnPointerDown(ocFrom(root.cells[i]), p) }
+            if root.kinds[i] == CTL_FIRST_PERSON { fpOnPointerDown(fpFrom(root.cells[i]), p) }
+            if root.kinds[i] == CTL_TRANSFORM { tcOnPointerDown(tcFrom(root.cells[i]), p) }
+            i += 1
+        }
+    } else if kind == 18u32 {
+        // Element listeners: TransformControls hover and drag move, hover first as onPointerHover was added first.
+        while i < count {
+            if root.kinds[i] == CTL_TRANSFORM {
+                tcOnPointerHover(tcFrom(root.cells[i]), p)
+                tcOnPointerMove(tcFrom(root.cells[i]), p)
+            }
+            i += 1
+        }
+        // Document listeners: pointermove.
+        i = 0
+        while i < count {
+            if root.kinds[i] == CTL_ORBIT { ocOnPointerMove(ocFrom(root.cells[i]), p) }
+            if root.kinds[i] == CTL_FIRST_PERSON { fpOnPointerMove(fpFrom(root.cells[i]), p) }
+            i += 1
+        }
+    } else if kind == 19u32 {
+        // Element listener: the TransformControls pointerup handler.
+        while i < count {
+            if root.kinds[i] == CTL_TRANSFORM { tcOnPointerUp(tcFrom(root.cells[i]), p) }
+            i += 1
+        }
+        // Document listeners: pointerup.
+        i = 0
+        while i < count {
+            if root.kinds[i] == CTL_ORBIT { ocOnDocumentPointerUp(ocFrom(root.cells[i]), p) }
+            if root.kinds[i] == CTL_FIRST_PERSON { fpOnPointerUp(fpFrom(root.cells[i]), p) }
+            i += 1
+        }
+    } else if kind == 20u32 {
+        // Element listener: OrbitControls listens to pointercancel on the element.
+        while i < count {
+            if root.kinds[i] == CTL_TRANSFORM { tcOnPointerCancel(tcFrom(root.cells[i]), p) }
+            if root.kinds[i] == CTL_ORBIT { ocOnPointerUp(ocFrom(root.cells[i]), p) }
+            i += 1
+        }
+        // Document listener: the FirstPersonControls pointercancel handler.
+        i = 0
+        while i < count {
+            if root.kinds[i] == CTL_FIRST_PERSON { fpOnPointerUp(fpFrom(root.cells[i]), p) }
+            i += 1
+        }
+    }
+}
+
+priv fn ctlInputWheel(r: gpu.Record) {
+    let wheel = HostWheel {
+        modifiers: r.word(0),
+        deltaMode: r.word(1),
+        deltaX: ctlWordF64(r, 2u64),
+        deltaY: ctlWordF64(r, 4u64),
+        deltaZ: ctlWordF64(r, 6u64),
+        clientX: ctlWordF64(r, 8u64),
+        clientY: ctlWordF64(r, 10u64),
+    }
+    let root = ctlRoot()
+    let count = root.count.to_u64()
+    let i: u64 = 0
+    while i < count {
+        if root.kinds[i] == CTL_ORBIT { ocOnWheel(ocFrom(root.cells[i]), wheel) }
+        i += 1
+    }
+}
+
+// Decodes text fields of an input record into fixed storage; the frame input path never
+// allocates.
+priv fn ctlRecordText(r: gpu.Record, index: u64) -> Text32 {
+    let count = r.word(index).to_u64()
+    // ponytail: 32 bytes for DOM KeyboardEvent.code. Grow if a key code is longer.
+    assert count <= 32u64
+    let t = Text32 { len: count.to_u32() }
+    let i: u64 = 0
+    while i < count {
+        let word = r.word(index + 1u64 + i / 4u64).to_u64()
+        let shift = (i % 4u64) * 8u64
+        t.bytes[i] = ((word >> shift) & 0xffu64).to_u8()
+        i += 1
+    }
+    t
+}
+priv fn ctlRecordTextIs(r: gpu.Record, index: u64, s: str) -> bool {
+    let count = r.word(index).to_u64()
+    if count != s.len { return false }
+    let i: u64 = 0
+    while i < count {
+        let word = r.word(index + 1u64 + i / 4u64).to_u64()
+        let shift = (i % 4u64) * 8u64
+        if ((word >> shift) & 0xffu64).to_u8() != s.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ctlInputKey(down: bool, r: gpu.Record) {
+    let modifiers = r.word(0)
+    let code = ctlRecordText(r, 2u64)
+    let codeWords = 1u64 + (r.word(2u64).to_u64() + 3u64) / 4u64
+    let keyIsControl = ctlRecordTextIs(r, 2u64 + codeWords, "Control")
+    let root = ctlRoot()
+    let count = root.count.to_u64()
+    let i: u64 = 0
+    if down {
+        // Document capture listener: the OrbitControls Control key intercept.
+        while i < count {
+            if root.kinds[i] == CTL_ORBIT && keyIsControl { ocInterceptControl(ocFrom(root.cells[i]), true) }
+            i += 1
+        }
+        // Element listener: OrbitControls.listenToKeyEvents.
+        i = 0
+        while i < count {
+            if root.kinds[i] == CTL_ORBIT && ocHasKeyEvents(ocFrom(root.cells[i])) {
+                ocOnKeyDown(ocFrom(root.cells[i]), code, modifiers)
+            }
+            i += 1
+        }
+        // Window listener: FirstPersonControls.
+        i = 0
+        while i < count {
+            if root.kinds[i] == CTL_FIRST_PERSON { fpOnKeyDown(fpFrom(root.cells[i]), code) }
+            i += 1
+        }
+    } else {
+        while i < count {
+            if root.kinds[i] == CTL_ORBIT && keyIsControl { ocInterceptControl(ocFrom(root.cells[i]), false) }
+            i += 1
+        }
+        i = 0
+        while i < count {
+            if root.kinds[i] == CTL_FIRST_PERSON { fpOnKeyUp(fpFrom(root.cells[i]), code) }
+            i += 1
+        }
+    }
+}
+
+priv fn ctlInputContext(r: gpu.Record) {
+    let _ = r.word(0)
+    let root = ctlRoot()
+    let count = root.count.to_u64()
+    let i: u64 = 0
+    while i < count {
+        if root.kinds[i] == CTL_ORBIT { ocOnContextMenu(ocFrom(root.cells[i])) }
+        if root.kinds[i] == CTL_FIRST_PERSON { fpOnContextMenu(fpFrom(root.cells[i])) }
+        i += 1
+    }
+}
+
+// Runs once per frame after gpu.receive. It reads the records of the frame input for every
+// connected control, before the app's animate runs, as DOM listeners run before rAF in r188.
+pub fn controlsDispatch() {
+    let r = gpu.next(gpu.Record.new())
+    while r.kind != 0u32 {
+        let kind = r.kind
+        if kind == 16u32 { ctlInputElement(r) }
+        else if kind >= 17u32 && kind <= 20u32 { ctlInputPointer(kind, r) }
+        else if kind == 21u32 { ctlInputWheel(r) }
+        else if kind == 22u32 { ctlInputKey(true, r) }
+        else if kind == 23u32 { ctlInputKey(false, r) }
+        else if kind == 24u32 { ctlInputContext(r) }
+        r = gpu.next(r)
+    }
+}

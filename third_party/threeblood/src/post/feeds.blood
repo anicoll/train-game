@@ -1,0 +1,149 @@
+// The passes behind a texture node: r188 Node.updateBefore. A pass, an rtt() or an effect owns a texture, and draws it before the
+// first draw of a frame that reads it.
+namespace three
+
+priv struct Feed { owner: u64, update: fn(mut WebGPURenderer, u64, bool) -> (), ready: bool = false, done: u32 = 0, live: bool = true, hidden: u32 = 0, mirror: bool = false }
+// A hidden feed that no renderer has drawn yet.
+priv const HIDDEN: u32 = 0xffffffff
+priv struct Feeds { list: Vec<Feed> = [], places: Vec<u32> = [], fresh: bool = false }
+priv fn openFeeds() -> std.web.Ref<Feeds> {
+    let at = cacheRef().edit { c => c.feeds }
+    if at == 0 {
+        at = std.web.Ref.new(Feeds {}).id()
+        cacheRef().edit { c => c.feeds = at }
+    }
+    std.web.Ref.from_id<Feeds>(at)
+}
+// `update` gets the renderer, the owner and true for the call before the first shader.
+priv fn openFeed(owner: u64, update: fn(mut WebGPURenderer, u64, bool) -> ()) -> u32 {
+    openFeeds().edit { f =>
+        f.fresh = true
+        f.list.push(Feed { owner, update })
+        f.list.len().to_u32()
+    }
+}
+priv fn closeFeed(feed: u32) { openFeeds().edit { f => f.list[(feed-1).to_u64()].live = false } }
+// An rtt() that convertToTexture() made has no handle in the app, so the renderer that draws it also frees it.
+priv fn hideFeed(feed: u32) { openFeeds().edit { f => f.list[(feed-1).to_u64()].hidden = HIDDEN } }
+priv fn dropHiddenFeeds(slot: u32) {
+    if (cacheRef().edit { c => c.feeds }) == 0 { return }
+    let gone = openFeeds().edit { f => [x.owner for x in f.list if x.live && x.hidden == slot && slot != 0] }
+    for owner in gone { RTTNode { id: owner }.dispose() }
+}
+// A texture node of the feed.
+priv fn feedSlot(feed: u32, texture: Texture) -> (tsl.Node, u32) {
+    let made = tsl.textureSlot(texture)
+    openFeeds().edit { f =>
+        while f.places.len() <= made.1.to_u64() { f.places.push(0) }
+        f.places[made.1.to_u64()] = feed
+    }
+    made
+}
+// Before the first shader that reads a feed, its target gets the samples and the type of the renderer.
+priv fn setupFeeds(mut r: WebGPURenderer) {
+    if (cacheRef().edit { c => c.feeds }) == 0 { return }
+    if !(openFeeds().edit { f => { let fresh = f.fresh; f.fresh = false; fresh } }) { return }
+    let count = openFeeds().edit { f => f.list.len() }
+    for i: u64 in 0..count {
+        if (openFeeds().edit { f => f.list[i].ready || !f.list[i].live }) { continue }
+        let owner = openFeeds().edit { f => { f.list[i].ready = true; f.list[i].owner } }
+        let update = openFeeds().edit { f => f.list[i].update.clone() }
+        update(mut r, owner, true)
+    }
+}
+// Draws the feeds that the picture reads and that this frame has not drawn.
+priv fn runFeeds(mut r: WebGPURenderer, f: Frame, state: u64, scene: Object3D, camera: Object3D) {
+    let due = dueFeeds(f, state)
+    let mirrors: Vec<ReflectorBaseNode> = []
+    for d in due {
+        let (feed, material) = d
+        let at = (feed-1).to_u64()
+        if !(openFeeds().edit { s => s.list[at].mirror }) { runFeed(mut r, feed); continue }
+        // As in r188, a quad only reads the last picture of a mirror.
+        if scene.isQuadMesh() || !(openFeeds().edit { s => s.list[at].live }) { continue }
+        let frame = cacheRef().edit { c => c.frame }
+        let b = ReflectorBaseNode { id: openFeeds().edit { s => s.list[at].owner } }
+        // With bounces each render() draws the mirror, and without them each frame.
+        if !(mirror(b).edit { m => m.options.bounces }) && openFeeds().edit({ s => s.list[at].done }) == frame { continue }
+        if b.reflect(mut r, scene, camera, material) { openFeeds().edit { s => s.list[at].done = frame }; mirrors.push(b) }
+    }
+    for b in mirrors { b.aim(camera) }
+}
+priv fn runFeed(mut r: WebGPURenderer, feed: u32) {
+    let at = (feed-1).to_u64()
+    let frame = cacheRef().edit { c => c.frame }
+    if (openFeeds().edit { s => s.list[at].done == frame || !s.list[at].live }) { return }
+    let slot = r.own()
+    let owner = openFeeds().edit { s => { s.list[at].done = frame; if s.list[at].hidden != 0 { s.list[at].hidden = slot }; s.list[at].owner } }
+    let update = openFeeds().edit { s => s.list[at].update.clone() }
+    update(mut r, owner, false)
+}
+// Draws what is behind a texture node, for an effect that needs its size, and returns the texture.
+priv fn drawSource(mut r: WebGPURenderer, node: tsl.Node) -> Texture {
+    let place = tsl.textureSlotOf(node)
+    let feed = openFeeds().edit { f => if place < f.places.len() { f.places[place] } else { 0u32 } }
+    if feed != 0 { runFeed(mut r, feed) }
+    tsl.textureOf(node)
+}
+// Each feed with the material of the first draw that reads it.
+priv fn dueFeeds(f: Frame, state: u64) -> Vec<(u32, Material)> {
+    let due: Vec<(u32, Material)> = []
+    if (cacheRef().edit { c => c.feeds }) == 0 { return due }
+    let last = f.lights.passes.len()
+    let from = if last == 0 { 0 } else { f.ends[last-1] }
+    let store = openFeeds()
+    cacheRef().edit { c =>
+        for i: u64 in from..f.ends[last] {
+            if f.runs[i].look == 0 { continue }
+            let pipe = c.pipeOf(f, i, state).0.to_u64()
+            for t in c.pipes[pipe].textures {
+                if t[1] < tsl.APP_TEXTURE || t[1] >= tsl.BUILTIN_TEXTURE_SOURCE { continue }
+                let place = (t[1]-tsl.APP_TEXTURE).to_u64()
+                let feed = store.edit { s => if place < s.places.len() { s.places[place] } else { 0u32 } }
+                let known = feed == 0
+                for d in due { if d.0 == feed { known = true } }
+                if known { continue }
+                let material = Material.none()
+                let row = f.order[f.runs[i].start.to_u64()]
+                for item in f.items { if item.index == row { material = c.materials[item.info[0].to_u64()].material; break } }
+                due.push((feed, material))
+            }
+        }
+    }
+    due
+}
+
+// What a feed changes in the renderer, as r188 RendererUtils.js.
+priv struct RendererState {
+    into: Option<RenderTarget>, face: u32, level: u32, mrt: Option<MRTNode>
+    autoClear: bool, color: bool, depth: bool, stencil: bool, opaque: bool, transparent: bool, back: Color, alpha: f64, context: tsl.Node
+}
+fn WebGPURenderer.takeState(mut r: WebGPURenderer) -> RendererState {
+    let s = RendererState { into: r.into, face: r.face, level: r.level, mrt: r.mrt, autoClear: r.autoClear, color: r.autoClearColor, depth: r.autoClearDepth, stencil: r.autoClearStencil
+        opaque: r.opaque, transparent: r.transparent, back: r.clear.back, alpha: r.clear.backAlpha, context: r.passContext }
+    r.mrt = .None
+    // A pass behind this one does not get its context, because it can read the first one.
+    r.passContext = tsl.NONE
+    r.autoClear = true
+    r.autoClearColor = true
+    r.autoClearDepth = true
+    r.autoClearStencil = true
+    s
+}
+fn WebGPURenderer.putState(mut r: WebGPURenderer, s: RendererState) {
+    r.into = s.into
+    r.face = s.face
+    r.level = s.level
+    r.mrt = s.mrt
+    r.passContext = s.context
+    r.autoClear = s.autoClear
+    r.autoClearColor = s.color
+    r.autoClearDepth = s.depth
+    r.autoClearStencil = s.stencil
+    r.opaque = s.opaque
+    r.transparent = s.transparent
+    r.clear.back = s.back
+    r.clear.backAlpha = s.alpha
+}
+// The size of the picture, for the targets that follow it.
+fn WebGPURenderer.outputSize(r: WebGPURenderer) -> [u32; 2] { r.pixels() }

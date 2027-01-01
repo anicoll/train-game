@@ -1,0 +1,244 @@
+namespace host
+
+// test/textures/app/assets/textures/translucent.png, 16x16 RGBA.
+const TRANSLUCENT_PNG: [u8; 277] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16,
+    0, 0, 0, 16, 8, 6, 0, 0, 0, 31, 243, 255, 97, 0, 0, 0, 220, 73, 68, 65,
+    84, 120, 156, 149, 147, 59, 14, 131, 64, 12, 68, 33, 178, 98, 36, 23, 65, 114, 147, 198,
+    129, 198, 149, 47, 144, 46, 87, 200, 13, 146, 251, 95, 130, 104, 97, 217, 44, 31, 243, 41,
+    70, 108, 243, 60, 59, 99, 182, 172, 234, 123, 161, 140, 101, 212, 85, 25, 43, 101, 172, 149,
+    177, 117, 212, 40, 99, 98, 128, 76, 42, 98, 12, 170, 137, 177, 117, 212, 16, 99, 65, 140,
+    101, 47, 195, 110, 60, 3, 153, 60, 15, 65, 140, 29, 89, 58, 227, 104, 10, 100, 242, 245,
+    32, 13, 208, 224, 56, 129, 40, 198, 9, 95, 32, 147, 207, 194, 201, 129, 214, 4, 100, 114,
+    73, 208, 0, 238, 66, 249, 77, 129, 76, 6, 39, 155, 66, 186, 1, 41, 75, 234, 4, 200,
+    228, 177, 239, 36, 110, 60, 152, 149, 24, 33, 89, 118, 226, 196, 131, 56, 96, 185, 50, 7,
+    154, 71, 3, 50, 105, 231, 144, 174, 116, 226, 197, 131, 88, 226, 127, 101, 118, 226, 143, 100,
+    236, 194, 128, 91, 239, 100, 199, 161, 60, 94, 24, 240, 206, 129, 152, 113, 21, 10, 143, 103,
+    190, 242, 124, 11, 190, 211, 70, 188, 48, 224, 117, 14, 234, 75, 79, 241, 126, 230, 181, 77,
+    78, 128, 83, 230, 252, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]
+
+fn imageBlock(kind: u32, ticket: u32, premultiply: u32, orientation: u32, data: [u8]) -> Vec<u32> {
+    let block: Vec<u32> = [kind, ticket, premultiply, orientation, data.len().to_u32(), 0u32]
+    for b in data { block.push(b.to_u32()) }
+    block
+}
+
+fn fileBlock(kind: u32, ticket: u32, url: str) -> Vec<u32> {
+    let bytes: [u8] = url
+    let block: Vec<u32> = [kind, ticket, 0u32, 0u32, bytes.len().to_u32(), 0u32]
+    for b in bytes { block.push(b.to_u32()) }
+    block
+}
+
+fn send(mut assets: Assets, block: Vec<u32>) {
+    assets.request(std.web.address(block.view_of()), block.len().to_u32())
+}
+
+fn recordText(record: Record) -> str {
+    let length = record.words[3].to_u64()
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(length)
+    for i: u64 in 0..length {
+        let word = record.words[4 + i / 4]
+        bytes.push(((word >> ((i % 4) * 8).to_u32()) & 255u32).to_u8())
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+// Adds an EXIF APP1 segment with orientation 6 (rotate 90 clockwise).
+fn withOrientation6(jpeg: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len + 36)
+    out.push(jpeg[0])
+    out.push(jpeg[1])
+    out.push(0xff)
+    out.push(0xe1)
+    out.push(0x00)
+    out.push(0x22)
+    for b in b"Exif\x00\x00" { out.push(b) }
+    out.push(0x49)
+    out.push(0x49)
+    out.push(0x2a)
+    out.push(0x00)
+    out.push(8)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(1)
+    out.push(0)
+    out.push(0x12)
+    out.push(0x01)
+    out.push(3)
+    out.push(0)
+    out.push(1)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(6)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    for i in 2..jpeg.len { out.push(jpeg[i]) }
+    out
+}
+
+test "asset path rules refuse escapes and plain-character breaks" {
+    assert safePath("a.png")
+    assert safePath("dir/file_1.JPG")
+    assert safePath("./a-b.png")
+    assert safePath("a_(b).jpg")
+    assert !safePath("")
+    assert !safePath("/a.png")
+    assert !safePath("../a.png")
+    assert !safePath("a/../b.png")
+    assert !safePath("a b.png")
+    assert !safePath("a\\b.png")
+    assert !safePath("a%20.png")
+    assert !safePath("é.png")
+    let long: str = std.text.with_capacity(513)
+    for _ in 0..513 { long.push_byte('a') }
+    assert !safePath(long)
+}
+
+test "PNG request flips and premultiplies" {
+    provide { Sdl, std.sys.Stdio.Capture } {
+        let assets = Assets.new(.None)
+        let block = imageBlock(4, 7, 1, 1, TRANSLUCENT_PNG)
+        send(mut assets, block)
+        let inbox = Inbox.new()
+        assets.poll(true, mut inbox)
+        assert inbox.records.len() == 1
+        assert inbox.records[0].words[0] == 32
+        assert inbox.records[0].words[2] == 7
+        assert inbox.records[0].words[3] == 16 && inbox.records[0].words[4] == 16
+        assert inbox.records[0].words[5] == 1024 && inbox.records[0].bytes.len() == 1024
+        let expected: [u8; 32] = [
+            173, 149, 203, 255, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0,
+            0, 1, 1, 1, 1, 2, 2, 2, 4, 0, 8, 8, 11, 2, 16, 16,
+        ]
+        for i in 0..32 { assert inbox.records[0].bytes[i] == expected[i] }
+    }
+}
+
+test "JPEG EXIF orientation rotates the image" {
+    provide { Sdl, std.sys.Stdio.Capture } {
+        let source = image.Image { w: 2, h: 1, pixels: [255u8, 0, 0, 255, 0, 0, 255, 255] }
+        let jpeg = image.jpeg_encode(source, 100)?
+        let withExif = withOrientation6(jpeg.view_of())
+        let assets = Assets.new(.None)
+        let block = imageBlock(4, 8, 0, 0, withExif.view_of())
+        send(mut assets, block)
+        let inbox = Inbox.new()
+        assets.poll(true, mut inbox)
+        assert inbox.records.len() == 1
+        assert inbox.records[0].words[0] == 32
+        assert inbox.records[0].words[2] == 8
+        assert inbox.records[0].words[3] == 1 && inbox.records[0].words[4] == 2
+        let pixels = inbox.records[0].bytes
+        assert pixels.len() == 8
+        assert pixels[0] > 200 && pixels[1] < 60 && pixels[2] < 60
+        assert pixels[4] < 60 && pixels[5] < 60 && pixels[6] > 200
+    }
+}
+
+test "missing and refused files give the error records" {
+    provide { Sdl, std.sys.Stdio.Capture } {
+        let assets = Assets.new(.Some("/nonexistent-threeblood-root"))
+        let block = fileBlock(1, 3, "missing.png")
+        send(mut assets, block)
+        let block2 = fileBlock(1, 4, "../secret.png")
+        send(mut assets, block2)
+        let block3 = fileBlock(2, 5, "missing.bin")
+        send(mut assets, block3)
+        let inbox = Inbox.new()
+        assets.poll(true, mut inbox)
+        assert inbox.records.len() == 3
+        assert inbox.records[0].words[0] == 33 && inbox.records[0].words[2] == 3
+        let first = recordText(inbox.records[0])
+        assert first.starts_with("missing.png: ")
+        assert inbox.records[1].words[0] == 33 && inbox.records[1].words[2] == 4
+        assert recordText(inbox.records[1]) == "Refused asset path ../secret.png"
+        assert inbox.records[2].words[0] == 35 && inbox.records[2].words[2] == 5
+        assert recordText(inbox.records[2]).starts_with("missing.bin: ")
+    }
+}
+
+test "a file request reads from the assets folder" {
+    provide { Sdl, std.sys.Stdio.Capture } {
+        let assets = Assets.new(.Some("host"))
+        let block = fileBlock(2, 9, "assets.blood")
+        send(mut assets, block)
+        let inbox = Inbox.new()
+        assets.poll(true, mut inbox)
+        assert inbox.records.len() == 1
+        assert inbox.records[0].words[0] == 34 && inbox.records[0].words[2] == 9
+        let count = inbox.records[0].words[3].to_u64()
+        assert count > 100 && inbox.records[0].bytes.len() == count
+        assert inbox.records[0].bytes[0] == 'n' && inbox.records[0].bytes[1] == 'a'
+    }
+}
+
+test "a stop marks only its ticket in the queue" {
+    provide { Sdl, std.sys.Stdio.Capture } {
+        let assets = Assets.new(.None)
+        let block = imageBlock(4, 1, 0, 0, TRANSLUCENT_PNG)
+        send(mut assets, block)
+        let block2 = imageBlock(4, 2, 0, 0, TRANSLUCENT_PNG)
+        send(mut assets, block2)
+        let stop: Vec<u32> = [3, 2, 0, 0, 0, 0]
+        send(mut assets, stop)
+        // The blocks can go away after request copied them.
+        for i in 0..block.len() { block[i] = 0 }
+        for i in 0..block2.len() { block2[i] = 0 }
+        let inbox = Inbox.new()
+        assets.poll(true, mut inbox)
+        assert inbox.records.len() == 2
+        assert inbox.records[0].words[0] == 32 && inbox.records[0].words[2] == 1
+        assert inbox.records[1].words[0] == 33 && inbox.records[1].words[2] == 2
+        assert recordText(inbox.records[1]) == "Stopped"
+    }
+}
+
+// Adobe RGB (1998): gamma 563/256 and the colorants for the D50 white.
+fn adobeProfile() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128, 0u8)
+    for i: u64 in 0..4 { out[16 + i] = b"RGB "[i] }
+    fn32(mut out, 6)
+    let names: [u8] = b"rXYZgXYZbXYZrTRCgTRCbTRC"
+    for i: u64 in 0..6 {
+        for k: u64 in 0..4 { out.push(names[i * 4 + k]) }
+        fn32(mut out, if i < 3 { 204 + i.to_u32() * 20 } else { 264 })
+        fn32(mut out, if i < 3 { 20 } else { 14 })
+    }
+    let colorants: [u32; 9] = [39960, 20389, 1276, 13453, 41003, 3990, 9778, 4145, 48815]
+    for i: u64 in 0..3 {
+        for c in b"XYZ \0\0\0\0" { out.push(c) }
+        for k: u64 in 0..3 { fn32(mut out, colorants[i * 3 + k]) }
+    }
+    for c in b"curv\0\0\0\0\0\0\0\x01\x02\x33" { out.push(c) }
+    out
+}
+fn fn32(mut out: Vec<u8>, v: u32) { for k: u32 in 0..4 { out.push((v >> (24 - k * 8) & 255).to_u8()) } }
+
+test "the color profile of a JPEG becomes sRGB only on request" {
+    provide { Sdl, std.sys.Stdio.Capture } {
+        let source = image.Image { w: 1, h: 1, pixels: [120u8, 160, 90, 255] }
+        let jpeg = image.jpeg_encode(source, 100)?
+        let icc = adobeProfile()
+        let file: Vec<u8> = [0xff, 0xd8, 0xff, 0xe2]
+        let size = icc.len() + 16
+        file.push((size >> 8).to_u8())
+        file.push((size & 255).to_u8())
+        for c in b"ICC_PROFILE\0\x01\x01" { file.push(c) }
+        for c in icc { file.push(c) }
+        for i: u64 in 2..jpeg.len() { file.push(jpeg[i]) }
+        assert jpegProfile(file.view_of()).len() == icc.len()
+        let pixels: Vec<u8> = [120, 160, 90, 255]
+        applyProfile(jpegProfile(file.view_of()).view_of(), mut pixels[..])
+        let expected: Vec<u8> = [99, 161, 85, 255]
+        for i: u64 in 0..4 { assert pixels[i].to_i64() - expected[i].to_i64() <= 1 && expected[i].to_i64() - pixels[i].to_i64() <= 1 }
+    }
+}

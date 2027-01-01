@@ -1,0 +1,493 @@
+// Filtered environment maps. Ports of three r188 PMREMGenerator, PMREMUtils, CubeMapGenerator, BackgroundBlurGenerator and
+// CubeRenderTarget. See ../core/LICENSE-three.
+namespace three
+
+// Smaller inputs become larger, so that every map has enough mip levels.
+priv const PMREM_SIZE: u32 = 256
+// Log2 of the face size of the roughest mip level.
+priv const PMREM_LAST: u32 = 3
+priv const BLUR_SAMPLES: u32 = 20
+priv const GGX_SAMPLES: u32 = 256
+priv const INTEGRATION_SIZE: u32 = 16
+priv const INTEGRATION_LEVELS: u32 = 3
+priv const GOLDEN_ANGLE: f64 = 2.399963229728653
+
+// A material that draws a cube map from another map. `place` is its texture, and `values` are its numbers.
+@derive(Copy) priv struct CubePass { material: Material, place: u32, values: [tsl.Node; 4] }
+priv fn cubePass(name: str, cube: bool, make: (tsl.Node, [tsl.Node; 4]) -> tsl.Node from { make }) -> CubePass {
+    let map = tsl.textureSlot(if cube { CubeTexture.new() } else { Texture.new() })
+    let values = [tsl.uniform(0f64), tsl.uniform(0f64), tsl.uniform(0f64), tsl.uniform(0f64)]
+    let material = NodeMaterial.new()
+    material.setName(name)
+    material.setFragmentNode(.Some(make(map.0, values)))
+    material.setSide(BackSide)
+    material.setBlending(NoBlending)
+    material.setDepthTest(false)
+    material.setDepthWrite(false)
+    CubePass { material, place: map.1, values }
+}
+// Two directions across a direction.
+priv fn across(direction: tsl.Node) -> [tsl.Node; 2] {
+    let up = tsl.select(direction.z().abs().lessThan(0.999f64), tsl.vec3(0f64, tsl.float(0f64), tsl.float(1f64)), tsl.vec3(1f64, tsl.float(0f64), tsl.float(0f64)))
+    let tangent = tsl.normalize(tsl.cross(up, direction)).toVar()
+    [tangent, tsl.cross(direction, tangent).toVar()]
+}
+priv fn range(start: tsl.Node, end: tsl.Node, condition: str = "<") -> tsl.LoopRange { tsl.LoopRange { start, end, type: "int", condition: condition.clone() } }
+// The texel of a face of the source, without the length 1.
+priv fn faceDirection(face: tsl.Node, at: tsl.Node) -> tsl.Node {
+    tsl.select(face.equal(tsl.int(0u32)), tsl.vec3(1f64, at.x(), at.y()), tsl.select(face.equal(tsl.int(1u32)), tsl.vec3(at.x(), tsl.float(1f64), at.y()), tsl.vec3(at, tsl.float(1f64)))).toVar()
+}
+priv fn copyCubePass() -> CubePass { cubePass("PMREM / Cube Map", true, { map, _values => map.sample(tsl.positionWorldDirection()).level(0f64) }) }
+priv fn equirectPass() -> CubePass {
+    cubePass("PMREM / Equirect", false, { map, _values => tsl.Fn({ _ =>
+        // Four samples in a pixel keep small, bright parts.
+        let direction = tsl.positionWorldDirection().toVar()
+        let dx = tsl.dFdx(direction).mul(0.25f64).toVar()
+        let dy = tsl.dFdy(direction).mul(0.25f64).toVar()
+        let color = map.sample(tsl.equirectUV(direction.sub(dx).sub(dy).normalize())).level(0f64).xyz()
+            .add(map.sample(tsl.equirectUV(direction.add(dx).sub(dy).normalize())).level(0f64).xyz())
+            .add(map.sample(tsl.equirectUV(direction.sub(dx).add(dy).normalize())).level(0f64).xyz())
+            .add(map.sample(tsl.equirectUV(direction.add(dx).add(dy).normalize())).level(0f64).xyz())
+        tsl.vec4(color.mul(0.25f64), tsl.float(1f64))
+    }).call() })
+}
+// r188 sphericalGaussianBlur: samples on a golden angle spiral. Value 0 is sigma.
+priv fn spiralPass() -> CubePass {
+    cubePass("PMREM / Blur", true, { map, values => tsl.Fn({ _ =>
+        let sigma = values[0]
+        let out = tsl.positionWorldDirection().toVar()
+        let sides = across(out)
+        let widest = sigma.mul(3f64).min(std.f64.PI)
+        let cut = oneMinus(tsl.exp(widest.mul(widest).mul(-0.5f64).div(sigma.mul(sigma)))).toVar()
+        let color = tsl.vec3(0f64).toVar()
+        let sum = tsl.float(0f64).toVar()
+        tsl.Loop(range(tsl.int(0u32), tsl.int(BLUR_SAMPLES))) { i =>
+            let part = tsl.float(i).add(0.5f64).div(BLUR_SAMPLES.to_f64())
+            let theta = sigma.mul(tsl.log(oneMinus(part.mul(cut))).mul(-2f64).sqrt()).toVar()
+            let phi = tsl.float(i).mul(GOLDEN_ANGLE).toVar()
+            let offset = sides[0].mul(phi.cos()).add(sides[1].mul(phi.sin()))
+            let weight = theta.sin().div(theta).toVar()
+            color.addAssign(map.sample(out.mul(theta.cos()).add(offset.mul(theta.sin()))).level(0f64).xyz().mul(weight))
+            sum.addAssign(weight)
+        }
+        tsl.vec4(color.div(sum), tsl.float(1f64))
+    }).call() })
+}
+priv fn swapped(bits: tsl.Node, low: u32, high: u32, by: u32) -> tsl.Node {
+    bits.bitAnd(number(low)).shiftLeft(number(by)).bitOr(bits.bitAnd(number(high)).shiftRight(number(by)))
+}
+// r188 ggxConvolution. Each sample reads the mip level of its solid angle. Value 0 is the roughness and value 1 the bias of the level.
+priv fn ggxPass() -> CubePass {
+    cubePass("PMREM / GGX", true, { map, values => tsl.Fn({ _ =>
+        let n = tsl.positionWorldDirection().toVar()
+        let color = tsl.vec3(0f64).toVar()
+        tsl.If(values[0].lessThan(0.001f64)) { => color.assign(map.sample(n).level(0f64).xyz()) }.Else { =>
+            let alpha = values[0].mul(values[0]).toVar()
+            let square = alpha.mul(alpha).toVar()
+            let sides = across(n)
+            let sum = tsl.float(0f64).toVar()
+            tsl.Loop(upTo(number(0), number(GGX_SAMPLES))) { i =>
+                let bits = i.toVar()
+                bits.assign(bits.shiftLeft(number(16)).bitOr(bits.shiftRight(number(16))))
+                bits.assign(swapped(bits, 0x55555555, 0xAAAAAAAA, 1))
+                bits.assign(swapped(bits, 0x33333333, 0xCCCCCCCC, 2))
+                bits.assign(swapped(bits, 0x0F0F0F0F, 0xF0F0F0F0, 4))
+                bits.assign(swapped(bits, 0x00FF00FF, 0xFF00FF00, 8))
+                let x = tsl.float(i).div(GGX_SAMPLES.to_f64()).toVar()
+                let phi = tsl.float(bits).mul(2.3283064365386963e-10f64).mul(2.0*std.f64.PI).toVar()
+                let inverse = tsl.div(1f64, oneMinus(x).add(square.mul(x))).toVar()
+                let dotNL = oneMinus(x).sub(square.mul(x)).mul(inverse).toVar()
+                tsl.If(dotNL.greaterThan(0f64)) { =>
+                    let slope = alpha.mul(2f64).mul(x.mul(oneMinus(x)).sqrt()).mul(inverse)
+                    let toward = n.mul(dotNL).add(sides[0].mul(phi.cos()).add(sides[1].mul(phi.sin())).mul(slope)).toVar()
+                    let level = tsl.log2(square.mul(inverse)).add(values[1]).max(0f64)
+                    color.addAssign(map.sample(toward).level(level).xyz().mul(dotNL))
+                    sum.addAssign(dotNL)
+                }
+            }
+            color.divAssign(sum)
+        }
+        tsl.vec4(color, tsl.float(1f64))
+    }).call() })
+}
+// r188 ggxIntegration: every texel of a small mip level. Values: the roughness, the level, and the size of the level, which is a
+// uniform so that the GPU compiler does not unroll the loops.
+priv fn integrationPass() -> CubePass {
+    cubePass("PMREM / Integration", true, { map, values => tsl.Fn({ _ =>
+        let n = tsl.positionWorldDirection().toVar()
+        let alpha = values[0].mul(values[0]).toVar()
+        let square = alpha.mul(alpha).toVar()
+        let size = tsl.int(values[2]).toVar()
+        let texel = tsl.div(2f64, values[2]).toVar()
+        let color = tsl.vec3(0f64).toVar()
+        let sum = tsl.float(0f64).toVar()
+        tsl.Loop(range(tsl.int(0u32), tsl.int(3u32))) { face => tsl.Loop(range(tsl.int(0u32), size)) { y => tsl.Loop(range(tsl.int(0u32), size)) { x =>
+            let at = tsl.vec2(tsl.float(x), tsl.float(y)).add(0.5f64).mul(texel).sub(1f64).toVar()
+            let toward = faceDirection(face, at)
+            let near = tsl.inverseSqrt(at.dot(at).add(1f64)).toVar()
+            let dotNL = n.dot(toward).toVar()
+            // Only one of two opposite texels is in front of the surface.
+            toward.mulAssign(tsl.select(dotNL.lessThan(0f64), tsl.float(-1f64), tsl.float(1f64)))
+            dotNL.assign(dotNL.abs().mul(near))
+            let d = square.add(1f64).add(square.sub(1f64).mul(dotNL)).toVar()
+            let weight = dotNL.mul(near).mul(near).mul(near).div(d.mul(d)).toVar()
+            color.addAssign(map.sample(toward).level(values[1]).xyz().mul(weight))
+            sum.addAssign(weight)
+        } } }
+        tsl.vec4(color.div(sum), tsl.float(1f64))
+    }).call() })
+}
+
+// ---------- the box that all these passes draw ----------
+priv struct CubeMapper { camera: Object3D, box: Object3D, cube: Option<CubePass> = .None, flat: Option<CubePass> = .None }
+priv fn openCubeMapper() -> CubeMapper { CubeMapper { camera: CubeCamera.new(1.0, 10.0, RenderTarget { id: 0 }), box: Mesh.new(BoxGeometry.new(5.0, 5.0, 5.0), .Some(NodeMaterial.new())) } }
+priv fn CubeMapper.render(m: CubeMapper, mut r: WebGPURenderer, target: RenderTarget, level: u32, pass: CubePass) {
+    m.box.setMaterial(pass.material)
+    m.camera.setRenderTarget(target)
+    m.camera.setActiveMipmapLevel(level.to_f64())
+    CubeCamera.update(m.camera, mut r, m.box)
+}
+priv fn isCubeMapping(texture: Texture) -> bool { texture.mapping() == CubeReflectionMapping || texture.mapping() == CubeRefractionMapping }
+priv fn CubeMapper.copyMap(mut m: CubeMapper, mut r: WebGPURenderer, texture: Texture, target: RenderTarget) {
+    let cube = isCubeMapping(texture)
+    if cube && m.cube is .None { m.cube = .Some(copyCubePass()) }
+    if !cube && m.flat is .None { m.flat = .Some(equirectPass()) }
+    if (if cube { m.cube } else { m.flat }) is .Some(pass) {
+        tsl.setTextureSlot(pass.place, texture)
+        m.render(mut r, target, 0, pass)
+    }
+}
+priv fn dropPass(pass: Option<CubePass>) { if pass is .Some(p) { p.material.dispose() } }
+priv fn CubeMapper.close(m: CubeMapper) {
+    dropPass(m.cube)
+    dropPass(m.flat)
+    m.box.geometry().dispose()
+}
+priv fn filteredTarget(size: u32, mipmaps: bool, depth: bool) -> RenderTarget {
+    CubeRenderTarget.new(size, RenderTargetOptions { minFilter: LinearMipmapLinearFilter, generateMipmaps: mipmaps, type: .Some(HalfFloatType), colorSpace: .Some(LinearSRGBColorSpace), depthBuffer: depth })
+}
+
+// ---------- PMREMGenerator ----------
+pub struct PMREMOptions { size: u32 = 256, position: Vector3 = Vector3 { x: 0.0, y: 0.0, z: 0.0 }, renderTarget: Option<RenderTarget> = .None }
+@derive(Copy, Eq) pub struct PMREMGenerator { id: u64 }
+priv struct PMREMData { size: u32 = 0, source: Option<RenderTarget> = .None, mapper: CubeMapper, blur: Option<CubePass> = .None, ggx: Option<CubePass> = .None, integration: Option<CubePass> = .None }
+priv fn pmremData(g: PMREMGenerator) -> std.web.Ref<PMREMData> { std.web.Ref.from_id<PMREMData>(g.id) }
+
+pub fn PMREMGenerator.new(renderer: WebGPURenderer) -> PMREMGenerator {
+    let _ = renderer
+    PMREMGenerator { id: std.web.Ref.new(PMREMData { mapper: openCubeMapper() }).id() }
+}
+// The app owns the renderer as a value in Blood, so the methods that draw take it.
+pub fn PMREMGenerator.fromScene(g: PMREMGenerator, mut renderer: WebGPURenderer, scene: Object3D, sigma: f64 = 0.0, near: f64 = 0.1, far: f64 = 100.0, options: PMREMOptions = PMREMOptions {}) -> RenderTarget {
+    pmremData(g).edit { d =>
+        d.fit(options.size)
+        let target = options.renderTarget ?? d.openMap()
+        let source = d.sourceMap(true)
+        if sigma > 0.0 { source.texture().setMipmapsAutoUpdate(false) }
+        // Clears each face, also when the app turned that off.
+        let clears = [renderer.autoClear, renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil]
+        renderer.autoClear = true
+        renderer.autoClearColor = true
+        renderer.autoClearDepth = true
+        renderer.autoClearStencil = true
+        let bare = hasState(scene, SCENE) && !hasBackground(scene)
+        if bare { scene.setBackground(.Some(.Color { color: renderer.clear.back })) }
+        let camera = CubeCamera.new(near, far, source)
+        camera.position().put(options.position)
+        CubeCamera.update(camera, mut renderer, scene)
+        renderer.autoClear = clears[0]
+        renderer.autoClearColor = clears[1]
+        renderer.autoClearDepth = clears[2]
+        renderer.autoClearStencil = clears[3]
+        if bare { scene.setBackground(.None) }
+        if sigma > 0.0 {
+            source.texture().setMipmapsAutoUpdate(true)
+            d.soften(mut renderer, target, sigma)
+        }
+        d.filter(mut renderer, target)
+        target
+    }
+}
+pub fn PMREMGenerator.fromEquirectangular(g: PMREMGenerator, mut renderer: WebGPURenderer, equirectangular: Texture, renderTarget: Option<RenderTarget> = .None) -> RenderTarget { g.fromTexture(mut renderer, equirectangular, renderTarget) }
+pub fn PMREMGenerator.fromCubemap(g: PMREMGenerator, mut renderer: WebGPURenderer, cubemap: Texture, renderTarget: Option<RenderTarget> = .None) -> RenderTarget { g.fromTexture(mut renderer, cubemap, renderTarget) }
+// r188 waits for the start of the GPU in these. Here the GPU is ready before the app starts.
+pub fn PMREMGenerator.fromSceneAsync(g: PMREMGenerator, mut renderer: WebGPURenderer, scene: Object3D, sigma: f64 = 0.0, near: f64 = 0.1, far: f64 = 100.0, options: PMREMOptions = PMREMOptions {}) -> RenderTarget { g.fromScene(mut renderer, scene, sigma, near, far, options) }
+pub fn PMREMGenerator.fromEquirectangularAsync(g: PMREMGenerator, mut renderer: WebGPURenderer, equirectangular: Texture, renderTarget: Option<RenderTarget> = .None) -> RenderTarget { g.fromTexture(mut renderer, equirectangular, renderTarget) }
+pub fn PMREMGenerator.fromCubemapAsync(g: PMREMGenerator, mut renderer: WebGPURenderer, cubemap: Texture, renderTarget: Option<RenderTarget> = .None) -> RenderTarget { g.fromTexture(mut renderer, cubemap, renderTarget) }
+fn PMREMGenerator.fromTexture(g: PMREMGenerator, mut renderer: WebGPURenderer, texture: Texture, renderTarget: Option<RenderTarget>) -> RenderTarget {
+    pmremData(g).edit { d =>
+        d.fit(if isCubeMapping(texture) { texture.image().width() } else { texture.image().width()/4 })
+        let target = renderTarget ?? d.openMap()
+        let source = d.sourceMap(false)
+        d.mapper.copyMap(mut renderer, texture, source)
+        d.filter(mut renderer, target)
+        target
+    }
+}
+pub fn PMREMGenerator.compileCubemapShader(g: PMREMGenerator, mut renderer: WebGPURenderer) {
+    pmremData(g).edit { d =>
+        if d.mapper.cube is .None { d.mapper.cube = .Some(copyCubePass()) }
+        if d.mapper.cube is .Some(pass) { d.mapper.box.setMaterial(pass.material) }
+        renderer.compile(d.mapper.box, d.mapper.camera.children().at(0))
+    }
+}
+pub fn PMREMGenerator.compileEquirectangularShader(g: PMREMGenerator, mut renderer: WebGPURenderer) {
+    pmremData(g).edit { d =>
+        if d.mapper.flat is .None { d.mapper.flat = .Some(equirectPass()) }
+        if d.mapper.flat is .Some(pass) { d.mapper.box.setMaterial(pass.material) }
+        renderer.compile(d.mapper.box, d.mapper.camera.children().at(0))
+    }
+}
+pub fn PMREMGenerator.dispose(g: PMREMGenerator) {
+    pmremData(g).edit { d =>
+        if d.source is .Some(source) { source.dispose() }
+        dropPass(d.blur)
+        dropPass(d.ggx)
+        dropPass(d.integration)
+        d.mapper.close()
+        d.source = .None
+        d.blur = .None
+        d.ggx = .None
+        d.integration = .None
+        d.mapper = openCubeMapper()
+    }
+}
+pub fn PMREMGenerator.lodToRoughness(lod: f64, maxLod: f64) -> f64 { if maxLod > 0.0 { 1.0-std.f64.sqrt(1.0-lod/maxLod) } else { 0.0 } }
+
+priv fn PMREMData.fit(mut d: PMREMData, size: u32) { d.size = std.num.max(PMREM_SIZE, MathUtils.floorPowerOfTwo(size.to_f64()).to_u32()) }
+priv fn PMREMData.last(d: PMREMData) -> u32 { std.f64.log2(d.size.to_f64()).to_u32()-PMREM_LAST }
+priv fn PMREMData.openMap(d: PMREMData) -> RenderTarget {
+    let target = filteredTarget(d.size, false, false)
+    let texture = target.texture()
+    texture.setMipmaps([Mipmap { width: d.size >> level, height: d.size >> level } for level in 0..d.last()+1])
+    texture.setName("PMREM")
+    texture.setIsPMREMTexture(true)
+    target
+}
+priv fn PMREMData.sourceMap(mut d: PMREMData, depth: bool) -> RenderTarget {
+    if d.source is .Some(known) {
+        if known.width() == d.size && (!depth || known.depthBuffer()) { return known }
+        known.dispose()
+    }
+    let made = filteredTarget(d.size, true, depth)
+    d.source = .Some(made)
+    made
+}
+// r188 _applyPMREM.
+priv fn PMREMData.filter(mut d: PMREMData, mut r: WebGPURenderer, target: RenderTarget) {
+    if d.ggx is .None {
+        d.ggx = .Some(ggxPass())
+        d.integration = .Some(integrationPass())
+    }
+    let last = d.last()
+    let size = std.f64.log2(d.size.to_f64())
+    if d.ggx is .Some(ggx) && d.integration is .Some(integration) && d.source is .Some(source) {
+        tsl.setTextureSlot(ggx.place, source.texture())
+        tsl.setTextureSlot(integration.place, source.texture())
+        integration.values[1].setValue(size-std.f64.log2(INTEGRATION_SIZE.to_f64()))
+        integration.values[2].setValue(INTEGRATION_SIZE.to_f64())
+        for level: u32 in 0..last+1 {
+            let roughness = PMREMGenerator.lodToRoughness(level.to_f64(), last.to_f64())
+            if level+INTEGRATION_LEVELS > last {
+                integration.values[0].setValue(roughness)
+                d.mapper.render(mut r, target, level, integration)
+            } else {
+                ggx.values[0].setValue(roughness)
+                ggx.values[1].setValue(if roughness > 0.0 { size+0.5*std.f64.log2(6.0/(GGX_SAMPLES.to_f64()*std.f64.pow(roughness, 4.0)))+0.5 } else { 0.0 })
+                d.mapper.render(mut r, target, level, ggx)
+            }
+        }
+    }
+}
+// r188 _blur: half of the variance in each of two passes.
+priv fn PMREMData.soften(mut d: PMREMData, mut r: WebGPURenderer, target: RenderTarget, sigma: f64) {
+    if d.blur is .None { d.blur = .Some(spiralPass()) }
+    if d.blur is .Some(blur) && d.source is .Some(source) {
+        blur.values[0].setValue(std.f64.min(sigma, std.f64.PI)/std.f64.sqrt(2.0))
+        tsl.setTextureSlot(blur.place, source.texture())
+        d.mapper.render(mut r, target, 0, blur)
+        tsl.setTextureSlot(blur.place, target.texture())
+        d.mapper.render(mut r, source, 0, blur)
+    }
+}
+
+// ---------- BackgroundBlurGenerator ----------
+priv const BLUR_SIZE: u32 = 256
+@derive(Copy, Eq) pub struct BackgroundBlurGenerator { id: u64 }
+priv struct BackBlurData { mapper: CubeMapper, source: Option<RenderTarget> = .None, pass: Option<CubePass> = .None }
+priv fn backBlurData(g: BackgroundBlurGenerator) -> std.web.Ref<BackBlurData> { std.web.Ref.from_id<BackBlurData>(g.id) }
+pub fn BackgroundBlurGenerator.new(renderer: WebGPURenderer) -> BackgroundBlurGenerator {
+    let _ = renderer
+    BackgroundBlurGenerator { id: std.web.Ref.new(BackBlurData { mapper: openCubeMapper() }).id() }
+}
+pub fn BackgroundBlurGenerator.fromTexture(g: BackgroundBlurGenerator, mut renderer: WebGPURenderer, texture: Texture, blurriness: f64, renderTarget: Option<RenderTarget> = .None) -> RenderTarget {
+    // One ninth of blurriness is a sigma of 0.9 degrees, and each further ninth doubles it.
+    let t = blurriness*9.0-1.0
+    let sigma = (if t < 0.0 { std.f64.max(t+1.0, 0.0) } else { std.f64.pow(2.0, t) })/64.0
+    // A wide blur needs a small result, where sigma is 1.5 to 3 texels.
+    let size = std.f64.min(std.f64.max(MathUtils.floorPowerOfTwo(6.0/sigma), 16.0), BLUR_SIZE.to_f64())
+    let sourceSize = std.f64.min(2.0*size, BLUR_SIZE.to_f64())
+    let spacing = 2.0/sourceSize
+    let texel = 2.0/size
+    // Without the variance that the filters of both maps add.
+    let baked = std.f64.max(std.f64.sqrt(std.f64.max(sigma*sigma-texel*texel/3.0-spacing*spacing/6.0, 0.0)), 0.25*texel)
+    let target = renderTarget
+    if target is .Some(old) && old.width() != size.to_u32() { old.dispose(); target = .None }
+    let result = target ?? filteredTarget(size.to_u32(), false, false)
+    result.texture().setMinFilter(LinearFilter)
+    backBlurData(g).edit { d =>
+        let mrt = renderer.getMRT()
+        renderer.setMRT(.None)
+        let detail = if isCubeMapping(texture) { texture.image().width() } else { texture.image().width()/8 }
+        let wide = std.num.min(std.num.max(MathUtils.floorPowerOfTwo(std.num.max(detail, 1).to_f64()).to_u32(), BLUR_SIZE), 2*BLUR_SIZE)
+        if d.source is .Some(known) && known.width() != wide { known.dispose(); d.source = .None }
+        let source = d.source ?? filteredTarget(wide, true, false)
+        d.source = .Some(source)
+        d.mapper.copyMap(mut renderer, texture, source)
+        if d.pass is .None { d.pass = .Some(gaussianPass()) }
+        if d.pass is .Some(pass) {
+            tsl.setTextureSlot(pass.place, source.texture())
+            pass.values[0].setValue(-0.5/(baked*baked))
+            pass.values[1].setValue(std.f64.log2(wide.to_f64()/sourceSize))
+            pass.values[2].setValue(sourceSize)
+            pass.values[3].setValue(if size > 16.0 { std.f64.ceil(4.0*baked/spacing) } else { 0.0 })
+            d.mapper.render(mut renderer, result, 0, pass)
+        }
+        renderer.setMRT(mrt)
+    }
+    result
+}
+pub fn BackgroundBlurGenerator.dispose(g: BackgroundBlurGenerator) {
+    backBlurData(g).edit { d =>
+        if d.source is .Some(source) { source.dispose() }
+        dropPass(d.pass)
+        d.mapper.close()
+        d.source = .None
+        d.pass = .None
+        d.mapper = openCubeMapper()
+    }
+}
+// The texels of a cube map are smaller at the edges of a face, so that a sample there reads a coarser level.
+priv fn tapAt(map: tsl.Node, tap: tsl.Node, level: tsl.Node) -> tsl.Node {
+    let a = tap.abs().toVar()
+    let m = tsl.max(tsl.max(a.x(), a.y()), a.z()).toVar()
+    map.sample(tap).level(tsl.select(m.lessThan(1f64), level.sub(tsl.log2(m).mul(2f64)), level)).xyz()
+}
+// Values: the falloff, the mip level of the source, its size at that level, and the radius in texels, or 0 for a wide blur.
+priv fn gaussianPass() -> CubePass {
+    cubePass("Background Blur / Gaussian", true, { map, values => tsl.Fn({ _ =>
+        let falloff = values[0]
+        let level = values[1]
+        let size = tsl.int(values[2]).toVar()
+        let radius = tsl.int(values[3]).toVar()
+        let direction = tsl.positionWorldDirection().toVar()
+        let spacing = tsl.div(2f64, values[2]).toVar()
+        let color = tsl.vec3(0f64).toVar()
+        let sum = tsl.float(0f64).toVar()
+        tsl.If(radius.greaterThan(tsl.int(0u32))) { =>
+            let sides = across(direction)
+            let square = radius.mul(radius).toVar()
+            tsl.Loop(range(tsl.int(0u32).sub(radius), radius, "<=")) { i =>
+                let last = tsl.int(tsl.float(square.sub(i.mul(i))).add(0.5f64).sqrt()).toVar()
+                let ox = tsl.float(i).mul(spacing).toVar()
+                let row = direction.add(sides[0].mul(ox)).toVar()
+                tsl.Loop(range(tsl.int(0u32), last, "<=")) { j =>
+                    let oy = tsl.float(j).mul(spacing).toVar()
+                    let far = ox.mul(ox).add(oy.mul(oy)).toVar()
+                    let theta = tsl.atan(far.sqrt()).toVar()
+                    let near = tsl.inverseSqrt(far.add(1f64)).toVar()
+                    let weight = tsl.exp(falloff.mul(theta.mul(theta))).mul(near.mul(near).mul(near)).toVar()
+                    let up = sides[1].mul(oy).toVar()
+                    color.addAssign(tapAt(map, row.add(up).toVar(), level).mul(weight))
+                    sum.addAssign(weight)
+                    tsl.If(j.greaterThan(tsl.int(0u32))) { =>
+                        color.addAssign(tapAt(map, row.sub(up).toVar(), level).mul(weight))
+                        sum.addAssign(weight)
+                    }
+                }
+            }
+        }.Else { =>
+            // A wide blur reads each texel of the source and its opposite.
+            tsl.Loop(range(tsl.int(0u32), tsl.int(3u32))) { face => tsl.Loop(range(tsl.int(0u32), size)) { y => tsl.Loop(range(tsl.int(0u32), size)) { x =>
+                let toward = faceDirection(face, tsl.vec2(tsl.float(x), tsl.float(y)).add(0.5f64).mul(spacing).sub(1f64).toVar())
+                let far = toward.dot(toward).toVar()
+                let solid = tsl.inverseSqrt(far.mul(far).mul(far)).toVar()
+                let theta = tsl.acos(direction.dot(toward.mul(tsl.inverseSqrt(far))).max(-1f64).min(1f64)).toVar()
+                let weight = tsl.exp(falloff.mul(theta.mul(theta))).mul(solid).toVar()
+                color.addAssign(map.sample(toward).level(level).xyz().mul(weight))
+                sum.addAssign(weight)
+                theta.assign(tsl.sub(std.f64.PI, theta))
+                weight.assign(tsl.exp(falloff.mul(theta.mul(theta))).mul(solid))
+                color.addAssign(map.sample(toward.mul(-1f64)).level(level).xyz().mul(weight))
+                sum.addAssign(weight)
+            } } }
+        }
+        tsl.vec4(color.div(sum), tsl.float(1f64))
+    }).call() })
+}
+// A sample past the edge of a face continues in its plane. `on` has the axis of the face and its side.
+priv fn faceTap(map: tsl.Node, on: [tsl.Node; 3], x: tsl.Node, y: tsl.Node) -> tsl.Node {
+    let u = x.mul(2f64).sub(1f64)
+    let v = y.mul(2f64).sub(1f64)
+    map.sample(tsl.select(on[0], tsl.vec3(on[2], u, v), tsl.select(on[1], tsl.vec3(u, v, on[2]), tsl.vec3(v, on[2], u)))).level(0f64).xyz()
+}
+// r188 cubeTextureBicubic: the cubic weights as two linear samples for each axis.
+priv fn cubicAt(map: tsl.Node, along: tsl.Node) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let direction = along.toVar()
+        let a = direction.abs().toVar()
+        let onX = a.x().greaterThan(tsl.max(a.y(), a.z())).toVar()
+        let onZ = a.z().greaterThan(a.y()).toVar()
+        let d = direction.div(tsl.max(tsl.max(a.x(), a.y()), a.z())).toVar()
+        let side = tsl.select(onX, d.x(), tsl.select(onZ, d.z(), d.y())).toVar()
+        let at = tsl.select(onX, tsl.vec2(d.y(), d.z()), tsl.select(onZ, tsl.vec2(d.x(), d.y()), tsl.vec2(d.z(), d.x()))).mul(0.5f64).add(0.5f64).toVar()
+        let size = tsl.float(tsl.textureSize(map).x()).toVar()
+        let p = at.mul(size).sub(0.5f64).toVar()
+        let i = tsl.floor(p).toVar()
+        let f = p.sub(i).toVar()
+        let s1 = f.mul(f.mul(f.mul(-2f64).add(3f64)).add(3f64)).add(1f64).div(6f64).toVar()
+        let s0 = oneMinus(s1).toVar()
+        let q = oneMinus(f).toVar()
+        let t0 = i.add(0.5f64).sub(q.mul(q).mul(q).div(s0.mul(6f64))).div(size).toVar()
+        let t1 = i.add(1.5f64).add(f.mul(f).mul(f).div(s1.mul(6f64))).div(size).toVar()
+        let on = [onX, onZ, side]
+        tsl.mix(tsl.mix(faceTap(map, on, t0.x(), t0.y()), faceTap(map, on, t1.x(), t0.y()), s1.x()), tsl.mix(faceTap(map, on, t0.x(), t1.y()), faceTap(map, on, t1.x(), t1.y()), s1.x()), s1.y())
+    }).call()
+}
+
+// ---------- CubeRenderTarget ----------
+pub fn RenderTarget.fromEquirectangularTexture(t: RenderTarget, mut renderer: WebGPURenderer, texture: Texture) -> RenderTarget {
+    let filter = texture.minFilter()
+    let mipmaps = texture.generateMipmaps()
+    texture.setGenerateMipmaps(true)
+    let own = t.texture()
+    own.setType(texture.type())
+    own.setColorSpace(texture.colorSpace())
+    own.setGenerateMipmaps(true)
+    own.setMinFilter(filter)
+    own.setMagFilter(texture.magFilter())
+    let material = NodeMaterial.new()
+    material.setColorNode(.Some(tsl.texture(texture, tsl.equirectUV(tsl.positionWorldDirection()), tsl.float(0f64))))
+    material.setSide(BackSide)
+    material.setBlending(NoBlending)
+    let box = Mesh.new(BoxGeometry.new(5.0, 5.0, 5.0), .Some(material))
+    // The poles stay sharp.
+    if filter == LinearMipmapLinearFilter { texture.setMinFilter(LinearFilter) }
+    let mrt = renderer.getMRT()
+    renderer.setMRT(.None)
+    CubeCamera.update(CubeCamera.new(1.0, 10.0, t), mut renderer, box)
+    renderer.setMRT(mrt)
+    texture.setMinFilter(filter)
+    texture.setGenerateMipmaps(mipmaps)
+    box.geometry().dispose()
+    material.dispose()
+    t
+}
+pub fn RenderTarget.clear(t: RenderTarget, mut renderer: WebGPURenderer, color: bool = true, depth: bool = true, stencil: bool = true) {
+    let into = renderer.getRenderTarget()
+    for face: u32 in 0..6 {
+        renderer.setRenderTarget(.Some(t), face)
+        renderer.clear(color, depth, stencil)
+    }
+    renderer.setRenderTarget(into)
+}

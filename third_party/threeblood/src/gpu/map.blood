@@ -1,0 +1,185 @@
+namespace three.gpu
+
+// The r188 constants as WebGPU values, from src/renderers/webgpu/utils of three.js.
+// An empty text means that r188 reports the value as not supported.
+
+pub fn blendFactor(blend: u32) -> str {
+    if blend == three.ZeroFactor { "zero" }
+    else if blend == three.OneFactor { "one" }
+    else if blend == three.SrcColorFactor { "src" }
+    else if blend == three.OneMinusSrcColorFactor { "one-minus-src" }
+    else if blend == three.SrcAlphaFactor { "src-alpha" }
+    else if blend == three.OneMinusSrcAlphaFactor { "one-minus-src-alpha" }
+    else if blend == three.DstColorFactor { "dst" }
+    else if blend == three.OneMinusDstColorFactor { "one-minus-dst" }
+    else if blend == three.DstAlphaFactor { "dst-alpha" }
+    else if blend == three.OneMinusDstAlphaFactor { "one-minus-dst-alpha" }
+    else if blend == three.SrcAlphaSaturateFactor { "src-alpha-saturated" }
+    // WebGPU has no factor for the constant alpha.
+    else if blend == three.ConstantColorFactor || blend == three.ConstantAlphaFactor { "constant" }
+    else if blend == three.OneMinusConstantColorFactor || blend == three.OneMinusConstantAlphaFactor { "one-minus-constant" }
+    else { "" }
+}
+
+pub fn blendOperation(blendEquation: u32) -> str {
+    if blendEquation == three.AddEquation { "add" }
+    else if blendEquation == three.SubtractEquation { "subtract" }
+    else if blendEquation == three.ReverseSubtractEquation { "reverse-subtract" }
+    else if blendEquation == three.MinEquation { "min" }
+    else if blendEquation == three.MaxEquation { "max" }
+    else { "" }
+}
+
+// The factors of CustomBlending. WebGPU wants "one" for min and max.
+pub fn blendComponent(blendSrc: u32, blendDst: u32, blendEquation: u32) -> BlendComponent {
+    let operation = blendOperation(blendEquation)
+    if operation == "min" || operation == "max" { return BlendComponent { srcFactor: "one", dstFactor: "one", operation } }
+    BlendComponent { srcFactor: blendFactor(blendSrc), dstFactor: blendFactor(blendDst), operation }
+}
+
+priv fn blend(srcRGB: str, dstRGB: str, srcAlpha: str, dstAlpha: str) -> Option<BlendState> {
+    .Some(BlendState { color: BlendComponent { srcFactor: srcRGB.clone(), dstFactor: dstRGB.clone() },
+        alpha: BlendComponent { srcFactor: srcAlpha.clone(), dstFactor: dstAlpha.clone() } })
+}
+// The state of a blending constant except CustomBlending. None also for the two that need premultiplied alpha.
+pub fn blending(blending: u32, premultipliedAlpha: bool) -> Option<BlendState> {
+    if blending == three.NormalBlending {
+        blend(if premultipliedAlpha { "one" } else { "src-alpha" }, "one-minus-src-alpha", "one", "one-minus-src-alpha")
+    } else if blending == three.AdditiveBlending {
+        blend(if premultipliedAlpha { "one" } else { "src-alpha" }, "one", "one", "one")
+    } else if blending == three.SubtractiveBlending && premultipliedAlpha {
+        blend("zero", "one-minus-src", "zero", "one")
+    } else if blending == three.MultiplyBlending && premultipliedAlpha {
+        blend("dst", "one-minus-src-alpha", "zero", "one")
+    } else { .None }
+}
+
+pub fn depthCompare(depthFunc: u32) -> str {
+    if depthFunc == three.NeverDepth { "never" }
+    else if depthFunc == three.AlwaysDepth { "always" }
+    else if depthFunc == three.LessDepth { "less" }
+    else if depthFunc == three.LessEqualDepth { "less-equal" }
+    else if depthFunc == three.EqualDepth { "equal" }
+    else if depthFunc == three.GreaterEqualDepth { "greater-equal" }
+    else if depthFunc == three.GreaterDepth { "greater" }
+    else if depthFunc == three.NotEqualDepth { "not-equal" }
+    else { "" }
+}
+
+// The *StencilFunc and *Compare constants have the same values.
+pub fn compare(compareFunction: u32) -> str {
+    if compareFunction == three.NeverCompare { "never" }
+    else if compareFunction == three.LessCompare { "less" }
+    else if compareFunction == three.EqualCompare { "equal" }
+    else if compareFunction == three.LessEqualCompare { "less-equal" }
+    else if compareFunction == three.GreaterCompare { "greater" }
+    else if compareFunction == three.NotEqualCompare { "not-equal" }
+    else if compareFunction == three.GreaterEqualCompare { "greater-equal" }
+    else if compareFunction == three.AlwaysCompare { "always" }
+    else { "" }
+}
+
+pub fn stencilOperation(op: u32) -> str {
+    if op == three.KeepStencilOp { "keep" }
+    else if op == three.ZeroStencilOp { "zero" }
+    else if op == three.ReplaceStencilOp { "replace" }
+    else if op == three.InvertStencilOp { "invert" }
+    else if op == three.IncrementStencilOp { "increment-clamp" }
+    else if op == three.DecrementStencilOp { "decrement-clamp" }
+    else if op == three.IncrementWrapStencilOp { "increment-wrap" }
+    else if op == three.DecrementWrapStencilOp { "decrement-wrap" }
+    else { "" }
+}
+
+// r188 culls the back face and turns the winding for BackSide. A mirrored mesh turns it again.
+pub fn cullMode(side: u32) -> str { if side == three.DoubleSide { "none" } else { "back" } }
+pub fn frontFace(side: u32, mirrored: bool = false) -> str {
+    if (side == three.BackSide) != mirrored { "cw" } else { "ccw" }
+}
+
+pub fn addressMode(wrap: u32) -> str {
+    if wrap == three.RepeatWrapping { "repeat" }
+    else if wrap == three.MirroredRepeatWrapping { "mirror-repeat" }
+    else { "clamp-to-edge" }
+}
+pub fn filterMode(filter: u32) -> str {
+    if filter == three.NearestFilter || filter == three.NearestMipmapNearestFilter || filter == three.NearestMipmapLinearFilter { "nearest" }
+    else { "linear" }
+}
+// The filter between mip levels.
+pub fn mipmapFilterMode(filter: u32) -> str {
+    if filter == three.NearestMipmapLinearFilter || filter == three.LinearMipmapLinearFilter { "linear" } else { "nearest" }
+}
+
+// The value for a color format with a component type, such as "rgba16float".
+priv fn typed(channels: str, textureType: u32) -> str {
+    let kind = if textureType == three.UnsignedByteType { "8unorm" }
+        else if textureType == three.ByteType { "8snorm" }
+        else if textureType == three.ShortType { "16sint" }
+        else if textureType == three.UnsignedShortType { "16uint" }
+        else if textureType == three.IntType { "32sint" }
+        else if textureType == three.UnsignedIntType { "32uint" }
+        else if textureType == three.HalfFloatType { "16float" }
+        else if textureType == three.FloatType { "32float" }
+        else { return "" }
+    let name = channels.clone()
+    name.push(kind)
+    name
+}
+priv fn encoded(name: str, colorSpace: str) -> str {
+    let format = name.clone()
+    if colorSpace == three.SRGBColorSpace { format.push("-srgb") }
+    format
+}
+
+// format, type and colorSpace of a texture.
+pub fn textureFormat(format: u32, textureType: u32, colorSpace: str = "") -> str {
+    if format == three.RGBAFormat {
+        return if textureType == three.UnsignedByteType { encoded("rgba8unorm", colorSpace) } else { typed("rgba", textureType) }
+    }
+    if format == three.RedFormat { return typed("r", textureType) }
+    if format == three.RGFormat { return typed("rg", textureType) }
+    if format == three.RGBFormat {
+        return if textureType == three.UnsignedInt5999Type { "rgb9e5ufloat" }
+            else if textureType == three.UnsignedInt101111Type { "rg11b10ufloat" } else { "" }
+    }
+    if format == three.RedIntegerFormat || format == three.RGIntegerFormat || format == three.RGBAIntegerFormat {
+        if textureType != three.IntType && textureType != three.UnsignedIntType { return "" }
+        return typed(if format == three.RedIntegerFormat { "r" } else if format == three.RGIntegerFormat { "rg" } else { "rgba" }, textureType)
+    }
+    if format == three.DepthFormat {
+        return if textureType == three.UnsignedShortType { "depth16unorm" }
+            else if textureType == three.UnsignedIntType { "depth24plus" }
+            else if textureType == three.FloatType { "depth32float" } else { "" }
+    }
+    if format == three.DepthStencilFormat {
+        return if textureType == three.UnsignedInt248Type { "depth24plus-stencil8" }
+            else if textureType == three.FloatType { "depth32float-stencil8" } else { "" }
+    }
+    compressedFormat(format, colorSpace)
+}
+
+priv fn compressedFormat(format: u32, colorSpace: str) -> str {
+    if format == three.RGB_S3TC_DXT1_Format || format == three.RGBA_S3TC_DXT1_Format { return encoded("bc1-rgba-unorm", colorSpace) }
+    if format == three.RGBA_S3TC_DXT3_Format { return encoded("bc2-rgba-unorm", colorSpace) }
+    if format == three.RGBA_S3TC_DXT5_Format { return encoded("bc3-rgba-unorm", colorSpace) }
+    if format == three.RED_RGTC1_Format { return "bc4-r-unorm" }
+    if format == three.SIGNED_RED_RGTC1_Format { return "bc4-r-snorm" }
+    if format == three.RED_GREEN_RGTC2_Format { return "bc5-rg-unorm" }
+    if format == three.SIGNED_RED_GREEN_RGTC2_Format { return "bc5-rg-snorm" }
+    if format == three.RGBA_BPTC_Format { return encoded("bc7-rgba-unorm", colorSpace) }
+    if format == three.RGB_BPTC_SIGNED_Format { return "bc6h-rgb-float" }
+    if format == three.RGB_BPTC_UNSIGNED_Format { return "bc6h-rgb-ufloat" }
+    if format == three.RGB_ETC1_Format || format == three.RGB_ETC2_Format { return encoded("etc2-rgb8unorm", colorSpace) }
+    if format == three.RGBA_ETC2_EAC_Format { return encoded("etc2-rgba8unorm", colorSpace) }
+    if format == three.R11_EAC_Format { return "eac-r11unorm" }
+    if format == three.SIGNED_R11_EAC_Format { return "eac-r11snorm" }
+    if format == three.RG11_EAC_Format { return "eac-rg11unorm" }
+    if format == three.SIGNED_RG11_EAC_Format { return "eac-rg11snorm" }
+    if format >= three.RGBA_ASTC_4x4_Format && format <= three.RGBA_ASTC_12x12_Format {
+        let blocks = ["4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6", "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12"]
+        let block = blocks[(format - three.RGBA_ASTC_4x4_Format).to_u64()]
+        return encoded("astc-${block}-unorm", colorSpace)
+    }
+    ""
+}

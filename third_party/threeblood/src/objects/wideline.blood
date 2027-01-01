@@ -1,0 +1,199 @@
+// Port of three r188 LineSegmentsGeometry, LineGeometry, LineSegments2 and Line2 (WebGPU addons).
+// See LICENSE-three. PRD-023 part b.
+namespace three
+
+pub fn LineSegmentsGeometry.new() -> BufferGeometry {
+    let g = InstancedBufferGeometry.new()
+    geomEdit(g) { s => s.typeName = "LineSegmentsGeometry" }
+    let positions: Vec<f32> = [-1.0f32, 2.0, 0.0, 1.0, 2.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.0,
+        -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0]
+    let uvs: Vec<f32> = [-1.0f32, 2.0, 1.0, 2.0, -1.0, 1.0, 1.0, 1.0,
+        -1.0, -1.0, 1.0, -1.0, -1.0, -2.0, 1.0, -2.0]
+    let index: Vec<u32> = [0u32, 2, 1, 2, 3, 1, 2, 4, 3, 4, 5, 3, 4, 6, 5, 6, 7, 5]
+    let _ = g.setIndex(move index)
+    let _ = g.setAttribute("position", Float32BufferAttribute.new(positions, 3.0, false))
+    let _ = g.setAttribute("uv", Float32BufferAttribute.new(uvs, 2.0, false))
+    g
+}
+pub fn LineGeometry.new() -> BufferGeometry {
+    let g = LineSegmentsGeometry.new()
+    geomEdit(g) { s => s.typeName = "LineGeometry" }
+    g
+}
+pub fn BufferGeometry.isLineSegmentsGeometry(g: BufferGeometry) -> bool {
+    let t = g.type()
+    t == "LineSegmentsGeometry" || t == "LineGeometry"
+}
+pub fn BufferGeometry.isLineGeometry(g: BufferGeometry) -> bool { g.type() == "LineGeometry" }
+priv fn wideGeometry(g: BufferGeometry) -> bool {
+    let t = g.type()
+    t == "LineSegmentsGeometry" || t == "LineGeometry"
+}
+
+// r188 LineSegmentsGeometry.setPositions and LineGeometry.setPositions.
+pub fn BufferGeometry.setPositions(g: BufferGeometry, move values: Vec<f32>) -> BufferGeometry {
+    let length = values.len()
+    if g.type() == "LineGeometry" {
+        if length < 3 { return g }
+        let points: Vec<f32> = Vec.with_capacity<f32>((length-3)*2)
+        let i: u64 = 0
+        while i+5 < length {
+            points.push(values[i])
+            points.push(values[i+1])
+            points.push(values[i+2])
+            points.push(values[i+3])
+            points.push(values[i+4])
+            points.push(values[i+5])
+            i += 3
+        }
+        let buffer = InstancedInterleavedBuffer.new(move points, 6.0, 1.0)
+        let _ = g.setAttribute("instanceStart", InterleavedBufferAttribute.new(buffer, 3.0, 0.0, false))
+        let _ = g.setAttribute("instanceEnd", InterleavedBufferAttribute.new(buffer, 3.0, 3.0, false))
+        g.setInstanceCount(((length-3)*2/6).to_f64())
+    } else {
+        let buffer = InstancedInterleavedBuffer.new(move values, 6.0, 1.0)
+        let _ = g.setAttribute("instanceStart", InterleavedBufferAttribute.new(buffer, 3.0, 0.0, false))
+        let _ = g.setAttribute("instanceEnd", InterleavedBufferAttribute.new(buffer, 3.0, 3.0, false))
+        g.setInstanceCount((length/6).to_f64())
+    }
+    g.computeBoundingBox()
+    g.computeBoundingSphere()
+    g
+}
+// r188 LineSegmentsGeometry.setColors and LineGeometry.setColors.
+pub fn BufferGeometry.setColors(g: BufferGeometry, move values: Vec<f32>) -> BufferGeometry {
+    let length = values.len()
+    let colors: Vec<f32> = Vec.with_capacity<f32>(length)
+    if g.type() == "LineGeometry" {
+        if length < 3 { return g }
+        let i: u64 = 0
+        while i+5 < length {
+            colors.push(values[i])
+            colors.push(values[i+1])
+            colors.push(values[i+2])
+            colors.push(values[i+3])
+            colors.push(values[i+4])
+            colors.push(values[i+5])
+            i += 3
+        }
+    } else {
+        for i: u64 in 0..length { colors.push(values[i]) }
+    }
+    let buffer = InstancedInterleavedBuffer.new(move colors, 6.0, 1.0)
+    let _ = g.setAttribute("instanceColorStart", InterleavedBufferAttribute.new(buffer, 3.0, 0.0, false))
+    let _ = g.setAttribute("instanceColorEnd", InterleavedBufferAttribute.new(buffer, 3.0, 3.0, false))
+    g
+}
+
+// The base geometry of the fat lines: 8 corner vertices and 18 indices. One segment is expanded to that
+// base in `wideLineVertexWords`, and the shader places it between the two endpoints.
+priv fn wideCount(g: BufferGeometry) -> u64 {
+    let start = g.getAttribute("instanceStart") ?? return 0
+    let count = start.count().to_u64()
+    let instanced = g.instanceCount()
+    if instanced == instanced && instanced < count.to_f64() && instanced >= 0.0 { return instanced.to_u64() }
+    count
+}
+pub fn BufferGeometry.wideVertexStride(g: BufferGeometry) -> u64 {
+    if g.hasAttribute("instanceColorStart") { 19 } else { 13 }
+}
+// Layout in words: position xyz, uv xy, instanceStart xyz, instanceEnd xyz, distance start, distance end,
+// then optional instanceColorStart rgb and instanceColorEnd rgb.
+priv fn wideLineVertexWords(g: BufferGeometry, from: u64, end: u64) -> Vec<u32> {
+    let _ = from
+    let _ = end
+    let out: Vec<u32> = []
+    let base = g.getAttribute("position") ?? return out
+    let uv = g.getAttribute("uv")
+    let start = g.getAttribute("instanceStart") ?? return out
+    let finish = g.getAttribute("instanceEnd") ?? return out
+    let d0 = g.getAttribute("instanceDistanceStart")
+    let d1 = g.getAttribute("instanceDistanceEnd")
+    let c0 = g.getAttribute("instanceColorStart")
+    let c1 = g.getAttribute("instanceColorEnd")
+    let colored = c0 is .Some(_) && c1 is .Some(_)
+    let corners = base.count().to_u64()
+    let count = wideCount(g)
+    for s: u64 in 0..count {
+        let at = s.to_f64()
+        for corner: u64 in 0..corners {
+            let c = corner.to_f64()
+            push(mut out, base.getX(c)); push(mut out, base.getY(c)); push(mut out, base.getZ(c))
+            if uv is .Some(a) { push(mut out, a.getX(c)); push(mut out, a.getY(c)) } else { push(mut out, 0.0); push(mut out, 0.0) }
+            push(mut out, start.getX(at)); push(mut out, start.getY(at)); push(mut out, start.getZ(at))
+            push(mut out, finish.getX(at)); push(mut out, finish.getY(at)); push(mut out, finish.getZ(at))
+            push(mut out, if d0 is .Some(a) { a.getX(at) } else { 0.0 })
+            push(mut out, if d1 is .Some(a) { a.getX(at) } else { 0.0 })
+            if colored {
+                let a = c0 ?? return out
+                let b = c1 ?? return out
+                push(mut out, a.getX(at)); push(mut out, a.getY(at)); push(mut out, a.getZ(at))
+                push(mut out, b.getX(at)); push(mut out, b.getY(at)); push(mut out, b.getZ(at))
+            }
+        }
+    }
+    out
+}
+priv fn wideLineIndexWords(g: BufferGeometry, from: u64, end: u64) -> Vec<u32> {
+    let _ = from
+    let _ = end
+    let out: Vec<u32> = []
+    let base = g.getAttribute("position") ?? return out
+    let corners = base.count().to_u64()
+    let count = wideCount(g)
+    if g.getIndex() is .Some(index) {
+        let n = index.count().to_u64()
+        for s: u64 in 0..count {
+            let offset = (s*corners).to_f64()
+            for k: u64 in 0..n { out.push((index.getX(k.to_f64())+offset).to_u32()) }
+        }
+    } else {
+        for s: u64 in 0..count {
+            for k: u64 in 0..corners { out.push((s*corners+k).to_u32()) }
+        }
+    }
+    out
+}
+
+// ---------- LineSegments2 and Line2 (WebGPU) ----------
+pub fn LineSegments2.new(geometry: BufferGeometry = BufferGeometry {}, material: Option<Material> = .None) -> Object3D {
+    let actual = if geometry.ptr == 0 { LineSegmentsGeometry.new() } else { geometry }
+    let mat = material ?? Line2NodeMaterial.new()
+    let object = Mesh.new(actual, .Some(mat))
+    object.setType("LineSegments2")
+    object
+}
+pub fn Line2.new(geometry: BufferGeometry = BufferGeometry {}, material: Option<Material> = .None) -> Object3D {
+    let actual = if geometry.ptr == 0 { LineGeometry.new() } else { geometry }
+    let mat = material ?? Line2NodeMaterial.new()
+    let object = Mesh.new(actual, .Some(mat))
+    object.setType("Line2")
+    object
+}
+pub fn Object3D.isLineSegments2(object: Object3D) -> bool {
+    let t = object.type()
+    t == "LineSegments2" || t == "Line2"
+}
+pub fn Object3D.isLine2(object: Object3D) -> bool { object.type() == "Line2" }
+
+// r188 LineSegments2.computeLineDistances: the cumulative distance of each segment.
+priv fn wideLineComputeDistances(object: Object3D) -> Object3D {
+    let geometry = object.geometry()
+    let start = geometry.getAttribute("instanceStart") ?? return object
+    let finish = geometry.getAttribute("instanceEnd") ?? return object
+    let count = start.count().to_u64()
+    let distances: Vec<f32> = Vec.with_capacity<f32>(count*2)
+    let d = 0.0f64
+    for i: u64 in 0..count {
+        let at = i.to_f64()
+        distances.push(d.to_f32())
+        let s = Vector3.new(start.getX(at), start.getY(at), start.getZ(at))
+        let e = Vector3.new(finish.getX(at), finish.getY(at), finish.getZ(at))
+        d += s.distanceTo(e)
+        distances.push(d.to_f32())
+    }
+    let buffer = InstancedInterleavedBuffer.new(distances, 2.0, 1.0)
+    let _ = geometry.setAttribute("instanceDistanceStart", InterleavedBufferAttribute.new(buffer, 1.0, 0.0, false))
+    let _ = geometry.setAttribute("instanceDistanceEnd", InterleavedBufferAttribute.new(buffer, 1.0, 1.0, false))
+    object
+}

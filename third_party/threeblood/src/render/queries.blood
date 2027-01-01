@@ -1,0 +1,214 @@
+// The occlusion queries and the GPU timer of a WebGPURenderer. r188 sources: WebGPUBackend.js (occlusion),
+// GPUTimer.js and WebGPUTimestampQueryPool.js. See ../core/LICENSE-three.
+namespace three
+
+// A query set, and the words of its results after a read. `marks` holds what each query measures.
+priv struct Queries<T> { set: gpu.QuerySet = gpu.QuerySet {}, resolve: gpu.Buffer = gpu.Buffer {}, words: Vec<u32> = [], marks: Vec<T> = [], used: u32 = 0, busy: bool = false, owner: u32 = 0, turn: [u32; 2] = [0, 0] }
+priv fn openQueries<T>(kind: str, count: u32, owner: u32) -> Queries<T> {
+    let q = Queries<T> { owner, set: gpu.createQuerySet(kind, count), resolve: gpu.createBuffer(gpu.BufferDescriptor { size: count*8, usage: gpu.BufferUsage.QUERY_RESOLVE | gpu.BufferUsage.COPY_SRC }) }
+    for _i: u32 in 0..count*2 { q.words.push(0) }
+    q
+}
+fn Queries.free<T>(q: Queries<T>) { q.set.destroy(); q.resolve.destroy() }
+// Reads the results. They arrive some frames later.
+fn Queries.ask<T>(mut q: Queries<T>) {
+    gpu.resolveQuerySet(q.set, 0, q.used, q.resolve)
+    gpu.readBuffer(q.resolve, 0, mut q.words[0..(q.used*2).to_u64()])
+    q.busy = true
+}
+fn Queries.stamp<T>(q: Queries<T>, index: u64) -> u64 { q.words[index*2].to_u64() | (q.words[index*2+1].to_u64() << 32) }
+
+// ---------- occlusion ----------
+// The answers of one view: a renderer, a camera and a depth of nested render calls, as a render context of r188.
+// `call` is the last render call with all answers. hidden[i] is for the node with the index i: the render call that
+// found it covered in the high half, and the generation of the node in the low half.
+priv struct Sight { owner: u32, camera: Object3D, depth: u32, born: u32, call: u32 = 0, hidden: Vec<u64> = [] }
+fn GpuCache.openSight(mut c: GpuCache, camera: Object3D, depth: u32, call: u32) -> u32 {
+    let free = c.sights.len()
+    for i: u64 in 0..c.sights.len() {
+        if c.sights[i].owner == c.owner && c.sights[i].camera == camera && c.sights[i].depth == depth { return i.to_u32() }
+        let old = c.sights[i].camera
+        // The renderer or the camera is gone.
+        if c.sights[i].owner == 0 || get32(old.page+GENERATION+old.slot.to_u64()*4) != old.generation { free = i }
+    }
+    let fresh = Sight { owner: c.owner, camera, depth, born: call }
+    if free == c.sights.len() { c.sights.push(fresh) } else { c.sights[free] = fresh }
+    free.to_u32()
+}
+fn GpuCache.isCovered(c: GpuCache, owner: u32, camera: Object3D, depth: u32, object: Object3D) -> bool {
+    let index = indexOf(object).to_u64()
+    for i: u64 in 0..c.sights.len() {
+        if c.sights[i].owner != owner || c.sights[i].camera != camera || c.sights[i].depth != depth { continue }
+        return c.sights[i].call != 0 && index < c.sights[i].hidden.len() && c.sights[i].hidden[index] == (c.sights[i].call.to_u64() << 32 | object.generation.to_u64())
+    }
+    false
+}
+// Keeps the answers of a query set. The view shows them when all sets of the render call are here.
+fn GpuCache.answer(mut c: GpuCache, set: u64) {
+    let turn = c.hides[set].turn
+    let s = turn[0].to_u64()
+    let call = turn[1]
+    // A later call was faster, or the view has another camera now.
+    if call < c.sights[s].call || call < c.sights[s].born { return }
+    for k: u64 in 0..c.hides[set].marks.len() {
+        if c.hides[set].stamp(k) != 0 { continue }
+        let node = c.hides[set].marks[k]
+        let index = indexOf(node).to_u64()
+        while c.sights[s].hidden.len() <= index { c.sights[s].hidden.push(0) }
+        c.sights[s].hidden[index] = call.to_u64() << 32 | node.generation.to_u64()
+    }
+    for i: u64 in 0..c.hides.len() { if i != set && c.hides[i].busy && c.hides[i].turn == turn { return } }
+    c.sights[s].call = call
+}
+// The most queries of one WebGPU query set.
+priv const QUERIES: u32 = 4096
+
+// The number of a query set for this render call.
+fn GpuCache.openOcclusion(mut c: GpuCache, count: u32) -> u64 {
+    for i: u64 in 0..c.hides.len() {
+        if c.hides[i].busy || c.hides[i].used != 0 || c.hides[i].owner != c.owner { continue }
+        if c.hides[i].words.len() < (count*2).to_u64() {
+            c.hides[i].free()
+            c.hides[i] = openQueries<Object3D>("occlusion", count, c.owner)
+        }
+        c.hides[i].turn = c.turn
+        return i
+    }
+    c.hides.push(openQueries<Object3D>("occlusion", count, c.owner))
+    let last = c.hides.len()-1
+    c.hides[last].turn = c.turn
+    last
+}
+fn GpuCache.closeOcclusion(mut c: GpuCache, at: u64) {
+    c.hides[at].used = c.hides[at].marks.len().to_u32()
+    if c.hides[at].used != 0 { c.hides[at].ask() }
+}
+// True when other objects covered the object in the last test of this view. In a callback the view is the one of the
+// render call, and outside it is the one of the last render call. The answer comes some frames after the render, as in r188.
+pub fn WebGPURenderer.isOccluded(r: WebGPURenderer, object: Object3D) -> bool {
+    if r.slot == 0 { return false }
+    if r.viewing is .Some(camera) { cacheRef().edit { c => c.isCovered(r.slot, camera, std.num.max(r.nested, 1), object) } } else { false }
+}
+
+// ---------- timer ----------
+// The GPU time of the passes between begin() and end(), in milliseconds.
+@derive(Copy) pub struct GPUTime { start: Option<f64> = .None, end: Option<f64> = .None, delta: f64 = 0.0 }
+priv struct Measure { timer: u32, open: bool = true, pending: u32 = 0, passes: u32 = 0, first: u64 = 0, last: u64 = 0 }
+@derive(Copy) priv struct TimerGpu { measure: Option<u32> = .None, time: Option<GPUTime> = .None }
+priv const STAMPS: u32 = 64
+
+@derive(Copy, Eq) pub struct GPUTimer { priv id: u32 }
+// The passes of all renderers of the app go to one GPU queue, so the timer keeps no renderer.
+pub fn GPUTimer.new(renderer: WebGPURenderer) -> GPUTimer {
+    let _ = renderer
+    cacheRef().edit { c => c.timers.push(TimerGpu {}); GPUTimer { id: (c.timers.len()-1).to_u32() } }
+}
+pub fn GPUTimer.begin(timer: GPUTimer) {
+    cacheRef().edit { c =>
+        let t = timer.id.to_u64()
+        // r188: begin() was called while the timer is already active.
+        assert c.timers[t].measure is .None
+        let at = c.measures.len()
+        for i: u64 in 0..c.measures.len() { if !c.measures[i].open && c.measures[i].pending == 0 { at = i; break } }
+        let fresh = Measure { timer: timer.id }
+        if at == c.measures.len() { c.measures.push(fresh) } else { c.measures[at] = fresh }
+        c.timers[t].measure = .Some(at.to_u32())
+        c.timing += 1
+    }
+}
+// r188 returns a promise. Here timer.result has the time some frames later, also while a new measurement runs.
+pub fn GPUTimer.end(timer: GPUTimer) {
+    cacheRef().edit { c =>
+        let t = timer.id.to_u64()
+        // r188: end() was called without begin().
+        assert c.timers[t].measure is .Some(_)
+        let at = c.timers[t].measure ?? 0
+        c.timers[t].measure = .None
+        c.timers[t].time = .None
+        c.timing -= 1
+        c.measures[at.to_u64()].open = false
+        c.closeMeasure(at.to_u64())
+    }
+}
+// The time of the last finished measurement. .None while the GPU works, and in a device without timestamps.
+pub fn GPUTimer.result(timer: GPUTimer) -> Option<GPUTime> { cacheRef().edit { c => c.timers[timer.id.to_u64()].time } }
+fn GpuCache.closeMeasure(mut c: GpuCache, at: u64) {
+    if c.measures[at].open || c.measures[at].pending != 0 { return }
+    let first = c.measures[at].first
+    let last = c.measures[at].last
+    let time: Option<GPUTime> = if last != 0 { .Some(GPUTime { start: .Some(first.to_f64()/1e6), end: .Some(last.to_f64()/1e6), delta: (last-first).to_f64()/1e6 }) }
+        else if c.measures[at].passes == 0 { .Some(GPUTime {}) } else { Option.None }
+    c.timers[c.measures[at].timer.to_u64()].time = time
+}
+// The timestamps of the next pass. Only a running timer costs something.
+fn GpuCache.stamps(mut c: GpuCache) -> gpu.TimestampWrites {
+    if c.timing == 0 { return gpu.TimestampWrites {} }
+    let at = c.clocks.len()
+    for i: u64 in 0..c.clocks.len() { if !c.clocks[i].busy && c.clocks[i].used < STAMPS && c.clocks[i].owner == c.owner { at = i; break } }
+    if at == c.clocks.len() { c.clocks.push(openQueries<[u32; 2]>("timestamp", STAMPS, c.owner)) }
+    let index = c.clocks[at].used
+    c.clocks[at].used += 2
+    for t: u64 in 0..c.timers.len() {
+        if c.timers[t].measure is .Some(measure) {
+            c.measures[measure.to_u64()].pending += 1
+            c.measures[measure.to_u64()].passes += 1
+            c.clocks[at].marks.push([index, measure])
+        }
+    }
+    gpu.TimestampWrites { querySet: c.clocks[at].set, index }
+}
+
+// ---------- frame ----------
+// Takes the results that arrived with this frame, and sends the queries of this frame.
+fn GpuCache.pollQueries(mut c: GpuCache) {
+    for i: u64 in 0..c.hides.len() {
+        if !c.hides[i].busy || !gpu.isRead(c.hides[i].resolve) { continue }
+        c.answer(i)
+        c.hides[i].marks.clear()
+        c.hides[i].used = 0
+        c.hides[i].busy = false
+    }
+    for i: u64 in 0..c.clocks.len() {
+        if c.clocks[i].busy {
+            if !gpu.isRead(c.clocks[i].resolve) { continue }
+            for k: u64 in 0..c.clocks[i].marks.len() {
+                let mark = c.clocks[i].marks[k]
+                let begin = c.clocks[i].stamp(mark[0].to_u64())
+                let end = c.clocks[i].stamp(mark[0].to_u64()+1)
+                let at = mark[1].to_u64()
+                if end != 0 {
+                    if c.measures[at].last == 0 || begin < c.measures[at].first { c.measures[at].first = begin }
+                    c.measures[at].last = std.num.max(c.measures[at].last, end)
+                }
+                c.measures[at].pending -= 1
+                c.closeMeasure(at)
+            }
+            c.clocks[i].marks.clear()
+            c.clocks[i].used = 0
+            c.clocks[i].busy = false
+        } else if c.clocks[i].used != 0 { c.clocks[i].ask() }
+    }
+}
+fn GpuCache.dropQueries(mut c: GpuCache, owner: u32) {
+    for k: u64 in 0..c.sights.len() { if c.sights[k].owner == owner { c.sights[k].owner = 0; c.sights[k].hidden = [] } }
+    let i = c.hides.len()
+    while i > 0 {
+        i -= 1
+        if c.hides[i].owner != owner { continue }
+        c.hides[i].free()
+        let _ = c.hides.swap_remove(i) ?? Queries<Object3D> {}
+    }
+    i = c.clocks.len()
+    while i > 0 {
+        i -= 1
+        if c.clocks[i].owner != owner { continue }
+        // The times of these passes are lost. A timer keeps the times of the other renderers.
+        for k: u64 in 0..c.clocks[i].marks.len() {
+            let at = c.clocks[i].marks[k][1].to_u64()
+            c.measures[at].pending -= 1
+            c.closeMeasure(at)
+        }
+        c.clocks[i].free()
+        let _ = c.clocks.swap_remove(i) ?? Queries<[u32; 2]> {}
+    }
+}

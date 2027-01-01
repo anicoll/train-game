@@ -1,0 +1,171 @@
+// Method chaining of r188: TSLCore.js addMethodChaining, OperatorNode.js, MathNode.js. See ../../core/LICENSE-three.
+namespace tsl
+
+pub fn operator(code: u32, a: Node, b: Node) -> Node { push(Row { op: .Operator, a: a.id, b: b.id, d: code }) }
+// r188 takes any number of operands and works from left to right. Blood has no rest arguments, so 8 is the limit.
+priv fn fold(code: u32, a: Node, b: Node, rest: [Node]) -> Node {
+    let result = operator(code, a, b)
+    for next in rest { if next != NONE { result = operator(code, result, next) } }
+    result
+}
+// A call of the WGSL function `method`. The result has the operand type, or `result` when it is not 0.
+pub fn math(method: str, flags: u32, result: u32, a: Node, b: Node = NONE, c: Node = NONE) -> Node {
+    edit { g =>
+        let d = g.name(method)
+        g.push(Row { op: .Math, type: result, flags, a: a.id, b: b.id, c: c.id, d })
+    }
+}
+
+pub fn Node.add<B: IntoNode>(a: Node, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { fold(ADD, a, b.node(), [c, d, e, f, g, h]) }
+pub fn Node.sub<B: IntoNode>(a: Node, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { fold(SUB, a, b.node(), [c, d, e, f, g, h]) }
+pub fn Node.mul<B: IntoNode>(a: Node, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { fold(MUL, a, b.node(), [c, d, e, f, g, h]) }
+pub fn Node.div<B: IntoNode>(a: Node, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { fold(DIV, a, b.node(), [c, d, e, f, g, h]) }
+pub fn Node.mod<B: IntoNode>(a: Node, b: B) -> Node { operator(MOD, a, b.node()) }
+pub fn Node.equal<B: IntoNode>(a: Node, b: B) -> Node { operator(EQUAL, a, b.node()) }
+pub fn Node.notEqual<B: IntoNode>(a: Node, b: B) -> Node { operator(NOT_EQUAL, a, b.node()) }
+pub fn Node.lessThan<B: IntoNode>(a: Node, b: B) -> Node { operator(LESS, a, b.node()) }
+pub fn Node.greaterThan<B: IntoNode>(a: Node, b: B) -> Node { operator(GREATER, a, b.node()) }
+pub fn Node.lessThanEqual<B: IntoNode>(a: Node, b: B) -> Node { operator(LESS_EQUAL, a, b.node()) }
+pub fn Node.greaterThanEqual<B: IntoNode>(a: Node, b: B) -> Node { operator(GREATER_EQUAL, a, b.node()) }
+pub fn Node.and<B: IntoNode>(a: Node, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { fold(AND, a, b.node(), [c, d, e, f, g, h]) }
+pub fn Node.or<B: IntoNode>(a: Node, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { fold(OR, a, b.node(), [c, d, e, f, g, h]) }
+pub fn Node.xor<B: IntoNode>(a: Node, b: B) -> Node { operator(XOR, a, b.node()) }
+pub fn Node.bitAnd<B: IntoNode>(a: Node, b: B) -> Node { operator(BIT_AND, a, b.node()) }
+pub fn Node.bitOr<B: IntoNode>(a: Node, b: B) -> Node { operator(BIT_OR, a, b.node()) }
+pub fn Node.bitXor<B: IntoNode>(a: Node, b: B) -> Node { operator(BIT_XOR, a, b.node()) }
+pub fn Node.shiftLeft<B: IntoNode>(a: Node, b: B) -> Node { operator(SHIFT_LEFT, a, b.node()) }
+pub fn Node.shiftRight<B: IntoNode>(a: Node, b: B) -> Node { operator(SHIFT_RIGHT, a, b.node()) }
+pub fn Node.not(a: Node) -> Node { operator(NOT, a, NONE) }
+pub fn Node.bitNot(a: Node) -> Node { operator(BIT_NOT, a, NONE) }
+pub fn Node.abs(x: Node) -> Node { math("abs", 0, SAME, x) }
+pub fn Node.sin(x: Node) -> Node { math("sin", FLOATS, SAME, x) }
+pub fn Node.cos(x: Node) -> Node { math("cos", FLOATS, SAME, x) }
+pub fn Node.sqrt(x: Node) -> Node { math("sqrt", FLOATS, SAME, x) }
+pub fn Node.normalize(x: Node) -> Node { math("normalize", FLOATS, SAME, x) }
+pub fn Node.dot<B: IntoNode>(x: Node, y: B) -> Node { math("dot", FLOATS, FLOAT, x, y.node()) }
+pub fn Node.cross<B: IntoNode>(x: Node, y: B) -> Node { math("cross", FLOATS, VEC3, x, y.node()) }
+pub fn Node.pow<B: IntoNode>(x: Node, y: B) -> Node { math("pow", FLOATS, SAME, x, y.node()) }
+pub fn Node.min<B: IntoNode>(x: Node, y: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node {
+    let result = math("min", 0, SAME, x, y.node())
+    for next in [c, d, e, f, g, h] { if next != NONE { result = math("min", 0, SAME, result, next) } }
+    result
+}
+pub fn Node.max<B: IntoNode>(x: Node, y: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node {
+    let result = math("max", 0, SAME, x, y.node())
+    for next in [c, d, e, f, g, h] { if next != NONE { result = math("max", 0, SAME, result, next) } }
+    result
+}
+pub fn Node.clamp(value: Node, low: Node = ZERO, high: Node = ONE) -> Node { math("clamp", 0, SAME, value, low, high) }
+// r188 mixElement: the receiver is the factor.
+pub fn Node.mix<A: IntoNode, B: IntoNode>(t: Node, e1: A, e2: B) -> Node { math("mix", FLOATS, SAME, e1.node(), e2.node(), t) }
+pub fn Node.select<A: IntoNode>(condNode: Node, ifNode: A, elseNode: Node = NONE) -> Node {
+    push(Row { op: .Select, a: condNode.id, b: ifNode.node().id, c: elseNode.id })
+}
+// ConditionalNode uses a ternary when both branches must execute in uniform flow.
+pub fn Node.uniformFlow(node: Node) -> Node {
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op != Op.Select || row.c == 0 { return node }
+        g.push(Row { d: 1, ..row })
+    }
+}
+pub fn Node.element<I: IntoNode>(node: Node, indexNode: I) -> Node { push(Row { op: .Element, a: node.id, b: indexNode.node().id }) }
+// A member of a struct value.
+pub fn Node.get(node: Node, value: str) -> Node {
+    edit { g =>
+        let b = g.name(value)
+        g.push(Row { op: .Member, a: node.id, b })
+    }
+}
+pub fn Node.toVarying(node: Node, name: str = "") -> Node {
+    edit { g =>
+        let b = g.name(name)
+        g.push(Row { op: .Varying, a: node.id, b })
+    }
+}
+// r188 VaryingNode.setInterpolation: the interpolation of a varying between the stages. c names its type and d its
+// sampling; 0 is the default of the type.
+pub fn Node.setInterpolation(node: Node, interpolationType: str, interpolationSampling: str = "") -> Node {
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op != Op.Varying { return g.fail("setInterpolation(): the node is not a varying") }
+        g.rows[node.id.to_u64()].c = if interpolationType != "" { g.name(interpolationType) } else { 0u32 }
+        g.rows[node.id.to_u64()].d = if interpolationSampling != "" { g.name(interpolationSampling) } else { 0u32 }
+        node
+    }
+}
+// r188 InspectorNode.js: toInspector() marks a node for the inspector of the page. Blood has no inspector, so the
+// node is the one that the app gave.
+pub fn Node.toInspector(node: Node, name: str = "") -> Node { let _ = name; node }
+
+// The type constructors of r188 ConvertType. NONE ends the list of parts.
+pub fn join(type: u32, parts: [Node]) -> Node {
+    let count: u64 = 0
+    while count < parts.len() && parts[count] != NONE { count += 1 }
+    edit { g =>
+        if count == 1 {
+            let row = g.rows[parts[0].id.to_u64()]
+            // A number becomes a constant of the type, so uniform(vec3(0.5)) has a value.
+            if row.op == Op.Const && row.flags & WEAK != 0 && !is_matrix(type) {
+                let v = Value { type }
+                for i: u64 in 0..type_length(type).to_u64() { v.data[i] = g.values[row.a.to_u64()] }
+                g.constant(v)
+            } else { g.push(Row { op: .Convert, type, a: parts[0].id }) }
+        } else {
+            let numbers = is_matrix(type)
+            for i: u64 in 0..count { if g.rows[parts[i].id.to_u64()].flags & WEAK == 0 { numbers = false } }
+            if numbers && count == type_length(type).to_u64() {
+                // Only numbers: r188 calls Matrix4.set, which reads rows. Values are in columns.
+                let v = Value { type }
+                let n = (shape(type) - 3).to_u64()
+                for i: u64 in 0..count { v.data[i % n * n + i / n] = g.values[g.rows[parts[i].id.to_u64()].a.to_u64()] }
+                g.constant(v)
+            } else {
+                // A vector of constants is a constant, as ivec2(0, 7) is in r188 and reads as a texel offset.
+                let all = true
+                let total: u64 = 0
+                for i: u64 in 0..count {
+                    let row = g.rows[parts[i].id.to_u64()]
+                    if row.op != Op.Const || row.flags & ASSIGNED != 0 { all = false } else { total += type_length(row.type).to_u64() }
+                }
+                if all && total == type_length(type).to_u64() {
+                    let v = Value { type }
+                    let at: u64 = 0
+                    for i: u64 in 0..count {
+                        let row = g.rows[parts[i].id.to_u64()]
+                        for j: u64 in 0..type_length(row.type).to_u64() {
+                            let x = g.values[row.a.to_u64() + j]
+                            let c = component(type)
+                            v.data[at] = if c == 1 { std.f64.trunc(x) } else if c == 2 { std.f64.max(std.f64.trunc(x), 0.0) } else if c == 3 { if x != 0.0 { 1.0 } else { 0.0 } } else { x }
+                            at += 1
+                        }
+                    }
+                    g.constant(v)
+                } else {
+                    let b = g.link(parts[0..count])
+                    g.push(Row { op: .Join, type, b, c: count.to_u32() })
+                }
+            }
+        }
+    }
+}
+pub fn Node.toColor(node: Node) -> Node { join(VEC3, [node]) }
+pub fn Node.toFloat(node: Node) -> Node { join(FLOAT, [node]) }
+pub fn Node.toInt(node: Node) -> Node { join(INT, [node]) }
+pub fn Node.toUint(node: Node) -> Node { join(UINT, [node]) }
+pub fn Node.toBool(node: Node) -> Node { join(BOOL, [node]) }
+pub fn Node.toVec2(node: Node) -> Node { join(VEC2, [node]) }
+pub fn Node.toIVec2(node: Node) -> Node { join(vector(1, 2), [node]) }
+pub fn Node.toUVec2(node: Node) -> Node { join(vector(2, 2), [node]) }
+pub fn Node.toBVec2(node: Node) -> Node { join(vector(3, 2), [node]) }
+pub fn Node.toVec3(node: Node) -> Node { join(VEC3, [node]) }
+pub fn Node.toIVec3(node: Node) -> Node { join(vector(1, 3), [node]) }
+pub fn Node.toUVec3(node: Node) -> Node { join(vector(2, 3), [node]) }
+pub fn Node.toBVec3(node: Node) -> Node { join(vector(3, 3), [node]) }
+pub fn Node.toVec4(node: Node) -> Node { join(VEC4, [node]) }
+pub fn Node.toIVec4(node: Node) -> Node { join(vector(1, 4), [node]) }
+pub fn Node.toUVec4(node: Node) -> Node { join(vector(2, 4), [node]) }
+pub fn Node.toBVec4(node: Node) -> Node { join(vector(3, 4), [node]) }
+pub fn Node.toMat2(node: Node) -> Node { join(MAT2, [node]) }
+pub fn Node.toMat3(node: Node) -> Node { join(MAT3, [node]) }
+pub fn Node.toMat4(node: Node) -> Node { join(MAT4, [node]) }

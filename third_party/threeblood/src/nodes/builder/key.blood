@@ -1,0 +1,411 @@
+// Pipeline keys. A key is the shape of the graph and the render state. It has no uniform value.
+namespace tsl
+
+// A geometry attribute that the mesh has, with the type of its data.
+@derive(Copy) pub struct AttributeType {
+    name: u32 = 0
+    type: u32 = 0
+    // PULLED: its place in a vertex, in words.
+    offset: u32 = 0
+    // Storage stream stride in words, including vec3 padding.
+    storageStride: u32 = 0
+    // r188 stepMode instance: one value for each instance.
+    instanced: bool = false
+}
+pub fn AttributeType.new(name: str, type: str) -> AttributeType {
+    let t = type_from_name(type)
+    assert t != 0
+    AttributeType { name: edit { g => g.name(name) }, type: t }
+}
+pub fn AttributeType.setInstanced(at: AttributeType, value: bool) -> AttributeType { AttributeType { instanced: value, ..at } }
+
+// The nodes of one pipeline. Without `vertex`, the camera and the model matrices place `position`.
+pub struct Shader {
+    // r188 material.positionNode, and vertexNode in clip space.
+    position: Node = NONE
+    vertex: Node = NONE
+    // The color of the pixel.
+    fragment: Node = NONE
+    // The colors of the attachments after the first one, for a render target with several colors.
+    more: Vec<Node> = []
+    // r188 material.depthNode: the depth of the pixel.
+    depth: Node = NONE
+    // r188 ClippingNode.setupHardwareClipping: the signed distances of the union planes, clipped by the device.
+    clips: Vec<Node> = []
+    // A vec4 for each invocation, in place of the two stages.
+    compute: Node = NONE
+    // Blending, depth, target formats and so on. The renderer chooses the bits.
+    state: u64 = 0
+    // How the vertex stage finds its object. 0: the uniforms modelWorldMatrix and modelNormalMatrix.
+    rows: u32 = 0
+    // The side of the material: 0 front, 1 back, 2 double, as r188 material.side. r188 reads it while it builds
+    // `frontFacing` and `negateOnBackSide`.
+    side: u32 = 0
+    // True for an orthographic camera. r188 reads it while it builds `positionViewDirection`.
+    orthographic: bool = false
+    logarithmic: bool = false
+    // The maps of the material by their number, two bits for the uv channel of each one, and material.flatShading.
+    maps: u64 = 0
+    channels: u64 = 0
+    // Two bits for each map: the components that its format has not.
+    thin: u64 = 0
+    flat: bool = false
+    alphaToCoverage: bool = false
+    // Empty: each attribute has the type that the graph names.
+    attributes: Vec<AttributeType> = []
+    // PULLED: the words of one vertex.
+    stride: u32 = 0
+}
+
+// Shader.rows bits. ROWS: a storage buffer holds one row for each object: its world matrix, then four numbers: the
+// material, the first word of its vertices and of its indices, and its first bone. The first vertex input holds the
+// number of the row. SINGLE: the draw is one object, so instanceIndex counts its instances. INSTANCED: four more inputs
+// hold the instance matrix. SKINNED: two more inputs hold the joints and the weights. MATERIALS: the material group is
+// an array in a storage buffer. PULLED: the vertices and indices come from a storage buffer, so one draw without an
+// index buffer holds objects with different geometries.
+pub const ROWS: u32 = 1
+pub const SINGLE: u32 = 2
+pub const INSTANCED: u32 = 4
+pub const SKINNED: u32 = 8
+pub const MATERIALS: u32 = 16
+pub const PULLED: u32 = 32
+pub const MESHLET: u32 = 128
+// The mesh has morph targets. The second number of its row is the place of their weights.
+pub const MORPHED: u32 = 64
+// The instance matrix is projective: four columns of 16 bytes, not three rows.
+pub const PROJECTIVE: u32 = 256
+
+priv struct Entry { hash: u64, start: u64, length: u64 }
+
+// Every list keeps its memory, so a lookup of a known graph allocates nothing.
+pub struct Cache {
+    // Per row: the last walk that saw it, and its number in that walk. Number 0 is no node.
+    seen: Vec<u32> = []
+    local: Vec<u32> = []
+    walk: u32 = 0
+    count: u32 = 0
+    stack: Vec<u32> = []
+    // Rows of this walk, children first.
+    order: Vec<u32> = []
+    // Variables outside of every Fn. Each stage that reads one sets it first.
+    roots: Vec<u32> = []
+    // Ids of uniforms and textures in the order of the layout.
+    uniforms: Vec<u32> = []
+    textures: Vec<u32> = []
+    // The first node of each storage buffer and of each workgroup array, in the order of the layout.
+    storages: Vec<u32> = []
+    workgroups: Vec<u32> = []
+    attributes: Vec<AttributeType> = []
+    // The first varying of each name. The others are the same varying, as in r188.
+    named: Vec<u32> = []
+    // The shape of this graph, and the shapes of all programs.
+    shape: Vec<u32> = []
+    // The side of the material and the camera kind of the shader this walk builds (Shader.side, .orthographic).
+    side: u32 = 0
+    orthographic: bool = false
+    logarithmic: bool = false
+    maps: u64 = 0
+    channels: u64 = 0
+    // Two bits for each map: the components that its format has not.
+    thin: u64 = 0
+    flat: bool = false
+    alphaToCoverage: bool = false
+    // Shader.rows.
+    kind: u32 = 0
+    // The shader has its own clip position (Shader.vertex). The shape has it through the number of that node.
+    moved: bool = false
+    shapes: Vec<u32> = []
+    entries: Vec<Entry> = []
+    table: Vec<u32> = []
+    programs: Vec<Program> = []
+}
+
+// The type that an attribute has on the geometry. 0 when the geometry lacks it.
+pub fn Graph.attribute_type(g: Graph, row: Row) -> u32 {
+    if g.cache.attributes.len() == 0 { return if row.type == 0 { FLOAT } else { row.type } }
+    for a in g.cache.attributes { if a.name == row.a { return a.type } }
+    0
+}
+// True when the geometry lists this attribute. An empty list only says that the graph names the types, so
+// it names no attribute. Both the WGSL of Op.HAS_ATTRIBUTE and the pipeline key ask this.
+pub fn Graph.has_attribute(g: Graph, name: u32) -> bool {
+    for a in g.cache.attributes { if a.name == name { return true } }
+    false
+}
+
+// The branch of a choice that depends on the material only, so the other branch has no part in the shader.
+pub fn Graph.pick(g: Graph, row: Row) -> Option<u32> {
+    if row.op != Op.When || row.a < HAS_MAP { return .None }
+    let yes = if row.a == HAS_MAP { (g.cache.maps >> row.d.to_u64()) & 1 == 1 }
+        else if row.a == ALPHA_TO_COVERAGE { g.cache.alphaToCoverage }
+        else if row.a == CHANNEL { (g.cache.channels >> ((row.d >> 2) * 2).to_u64()) & 3 == (row.d & 3).to_u64() }
+        else if row.a == SKINNED_MESH { g.cache.kind & SKINNED != 0 }
+        else if row.a == MORPHED_MESH { g.cache.kind & MORPHED != 0 }
+        else if row.a == OBJECT_ROWS { g.cache.kind & ROWS != 0 }
+        else if row.a == INSTANCED_MESH { g.cache.kind & INSTANCED != 0 }
+        else { g.cache.flat }
+    .Some(if yes { row.b } else { row.c })
+}
+
+priv fn append(mut list: Vec<u32>, words: [u32]) { for w in words { list.push(w) } }
+priv fn slot(mut list: Vec<u32>, id: u32) -> u32 {
+    for i: u64 in 0..list.len() { if list[i] == id { return i.to_u32() } }
+    list.push(id)
+    (list.len() - 1).to_u32()
+}
+
+// Visits `root` and all that it reads, children first, with its own stack: a long chain of nodes would overflow the Wasm stack.
+priv fn Graph.sees(mut g: Graph, root: u32) {
+    g.cache.stack.clear()
+    if root != 0 { g.cache.stack.push(root) }
+    while g.cache.stack.len() > 0 {
+        let next = g.cache.stack.pop() ?? 0
+        if next & LEAVE != 0 { g.leave(next ^ LEAVE); continue }
+        if !g.enter(next) { continue }
+        let row = g.rows[next.to_u64()]
+        let reads = row.reads()
+        g.cache.stack.push(next | LEAVE)
+        if g.pick(row) is .Some(only) { if only != 0 { g.cache.stack.push(only) }; continue }
+        // The last child goes in first. A block reads its statements, a function its code.
+        let start = g.cache.stack.len()
+        if reads & 1 != 0 || row.op == Op.Function { g.cache.stack.push(row.a) }
+        if reads & 2 != 0 || row.op == Op.Function { g.cache.stack.push(row.b) }
+        if reads & 4 != 0 { g.cache.stack.push(row.c) }
+        if reads & 8 != 0 { g.cache.stack.push(row.d) }
+        if reads & 16 != 0 { for i: u32 in 0..row.c { g.cache.stack.push(g.links[(row.b + i).to_u64()]) } }
+        if row.op == Op.Block {
+            let s = row.a
+            while s != 0 { g.cache.stack.push(s); s = g.rows[s.to_u64()].next }
+        }
+        let end = g.cache.stack.len()
+        for i: u64 in 0..(end - start) / 2 {
+            let last = g.cache.stack[end - 1 - i]
+            g.cache.stack[end - 1 - i] = g.cache.stack[start + i]
+            g.cache.stack[start + i] = last
+        }
+    }
+}
+priv const LEAVE: u32 = 0x80000000
+
+// Numbers a node. False when this walk already has it.
+priv fn Graph.enter(mut g: Graph, id: u32) -> bool {
+    let at = id.to_u64()
+    if id == 0 || g.cache.seen[at] == g.cache.walk { return false }
+    g.cache.seen[at] = g.cache.walk
+    let row = g.rows[at]
+    if row.op == Op.Varying && !g.names[row.b.to_u64()].is_empty() {
+        for i: u64 in 0..g.cache.named.len() {
+            let first = g.cache.named[i].to_u64()
+            if g.rows[first].b == row.b { g.cache.local[at] = g.cache.local[first]; return false }
+        }
+        g.cache.named.push(id)
+    }
+    g.cache.count += 1
+    g.cache.local[at] = g.cache.count
+    true
+}
+
+// Writes the shape of a node after its children. Only this function decides what a pipeline depends on.
+priv fn Graph.leave(mut g: Graph, id: u32) {
+    let at = id.to_u64()
+    let row = g.rows[at]
+    let reads = row.reads()
+    g.cache.order.push(id)
+    if row.block == 0 && (row.op == Op.Var || row.flags & ASSIGNED != 0) { g.cache.roots.push(id) }
+
+    let out = [std.arena.Ordinal.index(row.op).to_u32() | row.flags << 8 | (if row.block == 0 { 1 << 16 } else { 0 }), g.cache.local[at], row.type]
+    append(mut g.cache.shape, out)
+    match row.op {
+        .Const => for i: u64 in 0..type_length(row.type).to_u64() {
+            let bits = g.values[row.a.to_u64() + i].to_bits()
+            g.cache.shape.push(bits.to_u32())
+            g.cache.shape.push((bits >> 32).to_u32())
+        }
+        .Uniform | .UniformArray => {
+            // time, the camera and the model matrices mean the same in every graph.
+            let known = if id < FIXED { id } else { 0 }
+            let s = slot(mut g.cache.uniforms, id)
+            append(mut g.cache.shape, [row.c, if row.op == Op.UniformArray { row.b } else { 0 }, known, s])
+        }
+        .Attribute => {
+            let type = g.attribute_type(row)
+            append(mut g.cache.shape, [row.a, type])
+        }
+        .Texture | .Compare => {
+            // The program holds the id of a built-in texture, so the key does too. App textures differ in the slot and in the kind of the binding.
+            let s = slot(mut g.cache.textures, row.a)
+            append(mut g.cache.shape, [s, if row.a >= BUILTIN_TEXTURE_SOURCE { row.a } else if g.cubeSource(row.a) { 3 } else if row.flags & IMAGE != 0 { 8 | g.imageFormat(row.a) << 4 | (if g.volumeSource(row.a) { 1 } else { 0 }) } else if g.volumeSource(row.a) { 4 } else if g.texelSource(row.a) { 16 } else { g.depthSource(row.a) }, g.sourceWidth(row.a)])
+        }
+        // A storage buffer is one binding for each buffer key, not for each node.
+        // The shape holds the key, not the slot: the slot order depends on the other buffers of the graph.
+        // Slots follow the buffer key, so the host binds them in the order the app created them.
+        .Storage => {
+            let s: u64 = 0
+            while s < g.cache.storages.len() && g.rows[g.cache.storages[s].to_u64()].a != row.a { s += 1 }
+            if s == g.cache.storages.len() {
+                let at = g.cache.storages.len()
+                g.cache.storages.push(id)
+                let i = at
+                while i > 0 && g.rows[g.cache.storages[i - 1].to_u64()].a > row.a {
+                    let swap = g.cache.storages[i]
+                    g.cache.storages[i] = g.cache.storages[i - 1]
+                    g.cache.storages[i - 1] = swap
+                    i -= 1
+                }
+            }
+            append(mut g.cache.shape, [row.a, row.b, row.c])
+        }
+        .Workgroup => {
+            let s: u32 = 0
+            while s.to_u64() < g.cache.workgroups.len() && g.rows[g.cache.workgroups[s.to_u64()].to_u64()].a != row.a { s += 1 }
+            if s.to_u64() == g.cache.workgroups.len() { g.cache.workgroups.push(id) }
+            append(mut g.cache.shape, [s, row.b, row.c])
+        }
+        .Atomic | .Subgroup => g.cache.shape.push(row.d)
+        // A dispatch: its kind, the workgroup size, and the numbers. An indirect buffer is a slot, not a part of the key.
+        .Compute => {
+            append(mut g.cache.shape, [row.c, row.d])
+            let at = row.b.to_u64()
+            if row.c == GROUPS { for i: u64 in 0..3 { g.cache.shape.push(g.values[at + i].to_u32()) } }
+            else if row.c != INDIRECT { g.cache.shape.push(row.b) }
+        }
+        .Raw | .Snippet => g.cache.shape.push(row.d)
+        .Barrier => g.cache.shape.push(row.a)
+        .Builtin | .Property | .Error | .Struct => g.cache.shape.push(row.a)
+        .When => append(mut g.cache.shape, [row.a, row.d, if row.a == HAS_ATTRIBUTE && g.has_attribute(row.d) { 1 } else { 0 }])
+        .Split | .Member => g.cache.shape.push(row.b)
+        // The interpolation of a varying: its type and its sampling.
+        .Varying => append(mut g.cache.shape, [row.c, row.d])
+        .Operator | .Math | .Range | .Rotate | .Overload => g.cache.shape.push(row.d)
+        .Array | .Join => g.cache.shape.push(row.c)
+        .Param => {
+            let owner = if g.cache.seen[row.b.to_u64()] == g.cache.walk { g.cache.local[row.b.to_u64()] } else { 0 }
+            append(mut g.cache.shape, [row.a, owner])
+        }
+        .Function => for i: u32 in 1..row.d + 1 { g.cache.shape.push(g.rows[(id + i).to_u64()].type) }
+        _ => {}
+    }
+    if g.pick(row) is .Some(only) { g.refer(only); return }
+    if reads & 1 != 0 || row.op == Op.Function { g.refer(row.a) }
+    if reads & 2 != 0 || row.op == Op.Function { g.refer(row.b) }
+    if reads & 4 != 0 { g.refer(row.c) }
+    if reads & 8 != 0 { g.refer(row.d) }
+    if reads & 16 != 0 { for i: u32 in 0..row.c { g.refer(g.links[(row.b + i).to_u64()]) } }
+    if row.op == Op.Block {
+        let s = row.a
+        while s != 0 { g.refer(s); s = g.rows[s.to_u64()].next }
+        g.cache.shape.push(0)
+    }
+}
+priv fn Graph.refer(mut g: Graph, id: u32) { g.cache.shape.push(if id == 0 { 0 } else { g.cache.local[id.to_u64()] }) }
+
+@overflow(wrap)
+priv fn shape_hash(words: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for w in words {
+        h = (h ^ w.to_u64()) * 0x9e3779b97f4a7c15
+        h ^= h >> 29
+    }
+    h
+}
+priv fn Cache.place(mut c: Cache, h: u64, entry: u32) {
+    let mask = c.table.len() - 1
+    let at = h & mask
+    while c.table[at] != 0 { at = (at + 1) & mask }
+    c.table[at] = entry
+}
+
+// The number of the pipeline for these nodes. Equal graphs get one number, from any material.
+// `slots` receives the uniform and texture nodes that this graph binds, in the order of the layout.
+pub fn build(shader: Shader, mut slots: Vec<u32>) -> u32 {
+    edit { g => g.find(shader, mut slots) }
+}
+priv fn Graph.find(mut g: Graph, shader: Shader, mut slots: Vec<u32>) -> u32 {
+    let rows = g.rows.len()
+    while g.cache.seen.len() < rows { g.cache.seen.push(0); g.cache.local.push(0) }
+    g.cache.walk += 1
+    g.cache.count = 0
+    g.cache.order.clear()
+    g.cache.roots.clear()
+    g.cache.uniforms.clear()
+    g.cache.textures.clear()
+    g.cache.storages.clear()
+    g.cache.workgroups.clear()
+    g.cache.shape.clear()
+    g.cache.attributes.clear()
+    g.cache.side = shader.side
+    g.cache.orthographic = shader.orthographic
+    g.cache.logarithmic = shader.logarithmic
+    g.cache.moved = shader.vertex != NONE
+    g.cache.maps = shader.maps
+    g.cache.channels = shader.channels
+    g.cache.thin = shader.thin
+    g.cache.flat = shader.flat
+    g.cache.alphaToCoverage = shader.alphaToCoverage
+    g.cache.kind = shader.rows
+    g.cache.named.clear()
+    for a in shader.attributes { g.cache.attributes.push(a) }
+
+    let compute = shader.compute != NONE
+    let outputs = [shader.position.id, shader.vertex.id, shader.fragment.id, shader.compute.id, shader.depth.id]
+    for id in outputs { g.sees(id) }
+    for node in shader.more { g.sees(node.id) }
+    for node in shader.clips { g.sees(node.id) }
+    if !compute {
+        g.sees(positionLocal.id)
+        if shader.rows & MORPHED != 0 { g.sees(vertexIndex.id); g.sees(instanceIndex.id) }
+        if shader.vertex == NONE { g.sees(CLIP.id) }
+    }
+    for id in outputs { g.refer(id) }
+    for node in shader.more { g.refer(node.id) }
+    for node in shader.clips { g.refer(node.id) }
+    if shader.more.len() != 0 { g.cache.shape.push(shader.more.len().to_u32()) }
+    g.cache.roots.sort_unstable()
+    for i: u64 in 0..g.cache.roots.len() { g.refer(g.cache.roots[i]) }
+    append(mut g.cache.shape, [shader.state.to_u32(), (shader.state >> 32).to_u32(), shader.rows, shader.side, (if shader.orthographic { 1 } else { 0 }) + (if shader.logarithmic { 2 } else { 0 }) + (if shader.alphaToCoverage { 4 } else { 0 })])
+    if shader.rows & PULLED != 0 {
+        g.cache.shape.push(shader.stride)
+        for a in shader.attributes { append(mut g.cache.shape, [a.name, a.offset]) }
+    }
+
+    slots.clear()
+    for id in g.cache.uniforms { slots.push(id) }
+    for id in g.cache.textures { slots.push(id) }
+    // A storage buffer slot maps to the buffer key that the app gave to storage() or instancedArray().
+    for id in g.cache.storages { slots.push(g.rows[id.to_u64()].a) }
+    if compute {
+        let row = g.rows[shader.compute.id.to_u64()]
+        if row.op == Op.Compute && row.c == INDIRECT { slots.push(row.b) }
+    }
+
+    let h = shape_hash(g.cache.shape)
+    let known = g.mistake.is_empty()
+    if known && g.cache.table.len() != 0 {
+        let mask = g.cache.table.len() - 1
+        let at = h & mask
+        while g.cache.table[at] != 0 {
+            let index = (g.cache.table[at] - 1).to_u64()
+            let e = g.cache.entries[index]
+            if e.hash == h && g.cache.shapes[e.start..e.start + e.length] == g.cache.shape[0..] { return index.to_u32() }
+            at = (at + 1) & mask
+        }
+    }
+    let program = if known { write_program(mut g, shader) } else { Program { error: g.mistake.clone() } }
+    g.mistake = ""
+    // A graph with a mistake outside of its nodes stays out of the table.
+    if !known { g.cache.shape.clear() }
+    let start = g.cache.shapes.len()
+    for i: u64 in 0..g.cache.shape.len() { g.cache.shapes.push(g.cache.shape[i]) }
+    g.cache.entries.push(Entry { hash: h, start, length: g.cache.shape.len() })
+    g.cache.programs.push(move program)
+    let count = g.cache.entries.len()
+    if count * 2 > g.cache.table.len() {
+        g.cache.table = Vec.filled<u32>(std.num.max(g.cache.table.len() * 4, 64), 0)
+        for i: u64 in 0..count - 1 { if g.cache.entries[i].length != 0 { g.cache.place(g.cache.entries[i].hash, i.to_u32() + 1) } }
+    }
+    if known { g.cache.place(h, count.to_u32()) }
+    (count - 1).to_u32()
+}
+
+// The code and the layout of a pipeline.
+pub fn program(key: u32) -> Program { edit { g => g.cache.programs[key.to_u64()].clone() } }

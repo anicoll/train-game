@@ -1,0 +1,117 @@
+// Small builders that the scene functions need on top of the node core: the math methods r188 adds in
+// nodes/math, the two fragment builtins, and the inputs that a renderer fills.
+namespace scene
+
+// ---------- math ----------
+// r188 adds these to Node in nodes/math (part a of PRD-021). They stay in this namespace until part a
+// lands, so that the two parts do not define the same name.
+pub fn floor(x: tsl.Node) -> tsl.Node { tsl.math("floor", tsl.FLOATS, tsl.SAME, x) }
+pub fn fract(x: tsl.Node) -> tsl.Node { tsl.math("fract", tsl.FLOATS, tsl.SAME, x) }
+pub fn exp(x: tsl.Node) -> tsl.Node { tsl.math("exp", tsl.FLOATS, tsl.SAME, x) }
+pub fn log(x: tsl.Node) -> tsl.Node { tsl.math("log", tsl.FLOATS, tsl.SAME, x) }
+pub fn log2(x: tsl.Node) -> tsl.Node { tsl.math("log2", tsl.FLOATS, tsl.SAME, x) }
+pub fn length(x: tsl.Node) -> tsl.Node { tsl.math("length", tsl.FLOATS, tsl.FLOAT, x) }
+pub fn inverseSqrt(x: tsl.Node) -> tsl.Node { tsl.math("inverseSqrt", tsl.FLOATS, tsl.SAME, x) }
+pub fn step(edge: tsl.Node, x: tsl.Node) -> tsl.Node { tsl.math("step", tsl.FLOATS, tsl.SAME, edge, x) }
+pub fn smoothstepOf(low: tsl.Node, high: tsl.Node, x: tsl.Node) -> tsl.Node { tsl.math("smoothstep", tsl.FLOATS, tsl.SAME, low, high, x) }
+pub fn reflect(I: tsl.Node, N: tsl.Node) -> tsl.Node { tsl.math("reflect", tsl.FLOATS, tsl.SAME, I, N) }
+pub fn refract(I: tsl.Node, N: tsl.Node, ratio: tsl.Node) -> tsl.Node { tsl.math("refract", tsl.FLOATS, tsl.SAME, I, N, ratio) }
+pub fn dpdx(x: tsl.Node) -> tsl.Node { tsl.math("dpdx", tsl.FLOATS, tsl.SAME, x) }
+// r188 dFdy is - dpdy in WGSL.
+pub fn dpdy(x: tsl.Node) -> tsl.Node { negate(tsl.math("dpdy", tsl.FLOATS, tsl.SAME, x)) }
+pub fn negate(x: tsl.Node) -> tsl.Node { tsl.mul(x, -1.0f64) }
+pub fn oneMinus(x: tsl.Node) -> tsl.Node { tsl.sub(1f64, x) }
+pub fn saturate(value: tsl.Node) -> tsl.Node { tsl.clamp(value) }
+// r188 transformDirection: normalize( matrix * vec4( direction, 0 ) ).xyz.
+pub fn transformDirection(direction: tsl.Node, matrix: tsl.Node) -> tsl.Node {
+    matrix.mul(tsl.vec4(direction.toVec3(), n(0.0))).xyz().normalize()
+}
+// normalize( vec4( normal, 0 ) * viewMatrix ).xyz, as r188 transformNormalByInverseViewMatrix.
+pub fn transformNormalByInverseViewMatrix(normal: tsl.Node, viewMatrix: tsl.Node) -> tsl.Node {
+    tsl.vec4(normal.toVec3(), n(0.0)).mul(viewMatrix).xyz().normalize()
+}
+// normalize( viewMatrix * vec4( normal, 0 ) ).xyz, as r188 transformNormalByViewMatrix.
+pub fn transformNormalByViewMatrix(normal: tsl.Node, viewMatrix: tsl.Node) -> tsl.Node {
+    viewMatrix.mul(tsl.vec4(normal.toVec3(), n(0.0))).xyz().normalize()
+}
+
+// ---------- fragment builtins ----------
+// r188 builder.getFragCoord() and frontFacing (r188 builder.getFrontFacing()).
+pub fn fragCoord() -> tsl.Node { tsl.edit { g => g.push(tsl.Row { op: .Builtin, a: g.name("frag_coord"), type: tsl.VEC4 }) } }
+// The clip position of the vertex: the vertex stage sends it, the fragment stage reads it, and the others
+// have a zero vec4. r188 Position.js clipSpace.
+pub fn clipSpaceBuiltin() -> tsl.Node { tsl.edit { g => g.push(tsl.Row { op: .Builtin, a: g.name("clip_space"), type: tsl.VEC4 }) } }
+pub fn frontFacingBuiltin() -> tsl.Node { tsl.edit { g => g.push(tsl.Row { op: .Builtin, a: g.name("front_facing"), type: tsl.BOOL }) } }
+
+// ---------- nodes of plain numbers ----------
+// tsl.vec3 takes nodes after its first argument, as in r188. These read like r188's vec3( 1, 2, 3 ).
+pub fn n(x: f64) -> tsl.Node { x.node() }
+pub fn vec3n(x: f64, y: f64, z: f64) -> tsl.Node { tsl.vec3(x, y.node(), z.node()) }
+pub fn vec4n(x: f64, y: f64, z: f64, w: f64) -> tsl.Node { tsl.vec4(x, y.node(), z.node(), w.node()) }
+
+// ---------- uniform values ----------
+pub fn f(x: f64) -> tsl.Value { tsl.scalar(tsl.FLOAT, x) }
+pub fn v2(x: f64, y: f64) -> tsl.Value { let v = tsl.Value { type: tsl.VEC2 }; v.data[0] = x; v.data[1] = y; v }
+pub fn v3(x: f64, y: f64, z: f64) -> tsl.Value { tsl.triple(tsl.VEC3, x, y, z) }
+pub fn v4(x: f64, y: f64, z: f64, w: f64) -> tsl.Value {
+    let v = tsl.Value { type: tsl.VEC4 }
+    v.data[0] = x; v.data[1] = y; v.data[2] = z; v.data[3] = w
+    v
+}
+pub fn m4identity() -> tsl.Value { let v = tsl.Value { type: tsl.MAT4 }; for i: u64 in 0..4 { v.data[i * 5] = 1.0 }; v }
+pub fn m3identity() -> tsl.Value { let v = tsl.Value { type: tsl.MAT3 }; for i: u64 in 0..3 { v.data[i * 4] = 1.0 }; v }
+
+// ---------- renderer inputs ----------
+// One uniform for each value that a renderer fills: r188 keeps one uniform node for each name too. Each comes
+// from Graph.uniform, so it never shares arena numbers with the uniforms of an app. Row.flags bit 4 marks a
+// scene input and bits 16 and up hold its index; Row.d stays the version that a write counts up. PRD-003
+// writes them; a test writes them the same way.
+priv fn scene_mark(index: u32) -> u32 { 16 | index << 16 }
+// The index of the input that a node is, or 0.
+pub fn inputOf(node: u32) -> u32 { tsl.edit { g => { let row = g.rows[node.to_u64()]; if row.op == tsl.Op.Uniform && row.flags & 16 != 0 { row.flags >> 16 } else { 0 } } } }
+pub fn shared(index: u32, v: tsl.Value, group: u32) -> tsl.Node {
+    tsl.edit { g =>
+        let at = index.to_u64()
+        while g.marks.len() <= at { g.marks.push(0) }
+        if g.marks[at] != 0 { return tsl.Node.at(g.marks[at]) }
+        let node = g.uniform(v, group)
+        g.marks[at] = node.index()
+        g.rows[node.index().to_u64()].flags = scene_mark(index)
+        node
+    }
+}
+
+// A node that every caller shares, so that an app can override it with overrideNodes(). r188 has these as constants.
+pub const K_VIEW_DIRECTION: u32 = 0
+pub const K_MODEL_VIEW_PROJECTION: u32 = 1
+pub fn kept(index: u32, make: fn() -> tsl.Node) -> tsl.Node {
+    let at = index.to_u64()
+    let known = tsl.edit { g => { while g.kept.len() <= at { g.kept.push(tsl.NONE) }; g.kept[at] } }
+    if known != tsl.NONE { return known }
+    let node = make()
+    tsl.edit { g => g.kept[at] = node }
+    node
+}
+
+// The index of each input in the reserved block.
+pub const U_SCREEN_DPR: u32 = 0
+pub const U_SCREEN_SIZE: u32 = 1
+pub const U_VIEWPORT: u32 = 2
+pub const U_CAMERA_INDEX: u32 = 3
+pub const U_CAMERA_NEAR: u32 = 4
+pub const U_CAMERA_FAR: u32 = 5
+pub const U_CAMERA_WORLD: u32 = 6
+pub const U_CAMERA_NORMAL: u32 = 7
+pub const U_MODEL_RADIUS: u32 = 12
+pub const U_REFRACTION_RATIO: u32 = 16
+pub const U_ENV_INTENSITY: u32 = 17
+pub const U_ENV_ROTATION: u32 = 18
+pub const U_EXPOSURE: u32 = 19
+pub const U_OUTPUT_MODE: u32 = 20
+pub const U_DELTA_TIME: u32 = 21
+pub const U_FRAME_ID: u32 = 22
+pub const U_BACKGROUND_BLURRINESS: u32 = 23
+pub const U_BACKGROUND_INTENSITY: u32 = 24
+pub const U_BACKGROUND_ROTATION: u32 = 25
+// The material fields start here, in the order of MATERIAL_FIELDS.
+pub const U_MATERIAL: u32 = 32

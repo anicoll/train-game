@@ -1,0 +1,544 @@
+// The lights of one render call: the packed buffer that the shaders read, and the shadow maps that it needs. The values are
+// those of the r188 light nodes in src/nodes/lighting. See ../core/LICENSE-three.
+namespace three
+
+// Kinds in the buffer. The kinds from K_POINT on have a position.
+priv const K_HEMISPHERE: u32 = 0
+priv const K_DIRECTIONAL: u32 = 1
+priv const K_CASCADES: u32 = 2
+priv const K_SUN: u32 = 3
+priv const K_POINT: u32 = 4
+priv const K_SPOT: u32 = 5
+priv const K_PROJECTOR: u32 = 6
+priv const K_RECT: u32 = 7
+
+// Rows of four floats. The buffer has the header, then the lights, the shadows and the tables of the rectangle lights.
+// Header: 0 ambient color and the count of hemisphere lights, 1 count of lights, first row of the shadows and half a texel of
+//   the shadow maps, 2 size of the shadow maps in moment maps and first row of the tables.
+// Light: 0 color and kind, 1 direction and first shadow (-1 for none), 2 position and cut-off distance, 3 the rest:
+//   point and spot: decay, cone cosine, penumbra cosine, and for a spot 1 when it casts + 2 * the number of its map + 16 * that of its profile.
+//   Cascades: near, far, count. Hemisphere: ground color in row 2.
+//   rectangle: half of its height in row 1, half of its width in row 3.
+// Shadow: 0 to 3 matrix, 4 its tile in the map (offset and scale), 5 layer, bias, normalBias, intensity,
+//   6 range and fade start of a cascade, or the position of a point light, and the layer of its moments, 7 filter radius in the tile, near, far.
+priv const HEADER_ROWS: u32 = 8
+// The rows with the shadow record of each light map, and how many maps the lights of a render call have. The maps are the sources from
+// SOURCE_LIGHT_MAP on.
+priv const MAP_ROW: u32 = 6
+// ponytail: a light after the seventh map shines without its map. A shader has 16 textures, and r188 stops there.
+priv const LIGHT_MAPS: u64 = 7
+priv const LIGHT_ROWS: u32 = 4
+priv const SHADOW_ROWS: u32 = 8
+
+// One shadow camera and its tile in the shadow maps. The faces of a point light share a layer when they fit.
+// `shift` is what a kept map adds to the depths of a cascade. `part` counts the cameras of one light, and `mask` has their layers. A kept one belongs to a shadow that does not update.
+@derive(Copy) priv struct ShadowView { clip: Matrix4, light: Object3D, width: u32, height: u32, record: u32 = 0, x: u32 = 0, y: u32 = 0, layer: u32 = 0, blurs: bool = false, moment: u32 = 0, part: u32 = 0, mask: u32 = 0, kept: bool = false, outline: Outline = Outline {}, slice: Slice = Slice {}, place: Anchor = Anchor {}, shift: f64 = 0.0, texel: f64 = 0.0 }
+
+@derive(std.Default) struct LightList {
+    system: ClusteredLighting = ClusteredLighting {}
+    node: ClusteredLightsNode = ClusteredLightsNode { id: 0 }
+    sorted: Vec<u64> = []
+    spheres: Vec<SphereLight> = []
+    size: [u32; 2] = [0, 0]
+    cells: u32 = 0
+    nodes: Vec<Object3D> = []
+    data: Vec<f32> = []
+    shadows: Vec<f32> = []
+    views: Vec<ShadowView> = []
+    passes: Vec<ShadowPass> = []
+    cascades: Vec<Cascade> = []
+    // How the renderer reads the shadow maps: S_NONE without shadows.
+    mode: u32 = 0
+    // The type of renderer.shadowMap.
+    filter: u32 = 0
+    transmitted: bool = false
+    // A light has a shadow.mapType with colors above 1.
+    bright: bool = false
+    vsm: bool = false
+    // True when the renderer has shadows.
+    casts: bool = false
+    // The maps and the profiles of the spotlights.
+    maps: Vec<Texture> = []
+    // The layers of the camera.
+    layers: u32 = 0
+    // The layers that its shadow maps draw.
+    casting: u32 = 0
+    // The renderer uses r188 DynamicLighting: batched ambient and hemisphere lights add irradiance only.
+    dynamic: bool = false
+    // The depth hull of the frame's receivers along the view axis, for the cascades that no receiver reaches.
+    reach: [f64; 2] = [0.0, std.f64.INFINITY]
+    // True when a directional light of the frame casts shadows with cascades: only then the hull is needed.
+    cascadeCasts: bool = false
+}
+priv fn four(mut to: Vec<f32>, x: f64, y: f64, z: f64, w: f64) { to.push(x.to_f32()); to.push(y.to_f32()); to.push(z.to_f32()); to.push(w.to_f32()) }
+
+// How the shaders read the shadow maps.
+fn LightList.reading(l: LightList) -> u32 { (if l.vsm { S_VSM } else { l.filter }) | (if l.transmitted { S_TRANSMITTED } else { 0 }) }
+fn LightList.clear(mut l: LightList, keepNodes: bool = false) {
+    if !keepNodes { l.nodes.clear() }
+    l.data.clear()
+    l.shadows.clear()
+    l.views.clear()
+    l.passes.clear()
+    l.maps.clear()
+    l.reach = [0.0, std.f64.INFINITY]
+    l.cascadeCasts = false
+}
+
+// view is the inverse world matrix of the camera, and projection has the clip depth of WebGPU.
+fn LightList.plan(mut l: LightList, mut c: GpuCache, camera: Object3D, projection: Matrix4, view: Matrix4, shadows: bool, sky: [f64; 12]) {
+    l.cells = 0
+    l.spheres.clear()
+    l.sorted.clear()
+    let ambient = Color { r: 0.0, g: 0.0, b: 0.0 }
+    let hemispheres = 0u32
+    let count = 0u32
+    let tables = false
+    for node in l.nodes {
+        let kind = lightKind(node)
+        if l.node.id != 0 && clusterable(node, kind) {
+            l.includeSphere(node, kind, view)
+            continue
+        }
+        if kind == L_AMBIENT {
+            let color = node.color().get()
+            let i = node.intensity()
+            ambient.r += color.r*i
+            ambient.g += color.g*i
+            ambient.b += color.b*i
+        } else if kind != L_LIGHT && kind != L_PROBE && kind != L_GRID {
+            count += 1
+            if kind == L_HEMISPHERE { hemispheres += 1 }
+            if kind == L_RECT { tables = true }
+        }
+    }
+    let total = count+l.spheres.len().to_u32()
+    four(mut l.data, ambient.r, ambient.g, ambient.b, hemispheres.to_f64())
+    four(mut l.data, count.to_f64(), (HEADER_ROWS+total*LIGHT_ROWS).to_f64(), 0.0, 0.0)
+    four(mut l.data, 1.0, 0.0, if l.dynamic { 1.0 } else { 0.0 }, 0.0)
+    // The environment, see SKY_ROW.
+    for i: u64 in 0..3 { four(mut l.data, sky[i*4], sky[i*4+1], sky[i*4+2], sky[i*4+3]) }
+    for _i: u32 in 0..2 { four(mut l.data, 0.0, 0.0, 0.0, 0.0) }
+    // The hemisphere lights come first.
+    for pass: u32 in 0..2 {
+        for i: u64 in 0..l.nodes.len() {
+            let node = l.nodes[i]
+            let kind = lightKind(node)
+            if kind == L_AMBIENT || kind == L_LIGHT || kind == L_PROBE || kind == L_GRID || (kind == L_HEMISPHERE) != (pass == 0) { continue }
+            if l.node.id != 0 && clusterable(node, kind) { continue }
+            l.light(c, node, kind, camera, projection, view, shadows)
+        }
+    }
+    if l.node.id != 0 {
+        std.slice.sort(mut l.sorted)
+        for i: u64 in 0..l.sorted.len() {
+            let node = l.spheres[l.sorted[i] & 0xffffffff].node
+            l.light(c, node, lightKind(node), camera, projection, view, shadows)
+        }
+    }
+    l.mode = S_NONE
+    if l.views.len() != 0 { l.pack(mut c) }
+    // The world size of one texel of an orthographic map, for the shadow LODs. A perspective map has no single size.
+    for i: u64 in 0..l.views.len() {
+        let e = l.views[i].clip.elements
+        if e[11] != -1.0 {
+            let sx = std.f64.sqrt(e[0]*e[0]+e[4]*e[4]+e[8]*e[8])
+            let sy = std.f64.sqrt(e[1]*e[1]+e[5]*e[5]+e[9]*e[9])
+            if sx > 0.0 && sy > 0.0 { l.views[i].texel = std.f64.max(2.0/(sx*l.views[i].width.to_f64()), 2.0/(sy*l.views[i].height.to_f64())) }
+        }
+    }
+    for v in l.shadows { l.data.push(v) }
+    if tables {
+        l.data[9] = (l.data.len()/4).to_f32()
+        let from = std.web.address(c.tables.view_of())
+        for i: u64 in 0..c.tables.len() { l.data.push(std.web.load<f32>(from+i*4)) }
+    }
+    if l.node.id != 0 { l.grid(camera, projection) }
+}
+// The lights in the order of their rows, for the contexts with the shadow of one light.
+fn LightList.order(l: LightList) -> Vec<Object3D> {
+    let all: Vec<Object3D> = []
+    for pass: u32 in 0..2 {
+        for node in l.nodes {
+            let kind = lightKind(node)
+            if kind == L_AMBIENT || kind == L_LIGHT || kind == L_PROBE || kind == L_GRID || (kind == L_HEMISPHERE) != (pass == 0) { continue }
+            if l.node.id != 0 && clusterable(node, kind) { continue }
+            all.push(node)
+        }
+    }
+    for key in l.sorted { all.push(l.spheres[key & 0xffffffff].node) }
+    all
+}
+priv fn turned(v: Vector3, m: Matrix4) -> Vector3 {
+    let out = v.clone()
+    out.transformDirection(m)
+    out
+}
+// The number of a map from 1 on, or 0 without one. `record` is the shadow record with the matrix of its light.
+priv fn LightList.mapOf(mut l: LightList, map: Option<Texture>, record: f64) -> u32 {
+    let texture = map ?? Texture {}
+    if texture == (Texture {}) || l.maps.len() == LIGHT_MAPS { return 0 }
+    l.data[MAP_ROW.to_u64()*4+l.maps.len()] = record.to_f32()
+    l.maps.push(texture)
+    l.maps.len().to_u32()
+}
+// The bits of a pipeline key that the lights choose.
+fn LightList.bits(l: LightList) -> u64 { (l.mode.to_u64() << V_CASCADES) | (l.maps.len() << V_LIGHT_MAPS) | (if l.node.id != 0 { V_CLUSTERED } else { 0 }) }
+fn GpuCache.setLightMaps(mut c: GpuCache, maps: Vec<Texture>) {
+    for i: u64 in 0..maps.len() {
+        let at = SOURCE_LIGHT_MAP.to_u64()+i
+        let now = Source { view: maps[i].view(), sampler: maps[i].sampler(false) }
+        while c.sources.len() <= at { c.sources.push(Source {}) }
+        if c.sources[at].view.id != now.view.id || c.sources[at].sampler.id != now.sampler.id { c.sources[at] = now; c.sourced += 1 }
+    }
+}
+fn LightList.light(mut l: LightList, cache: GpuCache, node: Object3D, kind: u32, camera: Object3D, projection: Matrix4, view: Matrix4, shadows: bool) {
+    let c = node.color().get()
+    c.multiplyScalar(node.intensity())
+    let place = worldPosition(node)
+    let near = place.clone()
+    near.applyMatrix4(view)
+    if kind == L_HEMISPHERE {
+        place.normalize()
+        let ground = node.groundColor().get()
+        ground.multiplyScalar(node.intensity())
+        four(mut l.data, c.r, c.g, c.b, K_HEMISPHERE.to_f64())
+        four(mut l.data, place.x, place.y, place.z, 0.0)
+        four(mut l.data, ground.r, ground.g, ground.b, 0.0)
+        four(mut l.data, 0.0, 0.0, 0.0, 0.0)
+        return
+    }
+    if kind == L_RECT {
+        let turn = Matrix4.new()
+        turn.multiplyMatrices(view, rotationOf(node.matrixWorld().get()))
+        let e = turn.elements
+        let w = node.width()*0.5
+        let h = node.height()*0.5
+        four(mut l.data, c.r, c.g, c.b, K_RECT.to_f64())
+        four(mut l.data, e[4]*h, e[5]*h, e[6]*h, -1.0)
+        four(mut l.data, near.x, near.y, near.z, 0.0)
+        four(mut l.data, e[0]*w, e[1]*w, e[2]*w, 0.0)
+        return
+    }
+    let first = (l.shadows.len()/(SHADOW_ROWS.to_u64()*4)).to_f64()
+    let casts = shadows && node.castShadow()
+    // As in r188, a light that casts again gets a new map.
+    if shadows && !casts && shadowKind(kind) is .Some(_) { node.shadow().dispose() }
+    if kind == L_POINT {
+        four(mut l.data, c.r, c.g, c.b, K_POINT.to_f64())
+        four(mut l.data, 0.0, 0.0, 0.0, if casts { first } else { -1.0 })
+        four(mut l.data, near.x, near.y, near.z, node.distance())
+        four(mut l.data, node.decay(), 0.0, 0.0, 0.0)
+        if casts { l.pointShadow(cache, node, node.shadow(), place) }
+        return
+    }
+    let direction = place.clone()
+    if kind != L_SUN { direction.sub(worldPosition(node.target())) }
+    let toward = turned(direction, view)
+    if spotKind(kind) {
+        let projector = kind == L_PROJECTOR
+        // r188 SpotLightNode: a colorNode takes the place of the map.
+        let colored = pictureOf(node) != tsl.NONE
+        let picture = if colored { 0 } else { l.mapOf(node.map(), first) }
+        let profile = if kind == L_IES { l.mapOf(node.iesMap(), first) } else { 0 }
+        let projects = projector || picture+profile != 0 || colored
+        let inner = std.f64.cos(node.angle()*(1.0-node.penumbra()))
+        four(mut l.data, c.r, c.g, c.b, (if projector { K_PROJECTOR } else { K_SPOT }).to_f64())
+        four(mut l.data, toward.x, toward.y, toward.z, if casts || projects { first } else { -1.0 })
+        four(mut l.data, near.x, near.y, near.z, node.distance())
+        four(mut l.data, node.decay(), std.f64.cos(node.angle()), if projector { std.f64.min(inner, 0.99999) } else { inner }, ((if casts { 1u32 } else { 0u32 })+picture*2+profile*16).to_f64())
+        if casts || projects {
+            if projector { node.shadow().setAspect(ProjectorLight.aspect(node) ?? 1.0) }
+            l.oneShadow(cache, node, node.shadow(), casts)
+        }
+        return
+    }
+    let count = 0u32
+    let range = [0.0f64; 2]
+    let cascades = casts && kind == L_DIRECTIONAL && get64(node.shadow().place()+144) != 0
+    if cascades {
+        range = l.cascadeShadow(node, node.shadow(), camera, projection)
+        count = l.cascades.len().to_u32()
+    } else if casts {
+        if kind == L_SUN { count = 2; l.sunShadow(cache, node, node.shadow(), camera) } else { count = 1; l.oneShadow(cache, node, node.shadow(), true) }
+    }
+    four(mut l.data, c.r, c.g, c.b, (if cascades { K_CASCADES } else if kind == L_SUN { K_SUN } else { K_DIRECTIONAL }).to_f64())
+    four(mut l.data, toward.x, toward.y, toward.z, if count != 0 { first } else { -1.0 })
+    four(mut l.data, 0.0, 0.0, 0.0, 0.0)
+    four(mut l.data, range[0], range[1], count.to_f64(), 0.0)
+}
+
+// ---------- shadows ----------
+// r188 gives the shadow camera the clip space of the renderer.
+priv fn readyCamera(camera: Object3D) {
+    if camera.coordinateSystem() == .Some(WebGPUCoordinateSystem) && !camera.reversedDepth() { return }
+    camera.setCoordinateSystem(.Some(WebGPUCoordinateSystem))
+    camera.setReversedDepth(false)
+    camera.updateProjectionMatrix()
+}
+priv fn cameraClip(camera: Object3D) -> Matrix4 {
+    let clip = Matrix4.new()
+    clip.multiplyMatrices(camera.projectionMatrix().get(), camera.matrixWorldInverse().get())
+    clip
+}
+// The camera that r188 draws a shadow map with. r188 has a light with a camera for each cascade, and here `spare` gets the
+// place of the cascade.
+fn cameraOf(v: ShadowView, spare: Object3D) -> Object3D {
+    let shadow = v.light.shadow()
+    let camera = shadow.getCamera(v.part)
+    if lightKind(v.light) == L_POINT { aimFace(camera, camera.position().get(), v.part.to_u64()) }
+    if !cascaded(v) { return camera }
+    // An orthographic projection without an offset scales the rows of the view matrix.
+    let m = v.clip.elements
+    m[14] -= v.shift
+    let half = [1.0/std.f64.sqrt(m[0]*m[0]+m[4]*m[4]+m[8]*m[8]), 1.0/std.f64.sqrt(m[1]*m[1]+m[5]*m[5]+m[9]*m[9])]
+    let depth = camera.far()-camera.near()
+    let view = Matrix4.new()
+    for k: u64 in 0..4 {
+        view.elements[k*4] = m[k*4]*half[0]
+        view.elements[k*4+1] = m[k*4+1]*half[1]
+        view.elements[k*4+2] = -m[k*4+2]*depth-(if k == 3 { camera.near() } else { 0.0 })
+    }
+    spare.setLeft(-half[0])
+    spare.setRight(half[0])
+    spare.setTop(half[1])
+    spare.setBottom(-half[1])
+    spare.setNear(camera.near())
+    spare.setFar(camera.far())
+    readyCamera(spare)
+    spare.updateProjectionMatrix()
+    spare.layers().put(camera.layers().get())
+    view.invert()
+    let place = Vector3 {}
+    let turn = Quaternion {}
+    let scale = Vector3 {}
+    let _ = view.decompose(mut place, mut turn, mut scale)
+    spare.position().put(place)
+    spare.quaternion().put(turn)
+    spare.updateMatrixWorld()
+    spare
+}
+fn cascaded(v: ShadowView) -> bool { lightKind(v.light) == L_DIRECTIONAL && get64(v.light.shadow().place()+144) != 0 }
+priv fn side(value: f64) -> u32 { std.num.max(value.to_u32(), 1) }
+// Writes a record. pack() fills the tile, and extra is row 6. The bias of a cascade is not the bias of its light.
+fn LightList.record(mut l: LightList, light: Object3D, shadow: LightShadow, matrix: Matrix4, clip: Matrix4, bias: f64, extra: [f64; 3], size: [u32; 2], drawn: bool) {
+    let record = (l.shadows.len()/(SHADOW_ROWS.to_u64()*4)).to_u32()
+    for i: u64 in 0..16 { l.shadows.push(matrix.elements[i].to_f32()) }
+    let camera = shadow.camera()
+    four(mut l.shadows, 0.0, 0.0, 1.0, 1.0)
+    four(mut l.shadows, 0.0, bias, shadow.normalBias(), shadow.intensity())
+    four(mut l.shadows, extra[0], extra[1], extra[2], 0.0)
+    four(mut l.shadows, shadow.radius()/size[0].to_f64(), shadow.radius()/size[1].to_f64(), camera.near(), camera.far())
+    // As in r188, a shadow camera without a layer of its own has the layers of the camera.
+    let own = camera.layers().mask()
+    if drawn { l.views.push(ShadowView { clip, light, record, width: size[0], height: size[1], mask: if own & 0xfffffffe == 0 { l.casting } else { own } }) }
+}
+// WebGPU has textures of at most 8192 texels.
+priv fn sizeOf(shadow: LightShadow) -> [u32; 2] { [std.num.min(side(shadow.mapSize().x()), 8192), std.num.min(side(shadow.mapSize().y()), 8192)] }
+fn LightList.oneShadow(mut l: LightList, c: GpuCache, light: Object3D, shadow: LightShadow, drawn: bool) {
+    readyCamera(shadow.camera())
+    // The camera and the matrix of a kept map stay too.
+    if !(drawn && c.shadows.keeps(shadow, 0, l.reading())) { shadow.updateMatrices(light) }
+    l.record(light, shadow, shadow.matrix().get(), cameraClip(shadow.camera()), shadow.bias(), [0.0, 0.0, 0.0], sizeOf(shadow), drawn)
+}
+fn LightList.sunShadow(mut l: LightList, c: GpuCache, light: Object3D, shadow: LightShadow, camera: Object3D) {
+    readyCamera(shadow.camera())
+    if !c.shadows.keeps(shadow, 0, l.reading()) { shadow.updateMatrices(light, .Some(camera)) }
+    let size = sizeOf(shadow)
+    for i: u32 in 0..2 {
+        let range = std.web.load<Vector4>(shadow.cascade(i)+272)
+        // r188 has both cascades in one map. Here each one has a tile, so its matrix is the matrix of its clip space.
+        let clip = cameraClip(shadow.getCamera(i))
+        let inset = shadow.getViewport(i)
+        let bias = Matrix4.new(0.5*inset.z, 0.0, 0.0, 0.5, 0.0, 0.5*inset.w, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        let matrix = Matrix4.new()
+        matrix.multiplyMatrices(bias, clip)
+        l.record(light, shadow, matrix, clip, shadow.bias(), [range.x, range.y, range.z], size, true)
+        // The map of r188 has a border around each cascade.
+        // Its cameras have layers of their own, and do not take those of the camera.
+        l.views[l.views.len()-1].mask = shadow.getCamera(i).layers().mask()
+        l.views[l.views.len()-1].clip.premultiply(Matrix4.new(inset.z, 0.0, 0.0, 0.0, 0.0, inset.w, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+    }
+}
+// Fills l.cascades and returns the depth range of the camera that they divide.
+fn LightList.cascadeShadow(mut l: LightList, light: Object3D, shadow: LightShadow, camera: Object3D, projection: Matrix4) -> [f64; 2] {
+    let forward = projection.clone()
+    // The cascades unproject clip z = 0 as near, so a reversed projection turns back first.
+    if camera.reversedDepth() { forward.multiplyMatrices(Matrix4.new(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0), projection) }
+    let size = sizeOf(shadow)
+    let list = std.mem.take(mut l.cascades)
+    list.clear()
+    let node = shadow.shadowNode() ?? return [camera.near(), camera.far()]
+    let far = std.f64.minimum(camera.far(), node.maxFar())
+    csmCascades(camera, forward, worldPosition(light), worldPosition(light.target()), size[0], shadow, node, mut list)
+    // A cascade whose depth band no visible receiver reaches draws no map: no pixel reads it.
+    let kept = 0u64
+    let reach = l.reach
+    let near = camera.near()
+    let span = far-near
+    let auto = shadow.autoUpdate()
+    for i: u64 in 0..list.len() {
+        let c = list[i]
+        if auto && (near+c.end*span < reach[0] || near+c.start*span > reach[1]) { continue }
+        list[kept] = c
+        kept += 1
+    }
+    list.truncate(kept)
+    for c in list {
+        l.record(light, shadow, c.matrix, c.clip, c.bias, [c.start, c.end, 0.0], size, true)
+        // A map that does not update must also serve the next views.
+        let last = l.views.len()
+        if shadow.autoUpdate() && last > 0 {
+            l.views[last-1].outline = c.outline
+            l.views[last-1].slice = c.slice
+            // r188 snaps by the width alone. A texture has at most 8192 texels.
+            if size[0] == size[1] && size[0].to_f64()+2.0*c.place.border <= 8192.0 { l.views[last-1].place = c.place }
+        }
+    }
+    l.cascades = move list
+    [camera.near(), far]
+}
+// Turns the camera to one face of the cube. The faces are +x, -x, +y, -y, +z and -z.
+priv fn aimFace(camera: Object3D, place: Vector3, face: u64) {
+    let up: [[f64; 3]; 6] = [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    let way: [f64; 3] = [0.0, 0.0, 0.0]
+    way[face/2] = if face%2 == 0 { 1.0 } else { -1.0 }
+    camera.up().put(Vector3 { x: up[face][0], y: up[face][1], z: up[face][2] })
+    camera.lookAt(Vector3 { x: place.x+way[0], y: place.y+way[1], z: place.z+way[2] })
+    camera.updateMatrixWorld()
+}
+// r188 PointShadowNode.renderShadow. The six faces are six tiles, and the shader picks the face.
+fn LightList.pointShadow(mut l: LightList, c: GpuCache, light: Object3D, shadow: LightShadow, place: Vector3) {
+    let camera = shadow.camera()
+    readyCamera(camera)
+    let kept = c.shadows.keeps(shadow, 0, l.reading())
+    // A kept map was drawn with the range that the camera still has.
+    let far = if light.distance() != 0.0 { light.distance() } else { camera.far() }
+    if !kept && far != camera.far() {
+        camera.setFar(far)
+        camera.updateProjectionMatrix()
+    }
+    if !kept { camera.position().put(place) }
+    let size = sizeOf(shadow)[0]
+    for face: u64 in 0..6 {
+        if !kept { aimFace(camera, place, face) }
+        let clip = cameraClip(camera)
+        let matrix = Matrix4.new()
+        matrix.multiplyMatrices(shadowBias(), clip)
+        l.record(light, shadow, matrix, clip, shadow.bias(), [place.x, place.y, place.z], [size, size], true)
+    }
+    if kept { return }
+    // The shadow matrix of r188 moves a world position to the light.
+    let shift = Matrix4.new()
+    shift.makeTranslation(-place.x, -place.y, -place.z)
+    shadow.setMatrix(shift)
+}
+// The six faces of a point light share a layer when three of them fit side by side. A larger face has its own layer,
+// because all layers have the size of the largest one.
+priv const SHARED_FACES: u32 = 2048
+// Gives each shadow camera a tile.
+fn LightList.pack(mut l: LightList, mut c: GpuCache) {
+    let size = 0u32
+    let part = 0u32
+    let shares = false
+    let wide = std.num.max(SHARED_FACES, c.shadows.size)
+    for v in l.views { wide = std.num.max(wide, std.num.max(v.width, v.height)) }
+    for i: u64 in 0..l.views.len() {
+        let v = l.views[i]
+        let kind = lightKind(v.light)
+        let point = kind == L_POINT
+        part = if i > 0 && l.views[i-1].light == v.light { part+1 } else { 0 }
+        l.views[i].part = part
+        if point && part != 0 && shares { l.views[i].layer = l.views[i-1].layer; l.views[i].kept = l.views[i-1].kept }
+        else {
+            l.views[i].kept = c.shadows.keeps(v.light.shadow(), part, l.reading())
+            l.views[i].layer = c.shadows.takeLayer(v.light.shadow(), part)
+            // A kept map stays as it is.
+            shares = point && (if l.views[i].kept { c.shadows.layers[l.views[i].layer.to_u64()].clips.len() == 6 } else { v.width*3 <= wide })
+        }
+        if l.views[i].kept {
+            let held = c.shadows.layers[l.views[i].layer.to_u64()].size
+            l.views[i].width = held[0]
+            l.views[i].height = held[1]
+        }
+        v = l.views[i]
+        if shares { l.views[i].x = part%3*v.width; l.views[i].y = part/3*v.height }
+        if l.vsm && !point && kind != L_SUN {
+            l.views[i].blurs = true
+            l.views[i].moment = c.shadows.blur.used
+            c.shadows.blur.used += 1
+            c.shadows.blur.wanted = std.num.max(c.shadows.blur.wanted, std.num.max(v.width, v.height))
+        }
+        size = std.num.max(size, if shares { v.width*3 } else { std.num.max(v.width, v.height) })
+    }
+    // ponytail: one array has the color of all lights, so the other lights do not stop at 1 beside a light with a float mapType.
+    l.bright = false
+    if l.transmitted { for v in l.views { if v.light.shadow().mapType() != UnsignedByteType { l.bright = true } } }
+    c.openShadows(size, l.transmitted, l.bright)
+    l.mode = l.reading()
+    let k = 0u64
+    let last = 0xffffffffu32
+    for i: u64 in 0..l.views.len() {
+        let v = l.views[i]
+        k = if v.layer == last { k+1 } else { 0 }
+        last = v.layer
+        let at = v.record.to_u64()*SHADOW_ROWS.to_u64()*4
+        let layer = v.layer.to_u64()
+        if v.kept {
+            // The light can move, and its map stays as it was.
+            l.views[i].clip = c.shadows.layers[layer].clips[k].clone()
+            for w: u64 in 0..16 { l.shadows[at+w] = c.shadows.layers[layer].records[k*20+w] }
+            for w: u64 in 0..4 { l.shadows[at+24+w] = c.shadows.layers[layer].records[k*20+16+w] }
+        }
+        let kept = c.shadows.layers[layer].place
+        if v.place.key != 0 && kept.serves(v.place) {
+            // The casters that stay have depths from another place of the cascade, so all others count from there too.
+            let camera = v.light.shadow().camera()
+            let shift = (kept.z-v.place.z)/(camera.far()-camera.near())
+            l.views[i].clip.elements[14] += shift
+            l.views[i].shift = shift
+            l.shadows[at+14] = l.views[i].clip.elements[14].to_f32()
+            l.views[i].place.z = kept.z
+        }
+        // The half marks a float map: its color can be above 1.
+        l.shadows[at+20] = v.layer.to_f32() + (if v.light.shadow().mapType() != UnsignedByteType { 0.5 } else { 0.0 })
+    }
+}
+// Writes what depends on the size of the maps. A render call in a callback can grow them after pack().
+fn LightList.fit(mut l: LightList, c: GpuCache) {
+    let full = c.shadows.size.to_f64()
+    l.data[6] = (0.5/full).to_f32()
+    l.data[8] = (full/std.num.max(c.shadows.blur.size, 1).to_f64()).to_f32()
+    for v in l.views {
+        let at = (l.data[5].to_u64()+v.record.to_u64()*SHADOW_ROWS.to_u64()+4)*4
+        l.data[at] = (v.x.to_f64()/full).to_f32()
+        l.data[at+1] = (v.y.to_f64()/full).to_f32()
+        l.data[at+2] = (v.width.to_f64()/full).to_f32()
+        l.data[at+3] = (v.height.to_f64()/full).to_f32()
+        if v.blurs { l.data[at+11] = v.moment.to_f32() }
+    }
+}
+// What a shadow needs when it stops to update: the matrix and row 6 of its records, and its clip matrices.
+fn LightList.keep(l: LightList, mut layer: ShadowLayer, from: u64, end: u64) {
+    layer.shadow = l.views[from].light.shadow()
+    layer.part = l.views[from].part
+    layer.mode = l.reading()
+    layer.cut = l.views[from].outline.count != 0
+    layer.size = [l.views[from].width, l.views[from].height]
+    layer.records.clear()
+    layer.clips.clear()
+    for i: u64 in from..end {
+        let at = l.views[i].record.to_u64()*SHADOW_ROWS.to_u64()*4
+        for w: u64 in 0..16 { layer.records.push(l.shadows[at+w]) }
+        for w: u64 in 24..28 { layer.records.push(l.shadows[at+w]) }
+        layer.clips.push(l.views[i].clip.clone())
+    }
+}
+// The pipeline state of the depth passes.
+fn LightList.depthState(l: LightList) -> u64 { V_DEPTH | (if l.vsm { V_FRONT } else { 0 }) | (if l.transmitted { V_TRANSMITTED } else { 0 }) | (if l.transmitted && l.bright { V_BRIGHT } else { 0 }) }
+// How many shadow cameras this render call draws. r188 has one pass for each, so the casters that stay do not count.
+fn LightList.drawn(l: LightList) -> u32 {
+    let count = 0u32
+    for p in l.passes { if p.target == P_MAP { count += 1 } }
+    count
+}

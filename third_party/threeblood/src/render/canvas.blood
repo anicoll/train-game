@@ -1,0 +1,146 @@
+// Port of three r188 CanvasTarget.js. See ../core/LICENSE-three.
+//
+// A CanvasTarget is the canvas that the renderer draws into: the host element, its pixel ratio, viewport, scissor,
+// and the color and depth textures of the default framebuffer. WebGPURenderer.setCanvasTarget() picks another one.
+namespace three
+
+// A handle, as the r188 object: a copy of it is the same target.
+@derive(Copy, Eq) pub struct CanvasTarget { priv id: u64 = 0 }
+
+// Depth and color in the size of the canvas. The canvas has a new texture in each frame, so the color stays here:
+// more than one sample resolves to the canvas, and one sample goes to it with a copy at the end of the frame.
+@derive(Copy) priv struct Targets {
+    depthTexture: gpu.Texture = gpu.Texture {}
+    colorTexture: gpu.Texture = gpu.Texture {}
+    depthView: gpu.TextureView = gpu.TextureView {}
+    colorView: gpu.TextureView = gpu.TextureView {}
+    // The size, the samples and the bits of the pipelines that the textures were made for.
+    targetFor: [u32; 4] = [0; 4]
+    // The depth texture has no content.
+    blank: bool = true
+}
+
+priv struct CanvasData {
+    // The id of the host canvas element. 1 is the page canvas.
+    element: u32 = 1
+    // The size in logical pixel units.
+    width: f64 = 300.0
+    height: f64 = 150.0
+    pixelRatio: f64 = 1.0
+    // x, y, width, height, and the depth range.
+    view: [f64; 6] = [0.0, 0.0, 300.0, 150.0, 0.0, 1.0]
+    cut: [f64; 4] = [0.0, 0.0, 300.0, 150.0]
+    cutTest: bool = false
+    // The color and depth textures of the default framebuffer.
+    color: Texture = Texture {}
+    depth: Texture = Texture {}
+    held: Targets = Targets {}
+}
+
+priv fn canvasData(t: CanvasTarget) -> std.web.Ref<CanvasData> { std.web.Ref.from_id<CanvasData>(t.id) }
+
+// The host canvas element with `id`: 1 is the page canvas, and 2 and up are the extra canvases of a CanvasTarget.
+// The host makes a canvas for each id when a frame first draws into it.
+pub fn Element.canvasOf(id: u32) -> Element { Element { id } }
+
+pub fn CanvasTarget.new(domElement: Element) -> CanvasTarget {
+    let color = FramebufferTexture.new()
+    let depth = DepthTexture.new()
+    CanvasTarget { id: std.web.Ref.new(CanvasData { element: domElement.id, color, depth }).id() }
+}
+
+pub fn CanvasTarget.domElement(t: CanvasTarget) -> Element { Element { id: canvasData(t).edit { d => d.element } } }
+pub fn CanvasTarget.setDomElement(t: CanvasTarget, domElement: Element) { canvasData(t).edit { d => d.element = domElement.id } }
+pub fn CanvasTarget.colorTexture(t: CanvasTarget) -> Texture { canvasData(t).edit { d => d.color } }
+pub fn CanvasTarget.setColorTexture(t: CanvasTarget, texture: Texture) { canvasData(t).edit { d => d.color = texture } }
+pub fn CanvasTarget.depthTexture(t: CanvasTarget) -> Texture { canvasData(t).edit { d => d.depth } }
+pub fn CanvasTarget.setDepthTexture(t: CanvasTarget, texture: Texture) { canvasData(t).edit { d => d.depth = texture } }
+
+pub fn CanvasTarget.getPixelRatio(t: CanvasTarget) -> f64 { canvasData(t).edit { d => d.pixelRatio } }
+pub fn CanvasTarget.getDrawingBufferSize(t: CanvasTarget, mut target: Vector2) -> view Vector2 from { target } {
+    let d = canvasData(t).edit { d => [d.width, d.height, d.pixelRatio] }
+    target.set(std.f64.floor(d[0]*d[2]), std.f64.floor(d[1]*d[2]))
+}
+pub fn CanvasTarget.getSize(t: CanvasTarget, mut target: Vector2) -> view Vector2 from { target } {
+    let d = canvasData(t).edit { d => [d.width, d.height] }
+    target.set(d[0], d[1])
+}
+pub fn CanvasTarget.setPixelRatio(t: CanvasTarget, value: f64 = 1.0) {
+    if (canvasData(t).edit { d => d.pixelRatio }) == value { return }
+    canvasData(t).edit { d => d.pixelRatio = value }
+    let d = canvasData(t).edit { d => [d.width, d.height] }
+    t.setSize(d[0], d[1], false)
+}
+pub fn CanvasTarget.setDrawingBufferSize(t: CanvasTarget, width: f64, height: f64, pixelRatio: f64) {
+    canvasData(t).edit { d => { d.width = width; d.height = height; d.pixelRatio = pixelRatio } }
+    t.setViewport(0.0, 0.0, width, height)
+}
+pub fn CanvasTarget.setSize(t: CanvasTarget, width: f64, height: f64, updateStyle: bool = true) {
+    // The host sizes the canvas element when the frame draws into it, so updateStyle is the style of a page canvas.
+    let _ = updateStyle
+    canvasData(t).edit { d => { d.width = width; d.height = height } }
+    t.setViewport(0.0, 0.0, width, height)
+}
+pub fn CanvasTarget.getScissor(t: CanvasTarget, mut target: Vector4) -> view Vector4 from { target } {
+    let cut = canvasData(t).edit { d => d.cut }
+    target.set(cut[0], cut[1], cut[2], cut[3])
+}
+pub fn CanvasTarget.setScissor(t: CanvasTarget, x: f64, y: f64, width: f64, height: f64) { canvasData(t).edit { d => d.cut = [x, y, width, height] } }
+pub fn CanvasTarget.getScissorTest(t: CanvasTarget) -> bool { canvasData(t).edit { d => d.cutTest } }
+pub fn CanvasTarget.setScissorTest(t: CanvasTarget, boolean: bool) { canvasData(t).edit { d => d.cutTest = boolean } }
+pub fn CanvasTarget.getViewport(t: CanvasTarget, mut target: Vector4) -> view Vector4 from { target } {
+    let view = canvasData(t).edit { d => d.view }
+    target.set(view[0], view[1], view[2], view[3])
+}
+pub fn CanvasTarget.setViewport(t: CanvasTarget, x: f64, y: f64, width: f64, height: f64, minDepth: f64 = 0.0, maxDepth: f64 = 1.0) {
+    canvasData(t).edit { d => d.view = [x, y, width, height, minDepth, maxDepth] }
+}
+// Frees the GPU resources of the target. The target stays usable, as in r188.
+pub fn CanvasTarget.dispose(t: CanvasTarget) {
+    dropCanvasTargets(t)
+    dropTextureGpu(canvasData(t).edit { d => d.color })
+    dropTextureGpu(canvasData(t).edit { d => d.depth })
+}
+
+// ---------- the renderer's view of a canvas target ----------
+
+// The size of the canvas in physical pixels.
+priv fn canvasPixels(t: CanvasTarget) -> [u32; 2] {
+    let d = canvasData(t).edit { d => [d.width, d.height, d.pixelRatio] }
+    [std.f64.floor(d[0]*d[2]).to_u32(), std.f64.floor(d[1]*d[2]).to_u32()]
+}
+// The size in logical pixels.
+priv fn canvasLogical(t: CanvasTarget) -> [f64; 2] { canvasData(t).edit { d => [d.width, d.height] } }
+// The viewport, the scissor, the scissor test and the pixel ratio of the canvas.
+@derive(Copy) priv struct CanvasBoxes { view: [f64; 6], cut: [f64; 4], cutTest: bool, ratio: f64 }
+priv fn canvasBoxes(t: CanvasTarget) -> CanvasBoxes {
+    canvasData(t).edit { d => CanvasBoxes { view: d.view, cut: d.cut, cutTest: d.cutTest, ratio: d.pixelRatio } }
+}
+priv fn canvasElement(t: CanvasTarget) -> u32 { canvasData(t).edit { d => d.element } }
+priv fn canvasHeld(t: CanvasTarget) -> Targets { canvasData(t).edit { d => d.held } }
+priv fn setCanvasHeld(t: CanvasTarget, held: Targets) { canvasData(t).edit { d => d.held = held } }
+
+priv fn dropCanvasTargets(t: CanvasTarget) {
+    let old = canvasData(t).edit { d => { let old = d.held; d.held = Targets {}; old } }
+    if old.depthTexture.id != 0 {
+        old.depthView.destroy()
+        old.depthTexture.destroy()
+    }
+    if old.colorTexture.id != 0 {
+        old.colorView.destroy()
+        old.colorTexture.destroy()
+    }
+}
+// Makes the depth and color textures of the canvas when the size, the samples or the bits of its pipelines change.
+priv fn openCanvasTargets(t: CanvasTarget, size: [u32; 2], samples: u32, bits: u64, wide: bool) {
+    let now = [size[0], size[1], samples, bits.to_u32() | 0x80000000]
+    if (canvasData(t).edit { d => d.held.targetFor }) == now { return }
+    dropCanvasTargets(t)
+    // The GPU has 1 or 4 samples, as in r188 getSampleCount.
+    let count: u32 = if wide { 4 } else { 1 }
+    let deep = if bits & V_FLAT == 0 { gpu.createTexture(width: size[0], height: size[1], sampleCount: count, format: depthFormat(bits), usage: gpu.TextureUsage.RENDER_ATTACHMENT) } else { gpu.Texture {} }
+    let deepView = if deep.id != 0 { deep.createView() } else { gpu.TextureView {} }
+    let color = gpu.createTexture(width: size[0], height: size[1], sampleCount: count, format: canvasFormat(bits), usage: if count > 1 { gpu.TextureUsage.RENDER_ATTACHMENT } else { gpu.TextureUsage.RENDER_ATTACHMENT | gpu.TextureUsage.COPY_SRC })
+    let colorView = color.createView()
+    setCanvasHeld(t, Targets { depthTexture: deep, colorTexture: color, depthView: deepView, colorView, targetFor: now, blank: true })
+}

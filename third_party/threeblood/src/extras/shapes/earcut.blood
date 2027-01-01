@@ -1,0 +1,635 @@
+// Port of three r188 Earcut (mapbox/earcut 3.0.2). See LICENSE-three.
+// Polygon nodes live in one Vec and link to each other by index; NONE is a null link.
+namespace three
+
+priv const NO_NODE: u32 = 0xffffffff
+
+@derive(Copy) priv struct EarNode {
+    i: u32 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    prev: u32 = NO_NODE
+    next: u32 = NO_NODE
+    z: i32 = 0
+    prevZ: u32 = NO_NODE
+    nextZ: u32 = NO_NODE
+    steiner: bool = false
+}
+
+priv fn earNode(mut nodes: Vec<EarNode>, i: u32, x: f64, y: f64, last: u32) -> u32 {
+    let p = nodes.len().to_u32()
+    nodes.push(EarNode { i, x, y, prev: NO_NODE, next: NO_NODE, prevZ: NO_NODE, nextZ: NO_NODE })
+    if last == NO_NODE {
+        nodes[p].prev = p
+        nodes[p].next = p
+    } else {
+        let nxt = nodes[last].next
+        nodes[p].next = nxt
+        nodes[p].prev = last
+        nodes[nxt].prev = p
+        nodes[last].next = p
+    }
+    p
+}
+
+priv fn earRemove(mut nodes: Vec<EarNode>, p: u32) {
+    let prev = nodes[p].prev
+    let next = nodes[p].next
+    nodes[next].prev = prev
+    nodes[prev].next = next
+    let prevZ = nodes[p].prevZ
+    let nextZ = nodes[p].nextZ
+    if prevZ != NO_NODE { nodes[prevZ].nextZ = nextZ }
+    if nextZ != NO_NODE { nodes[nextZ].prevZ = prevZ }
+}
+
+priv fn earAreaXY(px: f64, py: f64, qx: f64, qy: f64, rx: f64, ry: f64) -> f64 {
+    (qy - py) * (rx - qx) - (qx - px) * (ry - qy)
+}
+
+priv fn earArea(nodes: Vec<EarNode>, p: u32, q: u32, r: u32) -> f64 {
+    earAreaXY(nodes[p].x, nodes[p].y, nodes[q].x, nodes[q].y, nodes[r].x, nodes[r].y)
+}
+
+priv fn earEquals(nodes: Vec<EarNode>, a: u32, b: u32) -> bool {
+    nodes[a].x == nodes[b].x && nodes[a].y == nodes[b].y
+}
+
+priv fn earSignedArea(data: [f64], start: u64, end: u64, dim: u64) -> f64 {
+    if end < dim || start > end - dim { return 0.0 }
+    let sum = 0.0
+    let i = start
+    let j = end - dim
+    while i < end {
+        sum += (data[j] - data[i]) * (data[i + 1] + data[j + 1])
+        j = i
+        i += dim
+    }
+    sum
+}
+
+// A circular doubly linked list from polygon points in the specified winding order.
+priv fn linkedList(data: [f64], start: u64, end: u64, dim: u64, clockwise: bool, mut nodes: Vec<EarNode>) -> u32 {
+    let last = NO_NODE
+    let want = clockwise == (earSignedArea(data, start, end, dim) > 0.0)
+    if want {
+        let i = start
+        while i < end {
+            let x = data[i]
+            let y = data[i + 1]
+            last = earNode(mut nodes, (i / dim).to_u32(), x, y, last)
+            i += dim
+        }
+    } else {
+        let i: i64 = end.to_i64() - dim.to_i64()
+        while i >= start.to_i64() {
+            let at = i.to_u64()
+            let x = data[at]
+            let y = data[at + 1]
+            last = earNode(mut nodes, (at / dim).to_u32(), x, y, last)
+            i -= dim.to_i64()
+        }
+    }
+    if last != NO_NODE && earEquals(nodes, last, nodes[last].next) {
+        let next = nodes[last].next
+        earRemove(mut nodes, last)
+        last = nodes[last].next
+        let _ = next
+    }
+    last
+}
+
+// Eliminate colinear or duplicate points.
+priv fn filterPoints(mut nodes: Vec<EarNode>, start: u32, end: u32) -> u32 {
+    if start == NO_NODE { return start }
+    let e = if end == NO_NODE { start } else { end }
+    let p = start
+    let again = false
+    let running = true
+    while running {
+        again = false
+        let pn = nodes[p].next
+        if !nodes[p].steiner && (earEquals(nodes, p, pn) || earArea(nodes, nodes[p].prev, p, pn) == 0.0) {
+            earRemove(mut nodes, p)
+            p = nodes[p].prev
+            e = p
+            if p == nodes[p].next { break }
+            again = true
+        } else {
+            p = pn
+        }
+        running = again || p != e
+    }
+    e
+}
+
+// Check whether a polygon node forms a valid ear with adjacent nodes.
+priv fn pointInTriangle(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, px: f64, py: f64) -> bool {
+    (cx - px) * (ay - py) >= (ax - px) * (cy - py) &&
+        (ax - px) * (by - py) >= (bx - px) * (ay - py) &&
+        (bx - px) * (cy - py) >= (cx - px) * (by - py)
+}
+
+priv fn pointInTriangleExceptFirst(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, px: f64, py: f64) -> bool {
+    !(ax == px && ay == py) && pointInTriangle(ax, ay, bx, by, cx, cy, px, py)
+}
+
+priv fn isEar(nodes: Vec<EarNode>, ear: u32) -> bool {
+    let a = nodes[ear].prev
+    let b = ear
+    let c = nodes[ear].next
+    if earArea(nodes, a, b, c) >= 0.0 { return false }
+    let ax = nodes[a].x
+    let ay = nodes[a].y
+    let bx = nodes[b].x
+    let by = nodes[b].y
+    let cx = nodes[c].x
+    let cy = nodes[c].y
+    let x0 = mathMin(ax, mathMin(bx, cx))
+    let y0 = mathMin(ay, mathMin(by, cy))
+    let x1 = mathMax(ax, mathMax(bx, cx))
+    let y1 = mathMax(ay, mathMax(by, cy))
+    let p = nodes[c].next
+    while p != a {
+        let px = nodes[p].x
+        let py = nodes[p].y
+        if px >= x0 && px <= x1 && py >= y0 && py <= y1 &&
+            pointInTriangleExceptFirst(ax, ay, bx, by, cx, cy, px, py) &&
+            earArea(nodes, nodes[p].prev, p, nodes[p].next) >= 0.0 {
+            return false
+        }
+        p = nodes[p].next
+    }
+    true
+}
+
+priv fn isEarHashed(nodes: Vec<EarNode>, ear: u32, minX: f64, minY: f64, invSize: f64) -> bool {
+    let a = nodes[ear].prev
+    let b = ear
+    let c = nodes[ear].next
+    if earArea(nodes, a, b, c) >= 0.0 { return false }
+    let ax = nodes[a].x
+    let ay = nodes[a].y
+    let bx = nodes[b].x
+    let by = nodes[b].y
+    let cx = nodes[c].x
+    let cy = nodes[c].y
+    let x0 = mathMin(ax, mathMin(bx, cx))
+    let y0 = mathMin(ay, mathMin(by, cy))
+    let x1 = mathMax(ax, mathMax(bx, cx))
+    let y1 = mathMax(ay, mathMax(by, cy))
+    let minZ = zOrder(x0, y0, minX, minY, invSize)
+    let maxZ = zOrder(x1, y1, minX, minY, invSize)
+    let p = nodes[ear].prevZ
+    let n = nodes[ear].nextZ
+    let pz = p
+    let nz = n
+    while pz != NO_NODE && nodes[pz].z >= minZ && nz != NO_NODE && nodes[nz].z <= maxZ {
+        let px = nodes[pz].x
+        let py = nodes[pz].y
+        if px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz != a && pz != c &&
+            pointInTriangleExceptFirst(ax, ay, bx, by, cx, cy, px, py) && earArea(nodes, nodes[pz].prev, pz, nodes[pz].next) >= 0.0 {
+            return false
+        }
+        pz = nodes[pz].prevZ
+        let nx = nodes[nz].x
+        let ny = nodes[nz].y
+        if nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1 && nz != a && nz != c &&
+            pointInTriangleExceptFirst(ax, ay, bx, by, cx, cy, nx, ny) && earArea(nodes, nodes[nz].prev, nz, nodes[nz].next) >= 0.0 {
+            return false
+        }
+        nz = nodes[nz].nextZ
+    }
+    while pz != NO_NODE && nodes[pz].z >= minZ {
+        let px = nodes[pz].x
+        let py = nodes[pz].y
+        if px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz != a && pz != c &&
+            pointInTriangleExceptFirst(ax, ay, bx, by, cx, cy, px, py) && earArea(nodes, nodes[pz].prev, pz, nodes[pz].next) >= 0.0 {
+            return false
+        }
+        pz = nodes[pz].prevZ
+    }
+    while nz != NO_NODE && nodes[nz].z <= maxZ {
+        let nx = nodes[nz].x
+        let ny = nodes[nz].y
+        if nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1 && nz != a && nz != c &&
+            pointInTriangleExceptFirst(ax, ay, bx, by, cx, cy, nx, ny) && earArea(nodes, nodes[nz].prev, nz, nodes[nz].next) >= 0.0 {
+            return false
+        }
+        nz = nodes[nz].nextZ
+    }
+    true
+}
+
+priv fn earSign(num: f64) -> i32 { if num > 0.0 { 1 } else if num < 0.0 { -1 } else { 0 } }
+
+priv fn onSegment(nodes: Vec<EarNode>, p: u32, q: u32, r: u32) -> bool {
+    let qx = nodes[q].x
+    let qy = nodes[q].y
+    let px = nodes[p].x
+    let rx = nodes[r].x
+    let py = nodes[p].y
+    let ry = nodes[r].y
+    qx <= mathMax(px, rx) && qx >= mathMin(px, rx) && qy <= mathMax(py, ry) && qy >= mathMin(py, ry)
+}
+
+priv fn earIntersects(nodes: Vec<EarNode>, p1: u32, q1: u32, p2: u32, q2: u32) -> bool {
+    let o1 = earSign(earArea(nodes, p1, q1, p2))
+    let o2 = earSign(earArea(nodes, p1, q1, q2))
+    let o3 = earSign(earArea(nodes, p2, q2, p1))
+    let o4 = earSign(earArea(nodes, p2, q2, q1))
+    if o1 != o2 && o3 != o4 { return true }
+    if o1 == 0 && onSegment(nodes, p1, p2, q1) { return true }
+    if o2 == 0 && onSegment(nodes, p1, q2, q1) { return true }
+    if o3 == 0 && onSegment(nodes, p2, p1, q2) { return true }
+    if o4 == 0 && onSegment(nodes, p2, q1, q2) { return true }
+    false
+}
+
+priv fn intersectsPolygon(nodes: Vec<EarNode>, a: u32, b: u32) -> bool {
+    let p = a
+    let go = true
+    while go {
+        if nodes[p].i != nodes[a].i && nodes[nodes[p].next].i != nodes[a].i &&
+            nodes[p].i != nodes[b].i && nodes[nodes[p].next].i != nodes[b].i &&
+            earIntersects(nodes, p, nodes[p].next, a, b) {
+            return true
+        }
+        p = nodes[p].next
+        go = p != a
+    }
+    false
+}
+
+priv fn locallyInside(nodes: Vec<EarNode>, a: u32, b: u32) -> bool {
+    if earArea(nodes, nodes[a].prev, a, nodes[a].next) < 0.0 {
+        earArea(nodes, a, b, nodes[a].next) >= 0.0 && earArea(nodes, a, nodes[a].prev, b) >= 0.0
+    } else {
+        earArea(nodes, a, b, nodes[a].prev) < 0.0 || earArea(nodes, a, nodes[a].next, b) < 0.0
+    }
+}
+
+priv fn middleInside(nodes: Vec<EarNode>, a: u32, b: u32) -> bool {
+    let p = a
+    let inside = false
+    let px = (nodes[a].x + nodes[b].x) / 2.0
+    let py = (nodes[a].y + nodes[b].y) / 2.0
+    let go = true
+    while go {
+        let pn = nodes[p].next
+        if ((nodes[p].y > py) != (nodes[pn].y > py)) && nodes[pn].y != nodes[p].y &&
+            (px < (nodes[pn].x - nodes[p].x) * (py - nodes[p].y) / (nodes[pn].y - nodes[p].y) + nodes[p].x) {
+            inside = !inside
+        }
+        p = nodes[p].next
+        go = p != a
+    }
+    inside
+}
+
+priv fn isValidDiagonal(nodes: Vec<EarNode>, a: u32, b: u32) -> bool {
+    if nodes[nodes[a].next].i == nodes[b].i || nodes[nodes[a].prev].i == nodes[b].i || intersectsPolygon(nodes, a, b) { return false }
+    let side1 = locallyInside(nodes, a, b) && locallyInside(nodes, b, a) && middleInside(nodes, a, b) &&
+        (earTruthy(earArea(nodes, nodes[a].prev, a, nodes[b].prev)) || earTruthy(earArea(nodes, a, nodes[b].prev, b)))
+    if side1 { return true }
+    earEquals(nodes, a, b) && earArea(nodes, nodes[a].prev, a, nodes[a].next) > 0.0 && earArea(nodes, nodes[b].prev, b, nodes[b].next) > 0.0
+}
+
+priv fn earTruthy(v: f64) -> bool { v != 0.0 && v == v }
+
+// Link two polygon vertices with a bridge; it splits or merges the polygon rings.
+priv fn splitPolygon(mut nodes: Vec<EarNode>, a: u32, b: u32) -> u32 {
+    let ai = nodes[a].i
+    let ax = nodes[a].x
+    let ay = nodes[a].y
+    let bi = nodes[b].i
+    let bx = nodes[b].x
+    let by = nodes[b].y
+    let a2 = earNode(mut nodes, ai, ax, ay, NO_NODE)
+    let b2 = earNode(mut nodes, bi, bx, by, NO_NODE)
+    let an = nodes[a].next
+    let bp = nodes[b].prev
+    nodes[a].next = b
+    nodes[b].prev = a
+    nodes[a2].next = an
+    nodes[an].prev = a2
+    nodes[b2].next = a2
+    nodes[a2].prev = b2
+    nodes[bp].next = b2
+    nodes[b2].prev = bp
+    b2
+}
+
+priv fn cureLocalIntersections(mut nodes: Vec<EarNode>, startIn: u32, mut triangles: Vec<u32>) -> u32 {
+    let p = startIn
+    let start = startIn
+    let go = true
+    while go {
+        let a = nodes[p].prev
+        let b = nodes[nodes[p].next].next
+        if !earEquals(nodes, a, b) && earIntersects(nodes, a, p, nodes[p].next, b) &&
+            locallyInside(nodes, a, b) && locallyInside(nodes, b, a) {
+            triangles.push(nodes[a].i)
+            triangles.push(nodes[p].i)
+            triangles.push(nodes[b].i)
+            let pn = nodes[p].next
+            earRemove(mut nodes, p)
+            earRemove(mut nodes, pn)
+            p = b
+            start = b
+        }
+        p = nodes[p].next
+        go = p != start
+    }
+    filterPoints(mut nodes, p, NO_NODE)
+}
+
+priv fn splitEarcut(mut nodes: Vec<EarNode>, start: u32, mut triangles: Vec<u32>, dim: u64, minX: f64, minY: f64, invSize: f64) {
+    let a = start
+    let go = true
+    while go {
+        let b = nodes[nodes[a].next].next
+        let inner = true
+        while b != nodes[a].prev && inner {
+            if nodes[a].i != nodes[b].i && isValidDiagonal(nodes, a, b) {
+                let c0 = splitPolygon(mut nodes, a, b)
+                a = filterPoints(mut nodes, a, nodes[a].next)
+                let c = filterPoints(mut nodes, c0, nodes[c0].next)
+                earcutLinked(mut nodes, a, mut triangles, dim, minX, minY, invSize, 0)
+                earcutLinked(mut nodes, c, mut triangles, dim, minX, minY, invSize, 0)
+                return
+            }
+            b = nodes[b].next
+            if b == nodes[a].prev { inner = false }
+        }
+        a = nodes[a].next
+        if a == start { go = false }
+    }
+}
+
+// Simon Tatham's linked list merge sort on the z links.
+priv fn sortLinked(mut nodes: Vec<EarNode>, listIn: u32) -> u32 {
+    let list = listIn
+    let inSize = 1u64
+    let numMerges = 0u64
+    let running = true
+    while running {
+        let p = list
+        list = NO_NODE
+        let tail = NO_NODE
+        numMerges = 0
+        while p != NO_NODE {
+            numMerges += 1
+            let q = p
+            let pSize = 0u64
+            let i = 0u64
+            while i < inSize {
+                pSize += 1
+                q = nodes[q].nextZ
+                if q == NO_NODE { break }
+                i += 1
+            }
+            let qSize = inSize
+            while pSize > 0 || (qSize > 0 && q != NO_NODE) {
+                let e = NO_NODE
+                if pSize != 0 && (qSize == 0 || q == NO_NODE || nodes[p].z <= nodes[q].z) {
+                    e = p
+                    p = nodes[p].nextZ
+                    pSize -= 1
+                } else {
+                    e = q
+                    q = nodes[q].nextZ
+                    qSize -= 1
+                }
+                if tail != NO_NODE { nodes[tail].nextZ = e } else { list = e }
+                nodes[e].prevZ = tail
+                tail = e
+            }
+            p = q
+        }
+        nodes[tail].nextZ = NO_NODE
+        inSize *= 2
+        if numMerges <= 1 { running = false }
+    }
+    list
+}
+
+@overflow(wrap) priv fn zOrder(x: f64, y: f64, minX: f64, minY: f64, invSize: f64) -> i32 {
+    let xu = ((x - minX) * invSize).to_i32().to_u32()
+    let yu = ((y - minY) * invSize).to_i32().to_u32()
+    let xa = (xu | (xu << 8)) & 0x00FF00FFu32
+    let xb = (xa | (xa << 4)) & 0x0F0F0F0Fu32
+    let xc = (xb | (xb << 2)) & 0x33333333u32
+    let xd = (xc | (xc << 1)) & 0x55555555u32
+    let ya = (yu | (yu << 8)) & 0x00FF00FFu32
+    let yb = (ya | (ya << 4)) & 0x0F0F0F0Fu32
+    let yc = (yb | (yb << 2)) & 0x33333333u32
+    let yd = (yc | (yc << 1)) & 0x55555555u32
+    (xd | (yd << 1)).to_i32()
+}
+
+priv fn indexCurve(mut nodes: Vec<EarNode>, start: u32, minX: f64, minY: f64, invSize: f64) {
+    let p = start
+    let go = true
+    while go {
+        if nodes[p].z == 0 { nodes[p].z = zOrder(nodes[p].x, nodes[p].y, minX, minY, invSize) }
+        nodes[p].prevZ = nodes[p].prev
+        nodes[p].nextZ = nodes[p].next
+        p = nodes[p].next
+        go = p != start
+    }
+    let prevZ = nodes[p].prevZ
+    nodes[prevZ].nextZ = NO_NODE
+    nodes[p].prevZ = NO_NODE
+    let _ = sortLinked(mut nodes, p)
+}
+
+priv fn getLeftmost(nodes: Vec<EarNode>, start: u32) -> u32 {
+    let p = start
+    let leftmost = start
+    let go = true
+    while go {
+        if nodes[p].x < nodes[leftmost].x || (nodes[p].x == nodes[leftmost].x && nodes[p].y < nodes[leftmost].y) {
+            leftmost = p
+        }
+        p = nodes[p].next
+        go = p != start
+    }
+    leftmost
+}
+
+priv fn sectorContainsSector(nodes: Vec<EarNode>, m: u32, p: u32) -> bool {
+    earArea(nodes, nodes[m].prev, m, nodes[p].prev) < 0.0 && earArea(nodes, nodes[p].next, m, nodes[m].next) < 0.0
+}
+
+priv fn findHoleBridge(nodes: Vec<EarNode>, hole: u32, outerNode: u32) -> u32 {
+    let p = outerNode
+    let hx = nodes[hole].x
+    let hy = nodes[hole].y
+    let qx = -std.f64.INFINITY
+    let m = NO_NODE
+    if earEquals(nodes, hole, p) { return p }
+    let go = true
+    while go {
+        let pn = nodes[p].next
+        if earEquals(nodes, hole, pn) { return pn }
+        if hy <= nodes[p].y && hy >= nodes[pn].y && nodes[pn].y != nodes[p].y {
+            let x = nodes[p].x + (hy - nodes[p].y) * (nodes[pn].x - nodes[p].x) / (nodes[pn].y - nodes[p].y)
+            if x <= hx && x > qx {
+                qx = x
+                m = if nodes[p].x < nodes[pn].x { p } else { pn }
+                if x == hx { return m }
+            }
+        }
+        p = pn
+        go = p != outerNode
+    }
+    if m == NO_NODE { return m }
+    let stop = m
+    let mx = nodes[m].x
+    let my = nodes[m].y
+    let tanMin = std.f64.INFINITY
+    p = m
+    let go2 = true
+    while go2 {
+        let px = nodes[p].x
+        let py = nodes[p].y
+        if hx >= px && px >= mx && hx != px &&
+            pointInTriangle(if hy < my { hx } else { qx }, hy, mx, my, if hy < my { qx } else { hx }, hy, px, py) {
+            let tan = std.f64.abs(hy - py) / (hx - px)
+            if locallyInside(nodes, p, hole) &&
+                (tan < tanMin || (tan == tanMin && (px > nodes[m].x || (px == nodes[m].x && sectorContainsSector(nodes, m, p))))) {
+                m = p
+                tanMin = tan
+            }
+        }
+        p = nodes[p].next
+        go2 = p != stop
+    }
+    m
+}
+
+priv fn eliminateHole(mut nodes: Vec<EarNode>, hole: u32, outerNode: u32) -> u32 {
+    let bridge = findHoleBridge(nodes, hole, outerNode)
+    if bridge == NO_NODE { return outerNode }
+    let bridgeReverse = splitPolygon(mut nodes, bridge, hole)
+    let _ = filterPoints(mut nodes, bridgeReverse, nodes[bridgeReverse].next)
+    filterPoints(mut nodes, bridge, nodes[bridge].next)
+}
+
+priv fn compareXYSlope(nodes: Vec<EarNode>, ia: u32, ib: u32) -> i32 {
+    let a = nodes[ia]
+    let b = nodes[ib]
+    let result = a.x - b.x
+    let out = if result == 0.0 {
+        let dy = a.y - b.y
+        if dy == 0.0 {
+            let an = nodes[ia].next
+            let bn = nodes[ib].next
+            let aSlope = (nodes[an].y - a.y) / (nodes[an].x - a.x)
+            let bSlope = (nodes[bn].y - b.y) / (nodes[bn].x - b.x)
+            aSlope - bSlope
+        } else { dy }
+    } else { result }
+    if out > 0.0 { 1 } else if out < 0.0 { -1 } else { 0 }
+}
+
+priv fn eliminateHoles(mut nodes: Vec<EarNode>, data: [f64], holeIndices: [u32], outerNode: u32, dim: u64) -> u32 {
+    let queue: Vec<u32> = Vec.new()
+    let len = holeIndices.len()
+    for i: u64 in 0..len {
+        let start = holeIndices[i].to_u64() * dim
+        let end = if i + 1 < len { holeIndices[i + 1].to_u64() * dim } else { data.len() }
+        let list = linkedList(data, start, end, dim, false, mut nodes)
+        if list == NO_NODE { continue }
+        if list == nodes[list].next { nodes[list].steiner = true }
+        queue.push(getLeftmost(nodes, list))
+    }
+    // Stable insertion sort by compareXYSlope, as Array.prototype.sort.
+    let i: u64 = 1
+    while i < queue.len() {
+        let key = queue[i]
+        let j = i
+        while j > 0 && compareXYSlope(nodes, queue[j - 1], key) > 0 {
+            queue[j] = queue[j - 1]
+            j -= 1
+        }
+        queue[j] = key
+        i += 1
+    }
+    let outer = outerNode
+    for i: u64 in 0..queue.len() {
+        outer = eliminateHole(mut nodes, queue[i], outer)
+    }
+    outer
+}
+
+priv fn earcutLinked(mut nodes: Vec<EarNode>, earIn: u32, mut triangles: Vec<u32>, dim: u64, minX: f64, minY: f64, invSize: f64, pass: u32) {
+    if earIn == NO_NODE { return }
+    let ear = earIn
+    if pass == 0 && invSize != 0.0 { indexCurve(mut nodes, ear, minX, minY, invSize) }
+    let stop = ear
+    while nodes[ear].prev != nodes[ear].next {
+        let prev = nodes[ear].prev
+        let next = nodes[ear].next
+        let ok = if invSize != 0.0 { isEarHashed(nodes, ear, minX, minY, invSize) } else { isEar(nodes, ear) }
+        if ok {
+            triangles.push(nodes[prev].i)
+            triangles.push(nodes[ear].i)
+            triangles.push(nodes[next].i)
+            earRemove(mut nodes, ear)
+            ear = nodes[next].next
+            stop = nodes[next].next
+            continue
+        }
+        ear = next
+        if ear == stop {
+            if pass == 0 {
+                let pruned = filterPoints(mut nodes, ear, NO_NODE)
+                earcutLinked(mut nodes, pruned, mut triangles, dim, minX, minY, invSize, 1)
+            } else if pass == 1 {
+                let pruned = filterPoints(mut nodes, ear, NO_NODE)
+                let cured = cureLocalIntersections(mut nodes, pruned, mut triangles)
+                earcutLinked(mut nodes, cured, mut triangles, dim, minX, minY, invSize, 2)
+            } else if pass == 2 {
+                splitEarcut(mut nodes, ear, mut triangles, dim, minX, minY, invSize)
+            }
+            break
+        }
+    }
+}
+
+// Earcut.triangulate(data, holeIndices, dim): a flat vertex array to flat triangle indices.
+fn earcutTriangulate(data: [f64], holeIndices: [u32], dim: f64) -> Vec<u32> {
+    let d = dim.to_u64()
+    let nodes: Vec<EarNode> = Vec.new()
+    let hasHoles = holeIndices.len() > 0
+    let outerLen = if hasHoles { holeIndices[0].to_u64() * d } else { data.len() }
+    let outerNode = linkedList(data, 0, outerLen, d, true, mut nodes)
+    let triangles: Vec<u32> = Vec.new()
+    if outerNode == NO_NODE || nodes[outerNode].next == outerNode { return triangles }
+    let minX: f64 = 0.0
+    let minY: f64 = 0.0
+    let invSize: f64 = 0.0
+    if hasHoles { outerNode = eliminateHoles(mut nodes, data, holeIndices, outerNode, d) }
+    if data.len() > 80 * d {
+        minX = data[0]
+        minY = data[1]
+        let maxX = minX
+        let maxY = minY
+        let i = d
+        while i < outerLen {
+            let x = data[i]
+            let y = data[i + 1]
+            if x < minX { minX = x }
+            if y < minY { minY = y }
+            if x > maxX { maxX = x }
+            if y > maxY { maxY = y }
+            i += d
+        }
+        invSize = mathMax(maxX - minX, maxY - minY)
+        invSize = if invSize != 0.0 { 32767.0 / invSize } else { 0.0 }
+    }
+    earcutLinked(mut nodes, outerNode, mut triangles, d, minX, minY, invSize, 0)
+    triangles
+}

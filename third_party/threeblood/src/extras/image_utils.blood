@@ -1,0 +1,25 @@
+// Port of three r188 extras/ImageUtils.js for Blood images. See LICENSE-three.
+namespace three
+
+// ImageUtils is a static namespace in three.js. getDataURL needs a DOM canvas and has no Blood meaning.
+pub struct ImageUtils {}
+
+pub fn ImageUtils.new() -> ImageUtils { ImageUtils {} }
+
+priv fn srgbToLinearValue(c: f64) -> f64 {
+    if c < 0.04045 { c * 0.0773993808 } else { std.f64.pow(c * 0.9478672986 + 0.0521327014, 2.4) }
+}
+
+// r188's { data, width, height } branch: a new image with the sRGB bytes converted to linear
+// sRGB. Blood images are u8 pixel buffers, so the Uint8Array branch is the one that applies.
+pub fn ImageUtils.sRGBToLinear(image: Image) -> Image {
+    let data = image.data()
+    let n = data.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(std.f64.floor(srgbToLinearValue(data[i].to_f64() / 255.0) * 255.0).to_u8())
+        i += 1
+    }
+    Image.new(out.view_of(), image.width(), image.height())
+}

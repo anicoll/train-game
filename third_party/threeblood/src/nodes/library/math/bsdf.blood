@@ -1,0 +1,303 @@
+// r188 BSDF and material functions of nodes/functions. The public names are in src/tsl/math.blood.
+namespace mathlib
+
+priv fn recip_pi() -> tsl.Node { n(1.0 / 3.141592653589793) }
+priv fn eon_a() -> tsl.Node { n(0.5 - 2.0 / (3.0 * 3.141592653589793)) }
+priv fn eon_avg() -> tsl.Node { n(2.0 / 3.0 - 28.0 / (15.0 * 3.141592653589793)) }
+
+pub fn f_schlick(f0: tsl.Node, f90: tsl.Node, dotVH: tsl.Node) -> tsl.Node {
+    let fresnel = tsl.exp2(dotVH.mul(n(-5.55473)).sub(n(6.98316)).mul(dotVH))
+    f0.mul(tsl.oneMinus(fresnel)).add(f90.mul(fresnel))
+}
+
+pub fn d_ggx(alpha: tsl.Node, dotNH: tsl.Node) -> tsl.Node {
+    let a2 = tsl.pow2(alpha)
+    let denom = tsl.oneMinus(tsl.pow2(dotNH).mul(tsl.oneMinus(a2)))
+    a2.div(tsl.pow2(denom)).mul(recip_pi())
+}
+
+pub fn d_ggx_anisotropic(alphaT: tsl.Node, alphaB: tsl.Node, dotNH: tsl.Node, dotTH: tsl.Node, dotBH: tsl.Node) -> tsl.Node {
+    let a2 = alphaT.mul(alphaB)
+    let v = tsl.vec3(alphaB.mul(dotTH), alphaT.mul(dotBH), a2.mul(dotNH))
+    let v2 = v.dot(v)
+    let w2 = a2.div(v2)
+    recip_pi().mul(a2.mul(tsl.pow2(w2)))
+}
+
+pub fn v_ggx(alpha: tsl.Node, dotNL: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    let a2 = tsl.pow2(alpha)
+    let gv = dotNL.mul(tsl.sqrt(a2.add(tsl.oneMinus(a2).mul(tsl.pow2(dotNV)))))
+    let gl = dotNV.mul(tsl.sqrt(a2.add(tsl.oneMinus(a2).mul(tsl.pow2(dotNL)))))
+    tsl.div(n(0.5), gv.add(gl).max(tsl.EPSILON))
+}
+
+pub fn v_ggx_aniso(alphaT: tsl.Node, alphaB: tsl.Node, dotTV: tsl.Node, dotBV: tsl.Node,
+    dotTL: tsl.Node, dotBL: tsl.Node, dotNV: tsl.Node, dotNL: tsl.Node) -> tsl.Node {
+    let gv = dotNL.mul(tsl.length(tsl.vec3(alphaT.mul(dotTV), alphaB.mul(dotBV), dotNV)))
+    let gl = dotNV.mul(tsl.length(tsl.vec3(alphaT.mul(dotTL), alphaB.mul(dotBL), dotNL)))
+    tsl.div(n(0.5), gv.add(gl).max(tsl.EPSILON))
+}
+
+pub fn schlick_to_f0(f: tsl.Node, f90: tsl.Node, dotVH: tsl.Node) -> tsl.Node {
+    let x = tsl.saturate(tsl.oneMinus(dotVH))
+    let x2 = x.mul(x)
+    let x5 = x.mul(x2, x2).clamp(n(0.0), n(0.9999))
+    f.sub(tsl.vec3(f90).mul(x5)).div(tsl.oneMinus(x5))
+}
+
+pub fn brdf_lambert(diffuseColor: tsl.Node) -> tsl.Node { diffuseColor.mul(recip_pi()) }
+
+pub fn directional_albedo(mu: tsl.Node, roughness: tsl.Node, A: tsl.Node) -> tsl.Node {
+    let muComp = tsl.oneMinus(mu)
+    let gOverPi = muComp.mul(
+        muComp.mul(
+            muComp.mul(
+                muComp.mul(n(0.0714429953)).sub(n(0.332181442))
+            ).add(n(0.491881867))
+        ).add(n(0.0571085289))
+    )
+    A.mul(roughness.mul(gOverPi).add(n(1.0)))
+}
+
+pub fn brdf_eon(lightDirection: tsl.Node, diffuseColor: tsl.Node, roughness: tsl.Node,
+    normalView: tsl.Node, viewDirection: tsl.Node) -> tsl.Node {
+    let rho = diffuseColor.clamp()
+    let dotNL = normalView.dot(lightDirection).clamp()
+    let dotNV = normalView.dot(viewDirection).clamp()
+    let s = lightDirection.dot(viewDirection).sub(dotNL.mul(dotNV))
+    let sOverT = tsl.select(s.greaterThan(n(0.0)), s.div(dotNL.max(dotNV).max(n(1e-7))), s)
+    let A = tsl.reciprocal(roughness.mul(eon_a()).add(n(1.0)))
+    let singleScatter = rho.mul(recip_pi(), A, roughness.mul(sOverT).add(n(1.0)))
+    let averageAlbedo = A.mul(roughness.mul(eon_avg()).add(n(1.0)))
+    let albedoV = directional_albedo(dotNV, roughness, A)
+    let albedoL = directional_albedo(dotNL, roughness, A)
+    let rhoMultiScatter = rho.mul(rho, averageAlbedo).div(tsl.oneMinus(rho.mul(tsl.oneMinus(averageAlbedo))).max(n(1e-7)))
+    let multiScatter = rhoMultiScatter.mul(recip_pi(), tsl.oneMinus(albedoV).max(n(1e-7)),
+        tsl.oneMinus(albedoL).max(n(1e-7))).div(tsl.oneMinus(averageAlbedo).max(n(1e-7)))
+    let eon = singleScatter.add(multiScatter)
+    tsl.select(roughness.lessThanEqual(n(1e-7)), rho.mul(recip_pi()), eon)
+}
+
+pub fn eon_directional_albedo(diffuseColor: tsl.Node, roughness: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    let rho = diffuseColor.clamp()
+    let A = tsl.reciprocal(roughness.mul(eon_a()).add(n(1.0)))
+    let directional = directional_albedo(dotNV.clamp(), roughness, A)
+    let averageAlbedo = A.mul(roughness.mul(eon_avg()).add(n(1.0)))
+    let rhoMultiScatter = rho.mul(rho, averageAlbedo).div(tsl.oneMinus(rho.mul(tsl.oneMinus(averageAlbedo))).max(n(1e-7)))
+    let eonAlbedo = rho.mul(directional).add(rhoMultiScatter.mul(tsl.oneMinus(directional)))
+    tsl.select(roughness.lessThanEqual(n(1e-7)), rho, eonAlbedo)
+}
+
+pub fn d_charlie(roughness: tsl.Node, dotNH: tsl.Node) -> tsl.Node {
+    let alpha = tsl.pow2(roughness)
+    let invAlpha = tsl.div(n(1.0), alpha)
+    let cos2h = tsl.pow2(dotNH)
+    let sin2h = tsl.oneMinus(cos2h).max(n(0.0078125))
+    tsl.div(n(2.0).add(invAlpha).mul(tsl.pow(sin2h, invAlpha.mul(n(0.5)))), n(2.0 * 3.141592653589793))
+}
+
+pub fn v_neubelt(dotNV: tsl.Node, dotNL: tsl.Node) -> tsl.Node {
+    tsl.div(n(1.0), n(4.0).mul(dotNL.add(dotNV).sub(dotNL.mul(dotNV)))).clamp()
+}
+
+pub fn brdf_sheen(lightDirection: tsl.Node, normalView: tsl.Node, viewDirection: tsl.Node,
+    sheen: tsl.Node, sheenRoughness: tsl.Node) -> tsl.Node {
+    let halfDir = tsl.normalize(lightDirection.add(viewDirection))
+    let dotNL = normalView.dot(lightDirection).clamp()
+    let dotNV = normalView.dot(viewDirection).clamp()
+    let dotNH = normalView.dot(halfDir).clamp()
+    let D = d_charlie(sheenRoughness, dotNH)
+    let V = v_neubelt(dotNV, dotNL)
+    sheen.mul(D).mul(V)
+}
+
+pub fn brdf_ggx_f(lightDirection: tsl.Node, f0: tsl.Node, f90: tsl.Node, roughness: tsl.Node,
+    f: tsl.Node, normalView: tsl.Node, viewDirection: tsl.Node, useIridescence: bool, useAnisotropy: bool) -> tsl.Node {
+    let alpha = tsl.pow2(roughness.max(n(0.045)))
+    let halfDir = tsl.normalize(lightDirection.add(viewDirection))
+    let dotNL = normalView.dot(lightDirection).clamp()
+    let dotNV = normalView.dot(viewDirection).clamp()
+    let dotNH = normalView.dot(halfDir).clamp()
+    let dotVH = viewDirection.dot(halfDir).clamp()
+    let fresnel = f_schlick(f0, f90, dotVH)
+    let F = if useIridescence { tsl.mix(fresnel, f, tsl.property("float", "Iridescence")) } else { fresnel }
+    let vis = if useAnisotropy {
+        let anisotropyT = tsl.property("vec3", "AnisotropyT")
+        let anisotropyB = tsl.property("vec3", "AnisotropyB")
+        let alphaT = tsl.property("float", "AlphaT")
+        let dotTL = anisotropyT.dot(lightDirection)
+        let dotTV = anisotropyT.dot(viewDirection)
+        let dotBL = anisotropyB.dot(lightDirection)
+        let dotBV = anisotropyB.dot(viewDirection)
+        let clampedAlphaT = alphaT.max(alpha)
+        v_ggx_aniso(clampedAlphaT, alpha, dotTV, dotBV, dotTL, dotBL, dotNV, dotNL)
+    } else { v_ggx(alpha, dotNL, dotNV) }
+    let dist = if useAnisotropy {
+        let anisotropyT = tsl.property("vec3", "AnisotropyT")
+        let alphaT = tsl.property("float", "AlphaT")
+        let dotTH = anisotropyT.dot(halfDir)
+        let dotBH = tsl.property("vec3", "AnisotropyB").dot(halfDir)
+        d_ggx_anisotropic(alphaT.max(alpha), alpha, dotNH, dotTH, dotBH)
+    } else { d_ggx(alpha, dotNH) }
+    F.mul(vis).mul(dist)
+}
+
+// Built-in texture source for the DFG lookup table. The layout marks its bindings with this id, and
+// Binding.builtinResource() resolves them to the host's DFG texture view and sampler.
+pub const DFG_RESOURCE: u32 = tsl.BUILTIN_TEXTURE_SOURCE
+
+pub fn dfglut(roughness: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    let uv = tsl.vec2(roughness, dotNV)
+    let tex = tsl.texture(tsl.textureSource(DFG_RESOURCE), uv, n(0.0))
+    tsl.vec2(tex.x(), tex.y())
+}
+
+pub fn environment_brdf(dotNV: tsl.Node, specularColor: tsl.Node, specularF90: tsl.Node, roughness: tsl.Node) -> tsl.Node {
+    let fab = dfglut(roughness, dotNV)
+    specularColor.mul(fab.x()).add(specularF90.mul(fab.y()))
+}
+
+pub fn environment_brdf_multi(specularColor: tsl.Node, specularF90: tsl.Node, dfg: tsl.Node) -> tsl.Node {
+    let FssEss = specularColor.mul(dfg.x()).add(specularF90.mul(dfg.y()))
+    let Ess = dfg.x().add(dfg.y())
+    let Ems = tsl.oneMinus(Ess)
+    let Favg = specularColor.add(tsl.oneMinus(specularColor).mul(n(0.047619)))
+    let Fms = FssEss.mul(Favg).div(tsl.oneMinus(Ems.mul(Favg)))
+    FssEss.add(Fms.mul(Ems))
+}
+
+pub fn ltc_edge_form_factor(v1: tsl.Node, v2: tsl.Node) -> tsl.Node {
+    let x = v1.dot(v2)
+    let y = tsl.abs(x)
+    let a = y.mul(n(0.0145206)).add(n(0.4965155)).mul(y).add(n(0.8543985))
+    let b = y.add(n(4.1616724)).mul(y).add(n(3.4175940))
+    let v = a.div(b)
+    let theta = tsl.select(x.greaterThan(n(0.0)), v,
+        tsl.inverseSqrt(tsl.max(tsl.oneMinus(x.mul(x)), n(1e-7))).mul(n(0.5)).sub(v))
+    v1.cross(v2).mul(theta)
+}
+
+pub fn ltc_clipped_sphere_form_factor(f: tsl.Node) -> tsl.Node {
+    let l = tsl.length(f)
+    tsl.max(l.mul(l).add(f.z()).div(l.add(n(1.0))), n(0.0))
+}
+
+pub fn ltc_uv_impl(N: tsl.Node, V: tsl.Node, roughness: tsl.Node) -> tsl.Node {
+    let lutSize = n(64.0)
+    let lutScale = n((64.0 - 1.0) / 64.0)
+    let lutBias = n(0.5 / 64.0)
+    let dotNV = N.dot(V).clamp()
+    let uv = tsl.vec2(roughness, tsl.sqrt(tsl.oneMinus(dotNV)))
+    uv.mul(lutScale).add(lutBias)
+}
+
+priv fn ltc_transform(mInv: tsl.Node, T1: tsl.Node, T2: tsl.Node, N: tsl.Node, x: tsl.Node) -> tsl.Node {
+    let v = tsl.vec3(T1.dot(x), T2.dot(x), N.dot(x))
+    mInv.mul(v)
+}
+
+pub fn ltc_evaluate_impl(N: tsl.Node, V: tsl.Node, P: tsl.Node, mInv: tsl.Node,
+    p0: tsl.Node, p1: tsl.Node, p2: tsl.Node, p3: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let N = tsl.vec3(a[0])
+        let V = tsl.vec3(a[1])
+        let P = tsl.vec3(a[2])
+        let mInv = a[3]
+        let p0 = tsl.vec3(a[4])
+        let p1 = tsl.vec3(a[5])
+        let p2 = tsl.vec3(a[6])
+        let p3 = tsl.vec3(a[7])
+        let v1 = p1.sub(p0).toVar()
+        let v2 = p3.sub(p0).toVar()
+        let lightNormal = v1.cross(v2)
+        let result = tsl.vec3(n(0.0)).toVar()
+        tsl.If(lightNormal.dot(P.sub(p0)).greaterThanEqual(n(0.0)), { =>
+            let T1 = tsl.normalize(V.sub(N.mul(V.dot(N))))
+            let T2 = tsl.negate(N.cross(T1))
+            let c0 = tsl.normalize(ltc_transform(mInv, T1, T2, N, p0.sub(P)))
+            let c1 = tsl.normalize(ltc_transform(mInv, T1, T2, N, p1.sub(P)))
+            let c2 = tsl.normalize(ltc_transform(mInv, T1, T2, N, p2.sub(P)))
+            let c3 = tsl.normalize(ltc_transform(mInv, T1, T2, N, p3.sub(P)))
+            let f = tsl.vec3(n(0.0)).toVar()
+            f.addAssign(ltc_edge_form_factor(c0, c1))
+            f.addAssign(ltc_edge_form_factor(c1, c2))
+            f.addAssign(ltc_edge_form_factor(c2, c3))
+            f.addAssign(ltc_edge_form_factor(c3, c0))
+            result.assign(tsl.vec3(ltc_clipped_sphere_form_factor(f)))
+        })
+        result
+    }, tsl.FnLayout { type: "vec3", inputs: [
+        tsl.FnInput { name: "N", type: "vec3" }, tsl.FnInput { name: "V", type: "vec3" }, tsl.FnInput { name: "P", type: "vec3" },
+        tsl.FnInput { name: "mInv", type: "mat3" }, tsl.FnInput { name: "p0", type: "vec3" }, tsl.FnInput { name: "p1", type: "vec3" },
+        tsl.FnInput { name: "p2", type: "vec3" }, tsl.FnInput { name: "p3", type: "vec3" }] })
+    body.call(N, V, P, mInv, p0, p1, p2, p3)
+}
+
+pub fn ltc_evaluate_volume_impl(P: tsl.Node, p0: tsl.Node, p1: tsl.Node, p2: tsl.Node, p3: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let P = tsl.vec3(a[0])
+        let p0 = tsl.vec3(a[1])
+        let p1 = tsl.vec3(a[2])
+        let p2 = tsl.vec3(a[3])
+        let p3 = tsl.vec3(a[4])
+        let v1 = p1.sub(p0).toVar()
+        let v2 = p3.sub(p0).toVar()
+        let lightNormal = v1.cross(v2)
+        let result = tsl.vec3(n(0.0)).toVar()
+        tsl.If(lightNormal.dot(P.sub(p0)).greaterThanEqual(n(0.0)), { =>
+            let c0 = tsl.normalize(p0.sub(P))
+            let c1 = tsl.normalize(p1.sub(P))
+            let c2 = tsl.normalize(p2.sub(P))
+            let c3 = tsl.normalize(p3.sub(P))
+            let f = tsl.vec3(n(0.0)).toVar()
+            f.addAssign(ltc_edge_form_factor(c0, c1))
+            f.addAssign(ltc_edge_form_factor(c1, c2))
+            f.addAssign(ltc_edge_form_factor(c2, c3))
+            f.addAssign(ltc_edge_form_factor(c3, c0))
+            result.assign(ltc_clipped_sphere_form_factor(tsl.abs(f)))
+        })
+        result
+    }, tsl.FnLayout { type: "vec3", inputs: [
+        tsl.FnInput { name: "P", type: "vec3" }, tsl.FnInput { name: "p0", type: "vec3" }, tsl.FnInput { name: "p1", type: "vec3" },
+        tsl.FnInput { name: "p2", type: "vec3" }, tsl.FnInput { name: "p3", type: "vec3" }] })
+    body.call(P, p0, p1, p2, p3)
+}
+
+pub fn get_geometry_roughness() -> tsl.Node {
+    let smooth = scene.normalViewGeometry()
+    let dxy = tsl.max(tsl.abs(tsl.dFdx(smooth)), tsl.abs(tsl.dFdy(smooth)))
+    dxy.x().max(dxy.y()).max(dxy.z())
+}
+
+pub fn get_roughness(roughness: tsl.Node) -> tsl.Node {
+    let geometryRoughness = get_geometry_roughness()
+    let roughnessFactor = roughness.max(n(0.045))
+    let withGeometry = roughnessFactor.add(geometryRoughness)
+    withGeometry.min(n(1.0))
+}
+
+pub fn get_parallax_correct_normal(normal: tsl.Node, cubeSize: tsl.Node, cubePos: tsl.Node) -> tsl.Node {
+    let nDir = tsl.normalize(normal)
+    let positive = nDir.greaterThanEqual(n(0.0))
+    let safeDir = tsl.select(positive, nDir.max(tsl.EPSILON), nDir.min(tsl.negate(tsl.EPSILON)))
+    let extent = cubeSize.mul(n(0.5))
+    let distances = tsl.select(positive, extent, tsl.negate(extent)).add(cubePos).sub(tsl.positionWorld).div(safeDir)
+    let correction = tsl.min(distances.x(), distances.y(), distances.z())
+    tsl.positionWorld.add(nDir.mul(correction)).sub(cubePos)
+}
+
+pub fn get_sh_irradiance_at(normal: tsl.Node, shCoefficients: tsl.Node) -> tsl.Node {
+    let x = normal.x()
+    let y = normal.y()
+    let z = normal.z()
+    let band0 = shCoefficients.element(0f64).mul(n(0.886227))
+    let band1 = band0.add(shCoefficients.element(1f64).mul(n(2.0 * 0.511664)).mul(y))
+        .add(shCoefficients.element(2f64).mul(n(2.0 * 0.511664)).mul(z))
+        .add(shCoefficients.element(3f64).mul(n(2.0 * 0.511664)).mul(x))
+    let band2 = band1.add(shCoefficients.element(4f64).mul(n(2.0 * 0.429043)).mul(x).mul(y))
+        .add(shCoefficients.element(5f64).mul(n(2.0 * 0.429043)).mul(y).mul(z))
+        .add(shCoefficients.element(6f64).mul(z.mul(z).mul(n(0.743125)).sub(n(0.247708))))
+        .add(shCoefficients.element(7f64).mul(n(2.0 * 0.429043)).mul(x).mul(z))
+        .add(shCoefficients.element(8f64).mul(n(0.429043)).mul(x.mul(x).sub(y.mul(y))))
+    band2
+}

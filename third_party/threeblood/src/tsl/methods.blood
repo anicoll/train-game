@@ -1,0 +1,77 @@
+// The functions of tsl as methods of a node, as r188 addMethodChaining() has them: color.oneMinus() is oneMinus(color).
+// src/nodes/core/node.blood has the operators and the methods that the engine itself uses.
+namespace tsl
+
+pub fn Node.radians(x: Node) -> Node { radians(x) }
+pub fn Node.degrees(x: Node) -> Node { degrees(x) }
+pub fn Node.exp(x: Node) -> Node { exp(x) }
+pub fn Node.exp2(x: Node) -> Node { exp2(x) }
+pub fn Node.log(x: Node) -> Node { log(x) }
+pub fn Node.log2(x: Node) -> Node { log2(x) }
+pub fn Node.inverseSqrt(x: Node) -> Node { inverseSqrt(x) }
+pub fn Node.floor(x: Node) -> Node { floor(x) }
+pub fn Node.ceil(x: Node) -> Node { ceil(x) }
+pub fn Node.fract(x: Node) -> Node { fract(x) }
+pub fn Node.tan(x: Node) -> Node { tan(x) }
+pub fn Node.asin(x: Node) -> Node { asin(x) }
+pub fn Node.acos(x: Node) -> Node { acos(x) }
+pub fn Node.sinh(x: Node) -> Node { sinh(x) }
+pub fn Node.cosh(x: Node) -> Node { cosh(x) }
+pub fn Node.tanh(x: Node) -> Node { tanh(x) }
+pub fn Node.asinh(x: Node) -> Node { asinh(x) }
+pub fn Node.acosh(x: Node) -> Node { acosh(x) }
+pub fn Node.atanh(x: Node) -> Node { atanh(x) }
+pub fn Node.sign(x: Node) -> Node { sign(x) }
+pub fn Node.length(x: Node) -> Node { length(x) }
+pub fn Node.lengthSq(x: Node) -> Node { lengthSq(x) }
+pub fn Node.negate(x: Node) -> Node { negate(x) }
+pub fn Node.oneMinus(x: Node) -> Node { oneMinus(x) }
+pub fn Node.dFdx(x: Node) -> Node { dFdx(x) }
+pub fn Node.dFdy(x: Node) -> Node { dFdy(x) }
+pub fn Node.round(x: Node) -> Node { round(x) }
+pub fn Node.reciprocal(x: Node) -> Node { reciprocal(x) }
+pub fn Node.trunc(x: Node) -> Node { trunc(x) }
+pub fn Node.fwidth(x: Node) -> Node { fwidth(x) }
+pub fn Node.pow2(x: Node) -> Node { pow2(x) }
+pub fn Node.pow3(x: Node) -> Node { pow3(x) }
+pub fn Node.pow4(x: Node) -> Node { pow4(x) }
+pub fn Node.saturate(x: Node) -> Node { saturate(x) }
+pub fn Node.cbrt(x: Node) -> Node { cbrt(x) }
+pub fn Node.transpose(x: Node) -> Node { transpose(x) }
+pub fn Node.determinant(x: Node) -> Node { determinant(x) }
+pub fn Node.inverse(x: Node) -> Node { inverse(x) }
+pub fn Node.rand(x: Node) -> Node { rand(x) }
+pub fn Node.all(x: Node) -> Node { all(x) }
+pub fn Node.any(x: Node) -> Node { any(x) }
+pub fn Node.increment(x: Node) -> Node { increment(x) }
+pub fn Node.decrement(x: Node) -> Node { decrement(x) }
+pub fn Node.incrementBefore(x: Node) -> Node { incrementBefore(x) }
+pub fn Node.decrementBefore(x: Node) -> Node { decrementBefore(x) }
+pub fn Node.reflect<Y: IntoNode>(x: Node, n: Y) -> Node { reflect(x, n) }
+pub fn Node.distance<Y: IntoNode>(x: Node, y: Y) -> Node { distance(x, y) }
+pub fn Node.difference<Y: IntoNode>(x: Node, y: Y) -> Node { difference(x, y) }
+pub fn Node.transformDirection<Y: IntoNode>(x: Node, direction: Y) -> Node { transformDirection(x, direction) }
+pub fn Node.transformNormalByViewMatrix<Y: IntoNode>(x: Node, viewMatrix: Y) -> Node { transformNormalByViewMatrix(x, viewMatrix) }
+pub fn Node.atan(y: Node, x: Node = NONE) -> Node { atan(y, x) }
+pub fn Node.transformNormal(normal: Node, matrix: Node = NONE) -> Node { transformNormal(normal, matrix) }
+pub fn Node.refract<N: IntoNode, R: IntoNode>(i: Node, n: N, ratio: R) -> Node { refract(i, n, ratio) }
+pub fn Node.faceForward<I: IntoNode, R: IntoNode>(n: Node, i: I, ref: R) -> Node { faceForward(n, i, ref) }
+// The node is the last argument of the function.
+pub fn Node.step<E: IntoNode>(x: Node, edge: E) -> Node { step(edge, x) }
+pub fn Node.smoothstep<L: IntoNode, H: IntoNode>(x: Node, low: L, high: H) -> Node { smoothstep(low, high, x) }
+pub fn Node.context(node: Node, value: ContextValue) -> Node { context(node, value) }
+pub fn Node.toneMapping(color: Node, mapping: u32, exposure: Node) -> Node { toneMapping(mapping, exposure, color) }
+pub fn Node.remap<B: IntoNode, C: IntoNode>(node: Node, inLowNode: B, inHighNode: C, outLowNode: Node = NONE, outHighNode: Node = NONE, doClamp: bool = false) -> Node { remap(node, inLowNode, inHighNode, outLowNode, outHighNode, doClamp) }
+pub fn Node.remapClamp<B: IntoNode, C: IntoNode>(node: Node, inLowNode: B, inHighNode: C, outLowNode: Node = NONE, outHighNode: Node = NONE) -> Node { remapClamp(node, inLowNode, inHighNode, outLowNode, outHighNode) }
+pub fn Node.workingToColorSpace(node: Node, targetColorSpace: str) -> Node { workingToColorSpace(node, targetColorSpace) }
+pub fn Node.colorSpaceToWorking(node: Node, sourceColorSpace: str) -> Node { colorSpaceToWorking(node, sourceColorSpace) }
+pub fn Node.renderOutput(color: Node, toneMapping: Option<u32> = .None, outputColorSpace: Option<str> = .None, dithering: Option<bool> = .None) -> Node { renderOutput(color, toneMapping, outputColorSpace, dithering) }
+pub fn Node.convert(node: Node, types: str) -> Node { convert(node, types) }
+pub fn Node.discard(node: Node) -> Node { Discard(node) }
+// The name of a node only helps a person who reads the WGSL of r188. The generated names stay.
+pub fn Node.setName(node: Node, name: str) -> Node { let _ = name; node }
+pub fn Node.label(node: Node, name: str) -> Node { node.setName(name) }
+// r188 puts a uniform in an update group here. Blood groups uniforms by update frequency itself.
+pub fn Node.setGroup(node: Node, group: UniformGroup) -> Node { let _ = group; node }
+// r188 StorageBufferNode.setPBO: a WebGL hint; the WebGPU shader reads the storage buffer itself.
+pub fn Node.setPBO(node: Node, value: bool = true) -> Node { let _ = value; node }

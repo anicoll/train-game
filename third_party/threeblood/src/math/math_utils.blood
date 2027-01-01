@@ -1,0 +1,255 @@
+// Port of three r188 MathUtils. See LICENSE-three.
+namespace three
+
+// MathUtils is a static namespace in three.js. The two constants are also struct fields so
+// tools/api-status.mjs sees MathUtils.DEG2RAD and MathUtils.RAD2DEG.
+pub struct MathUtils {
+    DEG2RAD: f64 = 0.017_453_292_519_943_295
+    RAD2DEG: f64 = 57.295_779_513_082_32
+}
+
+pub const MathUtils.DEG2RAD: f64 = 0.017_453_292_519_943_295
+pub const MathUtils.RAD2DEG: f64 = 57.295_779_513_082_32
+
+// JavaScript Math.min and Math.max propagate NaN; std.f64.minimum does not.
+priv fn mathMin(a: f64, b: f64) -> f64 {
+    if a != a || b != b { std.f64.NAN } else { std.f64.min(a, b) }
+}
+
+priv fn mathMax(a: f64, b: f64) -> f64 {
+    if a != a || b != b { std.f64.NAN } else { std.f64.max(a, b) }
+}
+
+// JavaScript Math.max(min, Math.min(max, value)), including its NaN answers.
+priv fn mathClamp(value: f64, min: f64, max: f64) -> f64 {
+    mathMax(min, mathMin(max, value))
+}
+
+// JavaScript Math.round: a half goes toward +infinity and a zero result keeps the sign.
+priv fn mathRound(x: f64) -> f64 {
+    if x != x || std.f64.is_infinite(x) { return x }
+    let f = std.f64.floor(x)
+    let r = if x - f >= 0.5 { f + 1.0 } else { f }
+    if r == 0.0 { std.f64.copysign(0.0, x) } else { r }
+}
+
+// JavaScript Math.trunc of a float, with the sign of zero kept.
+priv fn mathTrunc(x: f64) -> f64 { std.f64.trunc(x) }
+
+// JavaScript Math.sign.
+priv fn mathSign(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+}
+
+// --- Random state -----------------------------------------------------------------------
+// three.js keeps Math.random and seededRandom's seed in module globals. Blood has no mutable
+// module state, so the unseeded host stream lives in two free RtTls words (words 61 and 62;
+// std.rt.mem reserves words 44..63 as free, and tools/runtime/state.blood uses word 60 for
+// the root table). Keeping the host seed in TLS means startup seeding allocates no memory.
+// seededRandom keeps its deterministic Mulberry32 state in root slot 13.
+priv const RANDOM_WORD_HI: u64 = 61u64
+priv const RANDOM_WORD_LO: u64 = 62u64
+priv const SEED_SLOT: u64 = 13
+priv const RANDOM_INIT_HI: u64 = 0x2545F4914F6CDD1Du64
+priv const RANDOM_INIT_LO: u64 = 0x9E3779B97F4A7C15u64
+
+/// Seeds the unseeded MathUtils stream (random, generateUUID, Vector.random) from 128 bits of
+/// host entropy as four u32 words (for example crypto.getRandomValues(new Uint32Array(4))).
+/// Every shipped Wasm entry point exports this as seed_math and its host calls it once after
+/// instantiation and before app startup; seededRandom keeps its separate deterministic state.
+pub fn MathUtils.seedHostRandom(a: u32, b: u32, c: u32, d: u32) {
+    let hi = a.to_u64() | (b.to_u64() << 32u64)
+    let lo = c.to_u64() | (d.to_u64() << 32u64)
+    std.web.setSpareWord(RANDOM_WORD_HI, hi)
+    std.web.setSpareWord(RANDOM_WORD_LO, lo)
+}
+
+priv fn seedCell() -> u64 {
+    let ptr = std.web.root(SEED_SLOT)
+    if ptr != 0 { return ptr }
+    let p = std.web.cells<f64>(1)
+    let initial: f64 = 1234567.0
+    std.web.store(p, initial)
+    std.web.setRoot(SEED_SLOT, p)
+    p
+}
+
+priv fn randomSplitmix(z: u64) -> u64 {
+    let a = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let b = (a ^ (a >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    b ^ (b >> 31u64)
+}
+
+// Uniform [0, 1), from two host-seeded splitmix64 streams XORed together.
+priv fn random01() -> f64 {
+    let rawHi = std.web.spareWord(RANDOM_WORD_HI)
+    let rawLo = std.web.spareWord(RANDOM_WORD_LO)
+    let hi = if rawHi == 0u64 && rawLo == 0u64 { RANDOM_INIT_HI } else { rawHi }
+    let lo = if rawHi == 0u64 && rawLo == 0u64 { RANDOM_INIT_LO } else { rawLo }
+    let s0 = hi.wrapping_add(0x9E3779B97F4A7C15u64)
+    std.web.setSpareWord(RANDOM_WORD_HI, s0)
+    let s1 = lo.wrapping_add(0xBF58476D1CE4E5B9u64)
+    std.web.setSpareWord(RANDOM_WORD_LO, s1)
+    let z = randomSplitmix(s0) ^ randomSplitmix(s1)
+    (z >> 11u64).to_f64() / 9_007_199_254_740_992.0
+}
+
+pub fn MathUtils.clamp(value: f64, min: f64, max: f64) -> f64 {
+    mathClamp(value, min, max)
+}
+
+pub fn MathUtils.euclideanModulo(n: f64, m: f64) -> f64 {
+    ((n % m) + m) % m
+}
+
+pub fn MathUtils.mapLinear(x: f64, a1: f64, a2: f64, b1: f64, b2: f64) -> f64 {
+    b1 + (x - a1) * (b2 - b1) / (a2 - a1)
+}
+
+pub fn MathUtils.inverseLerp(x: f64, y: f64, value: f64) -> f64 {
+    if x != y { (value - x) / (y - x) } else { 0.0 }
+}
+
+pub fn MathUtils.lerp(x: f64, y: f64, t: f64) -> f64 {
+    (1.0 - t) * x + t * y
+}
+
+pub fn MathUtils.damp(x: f64, y: f64, lambda: f64, dt: f64) -> f64 {
+    MathUtils.lerp(x, y, 1.0 - std.f64.exp(-lambda * dt))
+}
+
+pub fn MathUtils.pingpong(x: f64, length: f64 = 1.0) -> f64 {
+    length - std.f64.abs(MathUtils.euclideanModulo(x, length * 2.0) - length)
+}
+
+pub fn MathUtils.smoothstep(x: f64, min: f64, max: f64) -> f64 {
+    if x <= min { return 0.0 }
+    if x >= max { return 1.0 }
+    let t = (x - min) / (max - min)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn MathUtils.smootherstep(x: f64, min: f64, max: f64) -> f64 {
+    if x <= min { return 0.0 }
+    if x >= max { return 1.0 }
+    let t = (x - min) / (max - min)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+pub fn MathUtils.randInt(low: f64, high: f64) -> f64 {
+    low + std.f64.floor(random01() * (high - low + 1.0))
+}
+
+pub fn MathUtils.randFloat(low: f64, high: f64) -> f64 {
+    low + random01() * (high - low)
+}
+
+pub fn MathUtils.randFloatSpread(range: f64) -> f64 {
+    range * (0.5 - random01())
+}
+
+// Mulberry32, the generator three.js uses. NaN means the seed argument was omitted.
+pub fn MathUtils.seededRandom(s: f64 = std.f64.NAN) -> f64 {
+    let cell = seedCell()
+    let state = std.web.load<f64>(cell)
+    if s == s { state = s }
+    let t0 = state + 1831565813.0
+    std.web.store(cell, t0)
+    let t = t0.to_i64().to_u32()
+    let a = (t ^ (t >> 15u32)).to_u64()
+    t = a.wrapping_mul((t | 1u32).to_u64()).to_u32()
+    let b = (t ^ (t >> 7u32)).to_u64()
+    let m = b.wrapping_mul((t | 61u32).to_u64()).to_u32()
+    t = t ^ (t.to_u64().wrapping_add(m.to_u64())).to_u32()
+    (t ^ (t >> 14u32)).to_f64() / 4_294_967_296.0
+}
+
+pub fn MathUtils.degToRad(degrees: f64) -> f64 {
+    degrees * MathUtils.DEG2RAD
+}
+
+pub fn MathUtils.radToDeg(radians: f64) -> f64 {
+    radians * MathUtils.RAD2DEG
+}
+
+pub fn MathUtils.isPowerOfTwo(value: f64) -> bool {
+    value > 0.0 && std.f64.is_finite(value) && std.f64.floor(value) == value
+        && std.f64.pow(2.0, std.f64.round(std.f64.log2(value))) == value
+}
+
+pub fn MathUtils.ceilPowerOfTwo(value: f64) -> f64 {
+    std.f64.pow(2.0, std.f64.ceil(std.f64.log2(value)))
+}
+
+pub fn MathUtils.floorPowerOfTwo(value: f64) -> f64 {
+    std.f64.pow(2.0, std.f64.floor(std.f64.log2(value)))
+}
+
+pub fn MathUtils.setQuaternionFromProperEuler(mut q: Quaternion, a: f64, b: f64, c: f64, order: str) {
+    let c2 = std.f64.cos(b / 2.0)
+    let s2 = std.f64.sin(b / 2.0)
+    let c13 = std.f64.cos((a + c) / 2.0)
+    let s13 = std.f64.sin((a + c) / 2.0)
+    let c1_3 = std.f64.cos((a - c) / 2.0)
+    let s1_3 = std.f64.sin((a - c) / 2.0)
+    let c3_1 = std.f64.cos((c - a) / 2.0)
+    let s3_1 = std.f64.sin((c - a) / 2.0)
+    match order {
+        "XYX" => { let _ = q.set(c2 * s13, s2 * c1_3, s2 * s1_3, c2 * c13) }
+        "YZY" => { let _ = q.set(s2 * s1_3, c2 * s13, s2 * c1_3, c2 * c13) }
+        "ZXZ" => { let _ = q.set(s2 * c1_3, s2 * s1_3, c2 * s13, c2 * c13) }
+        "XZX" => { let _ = q.set(c2 * s13, s2 * s3_1, s2 * c3_1, c2 * c13) }
+        "YXY" => { let _ = q.set(s2 * c3_1, c2 * s13, s2 * s3_1, c2 * c13) }
+        "ZYZ" => { let _ = q.set(s2 * s3_1, s2 * c3_1, c2 * s13, c2 * c13) }
+        _ => {}
+    }
+}
+
+// The element type of the slice picks the normalisation scale, like the typed array
+// constructor does in three.js. Float slices return no scale and leave the value unchanged.
+pub trait ComponentArray {
+    fn componentScale(a: Self) -> f64 from {}
+}
+
+impl ComponentArray for [f32] { fn componentScale(a: [f32]) -> f64 { let _ = a; 0.0 } }
+impl ComponentArray for [f64] { fn componentScale(a: [f64]) -> f64 { let _ = a; 0.0 } }
+impl ComponentArray for [u32] { fn componentScale(a: [u32]) -> f64 { let _ = a; 4_294_967_295.0 } }
+impl ComponentArray for [u16] { fn componentScale(a: [u16]) -> f64 { let _ = a; 65_535.0 } }
+impl ComponentArray for [u8] { fn componentScale(a: [u8]) -> f64 { let _ = a; 255.0 } }
+impl ComponentArray for [i32] { fn componentScale(a: [i32]) -> f64 { let _ = a; 2_147_483_647.0 } }
+impl ComponentArray for [i16] { fn componentScale(a: [i16]) -> f64 { let _ = a; 32_767.0 } }
+impl ComponentArray for [i8] { fn componentScale(a: [i8]) -> f64 { let _ = a; 127.0 } }
+
+pub fn MathUtils.normalize<T: ComponentArray>(value: f64, array: T) -> f64 {
+    let scale = array.componentScale()
+    if scale == 0.0 { return value }
+    mathRound(value * scale)
+}
+
+pub fn MathUtils.denormalize<T: ComponentArray>(value: f64, array: T) -> f64 {
+    let scale = array.componentScale()
+    if scale == 0.0 { return value }
+    mathMax(value / scale, -1.0)
+}
+
+pub fn MathUtils.generateUUID() -> str {
+    let d0 = (random01() * 4_294_967_295.0).to_u32()
+    let d1 = (random01() * 4_294_967_295.0).to_u32()
+    let d2 = (random01() * 4_294_967_295.0).to_u32()
+    let d3 = (random01() * 4_294_967_295.0).to_u32()
+    let bytes: [u8; 16] = [
+        (d0 & 0xff).to_u8(), ((d0 >> 8) & 0xff).to_u8(), ((d0 >> 16) & 0xff).to_u8(), ((d0 >> 24) & 0xff).to_u8(),
+        (d1 & 0xff).to_u8(), ((d1 >> 8) & 0xff).to_u8(), (((d1 >> 16) & 0x0f) | 0x40).to_u8(), ((d1 >> 24) & 0xff).to_u8(),
+        (((d2 & 0x3f) | 0x80)).to_u8(), ((d2 >> 8) & 0xff).to_u8(), ((d2 >> 16) & 0xff).to_u8(), ((d2 >> 24) & 0xff).to_u8(),
+        (d3 & 0xff).to_u8(), ((d3 >> 8) & 0xff).to_u8(), ((d3 >> 16) & 0xff).to_u8(), ((d3 >> 24) & 0xff).to_u8(),
+    ]
+    let out = std.text.with_capacity(36)
+    for i: u64 in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte(45u8) }
+        let b = bytes[i].to_u64()
+        out.push_byte(std.enc.hex_digit_lower(b >> 4u64))
+        out.push_byte(std.enc.hex_digit_lower(b & 15u64))
+    }
+    out
+}

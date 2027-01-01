@@ -1,0 +1,59 @@
+// Uniforms that follow an object, a light or the scene: r188 src/nodes/accessors/Object3DNode.js, Lights.js and
+// SceneProperties.js, and src/nodes/utils/Timer.js. The renderer reads their values once before each render.
+namespace tsl
+
+@derive(Copy, Eq) enum Watch { WorldMatrix, Position, Scale, Direction, ViewPosition, Radius, TargetPosition, ShadowMatrix }
+// ponytail: a list that every render walks, like the r188 update list. An app has a few.
+@derive(Copy) struct Watched { watch: Watch, object: three.Object3D, node: Node }
+
+// One uniform for each value and object, as the light data of r188.
+priv fn follow(watch: Watch, object: three.Object3D, start: Value) -> Node {
+    edit { g =>
+        for w in g.watched { if w.watch == watch && w.object == object { return w.node } }
+        let node = g.uniform(start, RENDER)
+        g.watched.push(Watched { watch, object, node })
+        node
+    }
+}
+priv fn point() -> Value { triple(VEC3, 0.0, 0.0, 0.0) }
+
+pub fn objectWorldMatrix(object3d: three.Object3D) -> Node { follow(.WorldMatrix, object3d, scene.m4identity()) }
+pub fn objectPosition(object3d: three.Object3D) -> Node { follow(.Position, object3d, point()) }
+pub fn objectScale(object3d: three.Object3D) -> Node { follow(.Scale, object3d, point()) }
+pub fn objectDirection(object3d: three.Object3D) -> Node { follow(.Direction, object3d, point()) }
+pub fn objectViewPosition(object3d: three.Object3D) -> Node { follow(.ViewPosition, object3d, point()) }
+pub fn objectRadius(object3d: three.Object3D) -> Node { follow(.Radius, object3d, scalar(FLOAT, 0.0)) }
+
+pub fn lightPosition(light: three.Object3D) -> Node { follow(.Position, light, point()) }
+pub fn lightViewPosition(light: three.Object3D) -> Node { follow(.ViewPosition, light, point()) }
+pub fn lightTargetPosition(light: three.Object3D) -> Node { follow(.TargetPosition, light, point()) }
+pub fn lightTargetDirection(light: three.Object3D) -> Node { transformDirection(cameraViewMatrix, lightPosition(light).sub(lightTargetPosition(light))) }
+pub fn lightShadowMatrix(light: three.Object3D) -> Node { follow(.ShadowMatrix, light, scene.m4identity()) }
+pub fn lightProjectionUV(light: three.Object3D, position: Node = positionWorld) -> Node {
+    let at = lightShadowMatrix(light).mul(vec4(position, scene.n(1.0)))
+    at.xyz().div(at.w())
+}
+
+// uniform(camera.matrixWorld) and uniform(camera.position): r188 keeps the object, so the uniform has its value at each render.
+// The lowering step calls these for a property of an object.
+pub trait LiveValue { fn uniform(v: Self) -> Node }
+impl LiveValue for three.Matrix4Ref {
+    fn uniform(v: three.Matrix4Ref) -> Node { let node = uniform(v.get()); edit { g => g.liveMatrices.push((node, v)) }; node }
+}
+impl LiveValue for three.Vector3Ref {
+    fn uniform(v: three.Vector3Ref) -> Node { let node = uniform(v.get()); edit { g => g.liveVectors.push((node, v)) }; node }
+}
+pub fn uniformLive<V: LiveValue>(value: V) -> Node { value.uniform() }
+fn refreshWatched(view: three.Matrix4, shadows: bool) {
+    let list = edit { g => g.watched.clone() }
+    refreshCopies()
+    let places = edit { g => g.read_matrices.clone() }
+    for place in places {
+        let (texture, matrix) = edit { g => (g.textures[place.to_u64()], g.matrices[place.to_u64()]) }
+        matrix.setValue(three.textureMatrix(texture))
+    }
+    let (matrices, vectors) = edit { g => (g.liveMatrices.clone(), g.liveVectors.clone()) }
+    for m in matrices { if m.1.known() is .Some(value) { m.0.setValue(value) } }
+    for v in vectors { if v.1.known() is .Some(value) { v.0.setValue(value) } }
+    for w in list { if three.watchedValue(w.watch, w.object, view, shadows) is .Some(value) { w.node.setValue(value) } }
+}

@@ -1,0 +1,109 @@
+// Port of three r188 CapsuleGeometry. See LICENSE-three.
+namespace three
+
+pub struct CapsuleGeometryParameters {
+    radius: f64
+    height: f64
+    capSegments: f64
+    radialSegments: f64
+    heightSegments: f64
+}
+
+pub fn CapsuleGeometry.new(radius: f64 = 1.0, height: f64 = 1.0, capSegments: f64 = 4.0, radialSegments: f64 = 8.0, heightSegments: f64 = 1.0) -> BufferGeometry {
+    let h = std.f64.max(0.0, height)
+    let caps = std.f64.max(1.0, std.f64.floor(capSegments)).to_u64()
+    let radial = std.f64.max(3.0, std.f64.floor(radialSegments)).to_u64()
+    let hs = std.f64.max(1.0, std.f64.floor(heightSegments)).to_u64()
+
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+    let halfHeight = h / 2.0
+    let capArcLength = (std.f64.PI / 2.0) * radius
+    let cylinderPartLength = h
+    let totalArcLength = 2.0 * capArcLength + cylinderPartLength
+
+    let numVerticalSegments = caps * 2 + hs
+    let verticesPerRow = radial + 1
+
+    for iy in 0..=numVerticalSegments {
+        let currentArcLength: f64 = 0.0
+        let profileY: f64 = 0.0
+        let profileRadius: f64 = 0.0
+        let normalYComponent: f64 = 0.0
+
+        if iy <= caps {
+            // bottom cap
+            let segmentProgress = iy.to_f64() / caps.to_f64()
+            let angle = (segmentProgress * std.f64.PI) / 2.0
+            profileY = -halfHeight - radius * std.f64.cos(angle)
+            profileRadius = radius * std.f64.sin(angle)
+            normalYComponent = -radius * std.f64.cos(angle)
+            currentArcLength = segmentProgress * capArcLength
+        } else if iy <= caps + hs {
+            // middle section
+            let segmentProgress = (iy - caps).to_f64() / hs.to_f64()
+            profileY = -halfHeight + segmentProgress * h
+            profileRadius = radius
+            normalYComponent = 0.0
+            currentArcLength = capArcLength + segmentProgress * cylinderPartLength
+        } else {
+            // top cap
+            let segmentProgress = (iy - caps - hs).to_f64() / caps.to_f64()
+            let angle = (segmentProgress * std.f64.PI) / 2.0
+            profileY = halfHeight + radius * std.f64.sin(angle)
+            profileRadius = radius * std.f64.cos(angle)
+            normalYComponent = radius * std.f64.sin(angle)
+            currentArcLength = capArcLength + cylinderPartLength + segmentProgress * capArcLength
+        }
+
+        let v = std.f64.max(0.0, std.f64.min(1.0, currentArcLength / totalArcLength))
+
+        // special case for the poles
+        let uOffset: f64 = if iy == 0 {
+            -0.5 / radial.to_f64()
+        } else if iy == numVerticalSegments {
+            0.5 / radial.to_f64()
+        } else {
+            0.0
+        }
+
+        for ix in 0..=radial {
+            let u = ix.to_f64() / radial.to_f64()
+            let theta = u * std.f64.PI * 2.0
+            let sinTheta = std.f64.sin(theta)
+            let cosTheta = std.f64.cos(theta)
+
+            let vx = -profileRadius * cosTheta
+            let vz = profileRadius * sinTheta
+            shapeVertex(mut out, vx, profileY, vz)
+            let (nx, ny, nz) = unit(vx, normalYComponent, vz)
+            shapeNormal(mut out, nx, ny, nz)
+            shapeUV(mut out, u + uOffset, v)
+        }
+
+        if iy > 0 {
+            let prevIndexRow = (iy - 1) * verticesPerRow
+            for ix in 0..radial {
+                let i1 = (prevIndexRow + ix).to_u32()
+                let i2 = (prevIndexRow + ix + 1).to_u32()
+                let i3 = (iy * verticesPerRow + ix).to_u32()
+                let i4 = (iy * verticesPerRow + ix + 1).to_u32()
+                shapeTriangle(mut out, i1, i2, i3)
+                shapeTriangle(mut out, i2, i4, i3)
+            }
+        }
+    }
+
+    let g = shapeToGeometry(move out, "CapsuleGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Capsule(CapsuleGeometryParameters { radius, height, capSegments, radialSegments, heightSegments })) }
+    g
+}
+
+pub fn CapsuleGeometry.parameters(g: BufferGeometry) -> Option<CapsuleGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Capsule(v) => .Some(CapsuleGeometryParameters { radius: v.radius, height: v.height, capSegments: v.capSegments, radialSegments: v.radialSegments, heightSegments: v.heightSegments }), _ => .None }, .None => .None } }
+}
+
+pub fn CapsuleGeometry.fromJSON(data: CapsuleGeometryParameters) -> BufferGeometry {
+    CapsuleGeometry.new(data.radius, data.height, data.capSegments, data.radialSegments, data.heightSegments)
+}

@@ -1,0 +1,307 @@
+// Port of three r188 Ray. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Ray { origin: Vector3 = Vector3 {}, direction: Vector3 = Vector3 { z: -1.0 } }
+
+pub fn Ray.new(origin: Vector3 = Vector3 {}, direction: Vector3 = Vector3.new(0.0, 0.0, -1.0)) -> Ray {
+    Ray { origin, direction }
+}
+
+pub fn Ray.set(mut r: Ray, origin: Vector3, direction: Vector3) -> view Ray from { r } {
+    r.origin = origin
+    r.direction = direction
+    r
+}
+
+pub fn Ray.at(r: Ray, t: f64, mut target: Vector3) -> view Vector3 from { target } {
+    target.set(r.origin.x, r.origin.y, r.origin.z)
+    target.addScaledVector(r.direction, t)
+}
+
+pub fn Ray.lookAt(mut r: Ray, v: Vector3) -> view Ray from { r } {
+    r.direction.set(v.x - r.origin.x, v.y - r.origin.y, v.z - r.origin.z)
+    r.direction.normalize()
+    r
+}
+
+pub fn Ray.recast(mut r: Ray, t: f64) -> view Ray from { r } {
+    let p = Vector3 { x: r.origin.x + r.direction.x * t, y: r.origin.y + r.direction.y * t, z: r.origin.z + r.direction.z * t }
+    r.origin = p
+    r
+}
+
+pub fn Ray.closestPointToPoint(r: Ray, point: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    target.subVectors(point, r.origin)
+    let directionDistance = target.dot(r.direction)
+    if directionDistance < 0.0 { return target.set(r.origin.x, r.origin.y, r.origin.z) }
+    target.set(r.origin.x, r.origin.y, r.origin.z)
+    target.addScaledVector(r.direction, directionDistance)
+}
+
+pub fn Ray.distanceToPoint(r: Ray, point: Vector3) -> f64 {
+    std.f64.sqrt(r.distanceSqToPoint(point))
+}
+
+pub fn Ray.distanceSqToPoint(r: Ray, point: Vector3) -> f64 {
+    let v = Vector3 { x: point.x - r.origin.x, y: point.y - r.origin.y, z: point.z - r.origin.z }
+    let directionDistance = v.dot(r.direction)
+    if directionDistance < 0.0 { return r.origin.distanceToSquared(point) }
+    v.set(r.origin.x, r.origin.y, r.origin.z)
+    v.addScaledVector(r.direction, directionDistance)
+    v.distanceToSquared(point)
+}
+
+pub fn Ray.distanceSqToSegment(r: Ray, v0: Vector3, v1: Vector3, mut optionalPointOnRay: Vector3, mut optionalPointOnSegment: Vector3) -> f64 {
+    let segCenter = Vector3 { x: (v0.x + v1.x) * 0.5, y: (v0.y + v1.y) * 0.5, z: (v0.z + v1.z) * 0.5 }
+    let segDir = Vector3 { x: v1.x - v0.x, y: v1.y - v0.y, z: v1.z - v0.z }
+    segDir.normalize()
+    let diff = Vector3 { x: r.origin.x - segCenter.x, y: r.origin.y - segCenter.y, z: r.origin.z - segCenter.z }
+    let segExtent = v0.distanceTo(v1) * 0.5
+    let a01 = -r.direction.dot(segDir)
+    let b0 = diff.dot(r.direction)
+    let b1 = -diff.dot(segDir)
+    let c = diff.lengthSq()
+    let det = std.f64.abs(1.0 - a01 * a01)
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let sqrDist: f64 = 0.0
+    if det > 0.0 {
+        s0 = a01 * b1 - b0
+        s1 = a01 * b0 - b1
+        let extDet = segExtent * det
+        if s0 >= 0.0 {
+            if s1 >= -extDet {
+                if s1 <= extDet {
+                    let invDet = 1.0 / det
+                    s0 *= invDet
+                    s1 *= invDet
+                    sqrDist = s0 * (s0 + a01 * s1 + 2.0 * b0) + s1 * (a01 * s0 + s1 + 2.0 * b1) + c
+                } else {
+                    s1 = segExtent
+                    s0 = mathMax(0.0, -(a01 * s1 + b0))
+                    sqrDist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+                }
+            } else {
+                s1 = -segExtent
+                s0 = mathMax(0.0, -(a01 * s1 + b0))
+                sqrDist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+            }
+        } else {
+            if s1 <= -extDet {
+                s0 = mathMax(0.0, -(-a01 * segExtent + b0))
+                s1 = if s0 > 0.0 { -segExtent } else { mathMin(mathMax(-segExtent, -b1), segExtent) }
+                sqrDist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+            } else if s1 <= extDet {
+                s0 = 0.0
+                s1 = mathMin(mathMax(-segExtent, -b1), segExtent)
+                sqrDist = s1 * (s1 + 2.0 * b1) + c
+            } else {
+                s0 = mathMax(0.0, -(a01 * segExtent + b0))
+                s1 = if s0 > 0.0 { segExtent } else { mathMin(mathMax(-segExtent, -b1), segExtent) }
+                sqrDist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+            }
+        }
+    } else {
+        s1 = if a01 > 0.0 { -segExtent } else { segExtent }
+        s0 = mathMax(0.0, -(a01 * s1 + b0))
+        sqrDist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+    }
+    optionalPointOnRay.set(r.origin.x + r.direction.x * s0, r.origin.y + r.direction.y * s0, r.origin.z + r.direction.z * s0)
+    optionalPointOnSegment.set(segCenter.x + segDir.x * s1, segCenter.y + segDir.y * s1, segCenter.z + segDir.z * s1)
+    sqrDist
+}
+
+pub fn Ray.intersectSphere(r: Ray, sphere: Sphere, mut target: Vector3) -> Option<Vector3> {
+    if sphere.radius < 0.0 { return .None }
+    let v = Vector3 { x: sphere.center.x - r.origin.x, y: sphere.center.y - r.origin.y, z: sphere.center.z - r.origin.z }
+    let tca = v.dot(r.direction)
+    let d2 = v.dot(v) - tca * tca
+    let radius2 = sphere.radius * sphere.radius
+    if d2 > radius2 { return .None }
+    let thc = std.f64.sqrt(radius2 - d2)
+    let t0 = tca - thc
+    let t1 = tca + thc
+    if t1 < 0.0 { return .None }
+    if t0 < 0.0 {
+        let _ = r.at(t1, mut target)
+        return .Some(target)
+    }
+    let _ = r.at(t0, mut target)
+    .Some(target)
+}
+
+pub fn Ray.intersectsSphere(r: Ray, sphere: Sphere) -> bool {
+    if sphere.radius < 0.0 { return false }
+    r.distanceSqToPoint(sphere.center) <= sphere.radius * sphere.radius
+}
+
+pub fn Ray.distanceToPlane(r: Ray, plane: Plane) -> Option<f64> {
+    let denominator = plane.normal.dot(r.direction)
+    if denominator == 0.0 {
+        if plane.distanceToPoint(r.origin) == 0.0 { return .Some(0.0) }
+        return .None
+    }
+    let t = -(r.origin.dot(plane.normal) + plane.constant) / denominator
+    if t >= 0.0 { .Some(t) } else { .None }
+}
+
+pub fn Ray.intersectPlane(r: Ray, plane: Plane, mut target: Vector3) -> Option<Vector3> {
+    let t = r.distanceToPlane(plane)
+    if t is .Some(tv) {
+        let _ = r.at(tv, mut target)
+        return .Some(target)
+    }
+    .None
+}
+
+pub fn Ray.intersectsPlane(r: Ray, plane: Plane) -> bool {
+    let distToPoint = plane.distanceToPoint(r.origin)
+    if distToPoint == 0.0 { return true }
+    let denominator = plane.normal.dot(r.direction)
+    denominator * distToPoint < 0.0
+}
+
+pub fn Ray.intersectBox(r: Ray, box: Box3, mut target: Vector3) -> Option<Vector3> {
+    let invdirx = 1.0 / r.direction.x
+    let invdiry = 1.0 / r.direction.y
+    let invdirz = 1.0 / r.direction.z
+    let origin = r.origin
+    let tmin: f64 = 0.0
+    let tmax: f64 = 0.0
+    if invdirx >= 0.0 {
+        tmin = (box.min.x - origin.x) * invdirx
+        tmax = (box.max.x - origin.x) * invdirx
+    } else {
+        tmin = (box.max.x - origin.x) * invdirx
+        tmax = (box.min.x - origin.x) * invdirx
+    }
+    let tymin: f64 = 0.0
+    let tymax: f64 = 0.0
+    if invdiry >= 0.0 {
+        tymin = (box.min.y - origin.y) * invdiry
+        tymax = (box.max.y - origin.y) * invdiry
+    } else {
+        tymin = (box.max.y - origin.y) * invdiry
+        tymax = (box.min.y - origin.y) * invdiry
+    }
+    if tmin > tymax || tymin > tmax { return .None }
+    if tymin > tmin || tmin != tmin { tmin = tymin }
+    if tymax < tmax || tmax != tmax { tmax = tymax }
+    let tzmin: f64 = 0.0
+    let tzmax: f64 = 0.0
+    if invdirz >= 0.0 {
+        tzmin = (box.min.z - origin.z) * invdirz
+        tzmax = (box.max.z - origin.z) * invdirz
+    } else {
+        tzmin = (box.max.z - origin.z) * invdirz
+        tzmax = (box.min.z - origin.z) * invdirz
+    }
+    if tmin > tzmax || tzmin > tmax { return .None }
+    if tzmin > tmin || tmin != tmin { tmin = tzmin }
+    if tzmax < tmax || tmax != tmax { tmax = tzmax }
+    if tmax < 0.0 { return .None }
+    let t = if tmin >= 0.0 { tmin } else { tmax }
+    let _ = r.at(t, mut target)
+    .Some(target)
+}
+
+pub fn Ray.intersectsBox(r: Ray, box: Box3) -> bool {
+    let target = Vector3 {}
+    let hit = r.intersectBox(box, mut target)
+    hit is .Some(_)
+}
+
+pub fn Ray.intersectTriangle(r: Ray, a: Vector3, b: Vector3, c: Vector3, backfaceCulling: bool, mut target: Vector3) -> Option<Vector3> {
+    let origin = r.origin
+    let dx = r.direction.x
+    let dy = r.direction.y
+    let dz = r.direction.z
+    let aox = a.x - origin.x
+    let aoy = a.y - origin.y
+    let aoz = a.z - origin.z
+    let box = b.x - origin.x
+    let boy = b.y - origin.y
+    let boz = b.z - origin.z
+    let cox = c.x - origin.x
+    let coy = c.y - origin.y
+    let coz = c.z - origin.z
+    let adx = std.f64.abs(dx)
+    let ady = std.f64.abs(dy)
+    let adz = std.f64.abs(dz)
+    let dkx: f64 = 0.0
+    let dky: f64 = 0.0
+    let dkz: f64 = 0.0
+    let akx: f64 = 0.0
+    let aky: f64 = 0.0
+    let akz: f64 = 0.0
+    let bkx: f64 = 0.0
+    let bky: f64 = 0.0
+    let bkz: f64 = 0.0
+    let ckx: f64 = 0.0
+    let cky: f64 = 0.0
+    let ckz: f64 = 0.0
+    if adx >= ady && adx >= adz {
+        dkz = dx; akz = aox; bkz = box; ckz = cox
+        if dx >= 0.0 {
+            dkx = dy; dky = dz
+            akx = aoy; aky = aoz; bkx = boy; bky = boz; ckx = coy; cky = coz
+        } else {
+            dkx = dz; dky = dy
+            akx = aoz; aky = aoy; bkx = boz; bky = boy; ckx = coz; cky = coy
+        }
+    } else if ady >= adz {
+        dkz = dy; akz = aoy; bkz = boy; ckz = coy
+        if dy >= 0.0 {
+            dkx = dz; dky = dx
+            akx = aoz; aky = aox; bkx = boz; bky = box; ckx = coz; cky = cox
+        } else {
+            dkx = dx; dky = dz
+            akx = aox; aky = aoz; bkx = box; bky = boz; ckx = cox; cky = coz
+        }
+    } else {
+        dkz = dz; akz = aoz; bkz = boz; ckz = coz
+        if dz >= 0.0 {
+            dkx = dx; dky = dy
+            akx = aox; aky = aoy; bkx = box; bky = boy; ckx = cox; cky = coy
+        } else {
+            dkx = dy; dky = dx
+            akx = aoy; aky = aox; bkx = boy; bky = box; ckx = coy; cky = cox
+        }
+    }
+    if dkz == 0.0 { return .None }
+    let sx = dkx / dkz
+    let sy = dky / dkz
+    let sz = 1.0 / dkz
+    let ax = akx - sx * akz
+    let ay = aky - sy * akz
+    let bx = bkx - sx * bkz
+    let by = bky - sy * bkz
+    let cx = ckx - sx * ckz
+    let cy = cky - sy * ckz
+    let u = cx * by - cy * bx
+    let v = ax * cy - ay * cx
+    let w = bx * ay - by * ax
+    if backfaceCulling {
+        if u < 0.0 || v < 0.0 || w < 0.0 { return .None }
+    } else {
+        if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) { return .None }
+    }
+    let det = u + v + w
+    if det == 0.0 { return .None }
+    let tScaled = sz * (u * akz + v * bkz + w * ckz)
+    let outside = if det > 0.0 { tScaled < 0.0 } else { tScaled > 0.0 }
+    if outside { return .None }
+    let _ = r.at(tScaled / det, mut target)
+    return .Some(target)
+}
+
+pub fn Ray.applyMatrix4(mut r: Ray, matrix4: Matrix4) -> view Ray from { r } {
+    r.origin.applyMatrix4(matrix4)
+    r.direction.transformDirection(matrix4)
+    r
+}
+
+pub fn Ray.equals(r: Ray, ray: Ray) -> bool {
+    ray.origin.equals(r.origin) && ray.direction.equals(r.direction)
+}

@@ -1,0 +1,384 @@
+namespace three
+
+// Port of three r188 AnimationMixer. See LICENSE-three.
+
+@derive(Copy, Eq) pub struct AnimationMixer { priv id: u64 = 0 }
+
+priv const POOL_ACTIONS: u64 = 0
+priv const POOL_ACTIONS_LEN: u64 = 8
+priv const POOL_ACTIONS_CAP: u64 = 16
+priv const POOL_ACTIVE_ACTIONS: u64 = 24
+priv const POOL_BINDINGS: u64 = 32
+priv const POOL_BINDINGS_LEN: u64 = 40
+priv const POOL_BINDINGS_CAP: u64 = 48
+priv const POOL_ACTIVE_BINDINGS: u64 = 56
+priv const POOL_CTRL_ACTIVE: u64 = 64
+priv const POOL_CTRL_TOTAL: u64 = 72
+
+priv struct ClipActions {
+    clipUuid: str = ""
+    knownActions: Vec<AnimationAction> = Vec.new()
+    actionByRoot: Vec<RootAction> = Vec.new()
+}
+priv struct RootAction { rootUuid: str = "", action: AnimationAction = AnimationAction {} }
+priv struct BindingEntry { name: str = "", mixer: PropertyMixer = PropertyMixer {} }
+priv struct RootBindings { rootUuid: str = "", entries: Vec<BindingEntry> = Vec.new() }
+priv struct MixerData {
+    root: MixerRoot = MixerRoot {}
+    time: f64 = 0.0
+    timeScaleVal: f64 = 1.0
+    accuIndex: u64 = 0
+    poolAt: u64 = 0
+    actionsByClip: Vec<ClipActions> = Vec.new()
+    bindingsByRoot: Vec<RootBindings> = Vec.new()
+    // All actions of this mixer. An action that the app uncached can still play.
+    made: Vec<AnimationAction> = Vec.new()
+    // All bindings of this mixer. An action can leave its own binding for the one of another action.
+    bound: Vec<PropertyMixer> = Vec.new()
+    // Updates that run now, and dispose() from one of their events.
+    updates: u32 = 0
+    ended: bool = false
+    eventsId: u64 = 0
+}
+
+priv fn mixerEnded(m: AnimationMixer) -> bool { mixerRef(m).edit { d => d.ended } }
+priv fn mixerRef(m: AnimationMixer) -> std.web.Ref<MixerData> { std.web.Ref.from_id<MixerData>(m.id) }
+priv fn poolRead(pool: u64, off: u64) -> u64 { std.web.load<u64>(pool + off) }
+priv fn poolWrite(pool: u64, off: u64, v: u64) { std.web.store<u64>(pool + off, v) }
+priv fn actionSize() -> u64 { std.mem.size_of<AnimationAction>() }
+priv fn bindingSize() -> u64 { std.mem.size_of<PropertyMixer>() }
+
+priv fn poolActionAt(pool: u64, i: u64) -> AnimationAction {
+    let base = poolRead(pool, POOL_ACTIONS)
+    std.web.load<AnimationAction>(base + i * actionSize())
+}
+priv fn poolActionPut(pool: u64, i: u64, a: AnimationAction) {
+    let base = poolRead(pool, POOL_ACTIONS)
+    std.web.store<AnimationAction>(base + i * actionSize(), a)
+}
+priv fn poolBindingAt(pool: u64, i: u64) -> PropertyMixer {
+    let base = poolRead(pool, POOL_BINDINGS)
+    std.web.load<PropertyMixer>(base + i * bindingSize())
+}
+priv fn poolBindingPut(pool: u64, i: u64, pm: PropertyMixer) {
+    let base = poolRead(pool, POOL_BINDINGS)
+    std.web.store<PropertyMixer>(base + i * bindingSize(), pm)
+}
+priv fn poolGrowActions(pool: u64, need: u64) {
+    let cap = poolRead(pool, POOL_ACTIONS_CAP)
+    if need <= cap { return }
+    let ncap = if cap == 0 { 4 } else { cap * 2 }
+    let next = if ncap < need { need } else { ncap }
+    let old = poolRead(pool, POOL_ACTIONS)
+    let ptr = std.web.cells<AnimationAction>(next)
+    let len = poolRead(pool, POOL_ACTIONS_LEN)
+    let sz = actionSize()
+    for i: u64 in 0..len { std.web.store<AnimationAction>(ptr + i * sz, std.web.load<AnimationAction>(old + i * sz)) }
+    if old != 0 { std.web.drop(old) }
+    poolWrite(pool, POOL_ACTIONS, ptr)
+    poolWrite(pool, POOL_ACTIONS_CAP, next)
+}
+priv fn poolGrowBindings(pool: u64, need: u64) {
+    let cap = poolRead(pool, POOL_BINDINGS_CAP)
+    if need <= cap { return }
+    let ncap = if cap == 0 { 4 } else { cap * 2 }
+    let next = if ncap < need { need } else { ncap }
+    let old = poolRead(pool, POOL_BINDINGS)
+    let ptr = std.web.cells<PropertyMixer>(next)
+    let len = poolRead(pool, POOL_BINDINGS_LEN)
+    let sz = bindingSize()
+    for i: u64 in 0..len { std.web.store<PropertyMixer>(ptr + i * sz, std.web.load<PropertyMixer>(old + i * sz)) }
+    if old != 0 { std.web.drop(old) }
+    poolWrite(pool, POOL_BINDINGS, ptr)
+    poolWrite(pool, POOL_BINDINGS_CAP, next)
+}
+priv fn poolPushAction(pool: u64, a: AnimationAction) -> u64 {
+    let len = poolRead(pool, POOL_ACTIONS_LEN)
+    poolGrowActions(pool, len + 1)
+    poolActionPut(pool, len, a)
+    poolWrite(pool, POOL_ACTIONS_LEN, len + 1)
+    len
+}
+priv fn poolPushBinding(pool: u64, pm: PropertyMixer) -> u64 {
+    let len = poolRead(pool, POOL_BINDINGS_LEN)
+    poolGrowBindings(pool, len + 1)
+    poolBindingPut(pool, len, pm)
+    poolWrite(pool, POOL_BINDINGS_LEN, len + 1)
+    len
+}
+priv fn poolSwapRemoveAction(pool: u64, index: u64) -> AnimationAction {
+    let len = poolRead(pool, POOL_ACTIONS_LEN) - 1
+    let moved = poolActionAt(pool, len)
+    if index != len { poolActionPut(pool, index, moved) }
+    poolActionPut(pool, len, AnimationAction {})
+    poolWrite(pool, POOL_ACTIONS_LEN, len)
+    moved
+}
+priv fn poolSwapRemoveBinding(pool: u64, index: u64) -> PropertyMixer {
+    let len = poolRead(pool, POOL_BINDINGS_LEN) - 1
+    let moved = poolBindingAt(pool, len)
+    if index != len { poolBindingPut(pool, index, moved) }
+    poolBindingPut(pool, len, PropertyMixer {})
+    poolWrite(pool, POOL_BINDINGS_LEN, len)
+    moved
+}
+
+
+// Frees the mixer, its actions and its bindings, and lets its clips and tracks go. The objects keep their pose. r188 has
+// no such method, because its garbage collector does this. A later use of the mixer or of an action is an error.
+// A "loop" or "finished" listener can call it: the update stops, and the memory goes when the update returns.
+pub fn AnimationMixer.dispose(mixer: AnimationMixer) {
+    invalidateRigs()
+    let busy = mixerRef(mixer).edit { m =>
+        m.ended = true
+        m.updates > 0
+    }
+    if busy { return }
+    let eventsId = mixerRef(mixer).edit { m => m.eventsId }
+    let actions = mixerRef(mixer).edit { m => std.mem.take(mut m.made) }
+    let bound = mixerRef(mixer).edit { m => std.mem.take(mut m.bound) }
+    for pm in bound {
+        let pb = pmBinding(pm)
+        dropOriginalString(pm)
+        rawReset(pb.raw)
+        releaseBindingRef(pb.id)
+    }
+    // The bindings are in the memory of the actions, so that goes after the last binding.
+    for action in actions {
+        let tracksAt = actionRef(action).edit { d => d.tracksAt }
+        let arenaAt = actionRef(action).edit { d => d.arenaAt }
+        let held = actionRef(action).edit { d => d.held.clone() }
+        for track in held { dropTrack(track) }
+        let clip = actionRef(action).edit { d => d.clip }
+        dropClip(clip)
+        if tracksAt != 0 { std.web.drop(tracksAt) }
+        if arenaAt != 0 { std.web.drop(arenaAt) }
+        actionRef(action).free()
+    }
+    let pool = mixerRef(mixer).edit { m => m.poolAt }
+    if pool != 0 {
+        let actionBase = poolRead(pool, POOL_ACTIONS)
+        let bindingBase = poolRead(pool, POOL_BINDINGS)
+        if actionBase != 0 { std.web.drop(actionBase) }
+        if bindingBase != 0 { std.web.drop(bindingBase) }
+        std.web.drop(pool)
+    }
+    if eventsId != 0 { std.web.Ref.from_id<MixerEvents>(eventsId).free() }
+    mixerRef(mixer).free()
+}
+
+pub fn AnimationMixer.new<Root: MixerRootArg>(root: Root) -> AnimationMixer {
+    let rootRef = root.mixerRoot()
+    let pool = std.web.cells<u64>(16)
+    for i: u64 in 0..16 { std.web.store<u64>(pool + i * 8, 0) }
+    let eventsId = std.web.Ref.new(MixerEvents {}).id()
+    let data = MixerData {
+        root: rootRef,
+        time: 0.0,
+        timeScaleVal: 1.0,
+        accuIndex: 0,
+        poolAt: pool,
+        eventsId,
+    }
+    AnimationMixer { id: std.web.Ref.new(data).id() }
+}
+
+pub fn AnimationMixer.getRoot(mixer: AnimationMixer) -> MixerRoot { mixerRef(mixer).edit { m => m.root } }
+pub fn AnimationMixer.time(mixer: AnimationMixer) -> f64 { mixerRef(mixer).edit { m => m.time } }
+pub fn AnimationMixer.timeScale(mixer: AnimationMixer) -> f64 { mixerRef(mixer).edit { m => m.timeScaleVal } }
+pub fn AnimationMixer.setTimeScale(mixer: AnimationMixer, v: f64) { mixerRef(mixer).edit { m => m.timeScaleVal = v } }
+
+pub fn AnimationMixer.addEventListener(mixer: AnimationMixer, type: str, listener: fn(AnimationEvent) -> ()) {
+    let id = eventsIdOf(mixer)
+    mixerEventsAdd(id, type, listener)
+}
+pub fn AnimationMixer.removeEventListener(mixer: AnimationMixer, type: str, listener: fn(AnimationEvent) -> ()) {
+    let id = eventsIdOf(mixer)
+    mixerEventsRemove(id, type, listener)
+}
+pub fn AnimationMixer.hasEventListener(mixer: AnimationMixer, type: str, listener: fn(AnimationEvent) -> ()) -> bool {
+    let id = eventsIdOf(mixer)
+    mixerEventsHas(id, type, listener)
+}
+
+pub struct AnimationMixerStats { priv mixer: AnimationMixer = AnimationMixer {} }
+pub struct MixerActionsStats { priv mixer: AnimationMixer = AnimationMixer {} }
+pub struct MixerBindingsStats { priv mixer: AnimationMixer = AnimationMixer {} }
+pub struct MixerControlStats { priv mixer: AnimationMixer = AnimationMixer {} }
+pub fn AnimationMixer.stats(mixer: AnimationMixer) -> AnimationMixerStats { AnimationMixerStats { mixer } }
+pub fn AnimationMixerStats.actions(s: AnimationMixerStats) -> MixerActionsStats { MixerActionsStats { mixer: s.mixer } }
+pub fn AnimationMixerStats.bindings(s: AnimationMixerStats) -> MixerBindingsStats { MixerBindingsStats { mixer: s.mixer } }
+pub fn AnimationMixerStats.controlInterpolants(s: AnimationMixerStats) -> MixerControlStats { MixerControlStats { mixer: s.mixer } }
+pub fn MixerActionsStats.total(s: MixerActionsStats) -> u64 { mixerRef(s.mixer).edit { m => poolRead(m.poolAt, POOL_ACTIONS_LEN) } }
+pub fn MixerActionsStats.inUse(s: MixerActionsStats) -> u64 { mixerRef(s.mixer).edit { m => poolRead(m.poolAt, POOL_ACTIVE_ACTIONS) } }
+pub fn MixerBindingsStats.total(s: MixerBindingsStats) -> u64 { mixerRef(s.mixer).edit { m => poolRead(m.poolAt, POOL_BINDINGS_LEN) } }
+pub fn MixerBindingsStats.inUse(s: MixerBindingsStats) -> u64 { mixerRef(s.mixer).edit { m => poolRead(m.poolAt, POOL_ACTIVE_BINDINGS) } }
+pub fn MixerControlStats.total(s: MixerControlStats) -> u64 { mixerRef(s.mixer).edit { m => poolRead(m.poolAt, POOL_CTRL_TOTAL) } }
+pub fn MixerControlStats.inUse(s: MixerControlStats) -> u64 { mixerRef(s.mixer).edit { m => poolRead(m.poolAt, POOL_CTRL_ACTIVE) } }
+
+priv fn clipSlotIndex(m: MixerData, uuid: str) -> i64 {
+    for i: u64 in 0..m.actionsByClip.len() { if m.actionsByClip[i].clipUuid == uuid { return i.to_i64() } }
+    -1
+}
+priv fn rootActionSlot(ca: ClipActions, rootUuid: str) -> i64 {
+    for i: u64 in 0..ca.actionByRoot.len() { if ca.actionByRoot[i].rootUuid == rootUuid { return i.to_i64() } }
+    -1
+}
+priv fn rootBindingsSlot(m: MixerData, rootUuid: str) -> i64 {
+    for i: u64 in 0..m.bindingsByRoot.len() { if m.bindingsByRoot[i].rootUuid == rootUuid { return i.to_i64() } }
+    -1
+}
+priv fn bindingEntrySlot(rb: RootBindings, name: str, typeName: str, valueSize: u64) -> i64 {
+    for i: u64 in 0..rb.entries.len() {
+        if rb.entries[i].name == name && pmMatchesTrack(rb.entries[i].mixer, typeName, valueSize) { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn actionRoot(m: MixerData, action: AnimationAction) -> MixerRoot {
+    let local = actionRef(action).edit { d => d.localRoot }
+    if local is .Some(r) { r } else { m.root }
+}
+priv fn actionRootUuid(m: MixerData, action: AnimationAction) -> str { mixerRootUuid(actionRoot(m, action)) }
+priv fn actionClipUuid(action: AnimationAction) -> str {
+    let clip = actionRef(action).edit { d => d.clip }
+    clipRef(clip).edit { c => c.uuid.clone() }
+}
+
+priv fn addInactiveBinding(mut m: MixerData, pm: PropertyMixer, rootUuid: str, trackName: str) {
+    let rs = rootBindingsSlot(m, rootUuid)
+    if rs < 0 {
+        m.bindingsByRoot.push(RootBindings { rootUuid: rootUuid.clone() })
+        rs = (m.bindingsByRoot.len() - 1).to_i64()
+    }
+    let ri = rs.to_u64()
+    let rb: RootBindings = m.bindingsByRoot[ri].clone()
+    rb.entries.push(BindingEntry { name: trackName.clone(), mixer: pm })
+    m.bindingsByRoot[ri] = rb
+    let index = poolPushBinding(m.poolAt, pm)
+    pmStoreI64(pm, PM_CACHE, index.to_i64())
+}
+priv fn removeInactiveBinding(mut m: MixerData, pm: PropertyMixer) {
+    let ri = 0
+    while ri < m.bindingsByRoot.len() {
+        let rb: RootBindings = m.bindingsByRoot[ri].clone()
+        let ei = 0
+        let found = false
+        while ei < rb.entries.len() {
+            if rb.entries[ei].mixer.at == pm.at && pm.at != 0 {
+                let last = rb.entries.len() - 1
+                let movedEntry = rb.entries[last].clone()
+                rb.entries[ei] = movedEntry
+                rb.entries.truncate(last)
+                found = true
+                break
+            }
+            ei += 1
+        }
+        if found {
+            if rb.entries.len() == 0 {
+                let last = m.bindingsByRoot.len() - 1
+                if ri != last {
+                    let movedRoot = m.bindingsByRoot[last].clone()
+                    m.bindingsByRoot[ri] = movedRoot
+                }
+                m.bindingsByRoot.truncate(last)
+            } else {
+                m.bindingsByRoot[ri] = rb
+                ri += 1
+            }
+        } else {
+            ri += 1
+        }
+    }
+    let idx = pmLoadI64(pm, PM_CACHE)
+    if idx >= 0 {
+        let moved = poolSwapRemoveBinding(m.poolAt, idx.to_u64())
+        if moved.at != 0 && moved.at != pm.at { pmStoreI64(moved, PM_CACHE, idx) }
+    }
+    pmStoreI64(pm, PM_CACHE, -1)
+    dropOriginalString(pm)
+}
+priv fn removeInactiveBindingsForAction(mut m: MixerData, action: AnimationAction) {
+    let count = actionRef(action).edit { d => d.bindings.len() }
+    let i = 0
+    while i < count {
+        let pm = actionRef(action).edit { d => d.bindings[i] }
+        if pm.at != 0 {
+            let refs = pmLoadI64(pm, PM_REF) - 1
+            pmStoreI64(pm, PM_REF, refs)
+            if refs == 0 { removeInactiveBinding(mut m, pm) }
+        }
+        i += 1
+    }
+}
+
+priv fn addInactiveAction(mut m: MixerData, action: AnimationAction, clipUuid: str, rootUuid: str) {
+    let ci = clipSlotIndex(m, clipUuid)
+    if ci < 0 {
+        m.actionsByClip.push(ClipActions { clipUuid: clipUuid.clone() })
+        ci = (m.actionsByClip.len() - 1).to_i64()
+    }
+    let idx = ci.to_u64()
+    let ca: ClipActions = m.actionsByClip[idx].clone()
+    let byClipIndex = ca.knownActions.len()
+    ca.knownActions.push(action)
+    let rootIdx = rootActionSlot(ca, rootUuid)
+    if rootIdx >= 0 { ca.actionByRoot[rootIdx.to_u64()] = RootAction { rootUuid: rootUuid.clone(), action } }
+    else { ca.actionByRoot.push(RootAction { rootUuid: rootUuid.clone(), action }) }
+    m.actionsByClip[idx] = ca
+    let cacheIndex = poolPushAction(m.poolAt, action)
+    actionRef(action).edit { d =>
+        d.cacheIndex = cacheIndex.to_i64()
+        d.byClipCacheIndex = byClipIndex.to_i64()
+    }
+}
+
+priv fn removeInactiveAction(mut m: MixerData, action: AnimationAction) {
+    let clipUuid = actionClipUuid(action)
+    let rootUuid = actionRootUuid(m, action)
+    let cacheIndex = actionRef(action).edit { d => d.cacheIndex }
+    if cacheIndex >= 0 {
+        let moved = poolSwapRemoveAction(m.poolAt, cacheIndex.to_u64())
+        if moved.id != 0 && moved.id != action.id {
+            actionRef(moved).edit { d => d.cacheIndex = cacheIndex }
+        }
+    }
+    actionRef(action).edit { d => d.cacheIndex = -1 }
+    let ci = clipSlotIndex(m, clipUuid)
+    if ci >= 0 {
+        let idx = ci.to_u64()
+        let ca: ClipActions = m.actionsByClip[idx].clone()
+        let bci = actionRef(action).edit { d => d.byClipCacheIndex }
+        if bci >= 0 {
+            let bi = bci.to_u64()
+            let last = ca.knownActions.len() - 1
+            let moved = ca.knownActions[last]
+            if bi != last { ca.knownActions[bi] = moved }
+            ca.knownActions.truncate(last)
+            if moved.id != action.id && moved.id != 0 {
+                actionRef(moved).edit { d => d.byClipCacheIndex = bci }
+            }
+        }
+        actionRef(action).edit { d => d.byClipCacheIndex = -1 }
+        let rai = rootActionSlot(ca, rootUuid)
+        if rai >= 0 {
+            let ri = rai.to_u64()
+            let last = ca.actionByRoot.len() - 1
+            let movedRootAction = ca.actionByRoot[last].clone()
+            ca.actionByRoot[ri] = movedRootAction
+            ca.actionByRoot.truncate(last)
+        }
+        if ca.knownActions.len() == 0 {
+            let last = m.actionsByClip.len() - 1
+            if idx != last {
+                let movedClip = m.actionsByClip[last].clone()
+                m.actionsByClip[idx] = movedClip
+            }
+            m.actionsByClip.truncate(last)
+        } else {
+            m.actionsByClip[idx] = ca
+        }
+    }
+    removeInactiveBindingsForAction(mut m, action)
+}

@@ -1,0 +1,95 @@
+namespace three
+
+// Packed clips for crowds. The build of an app packs the clips of its GLB files with ACL (tools/acl), and a crowd reads
+// its drawn poses from them. Bone values that an app reads stay exact, because only the rows for the GPU come from here.
+
+// ponytail: the joints of one pose are on the stack. A rig with more joints keeps its tracks.
+priv const MAX_PACKED_JOINTS: u64 = 128
+// A packed clip: magic, joint count, key hash, three channel indices for each joint, then the ACL data at the next 16 bytes.
+priv const PACKED_MAGIC: u32 = 0x31504254
+priv const PACKED_HEAD: u64 = 16
+
+priv const POSE_DECODER: u64 = RIG_RUNNER+8
+priv fn noDecoder(clip: u64, time: f64, out: u64) {}
+priv struct PoseDecoder {
+    run: fn(u64, f64, u64)
+    // The SHA-256 of each clip that the build packed, 64 digits each. The decoder is C++, so it gets no other data.
+    trusted: str = ""
+    enabled: bool = true
+    crowd: u64 = 100
+}
+priv fn poseDecoder() -> std.web.Ref<PoseDecoder> {
+    let at = nodeStore()+POSE_DECODER
+    if get64(at) == 0 { put64(at, std.web.Ref.new(PoseDecoder { run: noDecoder }).id()) }
+    std.web.Ref.from_id<PoseDecoder>(get64(at))
+}
+
+// The build calls this before the app starts: `run(clip, seconds, out)` writes 12 floats for each joint.
+pub fn setPoseDecoder(run: fn(u64, f64, u64), trusted: str) {
+    poseDecoder().edit { d => d.run = run; d.trusted = trusted.clone() }
+}
+
+// The settings of threeblood.json, in the style of three.Cache and three.ColorManagement.
+pub struct AnimationCompression {}
+pub fn AnimationCompression.enabled() -> bool { poseDecoder().edit { d => d.enabled } }
+pub fn AnimationCompression.setEnabled(value: bool) { poseDecoder().edit { d => d.enabled = value } }
+// Packed clips draw when at least this many skeletons play clips.
+pub fn AnimationCompression.crowd() -> u64 { poseDecoder().edit { d => d.crowd } }
+pub fn AnimationCompression.setCrowd(value: u64) { poseDecoder().edit { d => d.crowd = value } }
+
+priv fn trustedClip(bytes: Vec<u8>) -> bool {
+    let trusted = poseDecoder().edit { d => d.trusted.clone() }
+    if trusted.len == 0 { return false }
+    let digits: [u8] = "0123456789abcdef"
+    let sum = std.crypto.sha256(bytes.view_of())
+    let want: [u8] = trusted
+    let at: u64 = 0
+    while at+64 <= want.len {
+        let same = true
+        for i: u64 in 0..32 {
+            if want[at+i*2] != digits[(sum[i]>>4).to_u64()] || want[at+i*2+1] != digits[(sum[i]&15).to_u64()] { same = false; break }
+        }
+        if same { return true }
+        at += 64
+    }
+    false
+}
+
+// `trackOf` gives the track of each channel of the file.
+priv fn attachPacked(clip: AnimationClip, bytes: Vec<u8>, trackOf: Vec<u64>) {
+    if bytes.len() < PACKED_HEAD || bytes.len()%16 != 0 || !trustedClip(bytes) { return }
+    let packed: Vec<simd<f32,4>> = Vec.filled(bytes.len()/16, std.simd.f32x4.splat(0.0f32))
+    let at = std.web.address(packed.view_of())
+    for i: u64 in 0..bytes.len() { std.web.store<u8>(at+i, bytes[i]) }
+    let joints = get32(at+4).to_u64()
+    if get32(at) != PACKED_MAGIC || joints == 0 || joints > MAX_PACKED_JOINTS || PACKED_HEAD+joints*12 >= bytes.len() { return }
+    for i: u64 in 0..joints*3 {
+        let channel = get32(at+PACKED_HEAD+i*4).to_u64()
+        if channel >= trackOf.len() || trackOf[channel] == NONE.to_u64() { return }
+        put32(at+PACKED_HEAD+i*4, trackOf[channel].to_u32())
+    }
+    clipRef(clip).edit { c => c.packed = packed.clone() }
+}
+
+// The address of the packed clip while its tracks still have the keys of the file, or 0.
+@overflow(wrap) priv fn livePacked(c: ClipData) -> u64 {
+    if c.packed.len() == 0 { return 0 }
+    let at = std.web.address(c.packed.view_of())
+    let hash: u64 = 0xcbf29ce484222325
+    for i: u64 in 0..get32(at+4).to_u64()*3 {
+        let index = get32(at+PACKED_HEAD+i*4).to_u64()
+        if index >= c.tracks.len() { return 0 }
+        let times = c.tracks[index].times()
+        let values = c.tracks[index].values()
+        hash = (hash^times.length)*0x100000001b3
+        for k: u64 in 0..times.length { hash = (hash^get32(times.from+k*4).to_u64())*0x100000001b3 }
+        for k: u64 in 0..values.length { hash = (hash^get32(values.from+k*4).to_u64())*0x100000001b3 }
+    }
+    if hash == get64(at+8) { at } else { 0 }
+}
+
+// The ACL data of a packed clip when its joints are the bones of the rig in the same order, or 0.
+priv fn packedPose(packed: u64, bones: u64) -> u64 {
+    if packed == 0 || get32(packed+4).to_u64() != bones { return 0 }
+    packed+((PACKED_HEAD+bones*12+15)/16)*16
+}

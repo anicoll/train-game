@@ -1,0 +1,249 @@
+// Port of three r188 Triangle. See LICENSE-three.
+namespace three
+
+// The interpolation target can be Vector2, Vector3 or Vector4 in three.js.
+pub trait TriValue {
+    fn triZero(v: Self) -> Self from {}
+    fn triAddScaled(v: Self, o: Self, s: f64) -> Self from {}
+    fn triAddAttr(v: Self, x: f64, y: f64, z: f64, w: f64, s: f64) -> Self from {}
+}
+
+impl TriValue for Vector2 {
+    fn triZero(v: Vector2) -> Vector2 {
+        let r = v
+        let _ = r.setScalar(0.0)
+        r
+    }
+    fn triAddScaled(v: Vector2, o: Vector2, s: f64) -> Vector2 {
+        let r = v
+        let _ = r.addScaledVector(o, s)
+        r
+    }
+    fn triAddAttr(v: Vector2, x: f64, y: f64, z: f64, w: f64, s: f64) -> Vector2 {
+        let _ = z
+        let _ = w
+        let r = v
+        r.x += x * s
+        r.y += y * s
+        r
+    }
+}
+
+impl TriValue for Vector3 {
+    fn triZero(v: Vector3) -> Vector3 {
+        let r = v
+        let _ = r.setScalar(0.0)
+        r
+    }
+    fn triAddScaled(v: Vector3, o: Vector3, s: f64) -> Vector3 {
+        let r = v
+        let _ = r.addScaledVector(o, s)
+        r
+    }
+    fn triAddAttr(v: Vector3, x: f64, y: f64, z: f64, w: f64, s: f64) -> Vector3 {
+        let _ = w
+        let r = v
+        r.x += x * s
+        r.y += y * s
+        r.z += z * s
+        r
+    }
+}
+
+impl TriValue for Vector4 {
+    fn triZero(v: Vector4) -> Vector4 {
+        let r = v
+        let _ = r.setScalar(0.0)
+        r
+    }
+    fn triAddScaled(v: Vector4, o: Vector4, s: f64) -> Vector4 {
+        let r = v
+        let _ = r.addScaledVector(o, s)
+        r
+    }
+    fn triAddAttr(v: Vector4, x: f64, y: f64, z: f64, w: f64, s: f64) -> Vector4 {
+        let r = v
+        r.x += x * s
+        r.y += y * s
+        r.z += z * s
+        r.w += w * s
+        r
+    }
+}
+
+@derive(Copy)
+pub struct Triangle { a: Vector3 = Vector3 {}, b: Vector3 = Vector3 {}, c: Vector3 = Vector3 {} }
+
+pub fn Triangle.new(a: Vector3 = Vector3 {}, b: Vector3 = Vector3 {}, c: Vector3 = Vector3 {}) -> Triangle {
+    Triangle { a, b, c }
+}
+
+pub fn Triangle.getNormal(a: Vector3, b: Vector3, c: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    target.subVectors(c, b)
+    let v0 = Vector3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+    target.cross(v0)
+    let targetLengthSq = target.lengthSq()
+    if targetLengthSq > 0.0 { return target.multiplyScalar(1.0 / std.f64.sqrt(targetLengthSq)) }
+    target.set(0.0, 0.0, 0.0)
+}
+
+pub fn Triangle.getBarycoord(point: Vector3, a: Vector3, b: Vector3, c: Vector3, mut target: Vector3) -> Option<Vector3> {
+    let v0 = Vector3 { x: c.x - a.x, y: c.y - a.y, z: c.z - a.z }
+    let v1 = Vector3 { x: b.x - a.x, y: b.y - a.y, z: b.z - a.z }
+    let v2 = Vector3 { x: point.x - a.x, y: point.y - a.y, z: point.z - a.z }
+    let dot00 = v0.dot(v0)
+    let dot01 = v0.dot(v1)
+    let dot02 = v0.dot(v2)
+    let dot11 = v1.dot(v1)
+    let dot12 = v1.dot(v2)
+    let denom = dot00 * dot11 - dot01 * dot01
+    if denom == 0.0 {
+        target.set(0.0, 0.0, 0.0)
+        return .None
+    }
+    let invDenom = 1.0 / denom
+    let u = (dot11 * dot02 - dot01 * dot12) * invDenom
+    let v = (dot00 * dot12 - dot01 * dot02) * invDenom
+    target.set(1.0 - u - v, v, u)
+    return .Some(target)
+}
+
+pub fn Triangle.containsPoint(point: Vector3, a: Vector3, b: Vector3, c: Vector3) -> bool {
+    let bary = Vector3 {}
+    let got = Triangle.getBarycoord(point, a, b, c, mut bary)
+    if got is .None { return false }
+    bary.x >= 0.0 && bary.y >= 0.0 && (bary.x + bary.y) <= 1.0
+}
+
+pub fn Triangle.getInterpolation<T: TriValue>(point: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, v1: T, v2: T, v3: T, target: T) -> Option<T> {
+    let bary = Vector3 {}
+    let got = Triangle.getBarycoord(point, p1, p2, p3, mut bary)
+    if got is .None { return .None }
+    let t = target.triZero()
+    let t = t.triAddScaled(v1, bary.x)
+    let t = t.triAddScaled(v2, bary.y)
+    let t = t.triAddScaled(v3, bary.z)
+    .Some(t)
+}
+
+pub fn Triangle.getInterpolatedAttribute<T: BufferAttributeLike, U: TriValue>(attr: T, i1: u64, i2: u64, i3: u64, barycoord: Vector3, target: U) -> U {
+    let x1 = attr.getX(i1); let y1 = attr.getY(i1); let z1 = attr.getZ(i1); let w1 = attr.getW(i1)
+    let x2 = attr.getX(i2); let y2 = attr.getY(i2); let z2 = attr.getZ(i2); let w2 = attr.getW(i2)
+    let x3 = attr.getX(i3); let y3 = attr.getY(i3); let z3 = attr.getZ(i3); let w3 = attr.getW(i3)
+    let t = target.triZero()
+    let t = t.triAddAttr(x1, y1, z1, w1, barycoord.x)
+    let t = t.triAddAttr(x2, y2, z2, w2, barycoord.y)
+    let t = t.triAddAttr(x3, y3, z3, w3, barycoord.z)
+    t
+}
+
+pub fn Triangle.isFrontFacing(a: Vector3, b: Vector3, c: Vector3, direction: Vector3) -> bool {
+    let v0 = Vector3 { x: c.x - b.x, y: c.y - b.y, z: c.z - b.z }
+    let v1 = Vector3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+    v0.cross(v1)
+    v0.dot(direction) < 0.0
+}
+
+pub fn Triangle.set(mut t: Triangle, a: Vector3, b: Vector3, c: Vector3) -> view Triangle from { t } {
+    t.a = a
+    t.b = b
+    t.c = c
+    t
+}
+
+pub fn Triangle.setFromPointsAndIndices(mut t: Triangle, points: [Vector3], i0: u64, i1: u64, i2: u64) -> view Triangle from { t } {
+    t.a = points[i0]
+    t.b = points[i1]
+    t.c = points[i2]
+    t
+}
+
+pub fn Triangle.setFromAttributeAndIndices<T: BufferAttributeLike>(mut t: Triangle, attribute: T, i0: u64, i1: u64, i2: u64) -> view Triangle from { t } {
+    t.a.set(attribute.getX(i0), attribute.getY(i0), attribute.getZ(i0))
+    t.b.set(attribute.getX(i1), attribute.getY(i1), attribute.getZ(i1))
+    t.c.set(attribute.getX(i2), attribute.getY(i2), attribute.getZ(i2))
+    t
+}
+
+pub fn Triangle.getArea(t: Triangle) -> f64 {
+    let v0 = Vector3 { x: t.c.x - t.b.x, y: t.c.y - t.b.y, z: t.c.z - t.b.z }
+    let v1 = Vector3 { x: t.a.x - t.b.x, y: t.a.y - t.b.y, z: t.a.z - t.b.z }
+    v0.cross(v1)
+    v0.length() * 0.5
+}
+
+pub fn Triangle.getMidpoint(t: Triangle, mut target: Vector3) -> view Vector3 from { target } {
+    target.addVectors(t.a, t.b)
+    target.add(t.c)
+    target.multiplyScalar(1.0 / 3.0)
+}
+
+pub fn Triangle.getPlane(t: Triangle, mut target: Plane) -> view Plane from { target } {
+    target.setFromCoplanarPoints(t.a, t.b, t.c)
+}
+
+pub fn Triangle.intersectsBox(t: Triangle, box: Box3) -> bool {
+    box.intersectsTriangle(t)
+}
+
+pub fn Triangle.closestPointToPoint(t: Triangle, p: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    let a = t.a
+    let b = t.b
+    let c = t.c
+    let vab = Vector3 { x: b.x - a.x, y: b.y - a.y, z: b.z - a.z }
+    let vac = Vector3 { x: c.x - a.x, y: c.y - a.y, z: c.z - a.z }
+    let vap = Vector3 { x: p.x - a.x, y: p.y - a.y, z: p.z - a.z }
+    let d1 = vab.dot(vap)
+    let d2 = vac.dot(vap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        target.set(a.x, a.y, a.z)
+        return target
+    }
+    let vbp = Vector3 { x: p.x - b.x, y: p.y - b.y, z: p.z - b.z }
+    let d3 = vab.dot(vbp)
+    let d4 = vac.dot(vbp)
+    if d3 >= 0.0 && d4 <= d3 {
+        target.set(b.x, b.y, b.z)
+        return target
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        target.set(a.x, a.y, a.z)
+        target.addScaledVector(vab, v)
+        return target
+    }
+    let vcp = Vector3 { x: p.x - c.x, y: p.y - c.y, z: p.z - c.z }
+    let d5 = vab.dot(vcp)
+    let d6 = vac.dot(vcp)
+    if d6 >= 0.0 && d5 <= d6 {
+        target.set(c.x, c.y, c.z)
+        return target
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        target.set(a.x, a.y, a.z)
+        target.addScaledVector(vac, w)
+        return target
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let vbc = Vector3 { x: c.x - b.x, y: c.y - b.y, z: c.z - b.z }
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        target.set(b.x, b.y, b.z)
+        target.addScaledVector(vbc, w)
+        return target
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    target.set(a.x, a.y, a.z)
+    target.addScaledVector(vab, v)
+    target.addScaledVector(vac, w)
+    target
+}
+
+pub fn Triangle.equals(t: Triangle, triangle: Triangle) -> bool {
+    triangle.a.equals(t.a) && triangle.b.equals(t.b) && triangle.c.equals(t.c)
+}

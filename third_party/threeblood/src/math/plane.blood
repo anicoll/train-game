@@ -1,0 +1,126 @@
+// Port of three r188 Plane. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Plane { normal: Vector3 = Vector3 { x: 1.0, y: 0.0, z: 0.0 }, constant: f64 = 0.0 }
+
+pub fn Plane.new(normal: Vector3 = Vector3.new(1.0, 0.0, 0.0), constant: f64 = 0.0) -> Plane {
+    Plane { normal, constant }
+}
+
+pub fn Plane.isPlane(p: Plane) -> bool { let _ = p; true }
+
+pub fn Plane.set(mut p: Plane, normal: Vector3, constant: f64) -> view Plane from { p } {
+    p.normal = normal
+    p.constant = constant
+    p
+}
+
+pub fn Plane.setComponents(mut p: Plane, x: f64, y: f64, z: f64, w: f64) -> view Plane from { p } {
+    p.normal.set(x, y, z)
+    p.constant = w
+    p
+}
+
+pub fn Plane.setFromNormalAndCoplanarPoint(mut p: Plane, normal: Vector3, point: Vector3) -> view Plane from { p } {
+    p.normal = normal
+    p.constant = -point.dot(p.normal)
+    p
+}
+
+pub fn Plane.setFromCoplanarPoints(mut p: Plane, a: Vector3, b: Vector3, c: Vector3) -> view Plane from { p } {
+    let n = Vector3 { x: c.x - b.x, y: c.y - b.y, z: c.z - b.z }
+    let other = Vector3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+    n.cross(other)
+    n.normalize()
+    p.setFromNormalAndCoplanarPoint(n, a)
+}
+
+pub fn Plane.normalize(mut p: Plane) -> view Plane from { p } {
+    let inverseNormalLength = 1.0 / p.normal.length()
+    p.normal.multiplyScalar(inverseNormalLength)
+    p.constant *= inverseNormalLength
+    p
+}
+
+pub fn Plane.negate(mut p: Plane) -> view Plane from { p } {
+    p.constant *= -1.0
+    let _ = p.normal.negate()
+    p
+}
+
+pub fn Plane.distanceToPoint(p: Plane, point: Vector3) -> f64 {
+    p.normal.dot(point) + p.constant
+}
+
+pub fn Plane.distanceToSphere(p: Plane, sphere: Sphere) -> f64 {
+    p.distanceToPoint(sphere.center) - sphere.radius
+}
+
+pub fn Plane.projectPoint(p: Plane, point: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    target.set(point.x, point.y, point.z)
+    target.addScaledVector(p.normal, -p.distanceToPoint(point))
+}
+
+pub fn Plane.intersectLine(p: Plane, line: Line3, mut target: Vector3, clampToLine: bool = true) -> Option<Vector3> {
+    let direction = Vector3 { x: line.end.x - line.start.x, y: line.end.y - line.start.y, z: line.end.z - line.start.z }
+    let denominator = p.normal.dot(direction)
+    if denominator == 0.0 {
+        if p.distanceToPoint(line.start) == 0.0 {
+            target.set(line.start.x, line.start.y, line.start.z)
+            return .Some(target)
+        }
+        return .None
+    }
+    let t = -(line.start.dot(p.normal) + p.constant) / denominator
+    if clampToLine && (t < 0.0 || t > 1.0) { return .None }
+    target.set(line.start.x, line.start.y, line.start.z)
+    target.addScaledVector(direction, t)
+    .Some(target)
+}
+
+pub fn Plane.intersectsLine(p: Plane, line: Line3) -> bool {
+    let startSign = p.distanceToPoint(line.start)
+    let endSign = p.distanceToPoint(line.end)
+    (startSign < 0.0 && endSign > 0.0) || (endSign < 0.0 && startSign > 0.0)
+}
+
+pub fn Plane.intersectsBox(p: Plane, box: Box3) -> bool {
+    box.intersectsPlane(p)
+}
+
+pub fn Plane.intersectsSphere(p: Plane, sphere: Sphere) -> bool {
+    sphere.intersectsPlane(p)
+}
+
+pub fn Plane.coplanarPoint(p: Plane, mut target: Vector3) -> view Vector3 from { target } {
+    target.set(p.normal.x, p.normal.y, p.normal.z)
+    target.multiplyScalar(-p.constant)
+}
+
+// A normal matrix whose first element is NaN stands for the omitted optionalNormalMatrix.
+pub fn Plane.applyMatrix4(mut p: Plane, matrix: Matrix4, optionalNormalMatrix: Matrix3 = Matrix3.new(std.f64.NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)) -> view Plane from { p } {
+    let normalMatrix = optionalNormalMatrix
+    if normalMatrix.elements[0] != normalMatrix.elements[0] {
+        normalMatrix = Matrix3.new()
+        let _ = normalMatrix.getNormalMatrix(matrix)
+    }
+    let referencePoint = Vector3 {}
+    let _ = p.coplanarPoint(mut referencePoint)
+    referencePoint.applyMatrix4(matrix)
+    let normal = Vector3 { x: p.normal.x, y: p.normal.y, z: p.normal.z }
+    normal.applyMatrix3(normalMatrix)
+    normal.normalize()
+    p.normal = normal
+    p.constant = -referencePoint.dot(normal)
+    p
+}
+
+pub fn Plane.translate(mut p: Plane, offset: Vector3) -> view Plane from { p } {
+    p.constant -= offset.dot(p.normal)
+    p
+}
+
+pub fn Plane.equals(p: Plane, plane: Plane) -> bool {
+    plane.normal.equals(p.normal) && plane.constant == p.constant
+}

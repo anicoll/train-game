@@ -1,0 +1,114 @@
+// Port of three r188 LatheGeometry. See LICENSE-three.
+namespace three
+
+const LATHE_POINTS: [Vector2; 3] = [Vector2 { x: 0.0, y: -0.5 }, Vector2 { x: 0.5, y: 0.0 }, Vector2 { x: 0.0, y: 0.5 }]
+
+pub struct LatheGeometryParameters {
+    points: Vec<Vector2>
+    segments: f64
+    phiStart: f64
+    phiLength: f64
+}
+
+pub fn LatheGeometry.new(points: [Vector2] = LATHE_POINTS, segments: f64 = 12.0, phiStart: f64 = 0.0, phiLength: f64 = 6.283185307179586) -> BufferGeometry {
+    let seg = std.f64.floor(segments)
+    let phi = std.f64.clamp(phiLength, 0.0, std.f64.PI * 2.0)
+    let n = points.len()
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+
+    let inverseSegments = 1.0 / seg
+
+    // pre-compute normals for the initial meridian
+    let initNormals = Vec.new<f64>()
+    let prevX: f64 = 0.0
+    let prevY: f64 = 0.0
+    let prevZ: f64 = 0.0
+    if n >= 2 {
+        for j in 0..n {
+            if j == 0 {
+                let dx = points[j + 1].x - points[j].x
+                let dy = points[j + 1].y - points[j].y
+                let nx = dy * 1.0
+                let ny = -dx
+                let nz = dy * 0.0
+                prevX = nx
+                prevY = ny
+                prevZ = nz
+                let (ux, uy, uz) = unit(nx, ny, nz)
+                initNormals.push(ux)
+                initNormals.push(uy)
+                initNormals.push(uz)
+            } else if j == n - 1 {
+                let (ux, uy, uz) = unit(prevX, prevY, prevZ)
+                initNormals.push(ux)
+                initNormals.push(uy)
+                initNormals.push(uz)
+            } else {
+                let dx = points[j + 1].x - points[j].x
+                let dy = points[j + 1].y - points[j].y
+                let nx0 = dy * 1.0
+                let ny0 = -dx
+                let nz0 = dy * 0.0
+                let curX = nx0
+                let curY = ny0
+                let curZ = nz0
+                let nx = nx0 + prevX
+                let ny = ny0 + prevY
+                let nz = nz0 + prevZ
+                let (ux, uy, uz) = unit(nx, ny, nz)
+                initNormals.push(ux)
+                initNormals.push(uy)
+                initNormals.push(uz)
+                prevX = curX
+                prevY = curY
+                prevZ = curZ
+            }
+        }
+    }
+
+    // generate vertices, uvs and normals
+    let segCount = seg.to_u64()
+    for i in 0..=segCount {
+        let phiValue = phiStart + i.to_f64() * inverseSegments * phi
+        let sin = std.f64.sin(phiValue)
+        let cos = std.f64.cos(phiValue)
+        for j in 0..n {
+            let vx = points[j].x * sin
+            let vy = points[j].y
+            let vz = points[j].x * cos
+            shapeVertex(mut out, vx, vy, vz)
+            shapeUV(mut out, i.to_f64() / seg, j.to_f64() / (n - 1).to_f64())
+            let base = 3 * j
+            shapeNormal(mut out, initNormals[base] * sin, initNormals[base + 1], initNormals[base] * cos)
+        }
+    }
+
+    // indices
+    if n >= 2 {
+        for i in 0..segCount {
+            for j in 0..(n - 1) {
+                let base = j + i * n
+                let a = base.to_u32()
+                let b = (base + n).to_u32()
+                let c = (base + n + 1).to_u32()
+                let d = (base + 1).to_u32()
+                shapeTriangle(mut out, a, b, d)
+                shapeTriangle(mut out, c, d, b)
+            }
+        }
+    }
+
+    let g = shapeToGeometry(move out, "LatheGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Lathe(LatheGeometryParameters { points: points.to_vec(), segments, phiStart, phiLength })) }
+    g
+}
+
+pub fn LatheGeometry.parameters(g: BufferGeometry) -> Option<LatheGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Lathe(v) => .Some(LatheGeometryParameters { points: v.points.clone(), segments: v.segments, phiStart: v.phiStart, phiLength: v.phiLength }), _ => .None }, .None => .None } }
+}
+
+pub fn LatheGeometry.fromJSON(data: LatheGeometryParameters) -> BufferGeometry {
+    LatheGeometry.new(data.points.view_of(), data.segments, data.phiStart, data.phiLength)
+}

@@ -1,0 +1,134 @@
+// Shadow LODs: simplified index lists of a geometry for the depth passes of shadow maps. A draw picks the coarsest
+// list whose deviation, at the world scale of its objects, stays under half a texel of the shadow map. The simplifier
+// is the quadric edge collapse of ../pipelines/meshlets.blood, the one of the meshlet levels of r188.
+namespace three
+
+@derive(std.Default) priv struct ShadowLod { buffer: gpu.Buffer = gpu.Buffer {}, count: u32 = 0, error: f64 = 0.0 }
+
+// The ladder of the meshlet levels: the share of the triangles that stays, the error limit in units of the mesh
+// extent, and the regularization weight of the collapses.
+priv const SHADOW_LOD_RATIO: [f64; 4] = [0.55, 0.25, 0.12, 0.06]
+priv const SHADOW_LOD_CAP: [f64; 4] = [0.004, 0.02, 0.06, 0.15]
+priv const SHADOW_LOD_REG: [f64; 4] = [0.01, 0.01, 0.01, 0.1]
+// Below this, a mesh has too few triangles to save what a copy and its simplification cost. Above the larger limit,
+// one simplification would hold a frame too long: those meshes keep their full list.
+priv const SHADOW_LOD_MIN: u32 = 600
+priv const SHADOW_LOD_MAX: u32 = 60000
+
+// Builds the shadow LODs of one geometry, once, at most one geometry in a frame. `at` is its slot in GpuCache.geometries.
+// A geometry that waits draws its full list until its turn.
+fn GpuCache.shadowLods(mut c: GpuCache, at: u64) {
+    if c.geometries[at].lodTried { return }
+    let g = c.geometries[at]
+    if g.wide || g.instanced || g.pooled || g.morph[0] != 0 || g.count < SHADOW_LOD_MIN || g.count % 3 != 0 || g.count > SHADOW_LOD_MAX { c.geometries[at].lodTried = true; return }
+    if g.geometry.ptr == 0 || g.geometry.storageIndirect() is .Some(_) { c.geometries[at].lodTried = true; return }
+    // A dynamic attribute is uploaded every frame: the lists would be of one frame of a mesh that moves.
+    for k: u64 in 0..5 { if attributeWatch(g.watched[k])[1] == 1 { c.geometries[at].lodTried = true; return } }
+    let pos = g.geometry.getAttribute("position") ?? { c.geometries[at].lodTried = true; return }
+    let indices = g.geometry.indexWords(0, std.u64.MAX)
+    if indices.len() != g.count.to_u64() { c.geometries[at].lodTried = true; return }
+    let n = pos.count().to_u64()
+    if n == 0 { c.geometries[at].lodTried = true; return }
+    if c.lodFrame == c.frame {
+        if !c.lodWaiting.contains(at.to_u32()) { c.lodWaiting.push(at.to_u32()) }
+        return
+    }
+    c.lodFrame = c.frame
+    c.geometries[at].lodTried = true
+    let low0: f64 = 1e300; let low1: f64 = 1e300; let low2: f64 = 1e300
+    let high0: f64 = -1e300; let high1: f64 = -1e300; let high2: f64 = -1e300
+    let xyz: Vec<f64> = Vec.with_capacity(n*3)
+    for i: u64 in 0..n {
+        let f = i.to_f64()
+        let x = pos.getX(f)
+        let y = pos.getY(f)
+        let z = pos.getZ(f)
+        xyz.push(x); xyz.push(y); xyz.push(z)
+        low0 = std.f64.min(low0, x); low1 = std.f64.min(low1, y); low2 = std.f64.min(low2, z)
+        high0 = std.f64.max(high0, x); high1 = std.f64.max(high1, y); high2 = std.f64.max(high2, z)
+    }
+    let extent = std.f64.max(high0-low0, std.f64.max(high1-low1, high2-low2))
+    let scale: f64 = if extent > 1e-20 { extent } else { 1.0 }
+    let npos: Vec<f64> = Vec.filled(n*3, 0.0)
+    for i: u64 in 0..n {
+        npos[i*3] = (xyz[i*3]-low0)/scale
+        npos[i*3+1] = (xyz[i*3+1]-low1)/scale
+        npos[i*3+2] = (xyz[i*3+2]-low2)/scale
+    }
+    let current: Vec<u32> = []
+    for v in indices { current.push(v) }
+    let error: f64 = 0.0
+    for l: u64 in 0..4 {
+        let target = std.num.max(3, (std.f64.floor(indices.len().to_f64()*SHADOW_LOD_RATIO[l]/3.0)*3.0).to_u64())
+        if target >= current.len() { break }
+        let res = simplifyQem(npos, current, target, SHADOW_LOD_REG[l], SHADOW_LOD_CAP[l], [])
+        let next = res.0
+        if next.len() < 3 || next.len() >= current.len() { break }
+        let level = error + res.1*scale
+        let words: Vec<u32> = Vec.with_capacity(next.len())
+        for v in next { words.push(v) }
+        let buffer = c.fill(gpu.BufferUsage.INDEX, words.view_of())
+        c.geometries[at].lods.push(ShadowLod { buffer, count: words.len().to_u32(), error: level })
+        current = move next
+        error = level
+    }
+}
+
+// Builds the lists of the next geometry that waited for a frame: one geometry a frame, also when no shadow map redraws.
+fn GpuCache.buildWaiting(mut c: GpuCache) {
+    if c.lodFrame == c.frame || c.lodWaiting.len() == 0 { return }
+    let at = c.lodWaiting.swap_remove(0) ?? 0xffffffffu32
+    if at.to_u64() < c.geometries.len() { c.shadowLods(at.to_u64()) }
+}
+
+// The shadow LOD of one run, or 0xffffffff for its full index list. `error` is the world distance that half a texel of
+// the shadow map covers. A skinned mesh has no world matrix in its row, so its scale counts as one.
+fn GpuCache.shadowLodAt(mut c: GpuCache, f: Frame, run: Run, b: Batch, error: f64) -> u32 {
+    if error <= 0.0 { return 0xffffffff }
+    if b.key.variant & (V_POOLED | V_MORPHED | V_INSTANCED | V_BATCHED | V_WIRE | V_LINE_LIST | V_LINE_STRIP | V_POINTS | V_SPRITE | V_WIDE) != 0 { return 0xffffffff }
+    if b.key.group != 0 || b.key.counted { return 0xffffffff }
+    // A depth pipeline that cuts its fragments or moves its vertices reads the whole surface: the lists have positions only.
+    let tested = b.key.variant & V_ALPHA_TEST != 0
+    if tested || b.key.look != 0 && c.looks[b.key.look.to_u64()].cuts(tested || f.lights.transmitted) { return 0xffffffff }
+    let g = c.geometries[b.geometry.slot.to_u64()]
+    if g.lods.len() == 0 || g.from != 0 || g.length != g.count { return 0xffffffff }
+    if run.range[0] != 0 || run.range[1] != g.count { return 0xffffffff }
+    let widest: f64 = 1.0
+    if b.key.variant & V_SKINNED == 0 && c.rows != 0 {
+        widest = 0.0
+        for k: u64 in 0..run.count.to_u64() {
+            let base = c.rows + f.order[run.start.to_u64()+k].to_u64()*80
+            for axis: u64 in 0..3 {
+                let x = std.web.load<f32>(base+axis*16).to_f64()
+                let y = std.web.load<f32>(base+axis*16+4).to_f64()
+                let z = std.web.load<f32>(base+axis*16+8).to_f64()
+                widest = std.f64.max(widest, std.f64.sqrt(x*x+y*y+z*z))
+            }
+        }
+        if widest <= 1e-9 { widest = 1.0 }
+    } else if b.key.variant & V_SKINNED != 0 {
+        // The bone rows of the palette hold the scale of the bind matrices and of the bones. The widest rig of the frame
+        // bounds all skinned meshes of it. The rows are read once for each render call, and only when a skinned mesh asks:
+        // a frame without a skinned shadow pays nothing.
+        if c.skinnedCall != f.call {
+            c.skinnedCall = f.call
+            let widest2 = 0.0
+            for row: u64 in 0..f.bones.len()/12 {
+                let base = row*12
+                for axis: u64 in 0..3 {
+                    let x = f.bones[base+axis*4].to_f64()
+                    let y = f.bones[base+axis*4+1].to_f64()
+                    let z = f.bones[base+axis*4+2].to_f64()
+                    widest2 = std.f64.max(widest2, x*x+y*y+z*z)
+                }
+            }
+            c.skinnedScale = widest2
+        }
+        if c.skinnedScale > 1e-18 { widest = std.f64.sqrt(c.skinnedScale) }
+    }
+    let chosen: u32 = 0xffffffff
+    for i: u64 in 0..g.lods.len() {
+        if g.lods[i].error*widest <= error && g.lods[i].count < g.count { chosen = i.to_u32() }
+    }
+    chosen
+}

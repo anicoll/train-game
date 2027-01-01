@@ -1,0 +1,219 @@
+// Port of three r188 PolyhedronGeometry. See LICENSE-three.
+namespace three
+
+const NO_VERTICES: [f64; 0] = []
+const NO_INDICES: [u32; 0] = []
+
+pub struct PolyhedronGeometryParameters {
+    vertices: Vec<f64>
+    indices: Vec<u32>
+    radius: f64
+    detail: f64
+}
+
+priv fn polyVertex(vertices: [f64], index: u32) -> GeoVec {
+    let stride = index * 3
+    GeoVec { x: vertices[stride], y: vertices[stride + 1], z: vertices[stride + 2] }
+}
+
+priv fn polyLerp(a: GeoVec, b: GeoVec, alpha: f64) -> GeoVec {
+    GeoVec { x: a.x + (b.x - a.x) * alpha, y: a.y + (b.y - a.y) * alpha, z: a.z + (b.z - a.z) * alpha }
+}
+
+priv fn polyPush(mut vb: Vec<f64>, p: GeoVec) {
+    vb.push(p.x)
+    vb.push(p.y)
+    vb.push(p.z)
+}
+
+priv fn polySubdivideFace(a: GeoVec, b: GeoVec, c: GeoVec, cols: u64, mut vb: Vec<f64>) {
+    let rows = Vec.new<Vec<GeoVec>>()
+    for i in 0..=cols {
+        let t = i.to_f64() / cols.to_f64()
+        let aj = polyLerp(a, c, t)
+        let bj = polyLerp(b, c, t)
+        let rowCount = cols - i
+        let row = Vec.new<GeoVec>()
+        for j in 0..=rowCount {
+            if j == 0 && i == cols {
+                row.push(aj)
+            } else {
+                row.push(polyLerp(aj, bj, j.to_f64() / rowCount.to_f64()))
+            }
+        }
+        rows.push(move row)
+    }
+    for i in 0..cols {
+        for j in 0..(2 * (cols - i) - 1) {
+            let k = j / 2
+            if j % 2 == 0 {
+                polyPush(mut vb, rows[i][k + 1])
+                polyPush(mut vb, rows[i + 1][k])
+                polyPush(mut vb, rows[i][k])
+            } else {
+                polyPush(mut vb, rows[i][k + 1])
+                polyPush(mut vb, rows[i + 1][k + 1])
+                polyPush(mut vb, rows[i + 1][k])
+            }
+        }
+    }
+}
+
+priv fn polyCorrectUV(mut uv: Vec<f64>, stride: u64, vx: f64, vz: f64, azimuth: f64) {
+    if azimuth < 0.0 && uv[stride] == 1.0 {
+        uv[stride] = uv[stride] - 1.0
+    }
+    if vx == 0.0 && vz == 0.0 {
+        uv[stride] = azimuth / 2.0 / std.f64.PI + 0.5
+    }
+}
+
+priv fn polyhedronShape(vertices: [f64], indices: [u32], radius: f64, detail: f64) -> ShapeData {
+    let vb = Vec.new<f64>()
+    let cols = detail.to_u64() + 1
+    let faces = indices.len() / 3
+    for t in 0..faces {
+        let a = polyVertex(vertices, indices[3 * t])
+        let b = polyVertex(vertices, indices[3 * t + 1])
+        let c = polyVertex(vertices, indices[3 * t + 2])
+        polySubdivideFace(a, b, c, cols, mut vb)
+    }
+    let vcount = vb.len() / 3
+
+    // all vertices lie on a sphere with the given radius
+    for v in 0..vcount {
+        let x = vb[3 * v]
+        let y = vb[3 * v + 1]
+        let z = vb[3 * v + 2]
+        let (ux, uy, uz) = unit(x, y, z)
+        vb[3 * v] = ux * radius
+        vb[3 * v + 1] = uy * radius
+        vb[3 * v + 2] = uz * radius
+    }
+
+    // uv data
+    let uv = Vec.new<f64>()
+    for v in 0..vcount {
+        let x = vb[3 * v]
+        let y = vb[3 * v + 1]
+        let z = vb[3 * v + 2]
+        let u = std.f64.atan2(z, -x) / 2.0 / std.f64.PI + 0.5
+        let inc = std.f64.atan2(-y, std.f64.sqrt((x * x) + (z * z))) / std.f64.PI + 0.5
+        uv.push(u)
+        uv.push(1.0 - inc)
+    }
+
+    // correct uvs around the poles
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < vb.len() {
+        let ax = vb[i]
+        let ay = vb[i + 1]
+        let az = vb[i + 2]
+        let bx = vb[i + 3]
+        let by = vb[i + 4]
+        let bz = vb[i + 5]
+        let cx = vb[i + 6]
+        let cy = vb[i + 7]
+        let cz = vb[i + 8]
+        let centX = ((ax + bx) + cx) * (1.0 / 3.0)
+        let centY = ((ay + by) + cy) * (1.0 / 3.0)
+        let centZ = ((az + bz) + cz) * (1.0 / 3.0)
+        let azi = std.f64.atan2(centZ, -centX)
+        polyCorrectUV(mut uv, j, ax, az, azi)
+        polyCorrectUV(mut uv, j + 2, bx, bz, azi)
+        polyCorrectUV(mut uv, j + 4, cx, cz, azi)
+        i += 9
+        j += 6
+    }
+
+    // correct the seam
+    let at: u64 = 0
+    while at + 6 <= uv.len() {
+        let x0 = uv[at]
+        let x1 = uv[at + 2]
+        let x2 = uv[at + 4]
+        let mx = std.f64.max(std.f64.max(x0, x1), x2)
+        let mn = std.f64.min(std.f64.min(x0, x1), x2)
+        if mx > 0.9 && mn < 0.1 {
+            if x0 < 0.2 { uv[at] = x0 + 1.0 }
+            if x1 < 0.2 { uv[at + 2] = x1 + 1.0 }
+            if x2 < 0.2 { uv[at + 4] = x2 + 1.0 }
+        }
+        at += 6
+    }
+
+    // build non-indexed geometry
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    for v in 0..vcount {
+        shapeVertex(mut out, vb[3 * v], vb[3 * v + 1], vb[3 * v + 2])
+    }
+
+    if detail == 0.0 {
+        // computeVertexNormals on the f32 positions: flat normals
+        let count = out.positions.len()
+        let at2: u64 = 0
+        while at2 < count {
+            let ax = out.positions[at2].to_f64()
+            let ay = out.positions[at2 + 1].to_f64()
+            let az = out.positions[at2 + 2].to_f64()
+            let bx = out.positions[at2 + 3].to_f64()
+            let by = out.positions[at2 + 4].to_f64()
+            let bz = out.positions[at2 + 5].to_f64()
+            let cx = out.positions[at2 + 6].to_f64()
+            let cy = out.positions[at2 + 7].to_f64()
+            let cz = out.positions[at2 + 8].to_f64()
+            let cbx0 = cx - bx
+            let cby0 = cy - by
+            let cbz0 = cz - bz
+            let abx = ax - bx
+            let aby = ay - by
+            let abz = az - bz
+            let cbx = cby0 * abz - cbz0 * aby
+            let cby = cbz0 * abx - cbx0 * abz
+            let cbz = cbx0 * aby - cby0 * abx
+            shapeNormal(mut out, cbx, cby, cbz)
+            shapeNormal(mut out, cbx, cby, cbz)
+            shapeNormal(mut out, cbx, cby, cbz)
+            at2 += 9
+        }
+    } else {
+        // smooth normals
+        for v in 0..out.positions.len() {
+            out.normals.push(out.positions[v])
+        }
+    }
+
+    // normalizeNormals
+    let normals = out.normals.len() / 3
+    for v in 0..normals {
+        let x = out.normals[3 * v].to_f64()
+        let y = out.normals[3 * v + 1].to_f64()
+        let z = out.normals[3 * v + 2].to_f64()
+        let (ux, uy, uz) = unit(x, y, z)
+        out.normals[3 * v] = ux.to_f32()
+        out.normals[3 * v + 1] = uy.to_f32()
+        out.normals[3 * v + 2] = uz.to_f32()
+    }
+
+    for v in 0..vcount {
+        shapeUV(mut out, uv[2 * v], uv[2 * v + 1])
+    }
+
+    out
+}
+
+pub fn PolyhedronGeometry.new(vertices: [f64] = NO_VERTICES, indices: [u32] = NO_INDICES, radius: f64 = 1.0, detail: f64 = 0.0) -> BufferGeometry {
+    let g = shapeToGeometry(move polyhedronShape(vertices, indices, radius, detail), "PolyhedronGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Polyhedron(PolyhedronGeometryParameters { vertices: vertices.to_vec(), indices: indices.to_vec(), radius, detail })) }
+    g
+}
+
+pub fn PolyhedronGeometry.parameters(g: BufferGeometry) -> Option<PolyhedronGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Polyhedron(v) => .Some(PolyhedronGeometryParameters { vertices: v.vertices.clone(), indices: v.indices.clone(), radius: v.radius, detail: v.detail }), _ => .None }, .None => .None } }
+}
+
+pub fn PolyhedronGeometry.fromJSON(data: PolyhedronGeometryParameters) -> BufferGeometry {
+    PolyhedronGeometry.new(data.vertices.view_of(), data.indices.view_of(), data.radius, data.detail)
+}

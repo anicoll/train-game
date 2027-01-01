@@ -1,0 +1,481 @@
+namespace host
+
+// One request from the block of command 65. The url and the picture bytes are copies.
+struct AssetRequest {
+    kind: u32
+    ticket: u32
+    premultiply: u32
+    orientation: u32
+    url: str
+    data: Vec<u8>
+    stopped: bool
+}
+
+// 512 MiB of RGBA, the limit of the Rust image library.
+const CAPS: image.Caps = image.Caps { max_pixels: 134217728 }
+
+struct Picture { width: u32, height: u32, pixels: Vec<u8> }
+
+// The assets folder and the requests that wait for the next poll.
+struct Assets {
+    root: Option<str>
+    queue: Vec<AssetRequest>
+}
+
+fn Assets.new(root: Option<str>) -> Assets { Assets { root: root.clone(), queue: [] } }
+
+// Reads the request block of command 65 and keeps a copy of what it names.
+fn Assets.request(mut assets: Assets, address: u64, words: u32) {
+    if address == 0 || words == 0 { return }
+    let total = words.to_u64()
+    let at: u64 = 0
+    while at + 6 <= total {
+        let head = address + at * 4
+        let kind = std.web.load<u32>(head)
+        let ticket = std.web.load<u32>(head + 4)
+        let premultiply = std.web.load<u32>(head + 8)
+        let orientation = std.web.load<u32>(head + 12)
+        let length = std.web.load<u32>(head + 16).to_u64()
+        let options = std.web.load<u32>(head + 20).to_u64()
+        at += 6
+        if at + length + options > total { break }
+        let raw: Vec<u8> = Vec.with_capacity<u8>(length)
+        for i: u64 in 0..length {
+            raw.push(std.web.load<u32>(address + (at + i) * 4).to_u8())
+        }
+        at += length + options
+        if kind == 3 {
+            for i: u64 in 0..assets.queue.len() {
+                if assets.queue[i].ticket == ticket { assets.queue[i].stopped = true }
+            }
+        } else if kind == 4 {
+            assets.queue.push(AssetRequest {
+                kind, ticket, premultiply, orientation, url: "image".clone(), data: raw, stopped: false
+            })
+        } else {
+            let url = latin1Text(raw.view_of())
+            assets.queue.push(AssetRequest {
+                kind, ticket, premultiply, orientation, url, data: [], stopped: false
+            })
+        }
+    }
+}
+
+// Rust reads each url byte as one Latin-1 character, so high bytes become their UTF-8 form.
+fn latin1Text(bytes: [u8]) -> str {
+    let out: str = std.text.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        if b < 128 { out.push_byte(b) } else { out.push_scalar(b.to_u32()) }
+    }
+    out
+}
+
+// The rules of the app side: a relative path of plain characters inside the assets folder.
+fn safePath(url: str) -> bool {
+    if url.len == 0 || url.len > 512 { return false }
+    if url.starts_with("/") || url.contains("..") { return false }
+    let bytes: [u8] = url
+    for c in bytes {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '(' || c == ')' || c == '-' || c == '.' || c == '/' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+// An empty folder is the root of an Android package, which has no "/".
+fn inFolder(folder: str, name: str) -> str { if folder.len == 0 || folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+fn readAsset(root: Option<str>, url: str) -> Result<Vec<u8>, str> needs { Sdl } {
+    if !safePath(url) { return .Err("Refused asset path ${url}") }
+    let folder: str = match root {
+        .Some(value) => value.clone(),
+        .None => return .Err("No assets folder"),
+    }
+    match readFile(inFolder(folder, url)) {
+        .Some(bytes) => .Ok(move bytes),
+        .None => .Err("${url}: ${textAt(Sdl.getError())}"),
+    }
+}
+
+fn imageErrorText(err: image.Error) -> str {
+    match err {
+        .Malformed => "Format error decoding",
+        .Unsupported => "The image format could not be determined",
+        .PixelLimit { .. } => "Memory limit exceeded",
+    }
+}
+
+// The EXIF orientation of a JPEG, 1 when unknown. It follows image::Orientation.
+fn exifU16(data: [u8], at: u64, big: bool) -> u32 {
+    if big {
+        (data[at].to_u32() << 8) | data[at + 1].to_u32()
+    } else {
+        (data[at + 1].to_u32() << 8) | data[at].to_u32()
+    }
+}
+
+fn exifU32(data: [u8], at: u64, big: bool) -> u64 {
+    if big {
+        (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16)
+            | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+    } else {
+        (data[at + 3].to_u64() << 24) | (data[at + 2].to_u64() << 16)
+            | (data[at + 1].to_u64() << 8) | data[at].to_u64()
+    }
+}
+
+fn exifOrientation(data: [u8]) -> u8 {
+    if data.len < 8 { return 1 }
+    let big: bool = false
+    if data[0] == 0x49 && data[1] == 0x49 && data[2] == 42 && data[3] == 0 {
+        big = false
+    } else if data[0] == 0x4d && data[1] == 0x4d && data[2] == 0 && data[3] == 42 {
+        big = true
+    } else {
+        return 1
+    }
+    let offset = exifU32(data, 4, big)
+    if offset > data.len || data.len - offset < 2 { return 1 }
+    let entries = exifU16(data, offset, big).to_u64()
+    let at = offset + 2
+    for i: u64 in 0..entries {
+        let entry = at + i * 12
+        if entry > data.len || data.len - entry < 12 { return 1 }
+        let tag = exifU16(data, entry, big)
+        let format = exifU16(data, entry + 2, big)
+        let count = exifU32(data, entry + 4, big)
+        if tag == 0x112 && format == 3 && count == 1 {
+            let value = exifU16(data, entry + 8, big)
+            if value >= 1 && value <= 8 { return value.to_u8() }
+            return 1
+        }
+    }
+    1
+}
+
+fn jpegOrientation(bytes: [u8]) -> u8 {
+    if bytes.len < 2 || bytes[0] != 0xff || bytes[1] != 0xd8 { return 1 }
+    let at: u64 = 2
+    let found: u8 = 1
+    while at + 1 < bytes.len {
+        if bytes[at] != 0xff { break }
+        while at < bytes.len && bytes[at] == 0xff { at += 1 }
+        if at >= bytes.len { break }
+        let marker = bytes[at]
+        at += 1
+        if marker == 0xd9 || marker == 0xda { break }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if at + 2 > bytes.len { break }
+        let size = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+        if size < 2 || at + size > bytes.len { break }
+        let payload = at + 2
+        let len = size - 2
+        if marker == 0xe1 && len > 6 && std.bytes.eq(bytes[payload..payload + 6], b"Exif\0\0") {
+            found = exifOrientation(bytes[payload + 6..payload + len])
+        }
+        at += size
+    }
+    found
+}
+
+// The ICC color profile of a JPEG, which is in one or more APP2 segments. It is empty without one.
+fn jpegProfile(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let at: u64 = 2
+    while at + 4 <= bytes.len && bytes[at] == 0xff {
+        let marker = bytes[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0xd9 || marker == 0xda { break }
+        let size = (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+        if size < 2 || at + 2 + size > bytes.len { break }
+        if marker == 0xe2 && size > 16 && std.bytes.eq(bytes[at + 4..at + 16], b"ICC_PROFILE\0") {
+            for i: u64 in at + 18..at + 2 + size { out.push(bytes[i]) }
+        }
+        at += 2 + size
+    }
+    out
+}
+fn fixed16(data: [u8], at: u64) -> f64 {
+    let v = exifU32(data, at, true).to_f64()
+    (if v >= 2147483648.0 { v - 4294967296.0 } else { v }) / 65536.0
+}
+// Where the data of a tag starts, or 0 when the profile has no such tag with `need` bytes.
+fn profileTag(icc: [u8], name: [u8], need: u64) -> u64 {
+    for i: u64 in 0..exifU32(icc, 128, true) {
+        let entry = 132 + i * 12
+        if entry + 12 > icc.len { return 0 }
+        if std.bytes.eq(icc[entry..entry + 4], name) {
+            let at = exifU32(icc, entry + 4, true)
+            return if at + need <= icc.len { at } else { 0 }
+        }
+    }
+    0
+}
+fn srgbToLinear(x: f64) -> f64 { if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) } }
+fn linearToSrgb(x: f64) -> f64 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } }
+// The linear light of each of the 256 values of a channel. It is empty for a curve of an unknown kind.
+fn profileCurve(icc: [u8], at: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    if std.bytes.eq(icc[at..at + 4], b"curv") {
+        let count = exifU32(icc, at + 8, true)
+        if at + 12 + count * 2 > icc.len { return out }
+        for i: u64 in 0..256 {
+            let x = i.to_f64() / 255.0
+            if count == 0 { out.push(x) }
+            else if count == 1 { out.push(std.f64.pow(x, exifU16(icc, at + 12, true).to_f64() / 256.0)) }
+            else {
+                let place = x * (count - 1).to_f64()
+                let low = std.num.min(std.f64.floor(place).to_u64(), count - 2)
+                let a = exifU16(icc, at + 12 + low * 2, true).to_f64()
+                let b = exifU16(icc, at + 14 + low * 2, true).to_f64()
+                out.push((a + (b - a) * (place - low.to_f64())) / 65535.0)
+            }
+        }
+    } else if std.bytes.eq(icc[at..at + 4], b"para") && at + 32 <= icc.len {
+        let kind = exifU16(icc, at + 8, true)
+        if kind != 0 && kind != 3 { return out }
+        let g = fixed16(icc, at + 12)
+        for i: u64 in 0..256 {
+            let x = i.to_f64() / 255.0
+            out.push(if kind == 0 { std.f64.pow(x, g) }
+                else if x >= fixed16(icc, at + 28) { std.f64.pow(fixed16(icc, at + 16) * x + fixed16(icc, at + 20), g) }
+                else { fixed16(icc, at + 24) * x })
+        }
+    }
+    out
+}
+// Converts RGB pixels to sRGB, as a browser does for an image element.
+// ponytail: only JPEG files and profiles of a matrix and three curves. A profile of tables or in a PNG file has no effect.
+fn applyProfile(icc: [u8], mut pixels: [u8]) {
+    if icc.len < 132 || !std.bytes.eq(icc[16..20], b"RGB ") { return }
+    let columns = [profileTag(icc, b"rXYZ", 20), profileTag(icc, b"gXYZ", 20), profileTag(icc, b"bXYZ", 20)]
+    let curves = [profileTag(icc, b"rTRC", 14), profileTag(icc, b"gTRC", 14), profileTag(icc, b"bTRC", 14)]
+    for k: u64 in 0..3 { if columns[k] == 0 || curves[k] == 0 { return } }
+    let light = [profileCurve(icc, curves[0]), profileCurve(icc, curves[1]), profileCurve(icc, curves[2])]
+    for k: u64 in 0..3 { if light[k].len() != 256 { return } }
+    // XYZ of the D50 white to linear sRGB.
+    let back: [f64; 9] = [3.1341359, -1.6173864, -0.4906620, -0.9787955, 1.9162544, 0.0334427, 0.0719554, -0.2289768, 1.4053860]
+    let m: [f64; 9] = [0.0; 9]
+    let same = true
+    for row: u64 in 0..3 {
+        for k: u64 in 0..3 {
+            let sum = 0.0
+            for j: u64 in 0..3 { sum += back[row * 3 + j] * fixed16(icc, columns[k] + 8 + j * 4) }
+            m[row * 3 + k] = sum
+            if std.f64.abs(sum - (if row == k { 1.0 } else { 0.0 })) > 0.005 { same = false }
+        }
+    }
+    for i: u64 in 0..256 { if std.f64.abs(light[0][i] - srgbToLinear(i.to_f64() / 255.0)) > 0.002 { same = false } }
+    // The profile of most pictures is sRGB itself.
+    if same { return }
+    let encoded: Vec<u8> = Vec.with_capacity<u8>(16385)
+    for i: u64 in 0..16385 { encoded.push((linearToSrgb(i.to_f64() / 16384.0) * 255.0 + 0.5).to_u8()) }
+    for i: u64 in 0..pixels.len() / 4 {
+        let at = i * 4
+        let r = light[0][pixels[at].to_u64()]
+        let g = light[1][pixels[at + 1].to_u64()]
+        let b = light[2][pixels[at + 2].to_u64()]
+        for row: u64 in 0..3 {
+            let v = m[row * 3] * r + m[row * 3 + 1] * g + m[row * 3 + 2] * b
+            pixels[at + row] = encoded[(std.f64.min(std.f64.max(v, 0.0), 1.0) * 16384.0 + 0.5).to_u64()]
+        }
+    }
+}
+
+fn flipHorizontal(mut pixels: [u8], width: u32, height: u32) {
+    if width < 2 { return }
+    let row = width.to_u64() * 4
+    for y: u64 in 0..height.to_u64() {
+        let base = y * row
+        for x: u64 in 0..width.to_u64() / 2 {
+            let a = base + x * 4
+            let b = base + (width.to_u64() - 1 - x) * 4
+            for k: u64 in 0..4 {
+                let t = pixels[a + k]
+                pixels[a + k] = pixels[b + k]
+                pixels[b + k] = t
+            }
+        }
+    }
+}
+
+fn flipVertical(mut pixels: [u8], width: u32, height: u32) {
+    let rows = height.to_u64()
+    if rows < 2 { return }
+    let row = width.to_u64() * 4
+    for y: u64 in 0..rows / 2 {
+        let top = y * row
+        let bottom = (rows - 1 - y) * row
+        for i: u64 in 0..row {
+            let t = pixels[top + i]
+            pixels[top + i] = pixels[bottom + i]
+            pixels[bottom + i] = t
+        }
+    }
+}
+
+fn rotate90(source: [u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for y: u64 in 0..h {
+        for x: u64 in 0..w {
+            let from = (y * w + x) * 4
+            let to = (x * h + (h - 1 - y)) * 4
+            for k: u64 in 0..4 { out[to + k] = source[from + k] }
+        }
+    }
+    out
+}
+
+fn rotate270(source: [u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for y: u64 in 0..h {
+        for x: u64 in 0..w {
+            let from = (y * w + x) * 4
+            let to = ((w - 1 - x) * h + y) * 4
+            for k: u64 in 0..4 { out[to + k] = source[from + k] }
+        }
+    }
+    out
+}
+
+// Applies the EXIF transform to straight RGBA and returns the new size.
+fn applyOrientation(orientation: u8, width: u32, height: u32, move pixels: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    let w = width
+    let h = height
+    let p = pixels
+    if orientation == 2 {
+        flipHorizontal(mut p[..], w, h)
+        (w, h, p)
+    } else if orientation == 3 {
+        flipHorizontal(mut p[..], w, h)
+        flipVertical(mut p[..], w, h)
+        (w, h, p)
+    } else if orientation == 4 {
+        flipVertical(mut p[..], w, h)
+        (w, h, p)
+    } else if orientation == 5 {
+        let turned = rotate90(p[..], w, h)
+        flipHorizontal(mut turned[..], h, w)
+        (h, w, turned)
+    } else if orientation == 6 {
+        let turned = rotate90(p[..], w, h)
+        (h, w, turned)
+    } else if orientation == 7 {
+        let turned = rotate270(p[..], w, h)
+        flipHorizontal(mut turned[..], h, w)
+        (h, w, turned)
+    } else if orientation == 8 {
+        let turned = rotate270(p[..], w, h)
+        (h, w, turned)
+    } else {
+        (w, h, p)
+    }
+}
+
+fn premultiply(mut pixels: [u8]) {
+    let count = pixels.len() / 4
+    for i: u64 in 0..count {
+        let at = i * 4
+        let a = pixels[at + 3].to_u32()
+        if a != 255 {
+            pixels[at] = ((pixels[at].to_u32() * a + 127) / 255).to_u8()
+            pixels[at + 1] = ((pixels[at + 1].to_u32() * a + 127) / 255).to_u8()
+            pixels[at + 2] = ((pixels[at + 2].to_u32() * a + 127) / 255).to_u8()
+        }
+    }
+}
+
+// Decodes PNG, JPEG, WebP or the first frame of a GIF to straight RGBA, then applies the request options.
+fn decodeAsset(root: Option<str>, request: AssetRequest) -> Result<Picture, str> needs { Sdl } {
+    let file: Vec<u8> = if request.kind == 4 {
+        Vec.new()
+    } else {
+        match readAsset(root, request.url) {
+            .Ok(bytes) => move bytes,
+            .Err(text) => return .Err(move text),
+        }
+    }
+    let bytes: [u8] = if request.kind == 4 { request.data.view_of() } else { file.view_of() }
+    let jpeg = bytes.len >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff
+    let result: Result<image.Image, image.Error> = if jpeg {
+        try {
+            .Ok(image.jpeg_decode_with(bytes, CAPS, image.JpegOptions { scale: 8, conversion: .Pillow })?)
+        } catch { err => .Err(err) }
+    } else {
+        try { .Ok(image.decode(bytes, CAPS)?) } catch { err => .Err(err) }
+    }
+    let img: image.Image = match result {
+        .Ok(value) => value,
+        .Err(err) => return .Err("${request.url}: ${imageErrorText(err)}"),
+    }
+    let width = img.w
+    let height = img.h
+    let pixels: Vec<u8> = img.pixels
+    if jpeg && (request.kind == 4 || request.orientation & 2 != 0) { applyProfile(jpegProfile(bytes).view_of(), mut pixels[..]) }
+    let exif = if jpeg { jpegOrientation(bytes) } else { 1u8 }
+    let oriented = applyOrientation(exif, width, height, move pixels)
+    let outW = oriented.0
+    let outH = oriented.1
+    let outPixels = oriented.2
+    if request.orientation & 1 != 0 { flipVertical(mut outPixels[..], outW, outH) }
+    if request.premultiply == 1 { premultiply(mut outPixels[..]) }
+    .Ok(Picture { width: outW, height: outH, pixels: outPixels })
+}
+
+// Takes at most `limit` characters from the start of `text`.
+fn takeChars(text: str, limit: u64) -> str {
+    let count: u64 = 0
+    let end = text.len
+    for item in std.text.char_indices(text) {
+        if count == limit {
+            end = item.0
+            break
+        }
+        count += 1
+    }
+    text[..end].clone()
+}
+
+fn giveError(mut inbox: Inbox, kind: u32, ticket: u32, message: str) {
+    let text = takeChars(message, 1000)
+    let payload: Vec<u32> = [ticket]
+    pushText(mut payload, text)
+    inbox.push(if kind == 2 { 35 } else { 33 }, payload.view_of())
+}
+
+// Runs the waiting requests in order and gives their records to the frame input. One frame starts no request after 4 ms,
+// so a long list of images does not stop the pictures. all: a capture waits for each one.
+fn Assets.poll(mut assets: Assets, all: bool, mut inbox: Inbox) needs { Sdl } {
+    let start = Sdl.getTicksNS()
+    let requests = std.mem.take(mut assets.queue)
+    for request in move requests {
+        if !all && !request.stopped && Sdl.getTicksNS() - start > 4000000 {
+            assets.queue.push(move request)
+            continue
+        }
+        if request.stopped {
+            giveError(mut inbox, request.kind, request.ticket, "Stopped")
+        } else if request.kind == 1 || request.kind == 4 {
+            match decodeAsset(assets.root, request) {
+                .Ok(picture) => {
+                    let count = picture.pixels.len().to_u32()
+                    inbox.give(32, [request.ticket, picture.width, picture.height, count], move picture.pixels)
+                },
+                .Err(text) => giveError(mut inbox, request.kind, request.ticket, text),
+            }
+        } else {
+            match readAsset(assets.root, request.url) {
+                .Ok(bytes) => {
+                    let count = bytes.len().to_u32()
+                    inbox.give(34, [request.ticket, count], move bytes)
+                },
+                .Err(text) => giveError(mut inbox, request.kind, request.ticket, text),
+            }
+        }
+    }
+}

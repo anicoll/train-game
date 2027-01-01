@@ -1,0 +1,136 @@
+// The names of three/tsl that the node core delivers. An app writes tsl.vec3(...).
+// r188 sources: src/nodes/tsl/TSLCore.js, math/, accessors/, core/. See core/LICENSE-three.
+namespace tsl
+
+pub fn nodeObject<T: IntoNode>(obj: T) -> Node { obj.node() }
+
+// ---------- types ----------
+// One integer is a hex color, as in new Color(0xff0000).
+pub fn color<X: IntoNode>(r: X, g: Node = NONE, b: Node = NONE) -> Node {
+    let v = r.value()
+    if g == NONE && v.weak {
+        let c = three.Color {}
+        c.setHex(v.data[0].to_u32())
+        c.node()
+    } else { join(VEC3, [r.node(), g, b]) }
+}
+pub fn float<X: IntoNode>(node: X) -> Node { join(FLOAT, [node.node()]) }
+pub fn int<X: IntoNode>(node: X) -> Node { join(INT, [node.node()]) }
+pub fn uint<X: IntoNode>(node: X) -> Node { join(UINT, [node.node()]) }
+pub fn bool<X: IntoNode>(node: X) -> Node { join(BOOL, [node.node()]) }
+pub fn vec2<X: IntoNode>(x: X, y: Node = NONE) -> Node { join(VEC2, [x.node(), y]) }
+pub fn ivec2<X: IntoNode>(x: X, y: Node = NONE) -> Node { join(vector(1, 2), [x.node(), y]) }
+pub fn uvec2<X: IntoNode>(x: X, y: Node = NONE) -> Node { join(vector(2, 2), [x.node(), y]) }
+pub fn bvec2<X: IntoNode>(x: X, y: Node = NONE) -> Node { join(vector(3, 2), [x.node(), y]) }
+pub fn vec3<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE) -> Node { join(VEC3, [x.node(), y, z]) }
+pub fn ivec3<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE) -> Node { join(vector(1, 3), [x.node(), y, z]) }
+pub fn uvec3<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE) -> Node { join(vector(2, 3), [x.node(), y, z]) }
+pub fn bvec3<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE) -> Node { join(vector(3, 3), [x.node(), y, z]) }
+pub fn vec4<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE, w: Node = NONE) -> Node { join(VEC4, [x.node(), y, z, w]) }
+pub fn ivec4<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE, w: Node = NONE) -> Node { join(vector(1, 4), [x.node(), y, z, w]) }
+pub fn uvec4<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE, w: Node = NONE) -> Node { join(vector(2, 4), [x.node(), y, z, w]) }
+pub fn bvec4<X: IntoNode>(x: X, y: Node = NONE, z: Node = NONE, w: Node = NONE) -> Node { join(vector(3, 4), [x.node(), y, z, w]) }
+pub fn mat2<X: IntoNode>(n11: X, n12: Node = NONE, n21: Node = NONE, n22: Node = NONE) -> Node { join(MAT2, [n11.node(), n12, n21, n22]) }
+pub fn mat3<X: IntoNode>(n11: X, n12: Node = NONE, n13: Node = NONE, n21: Node = NONE, n22: Node = NONE, n23: Node = NONE, n31: Node = NONE, n32: Node = NONE, n33: Node = NONE) -> Node { join(MAT3, [n11.node(), n12, n13, n21, n22, n23, n31, n32, n33]) }
+pub fn mat4<X: IntoNode>(n11: X, n12: Node = NONE, n13: Node = NONE, n14: Node = NONE, n21: Node = NONE, n22: Node = NONE, n23: Node = NONE, n24: Node = NONE, n31: Node = NONE, n32: Node = NONE, n33: Node = NONE, n34: Node = NONE, n41: Node = NONE, n42: Node = NONE, n43: Node = NONE, n44: Node = NONE) -> Node { join(MAT4, [n11.node(), n12, n13, n14, n21, n22, n23, n24, n31, n32, n33, n34, n41, n42, n43, n44]) }
+
+// ---------- operators and math ----------
+pub fn add<A: IntoNode, B: IntoNode>(a: A, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { a.node().add(b, c, d, e, f, g, h) }
+pub fn sub<A: IntoNode, B: IntoNode>(a: A, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { a.node().sub(b, c, d, e, f, g, h) }
+pub fn mul<A: IntoNode, B: IntoNode>(a: A, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { a.node().mul(b, c, d, e, f, g, h) }
+pub fn div<A: IntoNode, B: IntoNode>(a: A, b: B, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { a.node().div(b, c, d, e, f, g, h) }
+pub fn mod<A: IntoNode, B: IntoNode>(a: A, b: B) -> Node { a.node().mod(b) }
+pub fn abs<X: IntoNode>(x: X) -> Node { x.node().abs() }
+pub fn sin<X: IntoNode>(x: X) -> Node { x.node().sin() }
+pub fn cos<X: IntoNode>(x: X) -> Node { x.node().cos() }
+pub fn sqrt<X: IntoNode>(x: X) -> Node { x.node().sqrt() }
+pub fn normalize<X: IntoNode>(x: X) -> Node { x.node().normalize() }
+pub fn dot<X: IntoNode, Y: IntoNode>(x: X, y: Y) -> Node { x.node().dot(y) }
+pub fn cross<X: IntoNode, Y: IntoNode>(x: X, y: Y) -> Node { x.node().cross(y) }
+pub fn pow<X: IntoNode, Y: IntoNode>(x: X, y: Y) -> Node { x.node().pow(y) }
+pub fn min<X: IntoNode, Y: IntoNode>(x: X, y: Y, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { x.node().min(y, c, d, e, f, g, h) }
+pub fn max<X: IntoNode, Y: IntoNode>(x: X, y: Y, c: Node = NONE, d: Node = NONE, e: Node = NONE, f: Node = NONE, g: Node = NONE, h: Node = NONE) -> Node { x.node().max(y, c, d, e, f, g, h) }
+pub fn mix<A: IntoNode, B: IntoNode, T: IntoNode>(a: A, b: B, t: T) -> Node { t.node().mix(a, b) }
+pub fn clamp<V: IntoNode>(value: V, low: Node = ZERO, high: Node = ONE) -> Node { value.node().clamp(low, high) }
+pub fn select<C: IntoNode, A: IntoNode>(condNode: C, ifNode: A, elseNode: Node = NONE) -> Node { condNode.node().select(ifNode, elseNode) }
+
+// ---------- inputs ----------
+pub fn uniform<V: IntoNode>(value: V, type: str = "") -> Node {
+    let v = value.value()
+    let wanted = if type == "" { v.type } else { type_from_name(type) }
+    edit { g =>
+        if v.type == 0 || wanted == 0 { return g.fail("TSL: uniform() needs a value or a type name") }
+        g.uniform(Value { type: wanted, data: v.data }, MATERIAL)
+    }
+}
+pub fn uniformArray<V: IntoNode>(values: [V], nodeType: str = "") -> Node {
+    let list: Vec<Value> = [v.value() for v in values]
+    edit { g =>
+        let type = if nodeType == "" && list.len() > 0 { list[0].type } else { type_from_name(nodeType) }
+        if type == 0 || list.len() == 0 { return g.fail("TSL: uniformArray() needs values of one type") }
+        let a = g.values.len().to_u32()
+        for v in list { for i: u64 in 0..type_length(type).to_u64() { g.values.push(v.data[i]) } }
+        g.push(Row { op: .UniformArray, type, a, b: list.len().to_u32(), c: MATERIAL })
+    }
+}
+pub fn attribute(name: str, nodeType: str = "") -> Node {
+    edit { g =>
+        let type = type_from_name(nodeType)
+        if type == 0 && nodeType != "" { return g.fail("TSL: attribute(): \"$nodeType\" is not a type") }
+        let a = g.name(name)
+        g.push(Row { op: .Attribute, a, type })
+    }
+}
+pub fn uv(index: u32 = 0) -> Node { if index == 0 { attribute("uv", "vec2") } else { attribute("uv$index", "vec2") } }
+pub fn varying<X: IntoNode>(node: X, name: str = "") -> Node { node.node().toVarying(name) }
+// Two properties with one name are one variable.
+pub fn property(type: str, name: str = "", placeholderNode: Node = NONE) -> Node {
+    edit { g =>
+        let t = type_from_name(type)
+        if t == 0 { return g.fail("TSL: property(): \"$type\" is not a type") }
+        let a = g.name(name)
+        g.push(Row { op: .Property, type: t, a, b: placeholderNode.id })
+    }
+}
+// A 2D texture with float samples. PRD-015 gives its Texture handle an IntoNode that returns this node.
+pub fn textureSource(id: u32) -> Node { push(Row { op: .Texture, a: id }) }
+// r188 TextureNode.getDefaultUV with the matrix of the texture.
+priv fn defaultUV(source: Node) -> Node {
+    // The place of the texture plus one.
+    let place: u64 = edit { g =>
+        let row = g.rows[source.id.to_u64()]
+        if row.op == Op.Texture && row.a >= APP_TEXTURE && (row.a - APP_TEXTURE).to_u64() < g.textures.len() { (row.a - APP_TEXTURE).to_u64() + 1 } else { 0 }
+    }
+    if place == 0 { return uv() }
+    let channel = edit { g => g.textures[place - 1] }.channel()
+    let matrix = edit { g => g.matrices[place - 1] }
+    matrix.mul(vec3(defaultCoordinate(channel), float(1f64))).xy()
+}
+pub fn texture<T: IntoNode>(value: T, uvNode: Node = NONE, levelNode: Node = NONE, biasNode: Node = NONE) -> Node {
+    let source = value.node()
+    if source == three.shadowMapNode() { return three.shadowTexel(uvNode) }
+    let at = if uvNode == NONE { defaultUV(source) } else { uvNode }
+    edit { g =>
+        let row = g.rows[source.id.to_u64()]
+        if row.op != Op.Texture { return g.fail("TSL: texture(): the value is not a texture") }
+        let made = g.push(Row { op: .Texture, a: row.a, b: at.id, c: levelNode.id, d: biasNode.id })
+        if uvNode == NONE { g.plainTextures.push(made) }
+        made
+    }
+}
+// r188 CubeTextureNode: the default direction is a reflection or a refraction, from the mapping of the texture.
+pub fn cubeTexture<T: IntoNode>(value: T, uvNode: Node = NONE, levelNode: Node = NONE, biasNode: Node = NONE) -> Node {
+    let source = value.node()
+    let at = uvNode
+    if at == NONE { at = uvOf(source) }
+    if at == NONE { at = if isTextureNode(source) && textureOf(source).mapping() == three.CubeRefractionMapping { refractVector() } else { reflectVector() } }
+    texture(source, at, levelNode, biasNode)
+}
+pub fn array<V: IntoNode>(values: [V]) -> Node {
+    let nodes: Vec<Node> = [v.node() for v in values]
+    edit { g =>
+        if nodes.len() == 0 { return g.fail("TSL: array() needs values") }
+        let b = g.link(nodes)
+        g.push(Row { op: .Array, b, c: nodes.len().to_u32() })
+    }
+}

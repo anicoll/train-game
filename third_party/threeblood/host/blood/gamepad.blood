@@ -1,0 +1,161 @@
+namespace host
+
+// Gamepads for input record 28, with the standard layout of the Gamepad API in host/web/input.js.
+
+const GAMEPAD: u32 = 28
+const PAD_AXIS_COUNT: u32 = 4
+const PAD_BUTTON_COUNT: u32 = 17
+// The SDL button of each button in the standard layout. Triggers are axes, with -1 here.
+const PAD_BUTTON_SDL: [i32; 17] = [0, 1, 2, 3, 9, 10, -1, -1, 4, 6, 7, 8, 11, 12, 13, 14, 5]
+
+// An SDL stick axis is -32768 to 32767. Both ends give exactly -1 and 1.
+fn padAxisValue(raw: i16) -> f64 {
+    let value = raw.to_f64()
+    if raw < 0i16 { value / 32768.0 } else { value / 32767.0 }
+}
+
+// An SDL trigger axis is 0 to 32767.
+fn padTriggerValue(raw: i16) -> f64 {
+    if raw <= 0i16 { 0.0 } else { raw.to_f64() / 32767.0 }
+}
+
+// A trigger is pressed at 0.75 and released at 0.65, so a value near one limit does not flicker.
+fn padTriggerPressed(raw: i16, wasPressed: bool) -> bool {
+    let value = padTriggerValue(raw)
+    if value >= 0.75 { true } else { if value <= 0.65 { false } else { wasPressed } }
+}
+
+// The SDL button of a button in the standard layout, or -1 for a trigger.
+fn padButtonSdl(button: u64) -> i32 {
+    if button < 17 { PAD_BUTTON_SDL[button] } else { -1 }
+}
+
+// The pressed bits of the standard layout. Triggers use bits 0 and 1 of triggers.
+fn padPressedBits(buttons: u32, triggers: u32) -> u32 {
+    let bits: u32 = 0
+    for i: u64 in 0..17 {
+        let sdl = padButtonSdl(i)
+        let down = if sdl >= 0 {
+            (buttons & (1u32 << sdl.to_u32())) != 0
+        } else {
+            (triggers & (1u32 << (i - 6).to_u32())) != 0
+        }
+        if down { bits |= 1u32 << i.to_u32() }
+    }
+    bits
+}
+
+struct PadState {
+    instance: u32
+    name: str
+    standard: bool
+    connected: bool
+    changed: bool
+    handle: u64
+    axes: Vec<i16>
+    buttons: u32
+    triggers: u32
+}
+
+struct Gamepads { pads: Vec<PadState> }
+
+fn Gamepads.new() -> Gamepads { Gamepads { pads: [] } }
+
+// One record 28: index, connected, standard layout, axis count, button count, pressed bits, axes,
+// button values, name.
+fn Gamepads.send(pads: Gamepads, at: u64, connected: bool, mut inbox: Inbox) {
+    let payload = Vec.with_capacity<u32>(64)
+    payload.push(at.to_u32())
+    payload.push(if connected { 1u32 } else { 0u32 })
+    payload.push(if pads.pads[at].standard { 1u32 } else { 0u32 })
+    payload.push(PAD_AXIS_COUNT)
+    payload.push(PAD_BUTTON_COUNT)
+    payload.push(padPressedBits(pads.pads[at].buttons, pads.pads[at].triggers))
+    for i: u64 in 0..4 {
+        pushReal(mut payload, padAxisValue(pads.pads[at].axes[i]))
+    }
+    for i: u64 in 0..17 {
+        let sdl = padButtonSdl(i)
+        let value = if sdl >= 0 {
+            if (pads.pads[at].buttons & (1u32 << sdl.to_u32())) != 0 { 1.0 } else { 0.0 }
+        } else {
+            let axis = if i == 6 { 4u64 } else { 5u64 }
+            padTriggerValue(pads.pads[at].axes[axis])
+        }
+        pushReal(mut payload, value)
+    }
+    pushText(mut payload, pads.pads[at].name)
+    inbox.push(GAMEPAD, payload.view_of())
+}
+
+// The first free index, or a new one.
+fn Gamepads.freeSlot(pads: Gamepads) -> u64 {
+    for i: u64 in 0..pads.pads.len() {
+        if !pads.pads[i].connected { return i }
+    }
+    pads.pads.len()
+}
+
+fn Gamepads.event(mut pads: Gamepads, event: Event, mut inbox: Inbox) needs { Sdl } {
+    let instance = event.u(16)
+    if event.kind() == GAMEPAD_ADDED {
+        let handle = Sdl.openGamepad(instance)
+        if handle == 0 { return }
+        let slot = pads.freeSlot()
+        let state = PadState {
+            instance,
+            name: textAt(Sdl.getGamepadName(handle)),
+            standard: Sdl.getGamepadType(handle) != 0,
+            connected: true,
+            changed: true,
+            handle,
+            axes: Vec.filled(6, 0i16),
+            buttons: 0u32,
+            triggers: 0u32,
+        }
+        if slot < pads.pads.len() { pads.pads[slot] = move state } else { pads.pads.push(move state) }
+    } else {
+        if event.kind() == GAMEPAD_REMOVED {
+            for i: u64 in 0..pads.pads.len() {
+                if pads.pads[i].connected && pads.pads[i].instance == instance {
+                    pads.send(i, false, mut inbox)
+                    Sdl.closeGamepad(pads.pads[i].handle)
+                    pads.pads[i].connected = false
+                    pads.pads[i].handle = 0u64
+                    pads.pads[i].changed = false
+                    return
+                }
+            }
+        }
+    }
+}
+
+// Sends one record for each gamepad that changed since the last frame.
+fn Gamepads.poll(mut pads: Gamepads, mut inbox: Inbox) needs { Sdl } {
+    for i: u64 in 0..pads.pads.len() {
+        if !pads.pads[i].connected { continue }
+        let handle = pads.pads[i].handle
+        let buttons: u32 = 0
+        for b: u64 in 0..15 {
+            if Sdl.getGamepadButton(handle, b.to_i32()) { buttons |= 1u32 << b.to_u32() }
+        }
+        let axes = Vec.with_capacity<i16>(6)
+        for a: u64 in 0..6 {
+            axes.push(Sdl.getGamepadAxis(handle, a.to_i32()))
+        }
+        let triggers: u32 = 0
+        if padTriggerPressed(axes[4], (pads.pads[i].triggers & 1u32) != 0) { triggers |= 1u32 }
+        if padTriggerPressed(axes[5], (pads.pads[i].triggers & 2u32) != 0) { triggers |= 2u32 }
+        let changed = pads.pads[i].changed
+        if buttons != pads.pads[i].buttons || triggers != pads.pads[i].triggers { changed = true }
+        for a: u64 in 0..6 {
+            if axes[a] != pads.pads[i].axes[a] { changed = true }
+        }
+        if !changed { continue }
+        pads.pads[i].buttons = buttons
+        pads.pads[i].triggers = triggers
+        pads.pads[i].axes = move axes
+        pads.pads[i].changed = false
+        pads.send(i, true, mut inbox)
+    }
+}

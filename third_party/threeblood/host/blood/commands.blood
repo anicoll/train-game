@@ -1,0 +1,557 @@
+namespace host
+
+// ---------- the frame ----------
+
+// Runs one frame from its header of 16 words. The canvas has texture 0 while the window has no size.
+fn Exec.run(mut exec: Exec, header: [u32], canvas: Canvas) needs { wgpu.Gpu, Wgpu, SoundLibrary, Sdl, std.Unsafe, std.sys.Stdio } fails { Fail } {
+    if exec.inbox.lost { return }
+    exec.timer.frame += 1
+    // Each frame starts on the canvas that the host passes in.
+    exec.frame = canvas
+    exec.current = canvas
+    exec.creates(addressIn(header, 7), header[9].to_u64())?
+    exec.commands(addressIn(header, 10), header[12].to_u64())?
+    exec.destroys(addressIn(header, 13), header[15].to_u64())?
+    exec.takeFaults()
+    exec.sound.poll(mut exec.inbox)
+    exec.microphones.poll(mut exec.inbox)
+}
+fn addressIn(words: [u32], at: u64) -> u64 { words[at].to_u64() | (words[at + 1].to_u64() << 32) }
+
+fn Exec.commands(mut exec: Exec, from: u64, count: u64) needs { wgpu.Gpu, Wgpu, SoundLibrary, Sdl, std.Unsafe, std.sys.Stdio } fails { Fail } {
+    exec.pass = OUTSIDE
+    exec.broken = 1
+    let at = from
+    let end = from + count * 4
+    while at < end {
+        let head = std.web.load<u32>(at)
+        let code = head & 255
+        let next = at + (head >> 8).to_u64() * 4
+        if next == at || next > end { fail refused("Invalid GPU command $code") }
+        let w = Words { at: at + 4, end: next }
+        at = next
+        if code >= 21 && code <= 34 {
+            // Which bit of broken this command sets when it fails, and clears when it runs.
+            let slot = if w.at < next { std.web.load<u32>(w.at) & 31 } else { 0 }
+            let bit: u32 = if code == 21 { 1 } else { if code == 22 { 2u32 << slot } else { if code == 23 { 512u32 << slot } else { if code == 24 { 1u32 << 30 } else { 0 } } } }
+            let ran = try { exec.inPass(code, mut w)?; true } catch { why => { exec.refuse(why); false } }
+            exec.broken = if ran { exec.broken & (bit ^ 0xffffffff) } else { exec.broken | bit }
+            continue
+        }
+        if code >= 90 && code <= 99 {
+            let words: Vec<u32> = []
+            while w.at < w.end { words.push(w.u()?) }
+            exec.screen.push((code, move words))
+            continue
+        }
+        if code >= 85 && code <= 87 {
+            let words: Vec<u32> = []
+            while w.at < w.end { words.push(w.u()?) }
+            if exec.microphones.run(code, words.view_of(), mut exec.inbox) is .Err(why) { fail refused(why.clone()) }
+            continue
+        }
+        if (code >= 40 && code <= 64) || (code >= 80 && code <= 84) {
+            exec.sound.run(code, w)?
+            continue
+        }
+        if !((code >= 16 && code <= 39) || (code >= 65 && code <= 68) || code == 70) { fail refused("Invalid GPU command $code") }
+        let ran = try { exec.command(code, mut w)?; true } catch { why => { exec.refuse(why); false } }
+        if !ran && (code == 18 || code == 19) { exec.pass = SKIP }
+    }
+    exec.endPass()
+    exec.stopTimer()
+    exec.submit()
+    exec.readTimer()
+}
+
+fn Exec.refuse(mut exec: Exec, why: Fail) needs { std.sys.Stdio } {
+    if why.text != "" { exec.inbox.report(VALIDATION, why.id, why.text) }
+}
+
+fn Exec.destroys(mut exec: Exec, from: u64, count: u64) needs { wgpu.Gpu } fails { Fail } {
+    for i: u64 in 0..count {
+        let id = std.web.load<u32>(from + i * 4)
+        exec.stamps.retain { one => one != id }
+        let object = if id.to_u64() < exec.objects.len() { exec.objects[id.to_u64()] } else { Object {} }
+        if object.kind == 0 { fail refused("Unknown GPU object $id") }
+        exec.objects[id.to_u64()] = Object {}
+        if object.kind == BUFFER {
+            // The app can free the target of a read that is still on the way.
+            for read in exec.reads { if read.id == id { wgpu.Gpu.bufferDestroy(read.buffer) } }
+            for j: u64 in 0..exec.reads.len() { if exec.reads[j].id == id { exec.reads[j].target = 0 } }
+        }
+        // Only a release: a bind group of the app can still have a buffer or a texture, and a submit with a destroyed one
+        // ends the program in wgpu-native.
+        exec.release(object)
+    }
+}
+
+fn Exec.submit(mut exec: Exec) needs { wgpu.Gpu, Wgpu, std.Unsafe, std.sys.Stdio } {
+    if exec.encoder == 0 { return }
+    // wgpu-native ends the program on a submit of refused commands, so an error here drops them, and their reads with them.
+    exec.pushScope()
+    let buffers: Vec<u64> = [wgpu.Gpu.commandEncoderFinish(exec.encoder, 0)]
+    wgpu.Gpu.commandEncoderRelease(exec.encoder)
+    exec.encoder = 0
+    let error = exec.popScope()
+    if error != "" { exec.inbox.fault(error) } else { wgpu.Gpu.queueSubmit(exec.gpu.queue, 1, std.web.address(buffers.view_of())) }
+    wgpu.Gpu.commandBufferRelease(buffers[0])
+    for read in move std.mem.take(mut exec.newReads) {
+        if error != "" {
+            wgpu.Gpu.bufferRelease(read.buffer)
+            continue
+        }
+        exec.reads.push(Read { flag: mapBuffer(read.buffer, read.size), ..read })
+    }
+}
+
+// Maps a buffer for a read. The result is the address of the flag that gotMap sets.
+fn mapBuffer(buffer: u64, size: u64) -> u64 needs { wgpu.Gpu, Wgpu, std.Unsafe } {
+    let flag = std.web.cells<u32>(1)
+    std.web.store<u32>(flag, 0)
+    let _ = wgpu.Gpu.bufferMapAsync(buffer, wgpu.MapMode.Read, 0, size, move wgpu.BufferMapCallbackInfo {
+        mode: wgpu.CallbackMode.AllowSpontaneous, callback: addressOf(Wgpu.onMapped()), userdata1: flag,
+    })
+    flag
+}
+
+// Hands finished reads to the app. Call it before the frame call. wait is for captures.
+fn Exec.collect(mut exec: Exec, wait: bool) needs { wgpu.Gpu, Wgpu, std.Unsafe, std.sys.Stdio } {
+    if exec.reads.len() == 0 { return }
+    let _ = Wgpu.devicePoll(exec.gpu.device, if wait { 1 } else { 0 }, 0)
+    for read in move std.mem.take(mut exec.reads) {
+        let flag = std.web.load<u32>(read.flag)
+        if flag == 0 {
+            exec.reads.push(read)
+            continue
+        }
+        if flag == 1 && read.target != 0 {
+            let from = wgpu.Gpu.bufferGetConstMappedRange(read.buffer, 0, read.size)
+            let period = if read.stamps { Wgpu.queueGetTimestampPeriod(exec.gpu.queue).to_f64() } else { 1.0 }
+            for i: u64 in 0..read.size / 4 { std.web.store<u32>(read.target + i * 4, std.web.load<u32>(from + i * 4)) }
+            // The app reads nanoseconds.
+            if read.stamps {
+                for i: u64 in 0..read.size / 8 { std.web.store<u64>(read.target + i * 8, (std.web.load<u64>(from + i * 8).to_f64() * period).to_u64()) }
+            }
+            exec.inbox.push(READ, [read.id])
+        }
+        std.web.drop(read.flag)
+        wgpu.Gpu.bufferDestroy(read.buffer)
+        wgpu.Gpu.bufferRelease(read.buffer)
+    }
+    exec.takeFaults()
+}
+
+// ---------- outside a pass ----------
+
+// The encoder of this frame. It stays even when its command fails.
+fn Exec.record(mut exec: Exec) -> u64 needs { wgpu.Gpu } {
+    if exec.encoder == 0 { exec.encoder = wgpu.Gpu.deviceCreateCommandEncoder(exec.gpu.device, 0) }
+    exec.startTimer()
+    exec.encoder
+}
+
+fn Exec.endPass(mut exec: Exec) needs { wgpu.Gpu } {
+    if exec.pass == DRAWING {
+        wgpu.Gpu.renderPassEncoderEnd(exec.passHandle)
+        wgpu.Gpu.renderPassEncoderRelease(exec.passHandle)
+    }
+    if exec.pass == COMPUTING {
+        wgpu.Gpu.computePassEncoderEnd(exec.passHandle)
+        wgpu.Gpu.computePassEncoderRelease(exec.passHandle)
+    }
+    exec.pass = OUTSIDE
+}
+
+// A side of a texture copy. The texture is 0 for the canvas while it has no size.
+fn Exec.place(exec: Exec, mut w: Words) -> wgpu.TexelCopyTextureInfo fails { Fail } {
+    let id = w.u()?
+    let mipLevel = w.u()?
+    let x = w.u()?
+    let y = w.u()?
+    let origin = wgpu.Origin3D { x, y, z: w.u()? }
+    wgpu.TexelCopyTextureInfo { texture: if id == 1 { exec.current.texture } else { exec.get(id, TEXTURE)? }, mipLevel, origin, aspect: wgpu.TextureAspect.All }
+}
+fn Exec.texels(exec: Exec, mut w: Words) -> wgpu.TexelCopyBufferInfo fails { Fail } {
+    let buffer = exec.get(w.u()?, BUFFER)?
+    let offset = w.wide()?
+    let bytesPerRow = w.orAll()?
+    wgpu.TexelCopyBufferInfo { buffer, layout: wgpu.TexelCopyBufferLayout { offset, bytesPerRow, rowsPerImage: w.orAll()? } }
+}
+
+// The timestamp writes of a pass, or an empty list.
+fn Exec.times(exec: Exec, mut w: Words) -> Vec<wgpu.PassTimestampWrites> fails { Fail } {
+    let id = w.u()?
+    let index = w.u()?
+    let querySet = if id == 0 { 0 } else { exec.get(id, QUERIES)? }
+    if querySet == 0 { return [] }
+    [wgpu.PassTimestampWrites { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 }]
+}
+fn first<T>(list: Vec<T>) -> u64 { if list.len() == 0 { 0 } else { std.web.address(list.view_of()) } }
+
+fn loadOp(ops: u32) -> u32 { if ops & 1 != 0 { wgpu.LoadOp.Load } else { wgpu.LoadOp.Clear } }
+fn storeOp(ops: u32) -> u32 { if ops & 2 != 0 { wgpu.StoreOp.Discard } else { wgpu.StoreOp.Store } }
+
+fn Exec.beginRender(mut exec: Exec, mut w: Words) needs { wgpu.Gpu } fails { Fail } {
+    let depth = w.u()?
+    let depthOps = w.u()?
+    let depthClear = w.f()?
+    let stencil = w.flag()?
+    let stencilOps = w.u()?
+    let stencilClear = w.u()?
+    let colors: Vec<wgpu.RenderPassColorAttachment> = []
+    let hidden = false
+    exec.drew = true
+    for _ in 0..w.u()? {
+        let id = w.u()?
+        let resolve = w.u()?
+        let ops = w.u()?
+        let r = w.f()?.to_f64()
+        let g = w.f()?.to_f64()
+        let b = w.f()?.to_f64()
+        let clearValue = wgpu.Color { r, g, b, a: w.f()?.to_f64() }
+        if !exec.showing() && (id == 2 || id == 3 || resolve == 2 || resolve == 3) { hidden = true }
+        if hidden { continue }
+        colors.push(wgpu.RenderPassColorAttachment {
+            target: exec.view(id)?, depthSlice: if ops >> 8 == 0 { 0xffffffff } else { (ops >> 8) - 1 }, resolveTarget: if resolve == 0 { 0 } else { exec.view(resolve)? },
+            loadOp: loadOp(ops), storeOp: storeOp(ops), clearValue,
+        })
+    }
+    if hidden {
+        exec.pass = SKIP
+        return
+    }
+    let depths: Vec<wgpu.RenderPassDepthStencilAttachment> = []
+    if depth != 0 {
+        let one = wgpu.RenderPassDepthStencilAttachment { target: exec.view(depth)?, depthLoadOp: loadOp(depthOps), depthStoreOp: storeOp(depthOps), depthClearValue: depthClear }
+        if stencil {
+            one.stencilLoadOp = loadOp(stencilOps)
+            one.stencilStoreOp = storeOp(stencilOps)
+            one.stencilClearValue = stencilClear
+        }
+        depths.push(one)
+    }
+    let occlusion = w.u()?
+    let occlusionQuerySet = if occlusion == 0 { 0 } else { exec.get(occlusion, QUERIES)? }
+    let times = exec.times(mut w)?
+    exec.passHandle = wgpu.Gpu.commandEncoderBeginRenderPass(exec.record(), wgpu.RenderPassDescriptor {
+        colorAttachmentCount: colors.len(), colorAttachments: std.web.address(colors.view_of()), depthStencilAttachment: first(depths), occlusionQuerySet, timestampWrites: first(times),
+    })
+    exec.pass = DRAWING
+    keep(colors)
+    keep(depths)
+    keep(times)
+}
+
+fn Exec.command(mut exec: Exec, code: u32, mut w: Words) needs { wgpu.Gpu, Wgpu, std.Unsafe, std.sys.Stdio } fails { Fail } {
+    if code == 16 {
+        // A write lands before the commands of its submit, so earlier passes must go first.
+        let id = w.u()?
+        let offset = w.wide()?
+        let source = w.address()?
+        let size = w.wide()?
+        exec.submit()
+        let buffer = exec.get(id, BUFFER)?
+        if size != 0 { wgpu.Gpu.queueWriteBuffer(exec.gpu.queue, buffer, offset, source, size) }
+        exec.wrote(id)
+        return
+    }
+    if code == 17 {
+        exec.submit()
+        let id = if w.at < w.end { std.web.load<u32>(w.at) } else { 0 }
+        if id == 1 { fail refused("The canvas is not a copy target") }
+        let place = exec.place(mut w)?
+        let size = w.size()?
+        let source = w.address()?
+        let count = w.wide()?
+        let bytesPerRow = w.orAll()?
+        wgpu.Gpu.queueWriteTexture(exec.gpu.queue, place, source, count, wgpu.TexelCopyBufferLayout { bytesPerRow, rowsPerImage: w.orAll()? }, size)
+        exec.wrote(id)
+        return
+    }
+    if code == 18 || code == 19 {
+        exec.endPass()
+        exec.broken = 1
+        if code == 18 { return exec.beginRender(mut w)? }
+        let times = exec.times(mut w)?
+        let descriptor: Vec<wgpu.ComputePassDescriptor> = [wgpu.ComputePassDescriptor { timestampWrites: first(times) }]
+        exec.passHandle = wgpu.Gpu.commandEncoderBeginComputePass(exec.record(), std.web.address(descriptor.view_of()))
+        exec.pass = COMPUTING
+        keep(descriptor)
+        keep(times)
+        return
+    }
+    if code == 20 { return exec.endPass() }
+    if code == 66 || code == 67 { return exec.inPass(code, mut w)? }
+    if code == 65 {
+        let address = w.address()?
+        exec.assets.request(address, w.u()?)
+        return
+    }
+    if code == 68 {
+        let set = exec.object(w.u()?, QUERIES)?
+        let firstQuery = w.u()?
+        let count = w.u()?
+        let to = w.u()?
+        let offset = w.wide()?
+        if set.handle == 0 { return }
+        wgpu.Gpu.commandEncoderResolveQuerySet(exec.record(), set.handle, firstQuery, count, exec.get(to, BUFFER)?, offset)
+        if set.more == 1 { exec.stamps.push(to) }
+        return
+    }
+    if code == 70 {
+        let id = w.u()?
+        let width = w.u()?
+        exec.useCanvas(id, width, w.u()?)
+        return
+    }
+    exec.transfer(code, mut w)?
+}
+
+// An error of the write that ran now. wgpu does not name the object in each message.
+fn Exec.wrote(mut exec: Exec, id: u32) needs { std.Unsafe, std.sys.Stdio } {
+    exec.inbox.current = id
+    exec.takeFaults()
+    exec.inbox.current = 0
+}
+
+// The canvas of the next draws and copies: 1 is the page canvas of the frame, the host makes the others.
+fn Exec.useCanvas(mut exec: Exec, id: u32, width: u32, height: u32) needs { wgpu.Gpu } {
+    if id == 1 {
+        exec.current = exec.frame
+        return
+    }
+    for one in exec.canvases {
+        if one.id == id && one.width == width && one.height == height {
+            exec.current = one
+            return
+        }
+    }
+    for one in exec.canvases { if one.id == id { one.release() } }
+    exec.canvases.retain { one => one.id != id }
+    exec.current = Canvas { id, width, height }
+    if width == 0 || height == 0 { return }
+    exec.current = Canvas.new(exec.gpu.device, id, exec.format, width, height)
+    exec.canvases.push(exec.current)
+}
+
+fn Canvas.new(device: u64, id: u32, format: u32, width: u32, height: u32) -> Canvas needs { wgpu.Gpu } {
+    let formats: Vec<u32> = [withSrgb(format)]
+    let texture = wgpu.Gpu.deviceCreateTexture(device, wgpu.TextureDescriptor {
+        label: viewOf("canvas"), usage: wgpu.TextureUsage.RenderAttachment | wgpu.TextureUsage.CopySrc | wgpu.TextureUsage.CopyDst, dimension: wgpu.TextureDimension.D2D,
+        size: wgpu.Extent3D { width, height, depthOrArrayLayers: 1 }, format, viewFormatCount: 1, viewFormats: std.web.address(formats.view_of()),
+    })
+    keep(formats)
+    Canvas.of(texture, id, format, width, height)
+}
+fn Canvas.of(texture: u64, id: u32, format: u32, width: u32, height: u32) -> Canvas needs { wgpu.Gpu } {
+    Canvas { id, texture, plain: viewAs(texture, format), srgb: viewAs(texture, withSrgb(format)), width, height }
+}
+fn viewAs(texture: u64, format: u32) -> u64 needs { wgpu.Gpu } {
+    let descriptor: Vec<wgpu.TextureViewDescriptor> = [wgpu.TextureViewDescriptor { format, aspect: wgpu.TextureAspect.All }]
+    let made = wgpu.Gpu.textureCreateView(texture, std.web.address(descriptor.view_of()))
+    keep(descriptor)
+    made
+}
+fn Canvas.release(canvas: Canvas) needs { wgpu.Gpu } {
+    if canvas.texture == 0 { return }
+    wgpu.Gpu.textureViewRelease(canvas.plain)
+    wgpu.Gpu.textureViewRelease(canvas.srgb)
+    wgpu.Gpu.textureRelease(canvas.texture)
+}
+
+fn Exec.transfer(mut exec: Exec, code: u32, mut w: Words) needs { wgpu.Gpu } fails { Fail } {
+    if code == 35 {
+        let from = exec.get(w.u()?, BUFFER)?
+        let start = w.wide()?
+        let to = exec.get(w.u()?, BUFFER)?
+        let offset = w.wide()?
+        wgpu.Gpu.commandEncoderCopyBufferToBuffer(exec.record(), from, start, to, offset, w.wide()?)
+        return
+    }
+    if code == 36 || code == 37 {
+        let buffer = exec.texels(mut w)?
+        let place = exec.place(mut w)?
+        let size = w.size()?
+        if place.texture == 0 { return }
+        if code == 36 { wgpu.Gpu.commandEncoderCopyBufferToTexture(exec.record(), buffer, place, size) } else { wgpu.Gpu.commandEncoderCopyTextureToBuffer(exec.record(), place, buffer, size) }
+        return
+    }
+    if code == 38 {
+        let from = exec.place(mut w)?
+        let to = exec.place(mut w)?
+        let size = w.size()?
+        if from.texture != 0 && to.texture != 0 { wgpu.Gpu.commandEncoderCopyTextureToTexture(exec.record(), from, to, size) }
+        return
+    }
+    let id = w.u()?
+    let offset = w.wide()?
+    let size = w.wide()?
+    let target = w.address()?
+    let source = exec.object(id, BUFFER)?
+    if source.more & wgpu.BufferUsage.CopySrc == 0 { fail Fail { id, text: "A buffer needs COPY_SRC for a read" } }
+    if offset % 4 != 0 || size % 4 != 0 || offset + size > source.size { fail Fail { id, text: "Cannot read $size bytes at $offset of a buffer of ${source.size} bytes" } }
+    let name = "#$id"
+    let buffer = wgpu.Gpu.deviceCreateBuffer(exec.gpu.device, wgpu.BufferDescriptor { label: viewOf(name), usage: wgpu.BufferUsage.CopyDst | wgpu.BufferUsage.MapRead, size })
+    keep(name)
+    wgpu.Gpu.commandEncoderCopyBufferToBuffer(exec.record(), source.handle, offset, buffer, 0, size)
+    exec.newReads.push(Read { id, buffer, size, target, stamps: exec.stamps.contains(id), flag: 0 })
+}
+
+// ---------- in a pass ----------
+
+fn Exec.rest(exec: Exec, id: u32, offset: u64) -> u64 fails { Fail } {
+    let buffer = exec.object(id, BUFFER)?
+    if offset >= buffer.size { fail Fail { id, text: "Offset $offset is past the end of GPU object $id" } }
+    buffer.handle
+}
+
+fn Exec.inPass(exec: Exec, code: u32, mut w: Words) needs { wgpu.Gpu } fails { Fail } {
+    let pass = exec.passHandle
+    if exec.pass == SKIP { return }
+    if exec.pass == DRAWING {
+        if code == 22 {
+            let slot = w.u()?
+            return wgpu.Gpu.renderPassEncoderSetBindGroup(pass, slot, exec.get(w.u()?, GROUP)?, 0, 0)
+        }
+        if code == 30 {
+            if exec.broken != 0 { return }
+            let indices = w.u()?
+            let instances = w.u()?
+            let index = w.u()?
+            let base = w.i()?
+            return wgpu.Gpu.renderPassEncoderDrawIndexed(pass, indices, instances, index, base, w.u()?)
+        }
+        if code == 23 {
+            let slot = w.u()?
+            let id = w.u()?
+            let offset = w.wide()?
+            return wgpu.Gpu.renderPassEncoderSetVertexBuffer(pass, slot, exec.rest(id, offset)?, offset, 0xffffffffffffffff)
+        }
+        if code == 24 {
+            let id = w.u()?
+            let format = if w.flag()? { wgpu.IndexFormat.Uint32 } else { wgpu.IndexFormat.Uint16 }
+            let offset = w.wide()?
+            return wgpu.Gpu.renderPassEncoderSetIndexBuffer(pass, exec.rest(id, offset)?, format, offset, 0xffffffffffffffff)
+        }
+        if code == 21 { return wgpu.Gpu.renderPassEncoderSetPipeline(pass, exec.get(w.u()?, RENDER)?) }
+        if code == 25 {
+            let x = w.f()?
+            let y = w.f()?
+            let width = w.f()?
+            let height = w.f()?
+            let near = w.f()?
+            return wgpu.Gpu.renderPassEncoderSetViewport(pass, x, y, width, height, near, w.f()?)
+        }
+        if code == 26 {
+            let x = w.u()?
+            let y = w.u()?
+            let width = w.u()?
+            return wgpu.Gpu.renderPassEncoderSetScissorRect(pass, x, y, width, w.u()?)
+        }
+        if code == 27 { return wgpu.Gpu.renderPassEncoderSetStencilReference(pass, w.u()?) }
+        if code == 28 {
+            let r = w.f()?.to_f64()
+            let g = w.f()?.to_f64()
+            let b = w.f()?.to_f64()
+            return wgpu.Gpu.renderPassEncoderSetBlendConstant(pass, wgpu.Color { r, g, b, a: w.f()?.to_f64() })
+        }
+        if code == 66 { return wgpu.Gpu.renderPassEncoderBeginOcclusionQuery(pass, w.u()?) }
+        if code == 67 { return wgpu.Gpu.renderPassEncoderEndOcclusionQuery(pass) }
+        if code >= 29 && code <= 32 && exec.broken != 0 { return }
+        if code == 29 {
+            let vertices = w.u()?
+            let instances = w.u()?
+            let vertex = w.u()?
+            return wgpu.Gpu.renderPassEncoderDraw(pass, vertices, instances, vertex, w.u()?)
+        }
+        if code == 31 || code == 32 {
+            let buffer = exec.get(w.u()?, BUFFER)?
+            let offset = w.wide()?
+            if code == 31 { wgpu.Gpu.renderPassEncoderDrawIndirect(pass, buffer, offset) } else { wgpu.Gpu.renderPassEncoderDrawIndexedIndirect(pass, buffer, offset) }
+            return
+        }
+    }
+    if exec.pass == COMPUTING {
+        if code == 21 { return wgpu.Gpu.computePassEncoderSetPipeline(pass, exec.get(w.u()?, COMPUTE)?) }
+        if code == 22 {
+            let slot = w.u()?
+            return wgpu.Gpu.computePassEncoderSetBindGroup(pass, slot, exec.get(w.u()?, GROUP)?, 0, 0)
+        }
+        if (code == 33 || code == 34) && exec.broken != 0 { return }
+        if code == 33 {
+            let buffer = exec.get(w.u()?, BUFFER)?
+            return wgpu.Gpu.computePassEncoderDispatchWorkgroupsIndirect(pass, buffer, w.wide()?)
+        }
+        if code == 34 {
+            let x = w.u()?
+            let y = w.u()?
+            return wgpu.Gpu.computePassEncoderDispatchWorkgroups(pass, x, y, w.u()?)
+        }
+    }
+    fail refused("GPU command $code is not valid here")
+}
+
+// ---------- the GPU timer of the measure mode ----------
+
+// Starts the timer. The device needs the timestamp features.
+fn Exec.measure(mut exec: Exec) needs { wgpu.Gpu } {
+    let device = exec.gpu.device
+    let slots: Vec<TimerSlot> = []
+    for _ in 0..SLOTS {
+        slots.push(TimerSlot {
+            queries: wgpu.Gpu.deviceCreateQuerySet(device, wgpu.QuerySetDescriptor { kind: wgpu.QueryType.Timestamp, count: 2 }),
+            resolve: wgpu.Gpu.deviceCreateBuffer(device, wgpu.BufferDescriptor { usage: wgpu.BufferUsage.QueryResolve | wgpu.BufferUsage.CopySrc, size: 16 }),
+            map: wgpu.Gpu.deviceCreateBuffer(device, wgpu.BufferDescriptor { usage: wgpu.BufferUsage.MapRead | wgpu.BufferUsage.CopyDst, size: 16 }),
+            flag: 0, frame: 0, busy: false,
+        })
+    }
+    exec.timer = Timer { slots: move slots, frame: 0, started: false }
+}
+
+fn Exec.startTimer(mut exec: Exec) needs { wgpu.Gpu } {
+    if exec.timer.slots.len() == 0 || exec.timer.started { return }
+    let slot = exec.timer.slots[exec.timer.frame % SLOTS]
+    if slot.busy { return }
+    wgpu.Gpu.commandEncoderWriteTimestamp(exec.encoder, slot.queries, 0)
+    exec.timer.started = true
+}
+fn Exec.stopTimer(mut exec: Exec) needs { wgpu.Gpu } {
+    if !exec.timer.started { return }
+    let slot = exec.timer.slots[exec.timer.frame % SLOTS]
+    let encoder = exec.record()
+    wgpu.Gpu.commandEncoderWriteTimestamp(encoder, slot.queries, 1)
+    wgpu.Gpu.commandEncoderResolveQuerySet(encoder, slot.queries, 0, 2, slot.resolve, 0)
+    wgpu.Gpu.commandEncoderCopyBufferToBuffer(encoder, slot.resolve, 0, slot.map, 0, 16)
+}
+fn Exec.readTimer(mut exec: Exec) needs { wgpu.Gpu, Wgpu, std.Unsafe } {
+    if !exec.timer.started { return }
+    exec.timer.started = false
+    let at = exec.timer.frame % SLOTS
+    exec.timer.slots[at].busy = true
+    exec.timer.slots[at].frame = exec.timer.frame
+    exec.timer.slots[at].flag = mapBuffer(exec.timer.slots[at].map, 16)
+}
+
+// The milliseconds of each frame that the GPU finished since the last call, with the numbers of these frames.
+fn Exec.gpuTimes(mut exec: Exec) -> Vec<(u64, f64)> needs { wgpu.Gpu, Wgpu, std.Unsafe } {
+    let times: Vec<(u64, f64)> = []
+    if exec.timer.slots.len() == 0 { return times }
+    let _ = Wgpu.devicePoll(exec.gpu.device, 0, 0)
+    let period = Wgpu.queueGetTimestampPeriod(exec.gpu.queue).to_f64()
+    for i: u64 in 0..SLOTS {
+        let slot = exec.timer.slots[i]
+        let answer = if slot.busy { std.web.load<u32>(slot.flag) } else { 0 }
+        if answer == 0 { continue }
+        if answer == 1 {
+            let data = wgpu.Gpu.bufferGetConstMappedRange(slot.map, 0, 16)
+            let start = std.web.load<u64>(data)
+            let end = std.web.load<u64>(data + 8)
+            times.push((slot.frame, if end > start { (end - start).to_f64() * period / 1000000.0 } else { 0.0 }))
+        }
+        wgpu.Gpu.bufferUnmap(slot.map)
+        std.web.drop(slot.flag)
+        exec.timer.slots[i].busy = false
+    }
+    times
+}

@@ -1,0 +1,390 @@
+// The shader of a material with a look: the steps of r188 NodeMaterial.setup with the maps and the nodes of the material.
+// See ./look.blood, and ../core/LICENSE-three.
+namespace three
+
+// The node of the app, or the value of the material.
+fn Look.own(look: Look, index: u32, value: tsl.Node) -> tsl.Node { if look.node(index) != tsl.NONE { look.node(index) } else { value } }
+priv fn alphaOf(color: tsl.Node, alpha: tsl.Node) -> tsl.Node { tsl.vec4(color.xyz(), alpha) }
+// r188 getAlphaHashThreshold: Wyman and McGuire, "Hashed Alpha Testing".
+priv fn hash2(v: tsl.Node) -> tsl.Node { fract(tsl.sin(v.x().mul(17f64).add(v.y().mul(0.1f64))).mul(10000f64).mul(tsl.sin(v.y().mul(13f64).add(v.x())).abs().add(0.1f64))) }
+priv fn hash3(v: tsl.Node) -> tsl.Node { hash2(tsl.vec2(hash2(v.xy()), v.z())) }
+priv fn alphaHashThreshold(position: tsl.Node) -> tsl.Node {
+    let p = position.toVar()
+    let scale = tsl.div(1f64, tsl.length(dpdx(p)).max(tsl.length(dpdy(p))).mul(0.05f64)).toVar()
+    let level = tsl.log2(scale).toVar()
+    let low = hash3(tsl.floor(exp2(tsl.floor(level)).mul(p)))
+    let high = hash3(tsl.floor(exp2(tsl.ceil(level)).mul(p)))
+    let part = fract(level).toVar()
+    let x = oneMinus(part).mul(low).add(part.mul(high)).toVar()
+    let a = part.min(oneMinus(part)).toVar()
+    let first = x.mul(x).div(a.mul(2f64).mul(oneMinus(a)))
+    let middle = x.sub(a.mul(0.5f64)).div(oneMinus(a))
+    let last = oneMinus(oneMinus(x).mul(oneMinus(x)).div(a.mul(2f64).mul(oneMinus(a))))
+    x.lessThan(oneMinus(a)).select(x.lessThan(a).select(first, middle), last).max(0.000001f64).min(1f64)
+}
+priv fn dashed(n: ShaderNodes, key: u64) {
+    if key & (V_DASH | V_WIDE | V_SPRITE) != V_DASH { return }
+    let d = tsl.varying(tsl.attribute("lineDistance", "float").mul(n.lineScale)).add(n.dashOffset)
+    let _ = tsl.Discard(d.mod(n.dashSize.add(n.gapSize)).greaterThan(n.dashSize))
+}
+priv fn discardMask(look: Look, shadow: bool) {
+    let mask = look.node(N_MASK)
+    if shadow && look.node(N_MASK_SHADOW) != tsl.NONE { mask = look.node(N_MASK_SHADOW) }
+    if mask != tsl.NONE { let _ = tsl.Discard(mask.not()) }
+}
+// Alpha test and alpha hash.
+priv fn discardAlpha(look: Look, key: u64, alpha: tsl.Node) {
+    let limit = if look.node(N_ALPHA_TEST) != tsl.NONE { look.node(N_ALPHA_TEST).toFloat() } else { scene.materialAlphaTest() }
+    if look.node(N_ALPHA_TEST) != tsl.NONE || key & V_ALPHA_TEST != 0 {
+        if look.flags & LOOK_COVERAGE != 0 && key & V_DEPTH == 0 {
+            alpha.assign(tsl.smoothstep(limit, limit.add(tsl.fwidth(alpha)), alpha))
+            tsl.Discard(alpha.lessThanEqual(0f64))
+        } else { let _ = tsl.Discard(alpha.lessThanEqual(limit)) }
+    }
+    if look.flags & LOOK_ALPHA_HASH != 0 { let _ = tsl.Discard(alpha.lessThan(alphaHashThreshold(tsl.varying(tsl.positionLocal)))) }
+}
+// r188 Renderer._getShadowNodes: the pixels that a shadow map leaves open.
+priv fn shadowCut(look: Look, key: u64) -> tsl.Node {
+    tsl.Fn({ _ =>
+        discardMask(look, true)
+        let alpha = scene.withMap(M_MAP, scene.mapTexture(M_MAP).w(), tsl.float(1f64))
+        if look.node(N_COLOR) != tsl.NONE { alpha = alpha.mul(look.node(N_COLOR).toVec4().w()) }
+        if look.node(N_CAST_SHADOW) != tsl.NONE { alpha = alpha.mul(look.node(N_CAST_SHADOW).toVec4().w()) }
+        discardAlpha(look, key, alpha.mul(scene.withMap(M_ALPHA_MAP, scene.mapTexture(M_ALPHA_MAP).x(), tsl.float(1f64))).toVar())
+        if key & V_TRANSMITTED == 0 { tsl.vec4(0f64) }
+        else { tsl.vec4(look.own(N_CAST_SHADOW, tsl.vec3(0f64)).toVec4().xyz(), alpha) }
+    }).call()
+}
+// r188 normalView has the normal map, the bump map or the normalNode of the material, also in the nodes of the app.
+// Only a normalNode itself reads the normal of the geometry. The shader keeps the value in this variable.
+priv fn shadingNormal() -> tsl.Node { tsl.property("vec3", "ShadingNormal") }
+priv fn Look.bends(look: Look) -> bool { (look.node(N_NORMAL) != tsl.NONE || look.has(M_NORMAL_MAP) || look.has(M_BUMP_MAP)) && look.override(tsl.normalView) == tsl.NONE }
+// The nodes that a shader of the look replaces.
+fn Look.swaps(look: Look) -> Vec<tsl.Node> {
+    let pairs = look.overrides()
+    if look.bends() {
+        let front = tsl.edit { g => { let row = g.rows[tsl.normalView.index().to_u64()]; g.push(row) } }
+        pairs.push(tsl.normalView)
+        pairs.push(tsl.when(tsl.VERTEX_STAGE, front, shadingNormal()))
+    }
+    pairs
+}
+priv fn surfaceColor(n: ShaderNodes, look: Look, key: u64, sky: SkyInput) -> tsl.Node {
+    tsl.Fn({ _ =>
+        if look.bends() { shadingNormal().assign(scene.normalView()) }
+        dashed(n, key)
+        discardMask(look, false)
+        let diffuse = tsl.diffuseColor()
+        let model = look.model
+        let normal = (if model == L_BASIC { look.own(N_NORMAL, scene.negateOnBackSide(scene.normalViewGeometry())) } else { look.own(N_NORMAL, scene.materialNormal()) }).toVec3().toVar()
+        // The light reads normalView in r188.
+        if look.override(tsl.normalView) != tsl.NONE { normal = look.override(tsl.normalView).toVec3().toVar() }
+        if look.bends() { shadingNormal().assign(normal) }
+        let opacity = look.own(N_OPACITY, scene.materialOpacity()).toFloat()
+        if model == L_NORMAL {
+            // A normal in a color is in sRGB.
+            diffuse.assign(tsl.vec4(scene.sRGBTransferEOTF(normal.mul(0.5f64).add(0.5f64)), opacity))
+        } else {
+            let color = look.own(N_COLOR, scene.materialColor()).toVec4()
+            if key & V_VERTEX_COLOR != 0 { color = color.mul(scene.vertexColor()) }
+            if key & V_COLOR != 0 { color = color.mul(tsl.vec4(tsl.instanceColor(), tsl.float(1f64))) }
+            diffuse.assign(color)
+            let alpha = diffuse.w().mul(opacity).toVar()
+            discardAlpha(look, key, alpha)
+            // r188 NodeBuilder.isOpaque.
+            // r188 leaves override.transparent nullish for opaque sources. NodeBuilder.isOpaque requires literal false.
+            let opaque = key & V_TRANSPARENT == 0 && look.blending == NormalBlending && look.flags & (LOOK_COVERAGE | LOOK_OVERRIDE) == 0
+            diffuse.assign(alphaOf(diffuse, if opaque { tsl.float(1f64) } else { alpha }))
+        }
+        let occlusion = look.own(N_AO, if look.has(M_AO_MAP) { scene.materialAO() } else { tsl.NONE })
+        let around = look.node(N_CONTEXT_AO)
+        if around != tsl.NONE { occlusion = if occlusion == tsl.NONE { around } else { occlusion.mul(around) } }
+        if occlusion != tsl.NONE { occlusion = occlusion.toFloat().toVar() }
+        let baked = look.own(N_LIGHT_MAP, if look.has(M_LIGHT_MAP) { scene.materialLightMap() } else { tsl.NONE })
+        if model == L_SHADOW && look.flags & LOOK_UNLIT == 0 {
+            diffuse.assign(alphaOf(diffuse, diffuse.w().mul(oneMinus(shadowMask(normal, look.own(N_RECEIVED_SHADOW_POSITION, tsl.positionWorld).toVec3(), ((key >> V_CASCADES) & 7).to_u32(), look.overrides())))))
+        }
+        let probes = look.override(tsl.standIn(GRID_PLACE))
+        if probes != tsl.NONE && model != L_BASIC { baked = if baked == tsl.NONE { probes } else { baked.add(probes) } }
+        let lit = Lit { model, color: diffuse.xyz(), normal, smooth: scene.normalViewGeometry(), occlusion, baked, place: look.own(N_RECEIVED_SHADOW_POSITION, tsl.NONE), backdrop: look.node(N_BACKDROP), backdropAlpha: look.node(N_BACKDROP_ALPHA), sky
+            received: look.node(N_RECEIVED_SHADOW), lights: look.node(N_LIGHTS), hooks: look.hooks(), colors: shadowNodesOf(look.overrides(), LIGHT_COLORS), pictures: shadowNodesOf(look.overrides(), LIGHT_PICTURES), filters: shadowNodesOf(look.overrides(), SHADOW_FILTERS), biases: shadowNodesOf(look.overrides(), SHADOW_BIASES)
+            shadow: look.node(N_CONTEXT_SHADOW), shadowPlace: look.node(N_CONTEXT_PLACE), indirectDiffuse: look.node(N_CONTEXT_DIFFUSE), indirectSpecular: look.node(N_CONTEXT_SPECULAR) }
+        let light = diffuse.xyz()
+        if model == L_PHYSICAL {
+            tsl.metalness().assign(look.own(N_METALNESS, scene.materialMetalness()).toFloat())
+            // r188 getGeometryRoughness: a geometry without normals has no slope.
+            let slope = geometrySlope(tsl.when(tsl.HAS_ATTRIBUTE, lit.smooth, tsl.vec3(0f64), "normal"))
+            tsl.roughness().assign(realRoughness(look.own(N_ROUGHNESS, scene.materialRoughness()).toFloat(), slope))
+            lit.roughness = tsl.roughness()
+            lit.metalness = tsl.metalness()
+            if look.flags & LOOK_PHYSICAL != 0 { physicalLayers(look, normal, slope, mut lit) }
+            if look.flags & LOOK_TRANSMISSION != 0 {
+                transmitted(look, mut lit)
+                diffuse.assign(alphaOf(diffuse, diffuse.w().mul(tsl.mix(1f64, lit.backdrop.w(), lit.backdropAlpha))))
+            }
+        }
+        if model == L_PHONG {
+            tsl.shininess().assign(look.own(N_SHININESS, scene.materialShininess()).toFloat().max(0.0001f64))
+            tsl.specularColor().assign(look.own(N_SPECULAR, scene.materialSpecular()).toVec3())
+            lit.shininess = tsl.shininess()
+            lit.specular = tsl.specularColor()
+            lit.strength = scene.materialSpecularStrength().toVar()
+        }
+        // The nodes can read textures, so they run before the loop over the lights.
+        if look.node(N_THICKNESS_COLOR) != tsl.NONE {
+            lit.thickness = [look.node(N_THICKNESS_COLOR).toVec3().toVar()]
+            for k: u32 in N_THICKNESS_DISTORTION..N_THICKNESS_SCALE+1 { lit.thickness.push(look.own(k, tsl.float(0f64)).toFloat().toVar()) }
+        }
+        if model == L_VOLUME && look.flags & LOOK_UNLIT == 0 {
+            light = marched(look, lit, diffuse, key)
+            if look.node(N_EMISSIVE) != tsl.NONE { light = light.add(look.node(N_EMISSIVE).toVec3()) }
+        } else if look.flags & LOOK_UNLIT != 0 {
+            light = backed(lit, light)
+            if model != L_BASIC { light = light.add(look.own(N_EMISSIVE, scene.materialEmissive()).toVec3()) }
+        } else if model == L_PHYSICAL || model == L_LAMBERT || model == L_PHONG || model == L_TOON || lit.hooks.id != 0 {
+            light = lightLoop(lit, ((key >> V_CASCADES) & 7).to_u32(), ((key >> V_LIGHT_MAPS) & 7).to_u32(), key & V_CLUSTERED != 0)
+            tsl.emissive().assign(look.own(N_EMISSIVE, scene.materialEmissive()).toVec3())
+            light = light.add(tsl.emissive())
+        } else {
+            if model == L_BASIC && (baked != tsl.NONE || occlusion != tsl.NONE) {
+                // r188 BasicLightingModel.indirect.
+                if baked != tsl.NONE { light = light.mul(baked.toVec3().mul(PER_PI)) }
+                if occlusion != tsl.NONE { light = light.mul(occlusion) }
+            }
+            light = backed(lit, light)
+            if model == L_MATCAP {
+                let x = tsl.normalize(tsl.vec3(scene.positionViewDirection().z(), tsl.float(0f64), scene.positionViewDirection().x().mul(-1f64))).toVar()
+                let y = tsl.cross(scene.positionViewDirection(), x)
+                let at = tsl.vec2(tsl.dot(x, normal), tsl.dot(y, normal)).mul(0.495f64).add(0.5f64).toVar()
+                light = light.mul(scene.withMap(M_MATCAP, scene.mapTexture(M_MATCAP, scene.mapMatrix(M_MATCAP, at)).xyz(), tsl.vec3(tsl.mix(tsl.float(0.2f64), tsl.float(0.8f64), at.y()))))
+            }
+            if look.node(N_EMISSIVE) != tsl.NONE { light = light.add(look.node(N_EMISSIVE).toVec3()) }
+        }
+        if model == L_BASIC || model == L_LAMBERT || model == L_PHONG { light = skyFinish(look, light, normal) }
+        finished(n, look, key, tsl.vec4(light, diffuse.w()).max(0f64))
+    }).call()
+}
+// r188 MeshPhysicalNodeMaterial.setupSpecular and setupVariants.
+priv fn physicalLayers(look: Look, normal: tsl.Node, slope: tsl.Node, mut lit: Lit) {
+    let strength = look.own(N_SPECULAR_INTENSITY, scene.materialSpecularIntensity()).toFloat().toVar()
+    tsl.ior().assign(look.own(N_IOR, scene.materialIOR()).toFloat())
+    let ratio = tsl.ior().sub(1f64).div(tsl.ior().add(1f64)).toVar()
+    tsl.specularColor().assign(ratio.mul(ratio).mul(look.own(N_SPECULAR_COLOR, scene.materialSpecularColor()).toVec3()).min(1f64).mul(strength))
+    tsl.specularF90().assign(tsl.mix(strength, tsl.float(1f64), lit.metalness))
+    lit.f0 = tsl.specularColor()
+    lit.f90 = tsl.specularF90()
+    lit.features = look.flags
+    if look.flags & LOOK_ROUGH_DIFFUSE != 0 { tsl.diffuseRoughness().assign(look.own(N_DIFFUSE_ROUGHNESS, scene.materialDiffuseRoughness()).toFloat().clamp()) }
+    if look.flags & LOOK_CLEARCOAT != 0 {
+        tsl.clearcoat().assign(look.own(N_CLEARCOAT, scene.materialClearcoat()).toFloat())
+        tsl.clearcoatRoughness().assign(realRoughness(look.own(N_CLEARCOAT_ROUGHNESS, scene.materialClearcoatRoughness()).toFloat(), slope))
+        lit.coat = look.own(N_CLEARCOAT_NORMAL, scene.materialClearcoatNormal()).toVec3()
+    }
+    if look.flags & LOOK_SHEEN != 0 {
+        tsl.sheen().assign(look.own(N_SHEEN, scene.materialSheen()).toVec3())
+        tsl.sheenRoughness().assign(look.own(N_SHEEN_ROUGHNESS, scene.materialSheenRoughness()).toFloat())
+    }
+    if look.flags & LOOK_RETRO != 0 { tsl.retroreflectivity().assign(look.own(N_RETROREFLECTIVITY, scene.materialRetroreflectivity()).toFloat()) }
+    if look.flags & LOOK_IRIDESCENCE != 0 {
+        tsl.iridescence().assign(look.own(N_IRIDESCENCE, scene.materialIridescence()).toFloat())
+        tsl.iridescenceIOR().assign(look.own(N_IRIDESCENCE_IOR, scene.materialIridescenceIOR()).toFloat())
+        tsl.iridescenceThickness().assign(look.own(N_IRIDESCENCE_THICKNESS, scene.materialIridescenceThickness()).toFloat())
+    }
+    if look.flags & LOOK_ANISOTROPY != 0 {
+        let way = look.own(N_ANISOTROPY, scene.materialAnisotropy()).toVec2().toVar()
+        tsl.anisotropy().assign(length3(way))
+        tsl.If(tsl.anisotropy().equal(0f64)) { => way.assign(tsl.vec2(1f64, tsl.float(0f64))) }.Else { =>
+            way.assign(way.div(tsl.anisotropy()))
+            tsl.anisotropy().assign(tsl.anisotropy().clamp())
+        }
+        // The tangent roughness increases with the anisotropy, and the other one stays.
+        tsl.alphaT().assign(tsl.mix(lit.roughness.mul(lit.roughness), tsl.float(1f64), tsl.anisotropy().mul(tsl.anisotropy())))
+        let t = scene.tangentView(normal).toVar()
+        let b = scene.bitangentView(normal).toVar()
+        tsl.anisotropyT().assign(t.mul(way.x()).add(b.mul(way.y())))
+        let _ = tsl.anisotropyB().assign(b.mul(way.x()).sub(t.mul(way.y())))
+    }
+}
+// ---------- transmission (r188 PhysicalLightingModel.js) ----------
+// r188 getVolumeTransmissionRay. The thickness is in the space of the object.
+priv fn refractedRay(normal: tsl.Node, view: tsl.Node, ior: tsl.Node) -> tsl.Node {
+    tsl.normalize(tsl.refract(view.mul(-1f64), tsl.normalize(normal), tsl.div(1f64, ior))).mul(scene.modelScale().mul(tsl.thickness()))
+}
+// The picture where the ray leaves the object. A rough surface reads a smaller mip level.
+priv fn pictureBehind(look: Look, from: tsl.Node, ray: tsl.Node, roughness: tsl.Node, ior: tsl.Node) -> tsl.Node {
+    let clip = tsl.cameraProjectionMatrix.mul(tsl.cameraViewMatrix.mul(tsl.vec4(from.add(ray), tsl.float(1f64)))).toVar()
+    let at = clip.xy().div(clip.w()).add(1f64).div(2f64).toVar()
+    let picture = if look.side == BackSide { tsl.viewportBackSide() } else { tsl.viewportOpaqueMipTexture() }
+    let level = tsl.log2(tsl.screenSize().x()).mul(roughness.mul(ior.mul(2f64).sub(2f64).clamp()))
+    tsl.textureBicubicLevel(picture.sample(tsl.vec2(at.x(), oneMinus(at.y()))), level)
+}
+// r188 volumeAttenuation.
+priv fn attenuated(distance: tsl.Node) -> tsl.Node {
+    let far = tsl.attenuationDistance()
+    let rate = tsl.math("log", tsl.FLOATS, 0, tsl.attenuationColor()).div(far)
+    far.notEqual(0f64).select(tsl.math("exp", tsl.FLOATS, 0, rate.mul(distance)), tsl.vec3(1f64))
+}
+// r188 getIBLVolumeRefraction. The result takes the place of the diffuse light.
+priv fn transmitted(look: Look, mut lit: Lit) {
+    tsl.transmission().assign(look.own(N_TRANSMISSION, scene.materialTransmission()).toFloat())
+    tsl.thickness().assign(look.own(N_THICKNESS, scene.materialThickness()).toFloat())
+    tsl.attenuationDistance().assign(look.own(N_ATTENUATION_DISTANCE, scene.materialAttenuationDistance()).toFloat())
+    tsl.attenuationColor().assign(look.own(N_ATTENUATION_COLOR, scene.materialAttenuationColor()).toVec3())
+    let position = tsl.positionWorld.toVar()
+    let view = tsl.normalize(tsl.cameraPosition.sub(position)).toVar()
+    let normal = toWorld(lit.normal).toVar()
+    let roughness = lit.roughness
+    let matte = lit.color.mul(oneMinus(lit.metalness)).toVar()
+    let specular = tsl.mix(lit.f0, lit.color, lit.metalness)
+    let ior = tsl.ior()
+    let behind = tsl.vec4(0f64).toVar()
+    let passed = tsl.vec3(0f64).toVar()
+    if look.flags & LOOK_DISPERSION != 0 {
+        tsl.dispersion().assign(look.own(N_DISPERSION, scene.materialDispersion()).toFloat())
+        let half = ior.sub(1f64).mul(tsl.dispersion().mul(0.025f64)).toVar()
+        let parts: Vec<[tsl.Node; 3]> = []
+        for i: u64 in 0..3 {
+            let own = ior.add(half.mul(i.to_f64()-1.0)).toVar()
+            let ray = refractedRay(normal, view, own).toVar()
+            let seen = pictureBehind(look, position, ray, roughness, own).toVar()
+            let light = matte.mul(attenuated(length3(ray))).toVar()
+            parts.push(if i == 0 { [seen.x(), light.x(), seen.w()] } else if i == 1 { [seen.y(), light.y(), seen.w()] } else { [seen.z(), light.z(), seen.w()] })
+        }
+        behind.assign(tsl.vec4(parts[0][0], parts[1][0], parts[2][0], parts[0][2].add(parts[1][2]).add(parts[2][2]).div(3f64)))
+        passed.assign(tsl.vec3(parts[0][1], parts[1][1], parts[2][1]))
+    } else {
+        let ray = refractedRay(normal, view, ior).toVar()
+        behind.assign(pictureBehind(look, position, ray, roughness, ior))
+        passed.assign(matte.mul(attenuated(length3(ray))))
+    }
+    let fab = tsl.DFGLUT(tsl.DFGLUTArgs { roughness, dotNV: normal.dot(view).clamp() }).toVar()
+    let mirror = specular.mul(fab.x()).add(lit.f90.mul(fab.y()))
+    let factor = passed.x().add(passed.y()).add(passed.z()).div(3f64)
+    lit.backdrop = tsl.vec4(oneMinus(mirror).mul(passed.mul(behind.xyz())), oneMinus(oneMinus(behind.w()).mul(factor))).toVar()
+    lit.backdropAlpha = tsl.transmission()
+}
+// r188 VolumetricLightingModel.start: the light that a ray collects between the camera and the back of the volume. The alpha of `diffuse` becomes the cover.
+priv fn marched(look: Look, lit: Lit, diffuse: tsl.Node, key: u64) -> tsl.Node {
+    let b = look.box
+    let low = tsl.vec3(b[0], tsl.float(b[1]), tsl.float(b[2]))
+    let high = tsl.vec3(b[3], tsl.float(b[4]), tsl.float(b[5]))
+    let end = tsl.positionWorld.toVar()
+    let inverse = tsl.modelWorldMatrixInverse()
+    let eye = inverse.mul(tsl.vec4(tsl.cameraPosition, tsl.float(1f64))).xyz().toVar()
+    let ray = inverse.mul(tsl.vec4(end, tsl.float(1f64))).xyz().sub(eye).toVar()
+    let entry = low.sub(eye).div(ray).min(high.sub(eye).div(ray)).toVar()
+    let near = entry.x().max(entry.y()).max(entry.z()).clamp().toVar()
+    let start = tsl.mix(tsl.cameraPosition, end, near).toVar()
+    // The opaque scene can end the ray before the back of the volume.
+    if look.node(N_DEPTH) != tsl.NONE {
+        let depth = look.node(N_DEPTH).toFloat()
+        let deep = if key & V_ORTHO != 0 { tsl.orthographicDepthToViewZ(depth, tsl.cameraNear(), tsl.cameraFar()) } else if key & V_LOG_DEPTH != 0 { tsl.logarithmicDepthToViewZ(depth, tsl.cameraNear(), tsl.cameraFar()) } else { tsl.perspectiveDepthToViewZ(depth, tsl.cameraNear(), tsl.cameraFar()) }
+        let far = deep.div(tsl.positionView.z()).min(1f64).toVar()
+        tsl.Discard(far.lessThanEqual(near))
+        end = tsl.mix(tsl.cameraPosition, end, far).toVar()
+    }
+    let whole = end.sub(start).toVar()
+    let long = length3(whole).toVar()
+    let step = length3(tsl.modelWorldMatrix.mul(tsl.vec4(high.sub(low), tsl.float(0f64))).xyz()).div(b[6]).toVar()
+    let steps = tsl.uint(tsl.math("ceil", tsl.FLOATS, 0, long.div(step)).min(b[6])).toVar()
+    let along = tsl.normalize(whole).toVar()
+    let gone = tsl.float(0f64).toVar()
+    let left = tsl.vec3(1f64).toVar()
+    let result = tsl.vec3(0f64).toVar()
+    if look.node(N_OFFSET) != tsl.NONE { gone.addAssign(look.node(N_OFFSET).toFloat().mul(step)) }
+    let phase: Vec<tsl.Node> = []
+    if look.node(N_SCATTERING_ANISOTROPY) != tsl.NONE { phase = [look.node(N_SCATTERING_ANISOTROPY).toFloat().clamp(tsl.float(-0.99f64), tsl.float(0.99f64)).toVar(), scene.positionViewDirection().mul(-1f64).toVar()] }
+    let scope = shadowScope(((key >> V_CASCADES) & 7).to_u32(), start, tsl.normalWorld)
+    scope.single = true
+    scope.filters = lit.filters.clone()
+    scope.biases = lit.biases.clone()
+    scope.pictures = lit.pictures.clone()
+    tsl.Loop(upTo(number(0), steps)) { _i =>
+        let place = start.add(along.mul(gone)).toVar()
+        scope.place = place
+        let arriving = volumeLight(lit, scope, ((key >> V_LIGHT_MAPS) & 7).to_u32(), phase)
+        // The matter takes light away in the dark too.
+        let density = (if tsl.heldBy(look.node(N_SCATTERING)) is .Some(f) { f.call(place).toVec3() } else { tsl.vec3(1f64) }).mul(0.01f64).toVar()
+        let light = arriving.mul(density).toVar()
+        if tsl.heldBy(look.node(N_SCATTERING_EMISSIVE)) is .Some(f) { light.addAssign(f.call(place).toVec3().mul(0.01f64)) }
+        let part = gone.lessThan(long).select(step, tsl.float(0f64))
+        let optical = density.mul(part).toVar()
+        let falloff = tsl.math("exp", tsl.FLOATS, 0, optical.mul(-1f64)).toVar()
+        light.mulAssign(tsl.mix(tsl.vec3(1f64), oneMinus(falloff).div(optical.max(0.0000001f64)), tsl.vec3(optical.x().greaterThan(0.001f64).select(tsl.float(1f64), tsl.float(0f64)), optical.y().greaterThan(0.001f64).select(tsl.float(1f64), tsl.float(0f64)), optical.z().greaterThan(0.001f64).select(tsl.float(1f64), tsl.float(0f64)))).mul(part))
+        result.addAssign(light.mul(left))
+        left.mulAssign(falloff)
+        tsl.If(left.x().max(left.y()).max(left.z()).lessThan(0.0001f64)) { => let _ = tsl.Break() }
+        gone.addAssign(step)
+    }
+    let cover = diffuse.w().toVar()
+    diffuse.assign(alphaOf(diffuse, cover.mul(oneMinus(left.x().add(left.y()).add(left.z()).div(3f64)))))
+    result.mul(cover)
+}
+// r188 NodeMaterial.setupOutput, then outputNode.
+priv fn finished(n: ShaderNodes, look: Look, key: u64, color: tsl.Node) -> tsl.Node {
+    let result = color.toVar()
+    let fog = look.override(tsl.standIn(tsl.FOG_PLACE))
+    if key & V_FOG != 0 && fog != tsl.NONE {
+        tsl.output.assign(result)
+        result = fog.toVec4().toVar()
+    } else if key & V_FOG != 0 { result = alphaOf(applyFog(n, result.xyz(), key), result.w()).toVar() }
+    // The light of a volume has the cover in it.
+    if look.flags & LOOK_PREMULTIPLIED != 0 && look.model != L_VOLUME { result = scene.premultiplyAlpha(result) }
+    if look.node(N_FRAGMENT) != tsl.NONE { return result }
+    tsl.output.assign(result)
+    let out = if look.node(N_OUTPUT) != tsl.NONE { look.node(N_OUTPUT).toVec4() } else { tsl.output }
+    // r188 DirectRenderPipeline: the output node of the pipeline takes the place of the canvas output, and reads the color of
+    // the material in tsl.output. A render target gets the color of the material itself.
+    let direct = look.node(N_OUTPUT_NODE)
+    if direct != tsl.NONE && outputPlace(key) == 0 {
+        tsl.output.assign(out)
+        return direct.toVec4()
+    }
+    out
+}
+// The vertices that a displacement map or a node moves. NONE keeps them.
+// ponytail: r188 moves a vertex before the instance matrix, and this after it. That differs for a scaled instance with a displacement map.
+priv fn surfacePosition(look: Look, shadow: bool) -> tsl.Node {
+    let node = look.node(N_POSITION)
+    if shadow && look.node(N_CAST_SHADOW_POSITION) != tsl.NONE { node = look.node(N_CAST_SHADOW_POSITION) }
+    if node != tsl.NONE { return node.toVec3() }
+    if !look.has(M_DISPLACEMENT_MAP) { return tsl.NONE }
+    let height = scene.mapTexture(M_DISPLACEMENT_MAP).x().mul(scene.material(38, scene.f(1.0))).add(scene.material(39, scene.f(0.0)))
+    tsl.positionLocal.add(tsl.normalize(tsl.normalLocal).mul(height))
+}
+priv fn surfaceShader(n: ShaderNodes, key: u64, planes: Vec<tsl.Node>, look: Look, layout: Vec<tsl.AttributeType>, sky: SkyInput, counted: bool) -> tsl.Shader {
+    let rows = tsl.ROWS
+    if key & (V_INSTANCED | V_BATCHED) != 0 { rows |= tsl.SINGLE | tsl.INSTANCED } else if counted { rows |= tsl.SINGLE }
+    if key & V_PROJECTIVE != 0 { rows |= tsl.PROJECTIVE }
+    if key & V_SKINNED != 0 { rows |= tsl.SKINNED }
+    if key & V_MORPHED != 0 { rows |= tsl.MORPHED }
+    let attributes = layout.clone()
+    let stride = 0u32
+    if key & V_POOLED != 0 {
+        rows |= tsl.PULLED
+        if key & V_MESHLET == V_MESHLET { rows |= tsl.MESHLET }
+        attributes = [tsl.AttributeType.new("position", "vec3"), tsl.AttributeType.new("normal", "vec3")]
+        attributes[1].offset = 3
+        stride = 6
+    }
+    if key & V_COLOR != 0 && attributes.len() != 0 { attributes.push(tsl.AttributeType.new("instanceColor", "vec3")) }
+    if !look.single() { rows |= tsl.MATERIALS }
+    let shadow = key & V_DEPTH != 0
+    let vertex = look.node(N_VERTEX)
+    if vertex == tsl.NONE && !shadow {
+        if look.flags & LOOK_POINTS != 0 && key & V_POINTS == 0 { vertex = pointClip(n, key, look) } else if key & V_SPRITE != 0 { vertex = spriteClip(n, key, look) }
+    }
+    if look.node(N_GEOMETRY) != tsl.NONE && !isKernel(look.node(N_GEOMETRY)) {
+        // r188 runs geometryNode after the position, and its value goes nowhere.
+        let place = if vertex == tsl.NONE { tsl.cameraProjectionMatrix.mul(tsl.modelViewMatrix).mul(tsl.vec4(tsl.positionLocal, tsl.float(1f64))) } else { vertex }
+        vertex = tsl.Fn({ _ => { let done = place.toVar(); tsl.runNode(look.node(N_GEOMETRY)); done } }).call()
+    }
+    let result = if shadow { shadowCut(look, key) }
+        else if look.node(N_FRAGMENT) != tsl.NONE { tsl.Fn({ _ => finished(n, look, key, look.node(N_FRAGMENT).toVec4()) }).call() }
+        else { surfaceColor(n, look, key, sky) }
+    let coverage = look.flags & LOOK_COVERAGE != 0 && key & V_MULTISAMPLE != 0
+    if key & V_CLIPPED != 0 { result = clippedColor(key, planes, result, coverage) }
+    tsl.Shader { fragment: result, vertex, depth: if look.node(N_DEPTH) != tsl.NONE && key & V_FLAT == 0 { look.node(N_DEPTH).toFloat() } else { bufferDepth(key) }, position: surfacePosition(look, shadow), state: key, rows, attributes, stride, maps: look.maps, channels: look.channels, thin: look.thin,
+        alphaToCoverage: coverage, clips: clipDistanceNodes(key, planes),
+        flat: look.flags & LOOK_FLAT != 0, side: look.side, orthographic: key & V_ORTHO != 0, logarithmic: key & V_LOG_DEPTH != 0 }
+}

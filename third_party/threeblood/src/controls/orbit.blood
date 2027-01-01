@@ -1,0 +1,1063 @@
+// Port of three r188 OrbitControls (examples/jsm/controls/OrbitControls.js). See LICENSE-three.
+// Every member is an accessor pair on a Copy handle, so r188 source text such as
+// OrbitControls.new(camera, renderer.domElement); controls.enableDamping = true; controls.update()
+// works unchanged after the build step rewrites property syntax.
+namespace three
+
+priv const OC_NONE: i32 = -1i32
+priv const OC_ROTATE: i32 = 0i32
+priv const OC_DOLLY: i32 = 1i32
+priv const OC_PAN: i32 = 2i32
+priv const OC_TOUCH_ROTATE: i32 = 3i32
+priv const OC_TOUCH_PAN: i32 = 4i32
+priv const OC_TOUCH_DOLLY_PAN: i32 = 5i32
+priv const OC_TOUCH_DOLLY_ROTATE: i32 = 6i32
+priv const OC_EPS: f64 = 0.000001
+priv const OC_TWO_PI: f64 = 6.283185307179586
+priv const OC_DEG2RAD: f64 = 0.017453292519943295
+
+// Vectors that r188 exposes as properties live in a separate block so a VecRef can point
+// into them: 0 target, 1 cursor, 2 position0, 3 target0.
+priv const OC_TARGET: u64 = 0
+priv const OC_CURSOR: u64 = 1
+priv const OC_POSITION0: u64 = 2
+priv const OC_TARGET0: u64 = 3
+
+@derive(Copy) priv struct OrbitState {
+    object: Object3D
+    vecs: u64
+    domElement: Element = Element {}
+    enabled: bool = true
+    state: i32 = -1i32
+    minDistance: f64 = 0.0
+    maxDistance: f64 = std.f64.INFINITY
+    minZoom: f64 = 0.0
+    maxZoom: f64 = std.f64.INFINITY
+    minTargetRadius: f64 = 0.0
+    maxTargetRadius: f64 = std.f64.INFINITY
+    minPolarAngle: f64 = 0.0
+    maxPolarAngle: f64 = std.f64.PI
+    minAzimuthAngle: f64 = 0.0
+    maxAzimuthAngle: f64 = std.f64.INFINITY
+    enableDamping: bool = false
+    dampingFactor: f64 = 0.05
+    enableZoom: bool = true
+    zoomSpeed: f64 = 1.0
+    enableRotate: bool = true
+    rotateSpeed: f64 = 1.0
+    keyRotateSpeed: f64 = 1.0
+    enablePan: bool = true
+    panSpeed: f64 = 1.0
+    screenSpacePanning: bool = true
+    keyPanSpeed: f64 = 7.0
+    zoomToCursor: bool = false
+    autoRotate: bool = false
+    autoRotateSpeed: f64 = 2.0
+    keyLeft: Text32 = Text32 {}
+    keyUp: Text32 = Text32 {}
+    keyRight: Text32 = Text32 {}
+    keyBottom: Text32 = Text32 {}
+    mouseLeft: i32 = 0i32
+    mouseMiddle: i32 = 1i32
+    mouseRight: i32 = 2i32
+    touchOne: i32 = 0i32
+    touchTwo: i32 = 2i32
+    zoom0: f64 = 1.0
+    cursorStyleText: Text32 = Text32 {}
+    keyEventsElement: Element = Element {}
+    controlActive: bool = false
+    listeners: u64 = 0
+    listenerCount: u32 = 0
+    lastPosition: Vector3 = Vector3 {}
+    lastQuaternion: Quaternion = Quaternion {}
+    lastTargetPosition: Vector3 = Vector3 {}
+    quat: Quaternion = Quaternion {}
+    quatInverse: Quaternion = Quaternion {}
+    spherical: Spherical = Spherical {}
+    sphericalDelta: Spherical = Spherical {}
+    scale: f64 = 1.0
+    panOffset: Vector3 = Vector3 {}
+    rotateStart: Vector2 = Vector2 {}
+    rotateEnd: Vector2 = Vector2 {}
+    rotateDelta: Vector2 = Vector2 {}
+    panStart: Vector2 = Vector2 {}
+    panEnd: Vector2 = Vector2 {}
+    panDelta: Vector2 = Vector2 {}
+    dollyStart: Vector2 = Vector2 {}
+    dollyEnd: Vector2 = Vector2 {}
+    dollyDelta: Vector2 = Vector2 {}
+    dollyDirection: Vector3 = Vector3 {}
+    mouse: Vector2 = Vector2 {}
+    performCursorZoom: bool = false
+    pointerCount: u32 = 0
+    pointers: [u32; 8] = [0u32; 8]
+    posIds: [u32; 8] = [0u32; 8]
+    posX: [f64; 8] = [0.0f64; 8]
+    posY: [f64; 8] = [0.0f64; 8]
+    posCount: u32 = 0
+}
+
+@derive(Copy, Eq) pub struct OrbitControls { priv at: u64 }
+priv fn ocFrom(cell: u64) -> OrbitControls { OrbitControls { at: cell } }
+
+priv fn ocGet(c: OrbitControls) -> OrbitState { std.web.load<OrbitState>(c.at) }
+priv fn ocPut(c: OrbitControls, s: OrbitState) { std.web.store<OrbitState>(c.at, s) }
+priv fn ocVec(s: OrbitState, index: u64) -> u64 { s.vecs + index * std.mem.size_of<Vector3>() }
+priv fn ocTarget(s: OrbitState) -> Vector3 { ctlVecRead(ocVec(s, OC_TARGET)) }
+priv fn ocSetTarget(s: OrbitState, v: Vector3) { ctlVecWrite(ocVec(s, OC_TARGET), v) }
+priv fn ocCursor(s: OrbitState) -> Vector3 { ctlVecRead(ocVec(s, OC_CURSOR)) }
+priv fn ocPosition0(s: OrbitState) -> Vector3 { ctlVecRead(ocVec(s, OC_POSITION0)) }
+priv fn ocSetPosition0(s: OrbitState, v: Vector3) { ctlVecWrite(ocVec(s, OC_POSITION0), v) }
+priv fn ocTarget0(s: OrbitState) -> Vector3 { ctlVecRead(ocVec(s, OC_TARGET0)) }
+priv fn ocSetTarget0(s: OrbitState, v: Vector3) { ctlVecWrite(ocVec(s, OC_TARGET0), v) }
+
+pub fn OrbitControls.new(object: Object3D, domElement: Option<Element> = .None) -> OrbitControls {
+    let at = std.web.cells<OrbitState>(1)
+    let vecs = std.web.cells<Vector3>(4)
+    let step = std.mem.size_of<Vector3>()
+    for i: u64 in 0..4 { ctlVecWrite(vecs + i*step, Vector3 {}) }
+    let c = OrbitControls { at }
+    let s = OrbitState { object: object, vecs: vecs }
+    s.listeners = ctlListeners()
+    s.listenerCount = 0
+    s.minAzimuthAngle = -std.f64.INFINITY
+    s.keyLeft = ctlText("ArrowLeft")
+    s.keyUp = ctlText("ArrowUp")
+    s.keyRight = ctlText("ArrowRight")
+    s.keyBottom = ctlText("ArrowDown")
+    s.mouseLeft = MOUSE.ROTATE.to_i32()
+    s.mouseMiddle = MOUSE.DOLLY.to_i32()
+    s.mouseRight = MOUSE.PAN.to_i32()
+    s.touchOne = TOUCH.ROTATE.to_i32()
+    s.touchTwo = TOUCH.DOLLY_PAN.to_i32()
+    let up = object.up().get()
+    let _ = s.quat.setFromUnitVectors(up, Vector3.new(0.0, 1.0, 0.0))
+    s.quatInverse = s.quat
+    let _ = s.quatInverse.invert()
+    ocSetTarget0(s, ocTarget(s))
+    ocSetPosition0(s, object.position().get())
+    s.zoom0 = object.zoom()
+    ocPut(c, s)
+    if domElement is .Some(element) {
+        let s2 = ocGet(c)
+        s2.domElement = element
+        ocPut(c, s2)
+        ctlRegister(CTL_ORBIT, at)
+    }
+    let _ = c.update(.None)
+    c
+}
+
+// ---------- properties ----------
+pub fn OrbitControls.object(c: OrbitControls) -> Object3D { ocGet(c).object }
+pub fn OrbitControls.setObject(c: OrbitControls, value: Object3D) { let s = ocGet(c); s.object = value; ocPut(c, s) }
+pub fn OrbitControls.domElement(c: OrbitControls) -> Option<Element> {
+    let el = ocGet(c).domElement
+    if el.id == 0 { .None } else { .Some(el) }
+}
+pub fn OrbitControls.setDomElement(c: OrbitControls, value: Option<Element>) {
+    let s = ocGet(c)
+    if value is .Some(el) { s.domElement = el } else { s.domElement = Element {} }
+    ocPut(c, s)
+}
+pub fn OrbitControls.enabled(c: OrbitControls) -> bool { ocGet(c).enabled }
+pub fn OrbitControls.setEnabled(c: OrbitControls, value: bool) { let s = ocGet(c); s.enabled = value; ocPut(c, s) }
+pub fn OrbitControls.state(c: OrbitControls) -> i32 { ocGet(c).state }
+pub fn OrbitControls.setState(c: OrbitControls, value: i32) { let s = ocGet(c); s.state = value; ocPut(c, s) }
+
+pub fn OrbitControls.target(c: OrbitControls) -> VecRef { ctlVecAt(ocVec(ocGet(c), OC_TARGET)) }
+pub fn OrbitControls.setTarget(c: OrbitControls, value: Vector3) { ocSetTarget(ocGet(c), value) }
+pub fn OrbitControls.cursor(c: OrbitControls) -> VecRef { ctlVecAt(ocVec(ocGet(c), OC_CURSOR)) }
+pub fn OrbitControls.setCursor(c: OrbitControls, value: Vector3) { ctlVecWrite(ocVec(ocGet(c), OC_CURSOR), value) }
+pub fn OrbitControls.position0(c: OrbitControls) -> VecRef { ctlVecAt(ocVec(ocGet(c), OC_POSITION0)) }
+pub fn OrbitControls.setPosition0(c: OrbitControls, value: Vector3) { ocSetPosition0(ocGet(c), value) }
+pub fn OrbitControls.target0(c: OrbitControls) -> VecRef { ctlVecAt(ocVec(ocGet(c), OC_TARGET0)) }
+pub fn OrbitControls.setTarget0(c: OrbitControls, value: Vector3) { ocSetTarget0(ocGet(c), value) }
+pub fn OrbitControls.zoom0(c: OrbitControls) -> f64 { ocGet(c).zoom0 }
+pub fn OrbitControls.setZoom0(c: OrbitControls, value: f64) { let s = ocGet(c); s.zoom0 = value; ocPut(c, s) }
+
+pub fn OrbitControls.minDistance(c: OrbitControls) -> f64 { ocGet(c).minDistance }
+pub fn OrbitControls.setMinDistance(c: OrbitControls, value: f64) { let s = ocGet(c); s.minDistance = value; ocPut(c, s) }
+pub fn OrbitControls.maxDistance(c: OrbitControls) -> f64 { ocGet(c).maxDistance }
+pub fn OrbitControls.setMaxDistance(c: OrbitControls, value: f64) { let s = ocGet(c); s.maxDistance = value; ocPut(c, s) }
+pub fn OrbitControls.minZoom(c: OrbitControls) -> f64 { ocGet(c).minZoom }
+pub fn OrbitControls.setMinZoom(c: OrbitControls, value: f64) { let s = ocGet(c); s.minZoom = value; ocPut(c, s) }
+pub fn OrbitControls.maxZoom(c: OrbitControls) -> f64 { ocGet(c).maxZoom }
+pub fn OrbitControls.setMaxZoom(c: OrbitControls, value: f64) { let s = ocGet(c); s.maxZoom = value; ocPut(c, s) }
+pub fn OrbitControls.minTargetRadius(c: OrbitControls) -> f64 { ocGet(c).minTargetRadius }
+pub fn OrbitControls.setMinTargetRadius(c: OrbitControls, value: f64) { let s = ocGet(c); s.minTargetRadius = value; ocPut(c, s) }
+pub fn OrbitControls.maxTargetRadius(c: OrbitControls) -> f64 { ocGet(c).maxTargetRadius }
+pub fn OrbitControls.setMaxTargetRadius(c: OrbitControls, value: f64) { let s = ocGet(c); s.maxTargetRadius = value; ocPut(c, s) }
+pub fn OrbitControls.minPolarAngle(c: OrbitControls) -> f64 { ocGet(c).minPolarAngle }
+pub fn OrbitControls.setMinPolarAngle(c: OrbitControls, value: f64) { let s = ocGet(c); s.minPolarAngle = value; ocPut(c, s) }
+pub fn OrbitControls.maxPolarAngle(c: OrbitControls) -> f64 { ocGet(c).maxPolarAngle }
+pub fn OrbitControls.setMaxPolarAngle(c: OrbitControls, value: f64) { let s = ocGet(c); s.maxPolarAngle = value; ocPut(c, s) }
+pub fn OrbitControls.minAzimuthAngle(c: OrbitControls) -> f64 { ocGet(c).minAzimuthAngle }
+pub fn OrbitControls.setMinAzimuthAngle(c: OrbitControls, value: f64) { let s = ocGet(c); s.minAzimuthAngle = value; ocPut(c, s) }
+pub fn OrbitControls.maxAzimuthAngle(c: OrbitControls) -> f64 { ocGet(c).maxAzimuthAngle }
+pub fn OrbitControls.setMaxAzimuthAngle(c: OrbitControls, value: f64) { let s = ocGet(c); s.maxAzimuthAngle = value; ocPut(c, s) }
+pub fn OrbitControls.enableDamping(c: OrbitControls) -> bool { ocGet(c).enableDamping }
+pub fn OrbitControls.setEnableDamping(c: OrbitControls, value: bool) { let s = ocGet(c); s.enableDamping = value; ocPut(c, s) }
+pub fn OrbitControls.dampingFactor(c: OrbitControls) -> f64 { ocGet(c).dampingFactor }
+pub fn OrbitControls.setDampingFactor(c: OrbitControls, value: f64) { let s = ocGet(c); s.dampingFactor = value; ocPut(c, s) }
+pub fn OrbitControls.enableZoom(c: OrbitControls) -> bool { ocGet(c).enableZoom }
+pub fn OrbitControls.setEnableZoom(c: OrbitControls, value: bool) { let s = ocGet(c); s.enableZoom = value; ocPut(c, s) }
+pub fn OrbitControls.zoomSpeed(c: OrbitControls) -> f64 { ocGet(c).zoomSpeed }
+pub fn OrbitControls.setZoomSpeed(c: OrbitControls, value: f64) { let s = ocGet(c); s.zoomSpeed = value; ocPut(c, s) }
+pub fn OrbitControls.enableRotate(c: OrbitControls) -> bool { ocGet(c).enableRotate }
+pub fn OrbitControls.setEnableRotate(c: OrbitControls, value: bool) { let s = ocGet(c); s.enableRotate = value; ocPut(c, s) }
+pub fn OrbitControls.rotateSpeed(c: OrbitControls) -> f64 { ocGet(c).rotateSpeed }
+pub fn OrbitControls.setRotateSpeed(c: OrbitControls, value: f64) { let s = ocGet(c); s.rotateSpeed = value; ocPut(c, s) }
+pub fn OrbitControls.keyRotateSpeed(c: OrbitControls) -> f64 { ocGet(c).keyRotateSpeed }
+pub fn OrbitControls.setKeyRotateSpeed(c: OrbitControls, value: f64) { let s = ocGet(c); s.keyRotateSpeed = value; ocPut(c, s) }
+pub fn OrbitControls.enablePan(c: OrbitControls) -> bool { ocGet(c).enablePan }
+pub fn OrbitControls.setEnablePan(c: OrbitControls, value: bool) { let s = ocGet(c); s.enablePan = value; ocPut(c, s) }
+pub fn OrbitControls.panSpeed(c: OrbitControls) -> f64 { ocGet(c).panSpeed }
+pub fn OrbitControls.setPanSpeed(c: OrbitControls, value: f64) { let s = ocGet(c); s.panSpeed = value; ocPut(c, s) }
+pub fn OrbitControls.screenSpacePanning(c: OrbitControls) -> bool { ocGet(c).screenSpacePanning }
+pub fn OrbitControls.setScreenSpacePanning(c: OrbitControls, value: bool) { let s = ocGet(c); s.screenSpacePanning = value; ocPut(c, s) }
+pub fn OrbitControls.keyPanSpeed(c: OrbitControls) -> f64 { ocGet(c).keyPanSpeed }
+pub fn OrbitControls.setKeyPanSpeed(c: OrbitControls, value: f64) { let s = ocGet(c); s.keyPanSpeed = value; ocPut(c, s) }
+pub fn OrbitControls.zoomToCursor(c: OrbitControls) -> bool { ocGet(c).zoomToCursor }
+pub fn OrbitControls.setZoomToCursor(c: OrbitControls, value: bool) { let s = ocGet(c); s.zoomToCursor = value; ocPut(c, s) }
+pub fn OrbitControls.autoRotate(c: OrbitControls) -> bool { ocGet(c).autoRotate }
+pub fn OrbitControls.setAutoRotate(c: OrbitControls, value: bool) { let s = ocGet(c); s.autoRotate = value; ocPut(c, s) }
+pub fn OrbitControls.autoRotateSpeed(c: OrbitControls) -> f64 { ocGet(c).autoRotateSpeed }
+pub fn OrbitControls.setAutoRotateSpeed(c: OrbitControls, value: f64) { let s = ocGet(c); s.autoRotateSpeed = value; ocPut(c, s) }
+pub fn OrbitControls.cursorStyle(c: OrbitControls) -> str { ctlTextStr(ocGet(c).cursorStyleText) }
+pub fn OrbitControls.setCursorStyle(c: OrbitControls, value: str) {
+    let s = ocGet(c)
+    s.cursorStyleText = ctlText(value)
+    ocPut(c, s)
+}
+
+// r188 keys = { LEFT, UP, RIGHT, BOTTOM }, mouseButtons = { LEFT, MIDDLE, RIGHT },
+// touches = { ONE, TWO }, as accessor pairs.
+pub struct OrbitKeys {
+    pub LEFT: str = ""
+    pub UP: str = ""
+    pub RIGHT: str = ""
+    pub BOTTOM: str = ""
+}
+pub fn OrbitControls.keys(c: OrbitControls) -> OrbitKeys {
+    let s = ocGet(c)
+    OrbitKeys { LEFT: ctlTextStr(s.keyLeft), UP: ctlTextStr(s.keyUp), RIGHT: ctlTextStr(s.keyRight), BOTTOM: ctlTextStr(s.keyBottom) }
+}
+pub fn OrbitControls.setKeys(c: OrbitControls, value: OrbitKeys) {
+    let s = ocGet(c)
+    s.keyLeft = ctlText(value.LEFT)
+    s.keyUp = ctlText(value.UP)
+    s.keyRight = ctlText(value.RIGHT)
+    s.keyBottom = ctlText(value.BOTTOM)
+    ocPut(c, s)
+}
+
+@derive(Copy) pub struct OrbitMouseButtons {
+    pub LEFT: Option<u32> = .None
+    pub MIDDLE: Option<u32> = .None
+    pub RIGHT: Option<u32> = .None
+}
+pub fn OrbitControls.mouseButtons(c: OrbitControls) -> OrbitMouseButtons {
+    let s = ocGet(c)
+    OrbitMouseButtons {
+        LEFT: if s.mouseLeft < 0i32 { .None } else { .Some(s.mouseLeft.to_u32()) },
+        MIDDLE: if s.mouseMiddle < 0i32 { .None } else { .Some(s.mouseMiddle.to_u32()) },
+        RIGHT: if s.mouseRight < 0i32 { .None } else { .Some(s.mouseRight.to_u32()) },
+    }
+}
+pub fn OrbitControls.setMouseButtons(c: OrbitControls, value: OrbitMouseButtons) {
+    let s = ocGet(c)
+    s.mouseLeft = if value.LEFT is .Some(v) { v.to_i32() } else { -1i32 }
+    s.mouseMiddle = if value.MIDDLE is .Some(v) { v.to_i32() } else { -1i32 }
+    s.mouseRight = if value.RIGHT is .Some(v) { v.to_i32() } else { -1i32 }
+    ocPut(c, s)
+}
+
+@derive(Copy) pub struct OrbitTouches {
+    pub ONE: Option<u32> = .None
+    pub TWO: Option<u32> = .None
+}
+pub fn OrbitControls.touches(c: OrbitControls) -> OrbitTouches {
+    let s = ocGet(c)
+    OrbitTouches {
+        ONE: if s.touchOne < 0i32 { .None } else { .Some(s.touchOne.to_u32()) },
+        TWO: if s.touchTwo < 0i32 { .None } else { .Some(s.touchTwo.to_u32()) },
+    }
+}
+pub fn OrbitControls.setTouches(c: OrbitControls, value: OrbitTouches) {
+    let s = ocGet(c)
+    s.touchOne = if value.ONE is .Some(v) { v.to_i32() } else { -1i32 }
+    s.touchTwo = if value.TWO is .Some(v) { v.to_i32() } else { -1i32 }
+    ocPut(c, s)
+}
+
+// ---------- listeners and connection ----------
+pub fn OrbitControls.addEventListener(c: OrbitControls, type: str, listener: fn(Event) -> ()) {
+    let s = ocGet(c)
+    s.listenerCount = ctlAddListener(s.listeners, s.listenerCount, type, listener)
+    ocPut(c, s)
+}
+pub fn OrbitControls.removeEventListener(c: OrbitControls, type: str, listener: fn(Event) -> ()) {
+    let s = ocGet(c)
+    s.listenerCount = ctlRemoveListener(s.listeners, s.listenerCount, type, listener)
+    ocPut(c, s)
+}
+pub fn OrbitControls.hasEventListener(c: OrbitControls, type: str, listener: fn(Event) -> ()) -> bool {
+    let s = ocGet(c)
+    let size = std.mem.size_of<Listener>()
+    let i: u32 = 0
+    while i < s.listenerCount {
+        let entry = std.web.load<Listener>(s.listeners + i.to_u64()*size)
+        if ctlTextEquals(entry.kind, type) && sameListener(entry.call, listener) { return true }
+        i += 1
+    }
+    false
+}
+pub fn OrbitControls.dispatchEvent(c: OrbitControls, event: Event) {
+    let s = ocGet(c)
+    ctlFire(s.listeners, s.listenerCount, event.type, event.value)
+}
+
+pub fn OrbitControls.connect(c: OrbitControls, element: Element) {
+    if ocGet(c).domElement.id != 0 { c.disconnect() }
+    let s = ocGet(c)
+    s.domElement = element
+    ocPut(c, s)
+    ctlRegister(CTL_ORBIT, c.at)
+}
+pub fn OrbitControls.disconnect(c: OrbitControls) {
+    ctlUnregister(c.at)
+    let s = ocGet(c)
+    s.state = OC_NONE
+    s.pointerCount = 0
+    s.posCount = 0
+    s.controlActive = false
+    s.keyEventsElement = Element {}
+    ocPut(c, s)
+}
+pub fn OrbitControls.dispose(c: OrbitControls) { c.disconnect() }
+
+pub fn OrbitControls.listenToKeyEvents(c: OrbitControls, domElement: Element) {
+    let s = ocGet(c)
+    s.keyEventsElement = domElement
+    ocPut(c, s)
+}
+pub fn OrbitControls.stopListenToKeyEvents(c: OrbitControls) {
+    let s = ocGet(c)
+    s.keyEventsElement = Element {}
+    ocPut(c, s)
+}
+
+// ---------- queries and programmatic moves ----------
+pub fn OrbitControls.getPolarAngle(c: OrbitControls) -> f64 { ocGet(c).spherical.phi }
+pub fn OrbitControls.getAzimuthalAngle(c: OrbitControls) -> f64 { ocGet(c).spherical.theta }
+pub fn OrbitControls.getDistance(c: OrbitControls) -> f64 {
+    let s = ocGet(c)
+    s.object.position().get().distanceTo(ocTarget(s))
+}
+pub fn OrbitControls.saveState(c: OrbitControls) {
+    let s = ocGet(c)
+    ocSetTarget0(s, ocTarget(s))
+    ocSetPosition0(s, s.object.position().get())
+    s.zoom0 = s.object.zoom()
+    ocPut(c, s)
+}
+pub fn OrbitControls.reset(c: OrbitControls) {
+    let s = ocGet(c)
+    ocSetTarget(s, ocTarget0(s))
+    s.object.position().put(ocPosition0(s))
+    s.object.setZoom(s.zoom0)
+    let _ = s.sphericalDelta.set(0.0, 0.0, 0.0)
+    let _ = s.panOffset.set(0.0, 0.0, 0.0)
+    s.object.updateProjectionMatrix()
+    ocPut(c, s)
+    ctlFire(s.listeners, s.listenerCount, "change", .None)
+    let _ = c.update(.None)
+    let s2 = ocGet(c)
+    s2.state = OC_NONE
+    ocPut(c, s2)
+}
+pub fn OrbitControls.pan(c: OrbitControls, deltaX: f64, deltaY: f64) {
+    ocPan(c, ocGet(c), deltaX, deltaY)
+    let _ = c.update(.None)
+}
+pub fn OrbitControls.dollyIn(c: OrbitControls, dollyScale: f64) {
+    ocDollyIn(c, dollyScale)
+    let _ = c.update(.None)
+}
+pub fn OrbitControls.dollyOut(c: OrbitControls, dollyScale: f64) {
+    ocDollyOut(c, dollyScale)
+    let _ = c.update(.None)
+}
+pub fn OrbitControls.rotateLeft(c: OrbitControls, angle: f64) {
+    ocRotateLeft(c, angle)
+    let _ = c.update(.None)
+}
+pub fn OrbitControls.rotateUp(c: OrbitControls, angle: f64) {
+    ocRotateUp(c, angle)
+    let _ = c.update(.None)
+}
+
+// ---------- helpers on the stored state ----------
+priv fn ocClampDistance(s: OrbitState, dist: f64) -> f64 { std.f64.max(s.minDistance, std.f64.min(s.maxDistance, dist)) }
+priv fn ocRotateLeft(c: OrbitControls, angle: f64) {
+    let s = ocGet(c)
+    s.sphericalDelta.theta -= angle
+    ocPut(c, s)
+}
+priv fn ocRotateUp(c: OrbitControls, angle: f64) {
+    let s = ocGet(c)
+    s.sphericalDelta.phi -= angle
+    ocPut(c, s)
+}
+priv fn ocDollyIn(c: OrbitControls, dollyScale: f64) {
+    let s = ocGet(c)
+    if s.object.isPerspectiveCamera() || s.object.isOrthographicCamera() {
+        s.scale *= dollyScale
+    } else {
+        s.enableZoom = false
+    }
+    ocPut(c, s)
+}
+priv fn ocDollyOut(c: OrbitControls, dollyScale: f64) {
+    let s = ocGet(c)
+    if s.object.isPerspectiveCamera() || s.object.isOrthographicCamera() {
+        s.scale /= dollyScale
+    } else {
+        s.enableZoom = false
+    }
+    ocPut(c, s)
+}
+priv fn ocZoomScale(s: OrbitState, delta: f64) -> f64 {
+    let normalized = std.f64.abs(delta * 0.01)
+    std.f64.pow(0.95, s.zoomSpeed * normalized)
+}
+priv fn ocAutoRotationAngle(s: OrbitState, deltaTime: Option<f64>) -> f64 {
+    if deltaTime is .Some(dt) {
+        (OC_TWO_PI / 60.0 * s.autoRotateSpeed) * dt
+    } else {
+        OC_TWO_PI / 60.0 / 60.0 * s.autoRotateSpeed
+    }
+}
+priv fn ocPanLeft(c: OrbitControls, distance: f64, objectMatrix: Matrix4) {
+    let s = ocGet(c)
+    let v = Vector3 {}
+    let _ = v.setFromMatrixColumn(objectMatrix, 0)
+    let _ = v.multiplyScalar(-distance)
+    let _ = s.panOffset.add(v)
+    ocPut(c, s)
+}
+priv fn ocPanUp(c: OrbitControls, distance: f64, objectMatrix: Matrix4) {
+    let s = ocGet(c)
+    let v = Vector3 {}
+    if s.screenSpacePanning {
+        let _ = v.setFromMatrixColumn(objectMatrix, 1)
+    } else {
+        let column = Vector3 {}
+        let _ = column.setFromMatrixColumn(objectMatrix, 0)
+        let up = s.object.up().get()
+        let _ = v.crossVectors(up, column)
+    }
+    let _ = v.multiplyScalar(distance)
+    let _ = s.panOffset.add(v)
+    ocPut(c, s)
+}
+priv fn ocPan(c: OrbitControls, s: OrbitState, deltaX: f64, deltaY: f64) {
+    let box = ctlElement(s.domElement)
+    if s.object.isPerspectiveCamera() {
+        let v = s.object.position().get()
+        let _ = v.sub(ocTarget(s))
+        let targetDistance = v.length() * std.f64.tan((s.object.fov() / 2.0) * std.f64.PI / 180.0)
+        ocPanLeft(c, 2.0 * deltaX * targetDistance / box.clientHeight, s.object.matrix().get())
+        ocPanUp(c, 2.0 * deltaY * targetDistance / box.clientHeight, s.object.matrix().get())
+    } else if s.object.isOrthographicCamera() {
+        ocPanLeft(c, deltaX * (s.object.right() - s.object.left()) / s.object.zoom() / box.clientWidth, s.object.matrix().get())
+        ocPanUp(c, deltaY * (s.object.top() - s.object.bottom()) / s.object.zoom() / box.clientHeight, s.object.matrix().get())
+    } else {
+        let s2 = ocGet(c)
+        s2.enablePan = false
+        ocPut(c, s2)
+    }
+}
+priv fn ocTrackPointer(mut s: OrbitState, id: u32, x: f64, y: f64) {
+    let i: u64 = 0
+    while i < s.posCount.to_u64() {
+        if s.posIds[i] == id { s.posX[i] = x; s.posY[i] = y; return }
+        i += 1
+    }
+    assert s.posCount.to_u64() < 8u64
+    let i = s.posCount.to_u64()
+    s.posIds[i] = id
+    s.posX[i] = x
+    s.posY[i] = y
+    s.posCount = s.posCount + 1u32
+}
+priv fn ocUntrackPointer(mut s: OrbitState, id: u32) {
+    let i: u64 = 0
+    while i < s.posCount.to_u64() {
+        if s.posIds[i] == id {
+            let last = s.posCount.to_u64() - 1u64
+            s.posIds[i] = s.posIds[last]
+            s.posX[i] = s.posX[last]
+            s.posY[i] = s.posY[last]
+            s.posCount = s.posCount - 1u32
+            return
+        }
+        i += 1
+    }
+}
+priv fn ocPointerPosition(s: OrbitState, id: u32) -> Vector2 {
+    let i: u64 = 0
+    while i < s.posCount.to_u64() {
+        if s.posIds[i] == id { return Vector2.new(s.posX[i], s.posY[i]) }
+        i += 1
+    }
+    Vector2 {}
+}
+priv fn ocIsTrackingPointer(s: OrbitState, id: u32) -> bool {
+    let i: u64 = 0
+    while i < s.pointerCount.to_u64() { if s.pointers[i] == id { return true }; i += 1 }
+    false
+}
+priv fn ocAddPointer(mut s: OrbitState, id: u32) {
+    assert s.pointerCount.to_u64() < 8u64
+    s.pointers[s.pointerCount.to_u64()] = id
+    s.pointerCount = s.pointerCount + 1u32
+}
+priv fn ocRemovePointer(mut s: OrbitState, id: u32) {
+    ocUntrackPointer(mut s, id)
+    let i: u64 = 0
+    while i < s.pointerCount.to_u64() {
+        if s.pointers[i] == id {
+            let k = i
+            while k + 1u64 < s.pointerCount.to_u64() {
+                s.pointers[k] = s.pointers[k+1u64]
+                k += 1
+            }
+            s.pointerCount = s.pointerCount - 1u32
+            return
+        }
+        i += 1
+    }
+}
+priv fn ocSecondPointerPosition(s: OrbitState, id: u32) -> Vector2 {
+    let other = if id == s.pointers[0] { s.pointers[1] } else { s.pointers[0] }
+    ocPointerPosition(s, other)
+}
+priv fn ocUpdateZoomParameters(c: OrbitControls, x: f64, y: f64) {
+    let s = ocGet(c)
+    if !s.zoomToCursor { return }
+    s.performCursorZoom = true
+    let box = ctlElement(s.domElement)
+    let dx = x - box.left
+    let dy = y - box.top
+    let w = box.width
+    let h = box.height
+    s.mouse.x = (dx / w) * 2.0 - 1.0
+    s.mouse.y = -(dy / h) * 2.0 + 1.0
+    let dir = Vector3.new(s.mouse.x, s.mouse.y, 1.0)
+    let _ = dir.unproject(s.object)
+    let _ = dir.sub(s.object.position().get())
+    let _ = dir.normalize()
+    s.dollyDirection = dir
+    ocPut(c, s)
+}
+
+// ---------- update ----------
+pub fn OrbitControls.update(c: OrbitControls, deltaTime: Option<f64> = .None) -> bool {
+    let s = ocGet(c)
+    let object = s.object
+    let target = ocTarget(s)
+    let cursor = ocCursor(s)
+    let position = object.position().get()
+    let v = position
+    let _ = v.sub(target)
+    let _ = v.applyQuaternion(s.quat)
+    let _ = s.spherical.setFromVector3(v)
+    if s.autoRotate && s.state == OC_NONE {
+        s.sphericalDelta.theta -= ocAutoRotationAngle(s, deltaTime)
+    }
+    if s.enableDamping {
+        s.spherical.theta += s.sphericalDelta.theta * s.dampingFactor
+        s.spherical.phi += s.sphericalDelta.phi * s.dampingFactor
+    } else {
+        s.spherical.theta += s.sphericalDelta.theta
+        s.spherical.phi += s.sphericalDelta.phi
+    }
+    let minA = s.minAzimuthAngle
+    let maxA = s.maxAzimuthAngle
+    if std.f64.is_finite(minA) && std.f64.is_finite(maxA) {
+        if minA < -std.f64.PI { minA += OC_TWO_PI } else if minA > std.f64.PI { minA -= OC_TWO_PI }
+        if maxA < -std.f64.PI { maxA += OC_TWO_PI } else if maxA > std.f64.PI { maxA -= OC_TWO_PI }
+        if minA <= maxA {
+            s.spherical.theta = std.f64.max(minA, std.f64.min(maxA, s.spherical.theta))
+        } else {
+            if s.spherical.theta > (minA + maxA) / 2.0 {
+                s.spherical.theta = std.f64.max(minA, s.spherical.theta)
+            } else {
+                s.spherical.theta = std.f64.min(maxA, s.spherical.theta)
+            }
+        }
+    }
+    s.spherical.phi = std.f64.max(s.minPolarAngle, std.f64.min(s.maxPolarAngle, s.spherical.phi))
+    let _ = s.spherical.makeSafe()
+    let targetNow = target
+    if s.enableDamping {
+        let _ = targetNow.addScaledVector(s.panOffset, s.dampingFactor)
+    } else {
+        let _ = targetNow.add(s.panOffset)
+    }
+    let _ = targetNow.sub(cursor)
+    let _ = targetNow.clampLength(s.minTargetRadius, s.maxTargetRadius)
+    let _ = targetNow.add(cursor)
+    let zoomChanged0 = false
+    let zoomChanged = zoomChanged0
+    if s.zoomToCursor && s.performCursorZoom || object.isOrthographicCamera() {
+        s.spherical.radius = ocClampDistance(s, s.spherical.radius)
+    } else {
+        let prevRadius = s.spherical.radius
+        s.spherical.radius = ocClampDistance(s, s.spherical.radius * s.scale)
+        zoomChanged = prevRadius != s.spherical.radius
+    }
+    let _ = v.setFromSpherical(s.spherical)
+    let _ = v.applyQuaternion(s.quatInverse)
+    let newPosition = targetNow
+    let _ = newPosition.add(v)
+    object.position().put(newPosition)
+    object.lookAt(targetNow)
+    if s.enableDamping {
+        s.sphericalDelta.theta *= (1.0 - s.dampingFactor)
+        s.sphericalDelta.phi *= (1.0 - s.dampingFactor)
+        let _ = s.panOffset.multiplyScalar(1.0 - s.dampingFactor)
+    } else {
+        let _ = s.sphericalDelta.set(0.0, 0.0, 0.0)
+        let _ = s.panOffset.set(0.0, 0.0, 0.0)
+    }
+    if s.zoomToCursor && s.performCursorZoom {
+        let hasNewRadius = false
+        let newRadius: f64 = 0.0
+        if object.isPerspectiveCamera() {
+            let prevRadius = v.length()
+            let nr = ocClampDistance(s, prevRadius * s.scale)
+            newRadius = nr
+            hasNewRadius = true
+            let radiusDelta = prevRadius - nr
+            let p = object.position().get()
+            let _ = p.addScaledVector(s.dollyDirection, radiusDelta)
+            object.position().put(p)
+            object.updateMatrixWorld()
+            zoomChanged = radiusDelta != 0.0
+        } else if object.isOrthographicCamera() {
+            let mouseBefore = Vector3.new(s.mouse.x, s.mouse.y, 0.0)
+            let _ = mouseBefore.unproject(object)
+            let prevZoom = object.zoom()
+            object.setZoom(std.f64.max(s.minZoom, std.f64.min(s.maxZoom, object.zoom() / s.scale)))
+            object.updateProjectionMatrix()
+            zoomChanged = prevZoom != object.zoom()
+            let mouseAfter = Vector3.new(s.mouse.x, s.mouse.y, 0.0)
+            let _ = mouseAfter.unproject(object)
+            let p = object.position().get()
+            let _ = p.sub(mouseAfter)
+            let _ = p.add(mouseBefore)
+            object.position().put(p)
+            object.updateMatrixWorld()
+            newRadius = v.length()
+            hasNewRadius = true
+        } else {
+            s.zoomToCursor = false
+        }
+        if hasNewRadius {
+            let cursorLocal = object.matrix().get()
+            if s.screenSpacePanning {
+                let t = Vector3.new(0.0, 0.0, -1.0)
+                let _ = t.transformDirection(cursorLocal)
+                let _ = t.multiplyScalar(newRadius)
+                let _ = t.add(object.position().get())
+                let _ = targetNow.set(t.x, t.y, t.z)
+            } else {
+                let ray = Ray {}
+                ray.origin = object.position().get()
+                let dir = Vector3.new(0.0, 0.0, -1.0)
+                let _ = dir.transformDirection(cursorLocal)
+                ray.direction = dir
+                if std.f64.abs(object.up().get().dot(ray.direction)) < std.f64.cos(70.0 * OC_DEG2RAD) {
+                    object.lookAt(targetNow)
+                } else {
+                    let plane = Plane {}
+                    let _ = plane.setFromNormalAndCoplanarPoint(object.up().get(), targetNow)
+                    let hit = Vector3 {}
+                    if ray.intersectPlane(plane, mut hit) is .Some(v2) { let _ = targetNow.set(v2.x, v2.y, v2.z) }
+                }
+            }
+        }
+    } else if object.isOrthographicCamera() {
+        let prevZoom = object.zoom()
+        object.setZoom(std.f64.max(s.minZoom, std.f64.min(s.maxZoom, object.zoom() / s.scale)))
+        if prevZoom != object.zoom() {
+            object.updateProjectionMatrix()
+            zoomChanged = true
+        }
+    }
+    s.scale = 1.0
+    s.performCursorZoom = false
+    ocSetTarget(s, targetNow)
+    let newQuat = object.quaternion().get()
+    let changed = zoomChanged
+        || s.lastPosition.distanceToSquared(object.position().get()) > OC_EPS
+        || 8.0 * (1.0 - s.lastQuaternion.dot(newQuat)) > OC_EPS
+        || s.lastTargetPosition.distanceToSquared(targetNow) > OC_EPS
+    if changed {
+        ocPut(c, s)
+        ctlFire(s.listeners, s.listenerCount, "change", .None)
+        let s1 = ocGet(c)
+        s1.lastPosition = object.position().get()
+        s1.lastQuaternion = object.quaternion().get()
+        s1.lastTargetPosition = ocTarget(s1)
+        ocPut(c, s1)
+        return true
+    }
+    ocPut(c, s)
+    false
+}
+
+// ---------- input handlers ----------
+priv fn ocCustomWheelDeltaY(s: OrbitState, wheel: HostWheel) -> f64 {
+    let deltaY = wheel.deltaY
+    if wheel.deltaMode == 1u32 { deltaY *= 16.0 } else if wheel.deltaMode == 2u32 { deltaY *= 100.0 }
+    if ctlCtrlWheel(wheel) && !s.controlActive { deltaY *= 10.0 }
+    deltaY
+}
+
+priv fn ocOnMouseDown(c: OrbitControls, mut s: OrbitState, p: HostPointer) {
+    let mouseAction: i32 = -1i32
+    if p.button == 0 { mouseAction = s.mouseLeft } else if p.button == 1 { mouseAction = s.mouseMiddle } else if p.button == 2 { mouseAction = s.mouseRight }
+    let mod = ctlCtrl(p) || ctlMeta(p) || ctlShift(p)
+    if mouseAction == MOUSE.DOLLY.to_i32() {
+        if !s.enableZoom { return }
+        ocUpdateZoomParameters(c, p.clientX, p.clientY)
+        let s1 = ocGet(c)
+        let _ = s1.dollyStart.set(p.clientX, p.clientY)
+        s1.state = OC_DOLLY
+        ocPut(c, s1)
+    } else if mouseAction == MOUSE.ROTATE.to_i32() {
+        if mod {
+            if !s.enablePan { return }
+            let _ = s.panStart.set(p.clientX, p.clientY)
+            s.state = OC_PAN
+            ocPut(c, s)
+        } else {
+            if !s.enableRotate { return }
+            let _ = s.rotateStart.set(p.clientX, p.clientY)
+            s.state = OC_ROTATE
+            ocPut(c, s)
+        }
+    } else if mouseAction == MOUSE.PAN.to_i32() {
+        if mod {
+            if !s.enableRotate { return }
+            let _ = s.rotateStart.set(p.clientX, p.clientY)
+            s.state = OC_ROTATE
+            ocPut(c, s)
+        } else {
+            if !s.enablePan { return }
+            let _ = s.panStart.set(p.clientX, p.clientY)
+            s.state = OC_PAN
+            ocPut(c, s)
+        }
+    } else {
+        s.state = OC_NONE
+        ocPut(c, s)
+    }
+    let s2 = ocGet(c)
+    if s2.state != OC_NONE { ctlFire(s2.listeners, s2.listenerCount, "start", .None) }
+}
+
+priv fn ocOnMouseMove(c: OrbitControls, mut s: OrbitState, p: HostPointer) {
+    if s.state == OC_ROTATE {
+        if !s.enableRotate { return }
+        let _ = s.rotateEnd.set(p.clientX, p.clientY)
+        let _ = s.rotateDelta.subVectors(s.rotateEnd, s.rotateStart)
+        let _ = s.rotateDelta.multiplyScalar(s.rotateSpeed)
+        let box = ctlElement(s.domElement)
+        ocPut(c, s)
+        ocRotateLeft(c, OC_TWO_PI * s.rotateDelta.x / box.clientHeight)
+        ocRotateUp(c, OC_TWO_PI * s.rotateDelta.y / box.clientHeight)
+        let s1 = ocGet(c)
+        let _ = s1.rotateStart.set(s1.rotateEnd.x, s1.rotateEnd.y)
+        ocPut(c, s1)
+        let _ = c.update(.None)
+    } else if s.state == OC_DOLLY {
+        if !s.enableZoom { return }
+        let _ = s.dollyEnd.set(p.clientX, p.clientY)
+        let _ = s.dollyDelta.subVectors(s.dollyEnd, s.dollyStart)
+        if s.dollyDelta.y > 0.0 {
+            let scale = ocZoomScale(s, s.dollyDelta.y)
+            ocPut(c, s)
+            ocDollyOut(c, scale)
+        } else if s.dollyDelta.y < 0.0 {
+            let scale = ocZoomScale(s, s.dollyDelta.y)
+            ocPut(c, s)
+            ocDollyIn(c, scale)
+        }
+        let s1 = ocGet(c)
+        let _ = s1.dollyStart.set(s1.dollyEnd.x, s1.dollyEnd.y)
+        if s1.zoomToCursor {
+            s1.performCursorZoom = true
+            let dir = Vector3.new(s1.mouse.x, s1.mouse.y, 1.0)
+            let _ = dir.unproject(s1.object)
+            let _ = dir.sub(s1.object.position().get())
+            let _ = dir.normalize()
+            s1.dollyDirection = dir
+        }
+        ocPut(c, s1)
+        let _ = c.update(.None)
+    } else if s.state == OC_PAN {
+        if !s.enablePan { return }
+        let _ = s.panEnd.set(p.clientX, p.clientY)
+        let _ = s.panDelta.subVectors(s.panEnd, s.panStart)
+        let _ = s.panDelta.multiplyScalar(s.panSpeed)
+        let dx = s.panDelta.x
+        let dy = s.panDelta.y
+        ocPut(c, s)
+        ocPan(c, s, dx, dy)
+        let s1 = ocGet(c)
+        let _ = s1.panStart.set(s1.panEnd.x, s1.panEnd.y)
+        ocPut(c, s1)
+        let _ = c.update(.None)
+    }
+}
+
+priv fn ocOnMouseWheel(c: OrbitControls, s: OrbitState, wheel: HostWheel) {
+    ocUpdateZoomParameters(c, wheel.clientX, wheel.clientY)
+    let s1 = ocGet(c)
+    let deltaY = ocCustomWheelDeltaY(s, wheel)
+    if deltaY < 0.0 {
+        let scale = ocZoomScale(s1, deltaY)
+        ocPut(c, s1)
+        ocDollyIn(c, scale)
+    } else if deltaY > 0.0 {
+        let scale = ocZoomScale(s1, deltaY)
+        ocPut(c, s1)
+        ocDollyOut(c, scale)
+    }
+    let _ = c.update(.None)
+}
+
+priv fn ocTouchStartRotateTwo(mut s: OrbitState, id: u32, x: f64, y: f64) {
+    let pos = ocSecondPointerPosition(s, id)
+    let _ = s.rotateStart.set(0.5 * (x + pos.x), 0.5 * (y + pos.y))
+}
+priv fn ocTouchStartPanTwo(mut s: OrbitState, id: u32, x: f64, y: f64) {
+    let pos = ocSecondPointerPosition(s, id)
+    let _ = s.panStart.set(0.5 * (x + pos.x), 0.5 * (y + pos.y))
+}
+priv fn ocTouchStartDolly(mut s: OrbitState, id: u32, x: f64, y: f64) {
+    let pos = ocSecondPointerPosition(s, id)
+    let dx = x - pos.x
+    let dy = y - pos.y
+    let distance = std.f64.sqrt(dx * dx + dy * dy)
+    let _ = s.dollyStart.set(0.0, distance)
+}
+priv fn ocOnTouchStart(c: OrbitControls, p: HostPointer) {
+    let s = ocGet(c)
+    ocTrackPointer(mut s, p.id, p.pageX, p.pageY)
+    if s.pointerCount == 1u32 {
+        let action = s.touchOne
+        if action == TOUCH.ROTATE.to_i32() {
+            if !s.enableRotate { s.state = OC_NONE; ocPut(c, s); return }
+            let _ = s.rotateStart.set(p.pageX, p.pageY)
+            s.state = OC_TOUCH_ROTATE
+        } else if action == TOUCH.PAN.to_i32() {
+            if !s.enablePan { s.state = OC_NONE; ocPut(c, s); return }
+            let _ = s.panStart.set(p.pageX, p.pageY)
+            s.state = OC_TOUCH_PAN
+        } else {
+            s.state = OC_NONE
+        }
+    } else if s.pointerCount == 2u32 {
+        let action = s.touchTwo
+        if action == TOUCH.DOLLY_PAN.to_i32() {
+            if !s.enableZoom && !s.enablePan { ocPut(c, s); return }
+            ocTouchStartDolly(mut s, p.id, p.pageX, p.pageY)
+            if s.enablePan { ocTouchStartPanTwo(mut s, p.id, p.pageX, p.pageY) }
+            s.state = OC_TOUCH_DOLLY_PAN
+        } else if action == TOUCH.DOLLY_ROTATE.to_i32() {
+            if !s.enableZoom && !s.enableRotate { ocPut(c, s); return }
+            ocTouchStartDolly(mut s, p.id, p.pageX, p.pageY)
+            if s.enableRotate { ocTouchStartRotateTwo(mut s, p.id, p.pageX, p.pageY) }
+            s.state = OC_TOUCH_DOLLY_ROTATE
+        } else {
+            s.state = OC_NONE
+        }
+    } else {
+        s.state = OC_NONE
+    }
+    ocPut(c, s)
+    if s.state != OC_NONE { ctlFire(s.listeners, s.listenerCount, "start", .None) }
+}
+
+priv fn ocTouchMoveRotate(c: OrbitControls, mut s: OrbitState, p: HostPointer) {
+    if s.pointerCount == 1u32 {
+        let _ = s.rotateEnd.set(p.pageX, p.pageY)
+    } else {
+        let pos = ocSecondPointerPosition(s, p.id)
+        let _ = s.rotateEnd.set(0.5 * (p.pageX + pos.x), 0.5 * (p.pageY + pos.y))
+    }
+    let _ = s.rotateDelta.subVectors(s.rotateEnd, s.rotateStart)
+        let _ = s.rotateDelta.multiplyScalar(s.rotateSpeed)
+    let box = ctlElement(s.domElement)
+    let dx = s.rotateDelta.x
+    let dy = s.rotateDelta.y
+    let _ = s.rotateStart.set(s.rotateEnd.x, s.rotateEnd.y)
+    ocPut(c, s)
+    ocRotateLeft(c, OC_TWO_PI * dx / box.clientHeight)
+    ocRotateUp(c, OC_TWO_PI * dy / box.clientHeight)
+}
+priv fn ocTouchMovePan(c: OrbitControls, mut s: OrbitState, p: HostPointer) {
+    if s.pointerCount == 1u32 {
+        let _ = s.panEnd.set(p.pageX, p.pageY)
+    } else {
+        let pos = ocSecondPointerPosition(s, p.id)
+        let _ = s.panEnd.set(0.5 * (p.pageX + pos.x), 0.5 * (p.pageY + pos.y))
+    }
+    let _ = s.panDelta.subVectors(s.panEnd, s.panStart)
+        let _ = s.panDelta.multiplyScalar(s.panSpeed)
+    let dx = s.panDelta.x
+    let dy = s.panDelta.y
+    let _ = s.panStart.set(s.panEnd.x, s.panEnd.y)
+    ocPut(c, s)
+    ocPan(c, s, dx, dy)
+}
+priv fn ocTouchMoveDolly(c: OrbitControls, mut s: OrbitState, p: HostPointer) {
+    let pos = ocSecondPointerPosition(s, p.id)
+    let dx = p.pageX - pos.x
+    let dy = p.pageY - pos.y
+    let distance = std.f64.sqrt(dx * dx + dy * dy)
+    let _ = s.dollyEnd.set(0.0, distance)
+    let ratio = std.f64.pow(s.dollyEnd.y / s.dollyStart.y, s.zoomSpeed)
+    let _ = s.dollyDelta.set(0.0, ratio)
+    let ratioOut = s.dollyDelta.y
+    let _ = s.dollyStart.set(s.dollyEnd.x, s.dollyEnd.y)
+    ocPut(c, s)
+    ocDollyOut(c, ratioOut)
+    let centerX = (p.pageX + pos.x) * 0.5
+    let centerY = (p.pageY + pos.y) * 0.5
+    ocUpdateZoomParameters(c, centerX, centerY)
+}
+
+priv fn ocOnTouchMove(c: OrbitControls, p: HostPointer) {
+    let s = ocGet(c)
+    ocTrackPointer(mut s, p.id, p.pageX, p.pageY)
+    ocPut(c, s)
+    if s.state == OC_TOUCH_ROTATE {
+        if !s.enableRotate { ocPut(c, s); return }
+        ocTouchMoveRotate(c, mut s, p)
+        let _ = c.update(.None)
+    } else if s.state == OC_TOUCH_PAN {
+        if !s.enablePan { ocPut(c, s); return }
+        ocTouchMovePan(c, mut s, p)
+        let _ = c.update(.None)
+    } else if s.state == OC_TOUCH_DOLLY_PAN || s.state == OC_TOUCH_DOLLY_ROTATE {
+        if s.state == OC_TOUCH_DOLLY_PAN {
+            if !s.enableZoom && !s.enablePan { ocPut(c, s); return }
+        } else {
+            if !s.enableZoom && !s.enableRotate { ocPut(c, s); return }
+        }
+        if s.enableZoom { ocTouchMoveDolly(c, mut s, p); s = ocGet(c) }
+        if s.state == OC_TOUCH_DOLLY_PAN {
+            if s.enablePan { let cur = ocGet(c); ocTouchMovePan(c, mut cur, p) }
+        } else {
+            if s.enableRotate { let cur = ocGet(c); ocTouchMoveRotate(c, mut cur, p) }
+        }
+        let _ = c.update(.None)
+    } else {
+        s.state = OC_NONE
+        ocPut(c, s)
+    }
+}
+
+priv fn ocHasKeyEvents(c: OrbitControls) -> bool { ocGet(c).keyEventsElement.id != 0 }
+priv fn ocOnContextMenu(c: OrbitControls) { let _ = c }
+priv fn ocOnPointerDown(c: OrbitControls, p: HostPointer) {
+    let s = ocGet(c)
+    if !s.enabled { return }
+    if ocIsTrackingPointer(s, p.id) { return }
+    ocAddPointer(mut s, p.id)
+    ocPut(c, s)
+    if p.kind == 2u32 { ocOnTouchStart(c, p) } else { ocOnMouseDown(c, mut s, p) }
+}
+priv fn ocOnPointerMove(c: OrbitControls, p: HostPointer) {
+    let s = ocGet(c)
+    if !s.enabled { return }
+    if s.pointerCount == 0u32 { return }
+    if p.kind == 2u32 { ocOnTouchMove(c, p) } else { ocOnMouseMove(c, mut s, p) }
+}
+priv fn ocOnDocumentPointerUp(c: OrbitControls, p: HostPointer) {
+    if ocGet(c).pointerCount == 0u32 { return }
+    ocOnPointerUp(c, p)
+}
+priv fn ocOnPointerUp(c: OrbitControls, p: HostPointer) {
+    let s = ocGet(c)
+    ocRemovePointer(mut s, p.id)
+    ocPut(c, s)
+    if s.pointerCount == 0u32 {
+        ctlFire(s.listeners, s.listenerCount, "end", .None)
+        let s1 = ocGet(c)
+        s1.state = OC_NONE
+        ocPut(c, s1)
+    } else if s.pointerCount == 1u32 {
+        let pid = s.pointers[0]
+        let pos = ocPointerPosition(s, pid)
+        let synth = HostPointer { id: pid, kind: 2u32, button: -1i32, modifiers: 0u32, pageX: pos.x, pageY: pos.y }
+        ocOnTouchStart(c, synth)
+    }
+}
+priv fn ocOnWheel(c: OrbitControls, wheel: HostWheel) {
+    let s = ocGet(c)
+    if !s.enabled || !s.enableZoom || s.state != OC_NONE { return }
+    ctlFire(s.listeners, s.listenerCount, "start", .None)
+    ocOnMouseWheel(c, ocGet(c), wheel)
+    let s1 = ocGet(c)
+    ctlFire(s1.listeners, s1.listenerCount, "end", .None)
+}
+priv fn ocOnKeyDown(c: OrbitControls, code: Text32, modifiers: u32) {
+    let s = ocGet(c)
+    if !s.enabled { return }
+    let ctrl = ctlCtrlKey(modifiers) || ctlMetaKey(modifiers) || ctlShiftKey(modifiers)
+    let box = ctlElement(s.domElement)
+    let needsUpdate = false
+    if ctlTextSame(s.keyUp, code) {
+        if ctrl {
+            if s.enableRotate { ocRotateUp(c, OC_TWO_PI * s.keyRotateSpeed / box.clientHeight) }
+        } else if s.enablePan {
+            ocPan(c, s, 0.0, s.keyPanSpeed)
+        }
+        needsUpdate = true
+    } else if ctlTextSame(s.keyBottom, code) {
+        if ctrl {
+            if s.enableRotate { ocRotateUp(c, -OC_TWO_PI * s.keyRotateSpeed / box.clientHeight) }
+        } else if s.enablePan {
+            ocPan(c, s, 0.0, -s.keyPanSpeed)
+        }
+        needsUpdate = true
+    } else if ctlTextSame(s.keyLeft, code) {
+        if ctrl {
+            if s.enableRotate { ocRotateLeft(c, OC_TWO_PI * s.keyRotateSpeed / box.clientHeight) }
+        } else if s.enablePan {
+            ocPan(c, s, s.keyPanSpeed, 0.0)
+        }
+        needsUpdate = true
+    } else if ctlTextSame(s.keyRight, code) {
+        if ctrl {
+            if s.enableRotate { ocRotateLeft(c, -OC_TWO_PI * s.keyRotateSpeed / box.clientHeight) }
+        } else if s.enablePan {
+            ocPan(c, s, -s.keyPanSpeed, 0.0)
+        }
+        needsUpdate = true
+    }
+    if needsUpdate { let _ = c.update(.None) }
+}
+priv fn ocInterceptControl(c: OrbitControls, down: bool) {
+    let s = ocGet(c)
+    s.controlActive = down
+    ocPut(c, s)
+}

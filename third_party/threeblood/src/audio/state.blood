@@ -1,0 +1,200 @@
+namespace three
+
+// Audio state lives on Object3D handles and one std.web.root(12) store. The hosts hold the
+// Web Audio graph; these records mirror the r188 JS properties and write command 40..64 of
+// src/audio/commands.blood. See LICENSE-three.
+
+// Audio kind bits live in src/core/store.blood (bits 27 and 28).
+
+@derive(Copy, Eq) pub struct AudioNode { priv id: u32 = 0 }
+@derive(Copy, Eq) pub struct AudioBuffer { priv id: u32 = 0 }
+@derive(Copy, Eq) pub struct AudioContext { priv id: u32 = 0 }
+@derive(Copy, Eq) pub struct AudioAnalyser { priv id: u32 = 0 }
+
+priv fn nodeOfId(id: u32) -> AudioNode { AudioNode { id } }
+priv fn bufferOfId(id: u32) -> AudioBuffer { AudioBuffer { id } }
+priv fn contextOfId(id: u32) -> AudioContext { AudioContext { id } }
+priv fn contextIdOf(context: AudioContext) -> u32 { context.id }
+priv fn bufferIdOf(buffer: AudioBuffer) -> u32 { buffer.id }
+priv fn nodeIdOf(node: AudioNode) -> u32 { node.id }
+
+priv struct ListenerState {
+    hostId: u32,
+    contextId: u32,
+    gainId: u32,
+    filterId: u32,
+    masterVolume: f64,
+    timeDelta: f64,
+    timer: Timer,
+}
+
+priv struct AudioState {
+    listener: Object3D,
+    hostId: u32,
+    listenerHostId: u32,
+    contextId: u32,
+    gainId: u32,
+    pannerId: u32,
+    spatial: bool,
+    sourceId: u32,
+    sourceType: u32,
+    bufferId: u32,
+    hasPlaybackControl: bool,
+    isPlaying: bool,
+    connected: bool,
+    autoplay: bool,
+    detune: f64,
+    looping: bool,
+    loopStart: f64,
+    loopEnd: f64,
+    offset: f64,
+    duration: Option<f64>,
+    playbackRate: f64,
+    volume: f64,
+    lastEndedSeq: u32,
+    filters: Vec<AudioNode>,
+    refDistance: f64,
+    maxDistance: f64,
+    rolloffFactor: f64,
+    distanceModel: u32,
+    coneInnerAngle: f64,
+    coneOuterAngle: f64,
+    coneOuterGain: f64,
+}
+
+priv struct AnalyserState {
+    hostId: u32,
+    audioId: u32,
+    fftSize: u32,
+    lastSeq: u32,
+    data: Vec<u8>,
+}
+
+@derive(Copy) priv struct LiveAudio { id: u32, at: u64 }
+
+priv struct AudioGlobal {
+    contextId: u32,
+    nextId: u32,
+    audios: Vec<LiveAudio>,
+    analysers: Vec<LiveAudio>,
+}
+
+priv fn audioGlobal() -> std.web.Ref<AudioGlobal> {
+    let root = std.web.root(12)
+    if root == 0 {
+        let made = std.web.Ref.new(AudioGlobal { contextId: 0, nextId: 1, audios: Vec.new(), analysers: Vec.new() })
+        std.web.setRoot(12, std.web.Ref.id(made))
+        return made
+    }
+    std.web.Ref.from_id<AudioGlobal>(root)
+}
+
+priv fn nextAudioId() -> u32 {
+    audioGlobal().edit { g =>
+        let id = g.nextId
+        g.nextId = id + 1
+        id
+    }
+}
+
+priv fn globalContextId() -> u32 { audioGlobal().edit { g => g.contextId } }
+priv fn setGlobalContextId(id: u32) { audioGlobal().edit { g => g.contextId = id } }
+
+// The registries hold only live records. The search is linear, and only events, analysers and teardown use it.
+priv fn liveAt(list: [LiveAudio], id: u32) -> u64 {
+    for r in list { if r.id == id { return r.at } }
+    0
+}
+priv fn dropLive(mut list: Vec<LiveAudio>, id: u32) {
+    for i: u64 in 0..list.len() {
+        if list[i].id == id {
+            let _ = list.swap_remove(i) ?? list[i]
+            return
+        }
+    }
+}
+
+priv fn registerAudio(id: u32, ptr: u64) { audioGlobal().edit { g => g.audios.push(LiveAudio { id, at: ptr }) } }
+priv fn forgetAudio(id: u32) { audioGlobal().edit { g => dropLive(mut g.audios, id) } }
+priv fn audioSlot(id: u32) -> u64 { audioGlobal().edit { g => liveAt(g.audios, id) } }
+priv fn registerAnalyser(id: u32, ptr: u64) { audioGlobal().edit { g => g.analysers.push(LiveAudio { id, at: ptr }) } }
+priv fn forgetAnalyser(id: u32) { audioGlobal().edit { g => dropLive(mut g.analysers, id) } }
+priv fn analyserSlot(id: u32) -> u64 { audioGlobal().edit { g => liveAt(g.analysers, id) } }
+
+// The live sounds and analysers, for tests.
+pub fn audioLiveCount() -> u32 { audioGlobal().edit { g => (g.audios.len() + g.analysers.len()).to_u32() } }
+
+// Frees the Blood analyser records attached to an audio host id on audio teardown.
+priv fn dropAnalysersOf(audioId: u32) {
+    let live = audioGlobal().edit { g => g.analysers.clone() }
+    for r in live {
+        let state = std.web.Ref.from_id<AnalyserState>(r.at)
+        let owner = state.edit { s => s.audioId }
+        if owner == audioId {
+            forgetAnalyser(r.id)
+            state.free()
+        }
+    }
+}
+
+// Stops and detaches the sounds of a listener that goes away. The hosts do the same in command 60.
+priv fn detachAudiosOf(listenerId: u32) {
+    let live = audioGlobal().edit { g => g.audios.clone() }
+    for r in live {
+        std.web.Ref.from_id<AudioState>(r.at).edit { s =>
+            if s.listenerHostId == listenerId {
+                s.listenerHostId = 0
+                s.isPlaying = false
+                s.connected = false
+                s.sourceId = 0
+            }
+        }
+    }
+}
+
+priv fn readAnalyserData(analyser: AudioAnalyser) -> Vec<u8> {
+    let ptr = analyserSlot(analyser.id)
+    if ptr == 0 { return Vec.new() }
+    std.web.Ref.from_id<AnalyserState>(ptr).edit { s => s.data.clone() }
+}
+
+priv fn listenerRef(o: Object3D) -> std.web.Ref<ListenerState> {
+    std.web.Ref.from_id<ListenerState>(partOf(o, AUDIO_LISTENER))
+}
+priv fn playerRef(o: Object3D) -> std.web.Ref<AudioState> {
+    std.web.Ref.from_id<AudioState>(partOf(o, AUDIO_PLAYER))
+}
+
+// Read any host records before the app sees audio state.
+priv fn syncAudio() { three.gpu.drainAudioInput() }
+
+// The host delivered an ended event for one audio node. The event sequence keeps repeats out.
+pub fn audioInputEnded(seq: u32, id: u32) {
+    let ptr = audioSlot(id)
+    if ptr == 0 { return }
+    let state = std.web.Ref.from_id<AudioState>(ptr)
+    let fresh = state.edit { s => s.lastEndedSeq < seq }
+    if fresh {
+        state.edit { s =>
+            s.lastEndedSeq = seq
+            s.isPlaying = false
+        }
+        // r188 onEnded resets _progress to 0; tell the host as well.
+        three.gpu.audioOnEnded(id)
+    }
+}
+
+// The host sampled every registered analyser after the previous frame and delivered the bytes of
+// frequencyBinCount bins in this frame input. getFrequencyData reads this frame snapshot.
+pub fn audioInputAnalyser(seq: u32, id: u32, bytes: Vec<u8>) {
+    let ptr = analyserSlot(id)
+    if ptr == 0 { return }
+    let state = std.web.Ref.from_id<AnalyserState>(ptr)
+    let fresh = state.edit { s => s.lastSeq < seq }
+    if fresh {
+        state.edit { s =>
+            s.lastSeq = seq
+            s.data = bytes.clone()
+        }
+    }
+}

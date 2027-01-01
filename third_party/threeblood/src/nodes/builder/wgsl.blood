@@ -1,0 +1,2008 @@
+// From nodes to WGSL text and layout. The type rules follow r188 NodeBuilder.js, WGSLNodeBuilder.js and the
+// generate() functions of the node classes. See ../../core/LICENSE-three.
+namespace tsl
+
+pub const UNIFORM_BUFFER: u32 = 0
+pub const TEXTURE_2D: u32 = 1
+pub const SAMPLER: u32 = 2
+pub const STORAGE_BUFFER: u32 = 3
+pub const DEPTH_ARRAY: u32 = 4
+pub const COMPARISON: u32 = 5
+pub const TEXTURE_ARRAY: u32 = 6
+// A depth texture of the app. The shader loads its texels, so it has no sampler.
+pub const DEPTH_2D: u32 = 7
+pub const DEPTH_SAMPLES: u32 = 8
+pub const TEXTURE_CUBE: u32 = 9
+pub const TEXTURE_3D: u32 = 10
+pub const TEXTURE_STORE: u32 = 11
+// A sampler of a depth texture without a comparison: it is not a filtering sampler.
+pub const DEPTH_SAMPLER: u32 = 12
+// The formats of a storage texture with float texels.
+const IMAGE_FORMATS: [str; 6] = ["rgba8unorm", "rgba8snorm", "rgba16float", "rgba32float", "rg32float", "r32float"]
+// Texture sources at or above this id are built into the engine, not app textures.
+pub const BUILTIN_TEXTURE_SOURCE: u32 = 0x80000000
+// Stage bits of GPUShaderStage.
+pub const VERTEX: u32 = 1
+pub const FRAGMENT: u32 = 2
+pub const COMPUTE: u32 = 4
+
+@derive(Copy) pub struct Binding { group: u32, binding: u32, kind: u32, visibility: u32, slot: u32 = 0, size: u32 = 0, read_only: bool = false, builtin: u32 = 0, texel: u32 = 0, access: u32 = 0, volume: bool = false }
+pub fn Binding.format(b: Binding) -> str { IMAGE_FORMATS[b.texel.to_u64()].clone() }
+// access: 1 writes, 2 reads and 3 does both.
+pub fn Binding.writes(b: Binding) -> bool { b.kind == TEXTURE_STORE && b.access & 1 != 0 }
+// The engine resource of a built-in texture binding, or 0 when an app texture fills the slot.
+pub fn Binding.builtinResource(binding: Binding) -> u32 {
+    if binding.builtin != BUILTIN_TEXTURE_SOURCE { 0 }
+    else if binding.kind == TEXTURE_2D { three.gpu.dfgView().id }
+    else if binding.kind == SAMPLER { three.gpu.dfgSampler().id }
+    else { 0 }
+}
+// One uniform in the buffer of its group. `count` is 0 for a single value.
+@derive(Copy) pub struct Member { group: u32, slot: u32, offset: u32, type: u32, count: u32 }
+
+pub struct Program {
+    // One module holds both stages. Entry points: vertexMain, fragmentMain, computeMain.
+    code: str = ""
+    // Empty, or the first mistake with the name of its operation.
+    error: str = ""
+    bindings: Vec<Binding> = []
+    members: Vec<Member> = []
+    // Vertex inputs by location.
+    attributes: Vec<AttributeType> = []
+    // Compute: the workgroup size and the number of workgroups to dispatch.
+    workgroup: [u32; 3] = [0; 3]
+    dispatch: [u32; 3] = [0; 3]
+    // The grid comes from a buffer: the last slot of build(). `dispatch` is 0 then.
+    indirect: bool = false
+    // The element type of each storage buffer, in the order of the bindings.
+    storage_types: Vec<u32> = []
+}
+
+// ---------- types ----------
+priv const WGSL_TYPES: [str; 28] = ["f32", "i32", "u32", "bool", "vec2<f32>", "vec2<i32>", "vec2<u32>", "vec2<bool>",
+    "vec3<f32>", "vec3<i32>", "vec3<u32>", "vec3<bool>", "vec4<f32>", "vec4<i32>", "vec4<u32>", "vec4<bool>",
+    "mat2x2<f32>", "", "", "", "mat3x3<f32>", "", "", "", "mat4x4<f32>", "", "", ""]
+priv fn wgslType(t: u32) -> str {
+    if is_array(t) { return "array<${wgslType(t & 0xffff)}, ${t >> 16}>" }
+    if is_struct(t) { return "S${t - STRUCT}" }
+    if t < 4 { return "void" }
+    WGSL_TYPES[(t - 4).to_u64()].clone()
+}
+// Bytes and alignment in a uniform buffer.
+priv fn size_of(t: u32) -> u32 {
+    match shape(t) { 1 => 4, 2 => 8, 3 => 12, 4 => 16, 5 => 16, 6 => 48, _ => 64 }
+}
+priv fn align_of(t: u32) -> u32 { match shape(t) { 1 => 4, 2 | 5 => 8, _ => 16 } }
+// The element type of a uniform array: every element starts at 16 bytes.
+priv fn padded(t: u32) -> u32 {
+    if t == MAT2 { MAT2 } else if is_matrix(t) { MAT4 } else { vector(if component(t) == 3 { 2 } else { component(t) }, 4) }
+}
+// WGSL has no bool in a buffer.
+priv fn stored(t: u32) -> u32 { if is_plain(t) && component(t) == 3 { with_component(t, 2) } else { t } }
+
+// r188 NodeBuilder.format: every conversion between types.
+priv fn format(text: str, from: u32, to: u32) -> str {
+    if from == to || to == 0 || from >= STRUCT || to >= STRUCT { return text.clone() }
+    let name = wgslType(to)
+    if from == MAT4 && to == MAT3 { return "$name($text[0].xyz, $text[1].xyz, $text[2].xyz)" }
+    if from == MAT3 && to == MAT2 { return "$name($text[0].xy, $text[1].xy)" }
+    if is_matrix(from) || is_matrix(to) { return text.clone() }
+    let a = shape(from)
+    let b = shape(to)
+    let c = component(to)
+    if a == b { return "$name($text)" }
+    if a > b {
+        if to == BOOL { return "all(${format(text, from, with_component(from, 3))})" }
+        let part = if b == 1 { "x" } else if b == 2 { "xy" } else { "xyz" }
+        return format("$text.$part", vector(component(from), b), to)
+    }
+    if a == 1 { return if component(from) == c { "$name($text)" } else { "$name(${wgslType(vector(c, 1))}($text))" } }
+    // A missing z is 0 and a missing w is 1.
+    let zero = match c { 0 => "0.0", 1 => "0", 2 => "0u", _ => "false" }
+    let one = match c { 0 => "1.0", 1 => "1", 2 => "1u", _ => "true" }
+    if b == 4 { return "$name(${format(text, from, vector(c, 3))}, $one)" }
+    "$name(${format(text, from, vector(c, 2))}, $zero)"
+}
+priv fn number(comp: u32, x: f64) -> str {
+    match comp {
+        0 => "$x"
+        1 => "${std.f64.trunc(x).to_i64()}"
+        2 => if x > 0.0 { "${x.to_u64()}u" } else { "0u" }
+        _ => if x != 0.0 { "true" } else { "false" }
+    }
+}
+
+// ---------- state ----------
+// One entry point or one WGSL function.
+priv struct Scope {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    variables: std.bytes.Bytes = std.bytes.Bytes.new()
+    // For each node: the braces that hold its `let`, or 0.
+    home: Vec<u32> = []
+    // The braces that are open now.
+    open: Vec<u32> = [1]
+    braces: u32 = 1
+    // Nodes that have a variable, and nodes whose variable has its value or whose code ran.
+    declared: Vec<bool> = []
+    ready: Vec<bool> = []
+    function: u32 = 0
+    stage: u32 = 0
+}
+priv struct Builder {
+    ids: Vec<u32> = [0]
+    // The first node with the same meaning.
+    same: Vec<u32> = [0]
+    types: Vec<u32> = [0]
+    error: str = ""
+    functions: std.bytes.Bytes = std.bytes.Bytes.new()
+    written: Vec<bool> = []
+    // Values that go from the vertex to the fragment stage.
+    varyings: Vec<u32> = []
+    inputs: Vec<AttributeType> = []
+    properties: Vec<u32> = []
+    globals: std.bytes.Bytes = std.bytes.Bytes.new()
+    builtins: Vec<u32> = []
+    // The fragment's position in pixels and its facing, from the fragment entry point.
+    frag_coord: bool = false
+    front_facing: bool = false
+    used: [u32; 3] = [0; 3]
+    texture_stages: Vec<u32> = []
+    // Texture slots that hold a depth array and a comparison sampler.
+    depths: Vec<u32> = []
+    // Texture slots that hold an array of 2D textures.
+    arrays: Vec<u32> = []
+    // Shader.rows, and whether the fragment stage reads the row and the material number.
+    rows: u32 = 0
+    row_in_fragment: bool = false
+    material_in_fragment: bool = false
+    // Inverse matrix helpers that the module needs: 1 mat2, 2 mat3, 4 mat4.
+    inverses: u32 = 0
+    storage_stages: Vec<u32> = []
+    // A compute shader: the workgroup size, and whether it enables the subgroup functions.
+    workgroup: [u32; 3] = [64, 1, 1]
+    subgroups: bool = false
+}
+priv fn Builder.fail(mut b: Builder, text: str) { if b.error.is_empty() { b.error = "TSL: $text" } }
+// The number of a node in this walk. 0 when the walk did not see it, as for a row field that is no node.
+priv fn Graph.number(g: Graph, id: u32) -> u64 {
+    let at = id.to_u64()
+    if id != 0 && at < g.cache.seen.len() && g.cache.seen[at] == g.cache.walk { g.cache.local[at].to_u64() } else { 0 }
+}
+priv fn Graph.type_of(g: Graph, b: Builder, id: u32) -> u32 { b.types[g.number(id)] }
+// The candidate of an Overload row that the type of `row.a` picks.
+priv fn Graph.overloaded(g: Graph, b: Builder, row: Row) -> u32 {
+    let count = row.c / 2
+    if count == 0 { return 0 }
+    let probe = g.type_of(b, row.a)
+    let chosen = g.links[row.b.to_u64()]
+    if row.d == 0 {
+        // r188 ConvertNode: the last type of the same length, else the first.
+        for i: u32 in 0..count {
+            let target = g.type_of(b, g.links[(row.b + 2 * i + 1).to_u64()])
+            if type_length(target) == type_length(probe) { chosen = g.links[(row.b + 2 * i).to_u64()] }
+        }
+    } else {
+        // r188 FunctionOverloadingNode: the first candidate whose input type matches.
+        let found = false
+        for i: u32 in 0..count {
+            let target = g.type_of(b, g.links[(row.b + 2 * i + 1).to_u64()])
+            if !found && target == probe { chosen = g.links[(row.b + 2 * i).to_u64()]; found = true }
+        }
+    }
+    chosen
+}
+priv fn bitcast_name(name: str) -> bool {
+    name == "bitcast" || name == "floatBitsToInt" || name == "floatBitsToUint" || name == "intBitsToFloat" || name == "uintBitsToFloat"
+}
+
+// ---------- types of nodes ----------
+priv const SYMBOLS: [str; 21] = ["+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "^^", "!", "&", "|", "^", "~", "<<", ">>"]
+priv const OPERATORS: [str; 21] = ["add", "sub", "mul", "div", "mod", "equal", "notEqual", "lessThan", "greaterThan", "lessThanEqual", "greaterThanEqual",
+    "and", "or", "xor", "not", "bitAnd", "bitOr", "bitXor", "bitNot", "shiftLeft", "shiftRight"]
+priv fn Graph.operation(g: Graph, row: Row) -> str {
+    match row.op {
+        .Operator => OPERATORS[row.d.to_u64()].clone()
+        .Math => g.names[row.d.to_u64()].clone()
+        .Join | .Convert => type_name(row.type)
+        .Split => "swizzle"
+        .Element => "element"
+        .Member => "get"
+        .Select => "select"
+        .Array => "array"
+        .Struct => "struct"
+        .Texture => "texture"
+        .Compare => "compare"
+        .Varying => "varying"
+        .Var => "toVar"
+        .Assign => "assign"
+        .If => "If"
+        .Loop | .Range => "Loop"
+        .Discard => "Discard"
+        .Call => "call"
+        .Overload => "overload"
+        .Storage => "storage"
+        .Workgroup => "workgroupArray"
+        .Atomic | .Subgroup => g.names[row.d.to_u64()].clone()
+        .Barrier => g.names[row.a.to_u64()].clone()
+        .Compute => "compute"
+        .Rotate => "rotate"
+        _ => "node"
+    }
+}
+// r188 getPromotedComponentType: a plain number takes the type of the typed operands when it fits.
+priv fn Graph.promoted(g: Graph, b: Builder, nodes: [u32]) -> u32 {
+    let best: u32 = 9
+    let weak = false
+    let fits_uint = true
+    let fits_int = true
+    for id in nodes {
+        if id == 0 { continue }
+        let row = g.rows[id.to_u64()]
+        if row.flags & WEAK != 0 {
+            let x = std.f64.trunc(g.values[row.a.to_u64()])
+            weak = true
+            fits_uint = fits_uint && x >= 0.0 && x <= 4294967295.0
+            fits_int = fits_int && x >= -2147483648.0 && x <= 2147483647.0
+        } else {
+            let c = component(g.type_of(b, id))
+            // The order is bool, uint, int, float.
+            if best == 9 || 3 - c > 3 - best { best = c }
+        }
+    }
+    if best == 9 || (best == 3 && weak) { 0 }
+    else if best == 2 && !fits_uint { if fits_int { 1 } else { 0 } }
+    else if best == 1 && !fits_int { 0 }
+    else { best }
+}
+// The common type of the operands of a math function.
+priv fn Graph.input_type(g: Graph, b: Builder, row: Row) -> u32 {
+    let type = g.type_of(b, row.a)
+    let length = shape(type)
+    let second = g.type_of(b, row.b)
+    let third = g.type_of(b, row.c)
+    if shape(second) > length { type = second; length = shape(second) }
+    if shape(third) > length { type = third }
+    with_component(type, if row.flags & FLOATS != 0 { 0 } else { g.promoted(b, [row.a, row.b, row.c]) })
+}
+priv fn operator_type(op: u32, a: u32, b: u32, promoted: u32) -> u32 {
+    let long = if shape(b) > shape(a) { b } else { a }
+    if op >= BIT_AND { return if component(a) == 1 || component(a) == 2 { a } else { with_component(a, 1) } }
+    if op == NOT { return with_component(a, 3) }
+    if op >= AND { return BOOL }
+    if op >= EQUAL { return with_component(long, 3) }
+    if is_matrix(a) { return if is_plain(b) && shape(b) > 1 { vector(0, shape(a) - 3) } else { a } }
+    if is_matrix(b) { return if shape(a) > 1 { vector(0, shape(b) - 3) } else { b } }
+    with_component(long, promoted)
+}
+
+priv fn Graph.check(g: Graph, mut b: Builder, id: u32) -> u32 {
+    let row = g.rows[id.to_u64()]
+    let name = g.operation(row)
+    let a = g.type_of(b, row.a)
+    // Every operand that is a node must have a value.
+    let needs: u32 = match row.op {
+        .Operator => if row.d == NOT || row.d == BIT_NOT { 1 } else { 2 }
+        .Element | .Assign | .Select => 2
+        .Convert | .Split | .Member | .Varying | .Var | .If => 1
+        .Math | .Overload | .Atomic => 1
+        .Rotate => 2
+        _ => 0
+    }
+    if (needs > 0 && a == 0) || (needs > 1 && g.type_of(b, row.b) == 0) {
+        b.fail("$name(): operand ${if needs > 0 && a == 0 { "1" } else { "2" }} has no value")
+        return if row.type != 0 { row.type } else { FLOAT }
+    }
+    match row.op {
+        .Raw | .Snippet | .Const | .Uniform | .Builtin | .Property | .Param | .LoopIndex => row.type
+        .Texture => if row.type != 0 { row.type } else if row.flags & GATHER != 0 { VEC4 } else if g.depthSource(row.a) != 0 { FLOAT } else { vector(0, g.sourceWidth(row.a)) }
+        .Compare => if row.d == 0 { VEC4 } else { FLOAT }
+        .UniformArray => row.type | row.b << 16
+        .Attribute => {
+            let have = g.attribute_type(row)
+            if row.type != 0 { row.type } else if have != 0 { have } else { FLOAT }
+        }
+        .Var | .Varying => a
+        .Flow => g.type_of(b, row.b)
+        .Function => if row.type != 0 { row.type } else { g.type_of(b, row.b) }
+        .Call => {
+            for i: u32 in 0..row.c {
+                if g.type_of(b, g.links[(row.b + i).to_u64()]) == 0 { b.fail("call(): argument $i has no value") }
+            }
+            a
+        }
+        .Operator => {
+            let second = g.type_of(b, row.b)
+            let bad = a >= STRUCT || second >= STRUCT || (is_matrix(a) || is_matrix(second)) && (row.d > DIV
+                || is_matrix(a) && is_matrix(second) && a != second
+                || (is_matrix(a) != is_matrix(second)) && row.d != MUL && !(row.d == DIV && shape(second) == 1))
+            if bad { b.fail("$name(): cannot combine ${type_name(a)} and ${type_name(second)}") }
+            operator_type(row.d, a, second, g.promoted(b, [row.a, row.b]))
+        }
+        .Math => {
+            let method = g.names[row.d.to_u64()].clone()
+            if bitcast_name(method) {
+                if !is_plain(a) { b.fail("$name(): cannot use ${type_name(a)}"); return FLOAT }
+                if method == "bitcast" {
+                    if row.type == 0 { b.fail("bitcast(): needs a type"); return UINT }
+                    if type_length(row.type) != type_length(a) { b.fail("bitcast(): ${type_name(a)} and ${type_name(row.type)} have different sizes"); return row.type }
+                    return row.type
+                }
+                if method == "floatBitsToInt" { return with_component(a, 1) }
+                if method == "floatBitsToUint" { return with_component(a, 2) }
+                return with_component(a, 0)
+            }
+            let whole = method == "transpose" || method == "determinant" || method == "inverse" || method == "transformDirection"
+            for operand in [row.a, row.b, row.c] {
+                let t = g.type_of(b, operand)
+                if operand != 0 && !(is_plain(t) || whole && is_matrix(t)) { b.fail("$name(): cannot use ${type_name(t)}"); return FLOAT }
+            }
+            if method == "inverse" {
+                if !is_matrix(a) { b.fail("inverse(): needs a matrix, got ${type_name(a)}"); return FLOAT }
+                return a
+            }
+            if method == "transformDirection" {
+                let second = g.type_of(b, row.b)
+                if !(is_matrix(a) || is_matrix(second)) { b.fail("transformDirection(): needs a matrix"); return VEC3 }
+                return VEC3
+            }
+            let type = g.input_type(b, row)
+            if shape(type) == 1 && (name == "normalize" || name == "dot" || name == "cross") { b.fail("$name(): needs a vector, got ${type_name(a)}") }
+            if row.type != 0 { row.type } else { type }
+        }
+        .Overload => {
+            let chosen = g.overloaded(b, row)
+            if chosen == 0 { b.fail("overload(): needs a candidate"); return FLOAT }
+            let type = g.type_of(b, chosen)
+            if type == 0 { b.fail("overload(): the chosen candidate has no value") }
+            type
+        }
+        // Checked where it is written: an Overload also holds the conversions that it does not pick.
+        .Convert => row.type
+        .Join => {
+            let total: u32 = 0
+            for i: u32 in 0..row.c {
+                let t = g.type_of(b, g.links[(row.b + i).to_u64()])
+                if !is_plain(t) { b.fail("$name(): cannot use ${type_name(t)}") }
+                total += type_length(t)
+            }
+            if total != type_length(row.type) { b.fail("$name(): needs ${type_length(row.type)} components, got $total") }
+            row.type
+        }
+        .Split => {
+            if !is_plain(a) { b.fail("swizzle: ${type_name(a)} has no components"); return FLOAT }
+            vector(component(a), row.b >> 8)
+        }
+        .Element => {
+            if g.rows[row.a.to_u64()].op is .Storage | .Workgroup { a }
+            else if is_array(a) { a & 0xffff } else if is_matrix(a) { vector(0, shape(a) - 3) } else if is_plain(a) && shape(a) > 1 { vector(component(a), 1) }
+            else { b.fail("element(): ${type_name(a)} has no elements"); FLOAT }
+        }
+        .Storage | .Workgroup => row.type
+        .Atomic => a
+        .Subgroup => if row.type != 0 { row.type } else { a }
+        .Barrier | .Compute => 0
+        .Member => {
+            if !is_struct(a) { b.fail("get(): ${type_name(a)} has no members"); return FLOAT }
+            let s = g.structs[(a - STRUCT).to_u64()]
+            for i: u64 in 0..s.names.len() { if s.names[i] == row.b { return s.types[i] } }
+            b.fail("get(): the struct has no member \"${g.names[row.b.to_u64()]}\"")
+            FLOAT
+        }
+        .Select => {
+            let yes = g.type_of(b, row.b)
+            let no = g.type_of(b, row.c)
+            let type = if row.c != 0 && type_length(no) > type_length(yes) { no } else { yes }
+            if !is_plain(a) { b.fail("select(): the condition is ${type_name(a)}") }
+            if row.c != 0 && (is_plain(yes) != is_plain(no) || !is_plain(yes) && yes != no) { b.fail("select(): cannot choose between ${type_name(yes)} and ${type_name(no)}") }
+            if is_plain(type) && shape(a) > shape(type) { vector(component(type), shape(a)) } else { type }
+        }
+        .Array => {
+            let first = g.type_of(b, g.links[row.b.to_u64()])
+            if !is_plain(first) && !is_matrix(first) { b.fail("array(): cannot hold ${type_name(first)}") }
+            for i: u32 in 0..row.c {
+                let t = g.type_of(b, g.links[(row.b + i).to_u64()])
+                if is_plain(t) != is_plain(first) || is_matrix(t) && t != first { b.fail("array(): cannot hold ${type_name(first)} and ${type_name(t)}") }
+            }
+            first | row.c << 16
+        }
+        .Struct => {
+            let s = g.structs[row.a.to_u64()]
+            if row.c.to_u64() > s.types.len() { b.fail("struct(): too many values") }
+            row.type
+        }
+        .If => {
+            if !is_plain(a) { b.fail("If(): the condition is ${type_name(a)}") }
+            0
+        }
+        .When => {
+            if g.pick(row) is .Some(only) { return g.type_of(b, only) }
+            let yes = g.type_of(b, row.b)
+            let no = g.type_of(b, row.c)
+            if yes == 0 || yes != no { b.fail("when(): cannot choose between ${type_name(yes)} and ${type_name(no)}") }
+            yes
+        }
+        .Range => {
+            let end = g.type_of(b, row.b)
+            if !is_plain(end) || row.type == 0 { b.fail("Loop(): needs a count, a condition or a LoopRange") }
+            row.type
+        }
+        .Assign => {
+            let from = g.type_of(b, row.b)
+            if is_plain(a) != is_plain(from) || !is_plain(a) && a != from { b.fail("assign(): cannot put ${type_name(from)} into ${type_name(a)}") }
+            0
+        }
+        .Rotate => {
+            let second = g.type_of(b, row.b)
+            if !is_plain(a) || (shape(a) != 2 && shape(a) != 3) {
+                b.fail("rotate(): the position must be a vec2 or a vec3, got ${type_name(a)}")
+                return FLOAT
+            }
+            if shape(a) == 2 && (!is_plain(second) || shape(second) != 1) {
+                b.fail("rotate(): a vec2 position takes a number rotation, got ${type_name(second)}")
+            } else if shape(a) == 3 && (!is_plain(second) || shape(second) != 3) {
+                b.fail("rotate(): a vec3 position takes a vec3 rotation, got ${type_name(second)}")
+            }
+            if shape(a) == 2 { VEC2 } else { VEC3 }
+        }
+        .Error => {
+            if b.error.is_empty() { b.error = g.names[row.a.to_u64()].clone() }
+            FLOAT
+        }
+        _ => 0
+    }
+}
+
+// ---------- common subexpressions ----------
+// Two nodes are the same when they have one operation on the same operands and read no variable.
+@overflow(wrap)
+priv fn Graph.merge(g: Graph, mut b: Builder) {
+    let count = g.cache.order.len() + 1
+    let pure = Vec.filled<bool>(count, false)
+    let size: u64 = 64
+    while size < count * 2 { size *= 2 }
+    let table = Vec.filled<u32>(size, 0)
+    for id in g.cache.order {
+        let row = g.rows[id.to_u64()]
+        let at = g.number(id)
+        let reads = row.reads()
+        let fine = row.flags & ASSIGNED == 0 && (match row.op {
+            .Const | .Uniform | .UniformArray | .Attribute | .Builtin | .Param | .LoopIndex | .Operator | .Math | .Join | .Convert | .Split | .Member
+                | .Select | .Texture | .Compare | .Rotate => true
+            _ => false
+        })
+        let h: u64 = std.arena.Ordinal.index(row.op) * 31 + row.type.to_u64()
+        let operands = [row.a, row.b, row.c, row.d]
+        for i: u32 in 0..4 {
+            let v = operands[i.to_u64()]
+            if reads & (1 << i) != 0 {
+                let n = g.number(v)
+                if v != 0 && !pure[n] { fine = false }
+                operands[i.to_u64()] = b.same[n]
+            }
+        }
+        if reads & 16 != 0 {
+            operands[1] = 0
+            for i: u32 in 0..row.c {
+                let n = g.number(g.links[(row.b + i).to_u64()])
+                if !pure[n] { fine = false }
+                h = (h ^ b.same[n].to_u64()) * 0x9e3779b97f4a7c15
+            }
+        }
+        if row.op == Op.Const {
+            operands[0] = 0
+            for i: u64 in 0..type_length(row.type).to_u64() { h = (h ^ g.values[row.a.to_u64() + i].to_bits()) * 0x9e3779b97f4a7c15 }
+        }
+        if !fine { continue }
+        pure[at] = true
+        if row.op is .Uniform | .UniformArray | .Param | .LoopIndex { continue }
+        for v in operands { h = (h ^ v.to_u64()) * 0x9e3779b97f4a7c15 }
+        let probe = (h >> 20) & (size - 1)
+        while table[probe] != 0 {
+            let other = b.ids[table[probe].to_u64()]
+            if g.equal(b, row, g.rows[other.to_u64()]) { b.same[at] = table[probe]; break }
+            probe = (probe + 1) & (size - 1)
+        }
+        if table[probe] == 0 { table[probe] = at.to_u32() }
+    }
+}
+priv fn Graph.equal(g: Graph, b: Builder, p: Row, q: Row) -> bool {
+    if p.op != q.op || p.type != q.type || p.flags != q.flags { return false }
+    if p.op == Op.Const {
+        for i: u64 in 0..type_length(p.type).to_u64() { if g.values[p.a.to_u64() + i].to_bits() != g.values[q.a.to_u64() + i].to_bits() { return false } }
+        return true
+    }
+    let reads = p.reads()
+    if reads & 16 != 0 {
+        if p.c != q.c { return false }
+        for i: u32 in 0..p.c {
+            if b.same[g.number(g.links[(p.b + i).to_u64()])] != b.same[g.number(g.links[(q.b + i).to_u64()])] { return false }
+        }
+        return true
+    }
+    let left = [p.a, p.b, p.c, p.d]
+    let right = [q.a, q.b, q.c, q.d]
+    for i: u64 in 0..4 {
+        let equal = if reads & (1 << i.to_u32()) != 0 { b.same[g.number(left[i])] == b.same[g.number(right[i])] } else { left[i] == right[i] }
+        if !equal { return false }
+    }
+    true
+}
+
+// ---------- expressions ----------
+priv fn Scope.line(mut s: Scope, text: str) {
+    for i: u64 in 0..s.open.len() { s.text.push_str("\t") }
+    s.text.push_str(text)
+    s.text.push_str("\n")
+}
+priv fn Scope.enter(mut s: Scope, text: str) {
+    s.line(text)
+    s.braces += 1
+    s.open.push(s.braces)
+}
+priv fn Scope.leave(mut s: Scope, text: str) {
+    let _ = s.open.pop() ?? 0
+    s.line(text)
+}
+priv fn Scope.has(s: Scope, n: u64) -> bool { s.home[n] != 0 && s.open.contains(s.home[n]) }
+// Names the value, so that every later use in these braces reads it.
+priv fn Scope.keep(mut s: Scope, n: u64, word: str, text: str) -> str {
+    s.line("$word t$n = $text;")
+    s.home[n] = s.open[s.open.len() - 1]
+    "t$n"
+}
+priv fn Scope.set(mut s: Scope, n: u64, type: u32, value: str) {
+    if !s.declared[n] { s.variables.push_str("\tvar v$n : ${wgslType(type)};\n") }
+    s.declared[n] = true
+    s.line("v$n = $value;")
+}
+
+priv fn Graph.constant_text(g: Graph, mut b: Builder, row: Row, want: u32) -> str {
+    let at = row.a.to_u64()
+    let n = type_length(row.type).to_u64()
+    for i: u64 in 0..n {
+        // The largest f32. WGSL refuses a larger constant.
+        if !(std.f64.abs(g.values[at + i]) <= 3.4028234663852886e38) { b.fail("${type_name(row.type)}(): a constant is not a finite number"); return "0.0" }
+    }
+    let c = component(row.type)
+    let to = if n == 1 && want != 0 && shape(want) == 1 && c != 3 { component(want) } else { c }
+    for i: u64 in 0..n {
+        let x = std.f64.trunc(g.values[at + i])
+        if to == 1 && (x < -2147483648.0 || x > 2147483647.0) || to == 2 && x > 4294967295.0 {
+            b.fail("${type_name(vector(to, 1))}(): the constant $x is too large")
+            return "0"
+        }
+    }
+    if n == 1 {
+        let x = if c == 1 { std.f64.trunc(g.values[at]) } else if c == 2 { std.f64.max(std.f64.trunc(g.values[at]), 0.0) } else { g.values[at] }
+        // A number goes out in the type that its reader wants.
+        if want != 0 && shape(want) == 1 && c != 3 && component(want) != 3 { return number(component(want), x) }
+        return format(number(c, x), row.type, want)
+    }
+    let text = wgslType(row.type)
+    text.push("(")
+    for i: u64 in 0..n {
+        if i > 0 { text.push(", ") }
+        text.push(number(c, g.values[at + i]))
+    }
+    text.push(")")
+    format(text, row.type, want)
+}
+
+// True for an operation that has no `let` in these braces yet.
+priv fn Graph.waits(g: Graph, b: Builder, s: Scope, node: u32) -> bool {
+    let n = b.same[g.number(node)].to_u64()
+    let row = g.rows[b.ids[n].to_u64()]
+    row.op is .Operator | .Math | .Join | .Array | .Struct | .Convert | .Texture | .Compare | .Select | .Rotate && row.flags & ASSIGNED == 0 && !s.has(n)
+}
+// Writes the operands of an operation in reading order with its own stack: a long chain would overflow the Wasm stack.
+priv fn Graph.settle(g: Graph, mut b: Builder, mut s: Scope, root: u32) {
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let top = stack[stack.len() - 1]
+        let row = g.rows[b.ids[b.same[g.number(top)].to_u64()].to_u64()]
+        // A `select` always reads its condition, and then one branch.
+        let reads = if row.op == Op.Select { 1 } else { row.reads() }
+        let operands: Vec<u32> = []
+        if reads & 1 != 0 { operands.push(row.a) }
+        if reads & 2 != 0 { operands.push(row.b) }
+        if reads & 4 != 0 { operands.push(row.c) }
+        if reads & 8 != 0 { operands.push(row.d) }
+        if reads & 16 != 0 { for i: u32 in 0..row.c { operands.push(g.links[(row.b + i).to_u64()]) } }
+        let next: u32 = 0
+        for operand in operands {
+            let child = operand
+            while child != 0 && g.rows[child.to_u64()].op == Op.Split { child = g.rows[child.to_u64()].a }
+            if child == 0 { continue }
+            if g.waits(b, s, child) { next = child; break }
+            // Code of a call or a branch can change what the next operands read.
+            if g.rows[child.to_u64()].op is .Flow | .Call | .Varying | .Element | .Member { break }
+        }
+        if next != 0 { stack.push(next); continue }
+        let _ = stack.pop() ?? 0
+        if stack.len() > 0 { let _ = g.expression(mut b, mut s, top, 0) }
+    }
+}
+
+// The text of a node in the wanted type. Work goes to `s` as one `let` for each operation.
+priv fn Graph.expression(g: Graph, mut b: Builder, mut s: Scope, node: u32, want: u32) -> str {
+    let n = b.same[g.number(node)].to_u64()
+    if n == 0 { return "0" }
+    let type = b.types[n]
+    let id = b.ids[n]
+    let row = g.rows[id.to_u64()]
+    if row.op == Op.Const && row.flags & ASSIGNED == 0 { return g.constant_text(mut b, row, want) }
+    if g.waits(b, s, node) { g.settle(mut b, mut s, node) }
+    let text = if s.has(n) && row.op != Op.Flow { "t$n" } else if row.op == Op.Var || row.flags & ASSIGNED != 0 {
+        if !s.ready[n] {
+            if s.function != 0 { b.fail("a function with a layout reads a variable of its caller. Pass it as an input") }
+            g.declare(mut b, mut s, id)
+        }
+        "v$n"
+    } else { g.operation_text(mut b, mut s, id, n, type) }
+    format(text, type, want)
+}
+
+// The uniforms of a group. Objects of one draw can have different materials.
+priv fn Builder.group_text(mut b: Builder, group: u32, stage: u32) -> str {
+    if group != MATERIAL || b.rows & MATERIALS == 0 { return "g$group" }
+    if stage == FRAGMENT { b.material_in_fragment = true }
+    "g$group[material]"
+}
+
+// The answer to Op.When: what r188 reads from its builder while it generates code.
+priv fn Graph.holds(g: Graph, stage: u32, row: Row) -> bool {
+    if g.pick(row) is .Some(only) { return only == row.b }
+    if row.a == VERTEX_STAGE { return stage == VERTEX }
+    if row.a == HAS_ATTRIBUTE { return g.has_attribute(row.d) }
+    if row.a == BACK_SIDE { return g.cache.side == 1 }
+    if row.a == DOUBLE_SIDE { return g.cache.side == 2 }
+    if row.a == ORTHOGRAPHIC { return g.cache.orthographic }
+    if row.a == LOGARITHMIC { return g.cache.logarithmic }
+    if row.a == MOVED_FRAGMENT { return stage == FRAGMENT && g.cache.moved }
+    false
+}
+
+// Gives a variable its first value.
+priv fn Graph.declare(g: Graph, mut b: Builder, mut s: Scope, id: u32) {
+    let n = g.number(id)
+    let row = g.rows[id.to_u64()]
+    let type = b.types[n]
+    let value = if row.op == Op.Var { g.expression(mut b, mut s, row.a, type) }
+        else if row.op == Op.Const { g.constant_text(mut b, row, type) }
+        else { g.operation_text(mut b, mut s, id, n, type) }
+    s.set(n, type, value)
+    s.ready[n] = true
+    s.home[n] = 0
+}
+
+priv fn Graph.operation_text(g: Graph, mut b: Builder, mut s: Scope, id: u32, n: u64, type: u32) -> str {
+    let row = g.rows[id.to_u64()]
+    let a = g.type_of(b, row.a)
+    match row.op {
+        .Uniform => {
+            if b.rows & ROWS != 0 && (id == modelWorldMatrix.id || id == modelNormalMatrix.id) {
+                if s.stage == FRAGMENT { b.row_in_fragment = true }
+                return if b.rows & SKINNED != 0 { "${wgslType(type)}(${if type == MAT4 { "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1" } else { "1,0,0,0,1,0,0,0,1" }})" }
+                    else if type == MAT4 { "objects[row].matrix" } else { "normalMatrix(objects[row].matrix)" }
+            }
+            let slot = g.uniform_slot(id)
+            b.used[row.c.to_u64()] |= s.stage
+            let text = "${b.group_text(row.c, s.stage)}.m$slot"
+            if component(type) == 3 && is_plain(type) { format(text, stored(type), type) } else { text }
+        }
+        .UniformArray => {
+            b.used[row.c.to_u64()] |= s.stage
+            "${b.group_text(row.c, s.stage)}.m${g.uniform_slot(id)}"
+        }
+        .Param => "a${row.a}"
+        .LoopIndex => "n$n"
+        .Attribute => {
+            let have = g.attribute_type(row)
+            if have == 0 { return format("0.0", FLOAT, type) }
+            if s.function != 0 { b.fail("attribute(): a function with a layout cannot read \"${g.names[row.a.to_u64()]}\". Pass it as an input") }
+            if s.stage == COMPUTE { b.fail("attribute(): a compute shader has no \"${g.names[row.a.to_u64()]}\"") }
+            if s.stage == FRAGMENT { return b.carry(n) }
+            let at: Option<u64> = .None
+            for i: u64 in 0..b.inputs.len() { if b.inputs[i].name == row.a { at = .Some(i) } }
+            let index = at ?? b.inputs.len()
+            if at is .None { b.inputs.push(AttributeType { name: row.a, type: have }) }
+            // ponytail: r188 morphs the vertex color of the material but not attribute("color"). Split them when an app needs the plain one.
+            if b.rows & MORPHED != 0 && g.names[row.a.to_u64()] == "color" && have is VEC3 | VEC4 {
+                return format(if have == VEC4 { "morphColor(in$index)" } else { "morphColor(vec4<f32>(in$index, 1.0)).xyz" }, have, type)
+            }
+            format("in$index", have, type)
+        }
+        .Builtin => {
+            let word = g.names[row.a.to_u64()]
+            if word == "frag_coord" {
+                if s.function != 0 { b.fail("$word: a function with a layout cannot read it. Pass it as an input") }
+                if s.stage != FRAGMENT { b.fail("$word: only a fragment shader has it"); return "0" }
+                b.frag_coord = true
+                return "fragCoord"
+            }
+            if word == "clip_space" {
+                // r188 Position.js: the clip position of the vertex, and a zero vec4 outside the fragment stage.
+                if s.function != 0 { b.fail("$word: a function with a layout cannot read it. Pass it as an input") }
+                if s.stage != FRAGMENT { return "${wgslType(VEC4)}()" }
+                return b.carry(n)
+            }
+            if word == "object_id" {
+                if s.function != 0 { b.fail("range(): a function with a layout cannot read it. Pass it as an input") }
+                if s.stage == COMPUTE { return "0u" }
+                if s.stage == FRAGMENT { b.row_in_fragment = true }
+                return "row"
+            }
+            if word == "front_facing" {
+                if s.function != 0 { b.fail("$word: a function with a layout cannot read it. Pass it as an input") }
+                // r188 FrontFacingNode.generate: a vertex or compute stage has front faces, a BackSide material
+                // draws only back faces, and the other sides read the fragment builtin.
+                if s.stage != FRAGMENT { return "true" }
+                if g.cache.side == 1 { return "false" }
+                b.front_facing = true
+                return "frontFacing"
+            }
+            // The vertex inputs of place_instance.
+            if word is "skin_joints" | "skin_weights" | "instance_place" | "morph_place" | "place_turn" {
+                if s.stage != VERTEX || s.function != 0 { b.fail("$word: only the vertex shader of a mesh has it"); return "0" }
+                return if word == "morph_place" { "morphPlace" } else if word == "place_turn" { "turn" } else if word == "skin_joints" { "joints" } else if word == "skin_weights" { "weights" } else { instance_matrix(b.rows & PROJECTIVE != 0) }
+            }
+            let name = g.names[row.a.to_u64()].clone()
+            if s.function != 0 { b.fail("$name: a function with a layout cannot read it. Pass it as an input") }
+            if s.stage == FRAGMENT { return b.carry(n) }
+            if name == "meshlet_fade" {
+                s.line("let coverage = f32((rowIn >> 20u) & 63u) / 63.0;")
+                return "select(select(coverage - 1.0, coverage, (rowIn & 67108864u) != 0u), 1.0, coverage == 0.0)"
+            }
+            if name == "meshlet_color" {
+                s.line("let cluster = (indexBase - geometry[objects[row].info.z + 4u]) / 196u;")
+                s.line("var h = (cluster + objects[row].info.x * 7919u) * 747796405u + 289559509u;")
+                s.line("h = ((h >> 16u) ^ h) * 277803737u;")
+                s.line("h = (h >> 16u) ^ h;")
+                return "(vec3f(vec3u(h, h >> 8u, h >> 16u) & vec3u(255u)) / 255.0 * 0.8 + 0.2)"
+            }
+            // Meshes of one batch are instances for the GPU only.
+            if b.rows & (ROWS | SINGLE) == ROWS && name == "instance_index" { return "0u" }
+            if b.rows & PULLED != 0 && name == "vertex_index" { return "vertex" }
+            if s.stage == COMPUTE {
+                if name == "instance_index" { return b.index_text() }
+                if name == "global_id" { return "invocation" }
+                if name is "local_id" | "workgroup_id" | "num_workgroups" | "subgroup_size" | "invocation_local_index"
+                    | "subgroup_invocation_id" | "subgroup_id" {
+                    if !b.builtins.contains(row.a) { b.builtins.push(row.a) }
+                    if name is "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" { b.subgroups = true }
+                    let text = "subgroupSize"
+                    if name == "local_id" { text = "localInvocation" } else if name == "workgroup_id" { text = "workgroupId" }
+                    else if name == "num_workgroups" { text = "numWorkgroups" } else if name == "invocation_local_index" { text = "invocationLocalIndex" }
+                    else if name == "subgroup_invocation_id" { text = "invocationSubgroupIndex" } else if name == "subgroup_id" { text = "subgroupIndex" }
+                    return text
+                }
+                b.fail("${if name == "vertex_index" { "vertexIndex" } else { name }}: a compute shader has none")
+                return "0u"
+            }
+            if !b.builtins.contains(row.a) { b.builtins.push(row.a) }
+            name
+        }
+        .Varying => {
+            if s.stage == FRAGMENT {
+                if s.function != 0 { b.fail("varying(): a function with a layout cannot read it. Pass it as an input") }
+                return b.carry(n)
+            }
+            if !s.ready[n] {
+                // The value of this moment, as r188 does. Code outside of these braces computes it again.
+                let value = g.expression(mut b, mut s, row.a, type)
+                s.set(n, type, value)
+                s.ready[n] = s.open.len() == 1
+            }
+            "v$n"
+        }
+        .Property => {
+            let name = if row.a == 0 { "p$n" } else { "q${row.a}" }
+            let key = if row.a == 0 { n.to_u32() } else { row.a | 0x80000000 }
+            if !b.properties.contains(key) {
+                b.properties.push(key)
+                b.globals.push_str("var<private> $name : ${wgslType(type)};\n")
+            }
+            name
+        }
+        .Split => {
+            let last: u32 = 0
+            let whole = true
+            let count = row.b >> 8
+            let part = ""
+            for i: u32 in 0..count {
+                let c = row.b >> (2 * i) & 3
+                last = std.num.max(last, c + 1)
+                if c != i { whole = false }
+                part.push(match c { 0 => "x", 1 => "y", 2 => "z", _ => "w" })
+            }
+            if shape(a) == 1 { return g.expression(mut b, mut s, row.a, type) }
+            let source = if last > shape(a) { s.keep(n, "let", g.expression(mut b, mut s, row.a, vector(component(a), last))) } else { g.expression(mut b, mut s, row.a, 0) }
+            if last > shape(a) { s.home[n] = 0 }
+            if whole && count == std.num.max(shape(a), last) { source } else { "$source.$part" }
+        }
+        .Element => {
+            let index = g.type_of(b, row.b)
+            let i = g.expression(mut b, mut s, row.b, if shape(index) == 1 && (component(index) == 1 || component(index) == 2) { index } else { UINT })
+            let source = g.place(mut b, mut s, row.a)
+            let text = "$source[$i]"
+            if g.rows[row.a.to_u64()].op == Op.UniformArray { format(text, stored(padded(type)), type) } else { text }
+        }
+        // The buffer, for an index or a call with a pointer.
+        .Storage => {
+            let slot = g.storage_slot(row).to_u64()
+            while b.storage_stages.len() <= slot { b.storage_stages.push(0) }
+            b.storage_stages[slot] |= s.stage
+            if s.stage == VERTEX && row.c & 1 != 0 { b.fail("storage(): a vertex shader cannot read an atomic buffer") }
+            "s$slot"
+        }
+        .Workgroup => {
+            if s.stage != COMPUTE { b.fail("workgroupArray(): only a compute shader has workgroup memory") }
+            "w${g.workgroup_slot(row)}"
+        }
+        .Member => {
+            let s_type = g.structs[(a - STRUCT).to_u64()]
+            let index: u64 = 0
+            for i: u64 in 0..s_type.names.len() { if s_type.names[i] == row.b { index = i } }
+            "${g.expression(mut b, mut s, row.a, 0)}.m$index"
+        }
+        .Flow => {
+            if !s.has(n) { g.run(mut b, mut s, id) }
+            g.expression(mut b, mut s, row.b, 0)
+        }
+        _ => {
+            // textureStore() is a statement. As the last line of a Fn it is also its result, without a value.
+            if row.op == Op.Texture && row.flags & IMAGE != 0 && row.d != 0 { return "" }
+            let whole = is_array(type) || is_matrix(type)
+            let value = g.value_text(mut b, mut s, row, type)
+            // Only a variable takes a computed index.
+            s.keep(n, if whole { "var" } else { "let" }, value)
+        }
+    }
+}
+// Text that accepts an index.
+priv fn Graph.place(g: Graph, mut b: Builder, mut s: Scope, id: u32) -> str {
+    let row = g.rows[id.to_u64()]
+    if row.op == Op.Param && type_length(row.type) > 4 {
+        let n = g.number(id)
+        if s.has(n) { "t$n" } else { s.keep(n, "var", "a${row.a}") }
+    } else { g.expression(mut b, mut s, id, 0) }
+}
+
+priv fn axis_text(order: str, at: u64, x: str, y: str, z: str) -> str {
+    if at >= order.len() { return z.clone() }
+    let letter = order[at..at + 1]
+    if letter == "X" { x.clone() } else if letter == "Y" { y.clone() } else { z.clone() }
+}
+priv fn Graph.value_text(g: Graph, mut b: Builder, mut s: Scope, row: Row, type: u32) -> str {
+    let a = g.type_of(b, row.a)
+    match row.op {
+        .Snippet => g.names[row.d.to_u64()].clone()
+        .Operator => {
+            let second = g.type_of(b, row.b)
+            let op = row.d
+            let left = type
+            let right = type
+            if op >= EQUAL && op <= GREATER_EQUAL {
+                left = with_component(if shape(second) > shape(a) { second } else { a }, g.promoted(b, [row.a, row.b]))
+                right = left
+            } else if op == SHIFT_LEFT || op == SHIFT_RIGHT { right = with_component(type, 2) }
+            else if is_matrix(a) { left = a; right = if is_matrix(second) { second } else if shape(second) == 1 { FLOAT } else { type } }
+            else if is_matrix(second) { left = if shape(a) == 1 { FLOAT } else { type }; right = second }
+            let x = g.expression(mut b, mut s, row.a, left)
+            if op == NOT || op == BIT_NOT { return "${SYMBOLS[op.to_u64()]}$x" }
+            let y = g.expression(mut b, mut s, row.b, right)
+            if op == MOD && component(type) == 0 { return "$x - $y * floor($x / $y)" }
+            if op == XOR { return "$x != $y" }
+            // WGSL has no division of a matrix.
+            if op == DIV && is_matrix(a) { return "$x * (1.0 / $y)" }
+            "$x ${SYMBOLS[op.to_u64()]} $y"
+        }
+        .Math => {
+            let method = g.names[row.d.to_u64()].clone()
+            if method == "bitcast" {
+                let input = g.type_of(b, row.a)
+                return "bitcast<${wgslType(type)}>(${g.expression(mut b, mut s, row.a, input)})"
+            }
+            if method == "floatBitsToInt" || method == "floatBitsToUint" || method == "intBitsToFloat" || method == "uintBitsToFloat" {
+                let comp: u32 = if method == "intBitsToFloat" || method == "uintBitsToFloat" { 0 }
+                    else if method == "floatBitsToInt" { 1 } else { 2 }
+                let input: u32 = if method == "uintBitsToFloat" { 2 } else if method == "intBitsToFloat" { 1 } else { 0 }
+                let from = g.type_of(b, row.a)
+                return "bitcast<${wgslType(type)}>(${g.expression(mut b, mut s, row.a, with_component(from, input))})"
+            }
+            if method == "inverse" {
+                let helper = if type == MAT2 { b.inverses |= 1; "tsl_inverse_mat2" }
+                    else if type == MAT3 { b.inverses |= 2; "tsl_inverse_mat3" }
+                    else { b.inverses |= 4; "tsl_inverse_mat4" }
+                return "$helper(${g.expression(mut b, mut s, row.a, type)})"
+            }
+            if method == "transformDirection" {
+                let second = g.type_of(b, row.b)
+                let mat = if is_matrix(a) { row.a } else { row.b }
+                let dir = if is_matrix(a) { row.b } else { row.a }
+                let m = g.expression(mut b, mut s, mat, if is_matrix(a) { a } else { second })
+                let d = g.expression(mut b, mut s, dir, VEC3)
+                let n = shape(if is_matrix(a) { a } else { second }) - 3
+                if n == 4 { return "normalize(($m * vec4<f32>(vec3<f32>($d), 0.0)).xyz)" }
+                if n == 2 { return "normalize(vec3<f32>($m * vec2<f32>(($d).xy), 0.0))" }
+                return "normalize($m * vec3<f32>($d))"
+            }
+            if (method == "dpdx" || method == "dpdy" || method == "fwidth") && s.stage != FRAGMENT {
+                b.fail("$method(): only a fragment shader has derivatives")
+                return "0.0"
+            }
+            let input = if method == "cross" { VEC3 } else { g.input_type(b, row) }
+            if method == "mix" && row.c != 0 {
+                let thirdNode = g.type_of(b, row.c)
+                if shape(thirdNode) > 1 && component(thirdNode) == 3 {
+                    let x = g.expression(mut b, mut s, row.a, input)
+                    let y = g.expression(mut b, mut s, row.b, input)
+                    let cond = g.expression(mut b, mut s, row.c, with_component(input, 3))
+                    return "select($x, $y, $cond)"
+                }
+            }
+            let call = if method == "atan" && row.b != 0 { "atan2" } else { method }
+            let text = "$call(${g.expression(mut b, mut s, row.a, input)}"
+            if row.b != 0 { text.push(", "); text.push(g.expression(mut b, mut s, row.b, input)) }
+            if row.c != 0 {
+                let thirdNode = g.type_of(b, row.c)
+                let third = if (method == "mix" || method == "refract") && shape(thirdNode) == 1 { FLOAT } else { input }
+                text.push(", ")
+                text.push(g.expression(mut b, mut s, row.c, third))
+            }
+            text.push(")")
+            text
+        }
+        .Overload => g.expression(mut b, mut s, g.overloaded(b, row), type)
+        // r188 RotateNode: a vec2 position turns by the 2x2 sine and cosine matrix that rotateUV uses;
+        // a vec3 position by the three Euler matrices of the order.
+        .Rotate => {
+            if type == VEC2 {
+                let p = g.expression(mut b, mut s, row.a, VEC2)
+                let r = g.expression(mut b, mut s, row.b, FLOAT)
+                return "mat2x2<f32>(cos($r), sin($r), -sin($r), cos($r)) * $p"
+            }
+            let p = g.expression(mut b, mut s, row.a, VEC3)
+            let r = g.expression(mut b, mut s, row.b, VEC3)
+            let x = "mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, cos(($r).x), sin(($r).x), 0.0), vec4<f32>(0.0, -sin(($r).x), cos(($r).x), 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0))"
+            let y = "mat4x4<f32>(vec4<f32>(cos(($r).y), 0.0, -sin(($r).y), 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(sin(($r).y), 0.0, cos(($r).y), 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0))"
+            let z = "mat4x4<f32>(vec4<f32>(cos(($r).z), sin(($r).z), 0.0, 0.0), vec4<f32>(-sin(($r).z), cos(($r).z), 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0))"
+            let order = g.names[row.d.to_u64()].clone()
+            let m0 = axis_text(order, 0, x, y, z)
+            let m1 = axis_text(order, 1, x, y, z)
+            let m2 = axis_text(order, 2, x, y, z)
+            "($m0 * $m1 * $m2 * vec4<f32>($p, 1.0)).xyz"
+        }
+        .Convert => {
+            let a = g.type_of(b, row.a)
+            let fine = is_plain(a) && is_plain(row.type) || is_matrix(a) && is_matrix(row.type) && a >= row.type
+            if !fine { b.fail("${type_name(row.type)}(): cannot convert ${type_name(a)}") }
+            g.expression(mut b, mut s, row.a, type)
+        }
+        .Join | .Array | .Struct => {
+            let text = "${wgslType(type)}("
+            for i: u32 in 0..row.c {
+                let part = g.links[(row.b + i).to_u64()]
+                let want = if is_array(type) { type & 0xffff } else if is_struct(type) { g.structs[row.a.to_u64()].types[i.to_u64()] }
+                    else if is_matrix(type) { with_component(g.type_of(b, part), 0) } else { with_component(g.type_of(b, part), component(type)) }
+                if i > 0 { text.push(", ") }
+                text.push(g.expression(mut b, mut s, part, want))
+            }
+            if is_struct(type) {
+                let types = g.structs[row.a.to_u64()].types.clone()
+                for i: u64 in row.c.to_u64()..types.len() {
+                    if i > 0 { text.push(", ") }
+                    text.push("${wgslType(types[i])}()")
+                }
+            }
+            text.push(")")
+            text
+        }
+        .When => g.expression(mut b, mut s, if g.holds(s.stage, row) { row.b } else { row.c }, type)
+        .Select => {
+            if shape(a) > 1 || row.d == 1 {
+                // Vector conditions and uniform flow evaluate both values.
+                let no = if row.c == 0 { "${wgslType(type)}()" } else { g.expression(mut b, mut s, row.c, type) }
+                let chosen = g.expression(mut b, mut s, row.a, if shape(a) == 1 { BOOL } else { with_component(type, 3) })
+                let yes = g.expression(mut b, mut s, row.b, type)
+                return "select($no, $yes, $chosen)"
+            }
+            // Only the code of the selected value runs. It can discard the pixel or write a variable.
+            let chosen = g.expression(mut b, mut s, row.a, BOOL)
+            s.braces += 1
+            let name = "c${s.braces}"
+            s.line("var $name : ${wgslType(type)};")
+            s.enter("if ($chosen) {")
+            let yes = g.expression(mut b, mut s, row.b, type)
+            s.line("$name = $yes;")
+            if row.c != 0 {
+                s.leave("} else {")
+                s.braces += 1
+                s.open.push(s.braces)
+                let no = g.expression(mut b, mut s, row.c, type)
+                s.line("$name = $no;")
+            }
+            s.leave("}")
+            name
+        }
+        .Texture => {
+            let text = g.texel_text(mut b, mut s, row)
+            let width = g.sourceWidth(row.a)
+            if row.type != 0 || width == 4 || g.depthSource(row.a) != 0 || row.flags & IMAGE != 0 && row.d != 0 { text } else { "$text.${if width == 1 { "x" } else if width == 2 { "xy" } else { "xyz" }}" }
+        }
+        .Compare => {
+            let slot = g.texture_slot(row.a)
+            while b.texture_stages.len() <= slot.to_u64() { b.texture_stages.push(0) }
+            b.texture_stages[slot.to_u64()] |= s.stage
+            // Without a depth to compare, it reads a layer of a color array.
+            let color = row.d == 0
+            if color { if !b.arrays.contains(slot) { b.arrays.push(slot) } } else if !b.depths.contains(slot) { b.depths.push(slot) }
+            let at = g.expression(mut b, mut s, row.b, VEC2)
+            let layer = g.expression(mut b, mut s, row.c, INT)
+            if color && row.flags & LAYER != 0 && s.stage == FRAGMENT { return "textureSample(x$slot, y$slot, $at, $layer)" }
+            if color { return "textureSampleLevel(x$slot, y$slot, $at, $layer, 0.0)" }
+            "textureSampleCompareLevel(x$slot, y$slot, $at, $layer, ${g.expression(mut b, mut s, row.d, FLOAT)})"
+        }
+        .Call => {
+            g.function(mut b, row.a, s.stage)
+            let f = g.rows[row.a.to_u64()]
+            let text = if f.op == Op.Raw { "${g.names[f.a.to_u64()]}(" } else { "fn${g.number(row.a)}${suffix(s.stage)}(" }
+            for i: u32 in 0..row.c {
+                if i > 0 { text.push(", ") }
+                let arg = g.links[(row.b + i).to_u64()]
+                let want = g.rows[(row.a + 1 + i).to_u64()].type
+                if f.op == Op.Raw && (want == NATIVE_TEXTURE || want == NATIVE_SAMPLER) {
+                    let source = g.rows[arg.to_u64()]
+                    if source.op != Op.Texture { b.fail("call(): argument $i is not a texture"); return "0.0" }
+                    let slot = g.texture_slot(source.a)
+                    while b.texture_stages.len() <= slot.to_u64() { b.texture_stages.push(0) }
+                    b.texture_stages[slot.to_u64()] |= s.stage
+                    text.push(if want == NATIVE_TEXTURE { "x$slot" } else { "y$slot" })
+                    continue
+                }
+                text.push(g.expression(mut b, mut s, arg, want))
+            }
+            text.push(")")
+            text
+        }
+        // A pointer argument takes the place of the value: atomicAdd(&s0[i], 1u).
+        .Atomic => {
+            let name = g.names[row.d.to_u64()].clone()
+            g.writable(mut b, s, row.a, name)
+            let pointer = g.expression(mut b, mut s, row.a, 0)
+            if row.b == 0 { return "$name(&$pointer)" }
+            // The value of an atomic has the type of its pointer.
+            let t = if type != 0 { type } else { a }
+            "$name(&$pointer, ${g.expression(mut b, mut s, row.b, t)})"
+        }
+        .Subgroup => {
+            b.subgroups = true
+            let name = g.names[row.d.to_u64()].clone()
+            if row.a == 0 { return "$name()" }
+            let text = "$name(${g.expression(mut b, mut s, row.a, a)}"
+            if row.b != 0 {
+                // r188 SubgroupFunctionNode: the shuffle mask is uint, the shuffle id is int.
+                let bwant = if name == "subgroupShuffleXor" || name == "subgroupShuffleUp" || name == "subgroupShuffleDown" { UINT }
+                    else if name == "subgroupBroadcast" || name == "subgroupShuffle" || name == "quadBroadcast" {
+                        let bt = g.type_of(b, row.b)
+                        if bt == FLOAT { INT } else { bt }
+                    } else { a }
+                text.push(", ${g.expression(mut b, mut s, row.b, bwant)}")
+            }
+            text.push(")")
+            text
+        }
+        _ => { b.fail("${g.operation(row)} is not a value"); "0.0" }
+    }
+}
+// The text of a texture row, before the components that the format has not.
+priv fn Graph.texel_text(g: Graph, mut b: Builder, mut s: Scope, row: Row) -> str {
+    let slot = g.texture_slot(row.a)
+    while b.texture_stages.len() <= slot.to_u64() { b.texture_stages.push(0) }
+    b.texture_stages[slot.to_u64()] |= s.stage
+    if row.type != 0 { return if g.depthSource(row.a) == 2 || g.imageSource(row.a) { "textureDimensions(x$slot)" } else { "textureDimensions(x$slot, ${if row.c != 0 { g.expression(mut b, mut s, row.c, INT) } else { "0" }})" } }
+    if row.b == 0 { b.fail("texture(): needs coordinates") }
+    if row.flags & IMAGE != 0 {
+        let place = g.expression(mut b, mut s, row.b, vector(if row.d != 0 { 2 } else { 1 }, if g.volumeSource(row.a) { 3 } else { 2 }))
+        if row.d != 0 { return "textureStore(x$slot, $place, ${g.expression(mut b, mut s, row.d, VEC4)})" }
+        return "textureLoad(x$slot, $place)"
+    }
+    if g.imageSource(row.a) { b.fail("texture(): one shader cannot sample a texture and use it as a storage texture") }
+    if row.flags & LOAD != 0 {
+        if g.cubeSource(row.a) { b.fail("textureLoad(): a cube texture has no texels by number") }
+        let texel = g.expression(mut b, mut s, row.b, vector(1, if g.volumeSource(row.a) { 3 } else { 2 }))
+        return "textureLoad(x$slot, $texel, ${if row.c != 0 && g.depthSource(row.a) != 2 { g.expression(mut b, mut s, row.c, INT) } else { "0" }})"
+    }
+    let cube = g.cubeSource(row.a)
+    let at = g.expression(mut b, mut s, row.b, if cube || g.volumeSource(row.a) { VEC3 } else { VEC2 })
+    // r188 CubeTextureNode.setupUV: a cube texture has a left-handed space.
+    if cube { at = "($at * vec3<f32>(-1.0, 1.0, 1.0))" }
+    if row.flags & GATHER != 0 {
+        // r188 WGSLNodeBuilder.generateTextureGather and generateTextureGatherCompare.
+        let offset = if row.d != 0 { ", ${g.expression(mut b, mut s, row.d, vector(1, 2))}" } else { "" }
+        if g.depthSource(row.a) != 0 {
+            if row.flags & COMPARE != 0 { return "textureGatherCompare(x$slot, y$slot, $at, ${g.expression(mut b, mut s, row.c, FLOAT)}$offset)" }
+            return "textureGather(x$slot, y$slot, $at$offset)"
+        }
+        let channel = if row.c != 0 { g.expression(mut b, mut s, row.c, INT) } else { "0" }
+        return "textureGather($channel, x$slot, y$slot, $at$offset)"
+    }
+    if row.flags & COMPARE != 0 {
+        // r188 WGSLNodeBuilder.generateTextureCompare: a depth texture compared with a reference value.
+        if s.stage != FRAGMENT { b.fail("compare(): a depth texture only compares in the fragment stage"); return "0.0" }
+        let offset = if row.d != 0 { ", ${g.expression(mut b, mut s, row.d, vector(1, 2))}" } else { "" }
+        return "textureSampleCompare(x$slot, y$slot, $at, ${g.expression(mut b, mut s, row.c, FLOAT)}$offset)"
+    }
+    let deep = g.depthSource(row.a)
+    if deep != 0 || row.flags & GRAD == 0 && row.d == 0 && g.texelSource(row.a) {
+        // The nearest texel, with the wrapping of ClampToEdgeWrapping.
+        if deep == 2 { return "textureLoad(x$slot, vec2<i32>(clamp($at, vec2<f32>(0.0), vec2<f32>(0.99999994)) * vec2<f32>(textureDimensions(x$slot))), 0)" }
+        let level = if row.c != 0 { g.expression(mut b, mut s, row.c, INT) } else { "0" }
+        return "textureLoad(x$slot, vec2<i32>(clamp($at, vec2<f32>(0.0), vec2<f32>(0.99999994)) * vec2<f32>(textureDimensions(x$slot, $level))), $level)"
+    }
+    if row.flags & GRAD != 0 {
+        let size = if cube || g.volumeSource(row.a) { VEC3 } else { VEC2 }
+        return "textureSampleGrad(x$slot, y$slot, $at, ${g.expression(mut b, mut s, row.c, size)}, ${g.expression(mut b, mut s, row.d, size)})"
+    }
+    let offset = if row.flags & OFFSET != 0 && row.d != 0 { ", ${g.expression(mut b, mut s, row.d, vector(1, 2))}" } else { "" }
+    if row.c != 0 { return "textureSampleLevel(x$slot, y$slot, $at, ${g.expression(mut b, mut s, row.c, FLOAT)}$offset)" }
+    if s.stage != FRAGMENT { return "textureSampleLevel(x$slot, y$slot, $at, 0.0$offset)" }
+    if row.d != 0 && row.flags & OFFSET == 0 { return "textureSampleBias(x$slot, y$slot, $at, ${g.expression(mut b, mut s, row.d, FLOAT)})" }
+    "textureSample(x$slot, y$slot, $at$offset)"
+}
+priv fn Builder.carry(mut b: Builder, n: u64) -> str {
+    if !b.varyings.contains(n.to_u32()) { b.varyings.push(n.to_u32()) }
+    "w$n"
+}
+// r188 WGSLNodeBuilder: instanceIndex in a compute shader is the flattened global invocation id.
+priv fn Builder.index_text(b: Builder) -> str {
+    // The parentheses keep an operator on the whole index, as in instanceIndex.mod(2).
+    "(invocation.x + invocation.y * (${b.workgroup[0]}u * numWorkgroups.x) + invocation.z * (${b.workgroup[0]}u * numWorkgroups.x) * (${b.workgroup[1]}u * numWorkgroups.y))"
+}
+priv fn Graph.storage_slot(g: Graph, row: Row) -> u32 {
+    for i: u64 in 0..g.cache.storages.len() { if g.rows[g.cache.storages[i].to_u64()].a == row.a { return i.to_u32() } }
+    0
+}
+priv fn Graph.workgroup_slot(g: Graph, row: Row) -> u32 {
+    for i: u64 in 0..g.cache.workgroups.len() { if g.rows[g.cache.workgroups[i].to_u64()].a == row.a { return i.to_u32() } }
+    0
+}
+priv fn Graph.uniform_slot(g: Graph, id: u32) -> u64 {
+    for i: u64 in 0..g.cache.uniforms.len() { if g.cache.uniforms[i] == id { return i } }
+    0
+}
+// 1 for a depth texture of the app, 2 for one with samples and 0 for another source.
+fn Graph.depthSource(g: Graph, id: u32) -> u32 {
+    if id < APP_TEXTURE || (id - APP_TEXTURE).to_u64() >= g.textures.len() { return 0 }
+    let texture = g.textures[(id - APP_TEXTURE).to_u64()]
+    if !texture.isDepthTexture() { return 0 }
+    if texture.renderTarget() is .Some(target) { if target.samples() >= 4 { return 2 } }
+    1
+}
+// True for a color texture of a render target that r188 reads with textureLoad: both filters are NearestFilter
+// (WGSLNodeBuilder.isUnfilterable). A nearest sampler can round a coordinate at the edge of a texel to the other side.
+fn Graph.texelSource(g: Graph, id: u32) -> bool {
+    if id < APP_TEXTURE || (id - APP_TEXTURE).to_u64() >= g.textures.len() { return false }
+    let texture = g.textures[(id - APP_TEXTURE).to_u64()]
+    if texture.minFilter() != 1003 || texture.magFilter() != 1003 || texture.wrapS() != 1001 || texture.wrapT() != 1001 { return false }
+    texture.renderTarget() is .Some(_) && !texture.isDepthTexture() && !texture.isCubeTexture() && !texture.isVolume()
+}
+// 1 when the texture is gathered, 2 when it is compared: r188 TextureNode.isSampleCompare.
+priv fn Graph.textureUses(g: Graph, id: u32) -> u32 {
+    let uses: u32 = 0
+    for i in g.cache.order {
+        let row = g.rows[i.to_u64()]
+        if row.op == Op.Texture && row.a == id {
+            if row.flags & GATHER != 0 { uses |= 1 }
+            if row.flags & COMPARE != 0 { uses |= 2 }
+        }
+    }
+    uses
+}
+// True for a cube texture. The environment map of a material is always one: see src/environment/.
+fn Graph.cubeSource(g: Graph, id: u32) -> bool {
+    if id == MAP_TEXTURE + three.M_ENV_MAP || id == three.SOURCE_SKY { return true }
+    id >= APP_TEXTURE && (id - APP_TEXTURE).to_u64() < g.textures.len() && g.textures[(id - APP_TEXTURE).to_u64()].isCubeTexture()
+}
+// True when the shader has the texture as a storage texture.
+priv fn Graph.imageSource(g: Graph, id: u32) -> bool {
+    for i in g.cache.order { let row = g.rows[i.to_u64()]; if row.op == Op.Texture && row.a == id && row.flags & IMAGE != 0 { return true } }
+    false
+}
+// The place in IMAGE_FORMATS, or their number for another format.
+fn Graph.imageFormat(g: Graph, id: u32) -> u32 {
+    let format = g.textures[(id - APP_TEXTURE).to_u64()].storageFormat()
+    for i: u32 in 0..IMAGE_FORMATS.len().to_u32() { if IMAGE_FORMATS[i.to_u64()] == format { return i } }
+    IMAGE_FORMATS.len().to_u32()
+}
+// r188 getTextureType: how many components the format of a texture has.
+fn Graph.sourceWidth(g: Graph, id: u32) -> u32 {
+    if id < MAP_TEXTURE { return 4 }
+    if id < APP_TEXTURE { return 4 - (g.cache.thin >> ((id - MAP_TEXTURE) * 2).to_u64() & 3).to_u32() }
+    if (id - APP_TEXTURE).to_u64() >= g.textures.len() { return 4 }
+    three.formatWidth(g.textures[(id - APP_TEXTURE).to_u64()])
+}
+fn Graph.volumeSource(g: Graph, id: u32) -> bool {
+    id >= APP_TEXTURE && (id - APP_TEXTURE).to_u64() < g.textures.len() && g.textures[(id - APP_TEXTURE).to_u64()].isVolume()
+}
+priv fn Graph.texture_slot(g: Graph, id: u32) -> u32 {
+    for i: u64 in 0..g.cache.textures.len() { if g.cache.textures[i] == id { return i.to_u32() } }
+    0
+}
+
+// ---------- statements ----------
+priv fn Graph.run(g: Graph, mut b: Builder, mut s: Scope, flow: u32) {
+    s.home[g.number(flow)] = s.open[s.open.len() - 1]
+    g.statements(mut b, mut s, g.rows[flow.to_u64()].a)
+}
+priv fn Graph.statements(g: Graph, mut b: Builder, mut s: Scope, block: u32) {
+    let id = g.rows[block.to_u64()].a
+    while id != 0 {
+        g.statement_text(mut b, mut s, id)
+        id = g.rows[id.to_u64()].next
+    }
+}
+// r188: a storage buffer that toReadOnly() made read-only takes no write, and a vertex or fragment shader only reads.
+// Only the atomic functions of a fragment shader write. The check runs when a value is read, so an unused node is quiet.
+priv fn Graph.writable(g: Graph, mut b: Builder, s: Scope, node: u32, name: str) {
+    let base = node
+    while g.rows[base.to_u64()].op is .Split | .Element | .Member { base = g.rows[base.to_u64()].a }
+    let row = g.rows[base.to_u64()]
+    if row.op != Op.Storage { return }
+    if row.c & 2 != 0 { b.fail("$name: a read-only storage buffer cannot be written") }
+    if s.stage != COMPUTE && !(s.stage == FRAGMENT && row.c & 1 != 0) { b.fail("$name: only a compute shader can write a storage buffer") }
+}
+priv fn Graph.statement_text(g: Graph, mut b: Builder, mut s: Scope, id: u32) {
+    let row = g.rows[id.to_u64()]
+    match row.op {
+        .Declare => g.declare(mut b, mut s, row.a)
+        .Run => if g.rows[row.a.to_u64()].op == Op.Flow { g.run(mut b, mut s, row.a) } else if g.rows[row.a.to_u64()].op == Op.Atomic {
+            let atomic = g.rows[row.a.to_u64()]
+            if g.names[atomic.d.to_u64()] == "atomicStore" {
+                // r188 AtomicFunctionNode: a call that has no value is a statement.
+                let call = g.value_text(mut b, mut s, atomic, 0)
+                s.line("$call;")
+            } else {
+                // The old value stays in a name, so a later read does not run the atomic twice.
+                let _ = g.expression(mut b, mut s, row.a, 0)
+            }
+        } else {
+            let call = g.rows[row.a.to_u64()]
+            let text = g.value_text(mut b, mut s, call, 0)
+            s.line("$text;")
+        }
+        .Barrier => {
+            let name = g.names[row.a.to_u64()].clone()
+            if s.stage != COMPUTE { b.fail("$name(): only a compute shader has barriers") }
+            s.line("$name();")
+        }
+        .Assign => {
+            let type = g.type_of(b, row.a)
+            let target = g.rows[row.a.to_u64()]
+            g.writable(mut b, s, row.a, "assign()")
+            let count = target.b >> 8
+            if target.op == Op.Split && count > 1 {
+                // WGSL cannot assign to two components at once.
+                let value = g.expression(mut b, mut s, row.b, type)
+                s.braces += 1
+                let name = "c${s.braces}"
+                s.line("let $name = $value;")
+                let place = g.expression(mut b, mut s, target.a, 0)
+                for i: u32 in 0..count {
+                    let to = match target.b >> (2 * i) & 3 { 0 => "x", 1 => "y", 2 => "z", _ => "w" }
+                    let from = match i { 0 => "x", 1 => "y", 2 => "z", _ => "w" }
+                    s.line("$place.$to = $name.$from;")
+                }
+            } else {
+                let value = g.expression(mut b, mut s, row.b, type)
+                let place = g.expression(mut b, mut s, row.a, 0)
+                s.line("$place = $value;")
+            }
+        }
+        .If => {
+            let chosen = g.expression(mut b, mut s, row.a, BOOL)
+            s.enter("if ($chosen) {")
+            g.statements(mut b, mut s, row.b)
+            if row.c != 0 {
+                s.leave("} else {")
+                s.braces += 1
+                s.open.push(s.braces)
+                g.statements(mut b, mut s, row.c)
+            }
+            s.leave("}")
+        }
+        .Loop => {
+            let range = g.rows[row.a.to_u64()]
+            let i = "n${g.number(row.c)}"
+            let waits = g.type_of(b, range.b) == BOOL
+            if !waits { s.line("var $i : ${wgslType(range.type)} = ${g.expression(mut b, mut s, range.a, range.type)};") }
+            s.enter("loop {")
+            // The limit is read before each turn, because the body can change it.
+            let end = g.expression(mut b, mut s, range.b, if waits { BOOL } else { range.type })
+            s.line(if waits { "if (!$end) { break; }" } else { "if (!($i ${SYMBOLS[range.d.to_u64()]} $end)) { break; }" })
+            g.statements(mut b, mut s, row.b)
+            if !waits {
+                // A `continue` skips the names of the body, so the step does not use them.
+                let body = s.open.pop() ?? 0
+                s.enter("continuing {")
+                let step = if range.c == 0 { number(component(range.type), 1.0) } else { g.expression(mut b, mut s, range.c, range.type) }
+                s.line("$i ${if range.d == LESS || range.d == LESS_EQUAL { "+=" } else { "-=" }} $step;")
+                s.leave("}")
+                s.open.push(body)
+            }
+            s.leave("}")
+        }
+        .Break => s.line("break;")
+        .Continue => s.line("continue;")
+        .Return => {
+            if s.function != 0 && b.types[g.number(s.function)] != 0 { b.fail("Return(): this function returns ${type_name(b.types[g.number(s.function)])}") }
+            if s.function == 0 && s.stage != COMPUTE { b.fail("Return(): only a compute shader or a function with a layout can return early") }
+            s.line("return;")
+        }
+        .Discard => {
+            if s.stage != FRAGMENT { b.fail("Discard(): only a fragment shader can discard") }
+            if row.a == 0 { s.line("discard;") } else { s.line("if (${g.expression(mut b, mut s, row.a, BOOL)}) { discard; }") }
+        }
+        _ => {}
+    }
+}
+
+// ---------- functions and stages ----------
+// The variables outside of every Fn that `id` reads, in the order of their creation.
+priv fn Graph.roots(g: Graph, root: u32, stage: u32, mut seen: Vec<bool>, mut out: Vec<u32>) {
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        let n = g.number(id)
+        if n == 0 || seen[n] { continue }
+        seen[n] = true
+        let row = g.rows[id.to_u64()]
+        // The vertex stage computes what is behind a varying.
+        if stage == FRAGMENT && row.op == Op.Varying { continue }
+        // Only the chosen side of a build-time choice is part of the program.
+        if row.op == Op.When { stack.push(if g.holds(stage, row) { row.b } else { row.c }); continue }
+        let reads = row.reads()
+        if reads & 1 != 0 && row.op != Op.Call { stack.push(row.a) }
+        if reads & 2 != 0 { stack.push(row.b) }
+        if reads & 4 != 0 { stack.push(row.c) }
+        if reads & 8 != 0 { stack.push(row.d) }
+        if reads & 16 != 0 { for i: u32 in 0..row.c { stack.push(g.links[(row.b + i).to_u64()]) } }
+        if row.op == Op.Block {
+            let s = row.a
+            while s != 0 { stack.push(s); s = g.rows[s.to_u64()].next }
+        }
+        if row.op == Op.Assign {
+            let base = row.a
+            while g.rows[base.to_u64()].op is .Split | .Element | .Member { base = g.rows[base.to_u64()].a }
+            if g.rows[base.to_u64()].op is .Varying | .Property { out.push(base) }
+        }
+        if row.op == Op.Property && row.b != 0 { out.push(id) }
+        if row.block == 0 && (row.op == Op.Var || row.op != Op.Param && row.flags & ASSIGNED != 0) { out.push(id) }
+    }
+}
+priv fn Graph.prelude(g: Graph, mut b: Builder, mut s: Scope, outputs: [u32], block: u32) {
+    let seen = Vec.filled<bool>(b.ids.len(), false)
+    let out: Vec<u32> = []
+    g.roots(block, s.stage, mut seen, mut out)
+    for id in outputs { g.roots(id, s.stage, mut seen, mut out) }
+    out.sort_unstable()
+    let last: u32 = 0
+    for i: u64 in 0..out.len() {
+        let id = out[i]
+        if id == last { continue }
+        last = id
+        let row = g.rows[id.to_u64()]
+        if row.op == Op.Property {
+            // The placeholder is the value of a property that nothing writes.
+            let writes: u64 = 0
+            for j in out { if j == id { writes += 1 } }
+            if row.b != 0 && writes == 1 { s.line("${g.expression(mut b, mut s, id, 0)} = ${g.expression(mut b, mut s, row.b, row.type)};") }
+        } else if row.op == Op.Varying {
+            if s.stage == VERTEX { let _ = g.expression(mut b, mut s, id, 0) } else { b.fail("assign(): only the vertex stage can write a varying") }
+        } else if !s.ready[g.number(id)] { g.declare(mut b, mut s, id) }
+    }
+}
+priv fn Builder.scope(b: Builder, stage: u32, function: u32) -> Scope {
+    Scope { home: Vec.filled<u32>(b.ids.len(), 0), declared: Vec.filled<bool>(b.ids.len(), false), ready: Vec.filled<bool>(b.ids.len(), false), stage, function }
+}
+priv fn Scope.finish(mut s: Scope, mut out: std.bytes.Bytes) {
+    out.push_bytes(s.variables.view_of())
+    out.push_bytes(s.text.view_of())
+    out.push_str("}\n")
+}
+// Each stage has its own copy of a function, because it reads textures in another way.
+priv fn suffix(stage: u32) -> str { if stage == VERTEX { "v" } else { "" } }
+// The workgroup size that the dispatch node carries: x, then y, then z in 10 bits each.
+priv fn Graph.workgroup_of(g: Graph, node: Node) -> [u32; 3] {
+    let d = g.rows[node.id.to_u64()].d
+    [d & 0x3ff, d >> 10 & 0x3ff, d >> 20 & 0x3ff]
+}
+// r188 WebGPUBackend: a barrier or a subgroup call needs uniform control flow, so no early return goes in front of it.
+priv fn Graph.uniform_flow(g: Graph) -> bool {
+    for id in g.cache.order { if g.rows[id.to_u64()].op is .Barrier | .Subgroup { return false } }
+    true
+}
+// The entry point of a compute kernel and the builtins that it reads.
+priv fn Graph.compute_head(g: Graph, mut b: Builder) -> str {
+    let text = "@compute @workgroup_size(${b.workgroup[0]}, ${b.workgroup[1]}, ${b.workgroup[2]})\nfn computeMain(@builtin(global_invocation_id) invocation : vec3<u32>, @builtin(num_workgroups) numWorkgroups : vec3<u32>"
+    for name in b.builtins {
+        let word = g.names[name.to_u64()]
+        if word == "local_id" { text.push(", @builtin(local_invocation_id) localInvocation : vec3<u32>") }
+        else if word == "workgroup_id" { text.push(", @builtin(workgroup_id) workgroupId : vec3<u32>") }
+        else if word == "invocation_local_index" { text.push(", @builtin(local_invocation_index) invocationLocalIndex : u32") }
+        else if word == "subgroup_size" { text.push(", @builtin(subgroup_size) subgroupSize : u32") }
+        else if word == "subgroup_invocation_id" { text.push(", @builtin(subgroup_invocation_id) invocationSubgroupIndex : u32") }
+        else if word == "subgroup_id" { text.push(", @builtin(subgroup_id) subgroupIndex : u32") }
+    }
+    text.push(") {\n")
+    text
+}
+// One WGSL function for a Fn with a layout, at its first call.
+priv fn Graph.function(g: Graph, mut b: Builder, id: u32, stage: u32) {
+    let n = g.number(id)
+    if b.written[n] { return }
+    b.written[n] = true
+    let row = g.rows[id.to_u64()]
+    let type = b.types[n]
+    if row.op == Op.Raw {
+        for i: u32 in 0..row.c { g.function(mut b, g.links[(row.b + i).to_u64()], stage) }
+        b.functions.push_str(g.names[row.d.to_u64()])
+        b.functions.push_str("\n")
+        return
+    }
+    let s = b.scope(stage, id)
+    for i: u32 in 0..row.d {
+        let p = id + 1 + i
+        if g.number(p) != 0 && g.rows[p.to_u64()].flags & ASSIGNED != 0 {
+            s.set(g.number(p), g.rows[p.to_u64()].type, "a$i")
+            s.ready[g.number(p)] = true
+        }
+    }
+    g.prelude(mut b, mut s, [row.b], row.a)
+    g.statements(mut b, mut s, row.a)
+    if type != 0 { let value = g.expression(mut b, mut s, row.b, type); s.line("return $value;") }
+    let head = "fn fn$n${suffix(stage)}("
+    for i: u32 in 0..row.d {
+        if i > 0 { head.push(", ") }
+        let t = g.rows[(id + 1 + i).to_u64()].type
+        if t == 0 { b.fail("Fn(): input $i of the layout has no type") }
+        head.push("a$i : ${wgslType(t)}")
+    }
+    head.push(if type == 0 { ") {\n" } else { ") -> ${wgslType(type)} {\n" })
+    let text = std.bytes.Bytes.new()
+    text.push_str(head)
+    s.finish(mut text)
+    b.functions.push_bytes(text.view_of())
+}
+
+pub fn write_program(mut g: Graph, shader: Shader) -> Program {
+    let count = g.cache.count.to_u64() + 1
+    let b = Builder {}
+    b.ids = Vec.filled<u32>(count, 0)
+    b.same = [n.to_u32() for n in 0..count]
+    b.types = Vec.filled<u32>(count, 0)
+    b.written = Vec.filled<bool>(count, false)
+    b.rows = shader.rows
+    for id in g.cache.order {
+        let n = g.number(id)
+        b.ids[n] = id
+        b.types[n] = g.check(mut b, id)
+    }
+    if !b.error.is_empty() { return Program { error: b.error.clone() } }
+    g.merge(mut b)
+
+    // A kernel of compute(): a body that writes storage buffers. Anything else in compute is a value for `result`.
+    let kernel = shader.compute != NONE && g.rows[shader.compute.id.to_u64()].op == Op.Compute
+    if kernel { b.workgroup = g.workgroup_of(shader.compute) }
+    let dispatch: [u32; 3] = [0; 3]
+    let main = std.bytes.Bytes.new()
+    if kernel {
+        let row = g.rows[shader.compute.id.to_u64()]
+        // A counted dispatch of compute(): a number of invocations makes a grid of workgroups, and a count
+        // of 0 dispatches none. computeKernel has no count of its own and runs one workgroup.
+        let counted = row.c == COUNTED
+        let size = b.workgroup[0] * b.workgroup[1] * b.workgroup[2]
+        let groups = if !counted { 1 } else if row.b == 0 { 0 } else { (row.b - 1) / size + 1 }
+        // r188 WebGPUBackend: above the device's maxComputeWorkgroupsPerDimension (65535 in WebGPU) the grid goes 2D.
+        let max = 65535
+        let at = row.b.to_u64()
+        dispatch = if row.c == GROUPS { [g.values[at].to_u32(), g.values[at + 1].to_u32(), g.values[at + 2].to_u32()] }
+            else if row.c == INDIRECT { [0; 3] }
+            else if groups > max { [max, (groups - 1) / max + 1, 1] } else { [groups, 1, 1] }
+        let s = b.scope(COMPUTE, 0)
+        // r188 puts the early return first: a variable initialized from an atomic in the prelude must not run in
+        // a padded invocation. A barrier or a subgroup call needs uniform control flow, so no early return is
+        // emitted in front of one.
+        if counted && g.uniform_flow() { s.line("if (${b.index_text()} >= ${row.b}u) { return; }") }
+        g.prelude(mut b, mut s, [row.a], 0)
+        let _ = g.expression(mut b, mut s, row.a, 0)
+        main.push_str(g.compute_head(mut b))
+        s.finish(mut main)
+    } else if shader.compute != NONE {
+        let s = b.scope(COMPUTE, 0)
+        g.prelude(mut b, mut s, [shader.compute.id], 0)
+        let value = g.expression(mut b, mut s, shader.compute.id, VEC4)
+        // An early return must not go in front of a barrier or a subgroup call, so then only the write has the guard.
+        let early = g.uniform_flow()
+        if early { s.line("result[invocation.x] = $value;") }
+        else {
+            s.line("let value = $value;")
+            s.line("if (${b.index_text()} < arrayLength(&result)) { result[invocation.x] = value; }")
+        }
+        dispatch = [1, 1, 1]
+        main.push_str(g.compute_head(mut b))
+        if early { main.push_str("\tif (${b.index_text()} >= arrayLength(&result)) { return; }\n") }
+        s.finish(mut main)
+    } else {
+        // The fragment stage first: it decides which values the vertex stage has to send.
+        let s = b.scope(FRAGMENT, 0)
+        if shader.fragment != NONE {
+            g.prelude(mut b, mut s, [shader.fragment.id], 0)
+            let value = g.expression(mut b, mut s, shader.fragment.id, VEC4)
+            if shader.more.len() == 0 && shader.depth == NONE { s.line("return $value;") }
+            else {
+                // In order: a later color can read `output`, which the first one writes.
+                s.line("var colors : FragmentOutput;")
+                s.line("colors.m0 = $value;")
+                for i: u64 in 0..shader.more.len() {
+                    let id = shader.more[i].id
+                    if id == 0 { s.line("colors.m${i+1} = vec4<f32>(0.0);"); continue }
+                    g.prelude(mut b, mut s, [id], 0)
+                    let next = g.expression(mut b, mut s, id, VEC4)
+                    s.line("colors.m${i+1} = $next;")
+                }
+                if shader.depth != NONE {
+                    g.prelude(mut b, mut s, [shader.depth.id], 0)
+                    let far = g.expression(mut b, mut s, shader.depth.id, FLOAT)
+                    s.line("colors.depth = $far;")
+                }
+                s.line("return colors;")
+            }
+        }
+        let fragment_code = std.bytes.Bytes.new()
+        if shader.more.len() != 0 || shader.depth != NONE {
+            fragment_code.push_str("struct FragmentOutput {\n")
+            for i: u64 in 0..shader.more.len()+1 { fragment_code.push_str("\t@location($i) m$i : vec4<f32>,\n") }
+            if shader.depth != NONE { fragment_code.push_str("\t@builtin(frag_depth) depth : f32,\n") }
+            fragment_code.push_str("};\n")
+        }
+        fragment_code.push_str("@fragment\nfn fragmentMain(")
+        for i: u64 in 0..b.varyings.len() {
+            if i > 0 { fragment_code.push_str(", ") }
+            fragment_code.push_str(b.interstage(g, i))
+        }
+        let inputs: Vec<str> = []
+        if b.varyings.len() > 0 { inputs.push("") }
+        let row_varying = "@location(${b.varyings.len()}) @interpolate(flat, either) rowIn : u32"
+        let material_varying = "@location(${b.varyings.len()+1}) @interpolate(flat, either) materialIn : u32"
+        if b.row_in_fragment { inputs.push(row_varying.clone()) }
+        if b.material_in_fragment { inputs.push(material_varying.clone()) }
+        if b.frag_coord { inputs.push("@builtin(position) fragCoord : vec4<f32>") }
+        if b.front_facing { inputs.push("@builtin(front_facing) frontFacing : bool") }
+        for i: u64 in 0..inputs.len() { if i > 0 { fragment_code.push_str(", ") }; fragment_code.push_str(inputs[i]) }
+        fragment_code.push_str(if shader.more.len() == 0 && shader.depth == NONE { ") -> @location(0) vec4<f32> {\n" } else { ") -> FragmentOutput {\n" })
+        if b.row_in_fragment { fragment_code.push_str("\trow = rowIn;\n") }
+        if b.material_in_fragment { fragment_code.push_str("\tmaterial = materialIn;\n") }
+        s.finish(mut fragment_code)
+        let v = b.scope(VERTEX, 0)
+        b.written = Vec.filled<bool>(count, false)
+        let sent = b.varyings.clone()
+        let clip = if shader.vertex != NONE { shader.vertex.id } else { CLIP.id }
+        let outputs: Vec<u32> = [shader.position.id, clip]
+        for n in sent { outputs.push(b.ids[n.to_u64()]) }
+        g.place_morph(mut b, mut v)
+        g.place_instance(mut b, mut v)
+        if shader.position != NONE {
+            let place = g.expression(mut b, mut v, positionLocal.id, 0)
+            let value = g.expression(mut b, mut v, shader.position.id, VEC3)
+            v.line("$place = $value;")
+        }
+        // After the position node, so a vertex node such as a sprite reads the moved position.
+        g.prelude(mut b, mut v, outputs, 0)
+        v.line("var out : VertexOutput;")
+        let at = g.expression(mut b, mut v, clip, VEC4)
+        v.line("out.position = $at;")
+        for i: u64 in 0..shader.clips.len() {
+            let value = g.expression(mut b, mut v, shader.clips[i].id, FLOAT)
+            v.line("out.clipDistances[${i}] = $value;")
+        }
+        for n in sent {
+            let node = b.ids[n.to_u64()]
+            let row = g.rows[node.to_u64()]
+            // The fragment stage's clip position is the vertex position that this pipeline writes.
+            let value = if row.op == Op.Builtin && g.names[row.a.to_u64()] == "clip_space" { g.expression(mut b, mut v, clip, VEC4) }
+                else { g.expression(mut b, mut v, node, 0) }
+            v.line("out.w$n = $value;")
+        }
+        if b.row_in_fragment { v.line("out.rowIn = row;") }
+        if b.material_in_fragment { v.line("out.materialIn = objects[row].info.x;") }
+        v.line("return out;")
+        main.push_str("struct VertexOutput {\n\t@builtin(position) position : vec4<f32>,\n")
+        if shader.clips.len() != 0 { main.push_str("\t@builtin(clip_distances) clipDistances : array<f32, ${shader.clips.len()}>,\n") }
+        for i: u64 in 0..sent.len() { main.push_str("\t${b.interstage(g, i)},\n") }
+        if b.row_in_fragment { main.push_str("\t$row_varying,\n") }
+        if b.material_in_fragment { main.push_str("\t$material_varying,\n") }
+        main.push_str("};\n@vertex\nfn vertexMain(")
+        let first = true
+        let at = if b.rows & ROWS != 0 { 1u64 } else { 0 }
+        if b.rows & ROWS != 0 { first = false; main.push_str("@location(0) rowIn : u32") }
+        if b.rows & MESHLET != 0 { main.push_str(", @location(1) indexBase : u32") }
+        if b.rows & PULLED != 0 { main.push_str(", @builtin(vertex_index) corner : u32") }
+        else { for i: u64 in 0..b.inputs.len() {
+            if !first { main.push_str(", ") }
+            first = false
+            main.push_str("@location(${at + i}) in$i : ${wgslType(b.inputs[i].type)}")
+        } }
+        if b.rows & ROWS != 0 {
+            let at = b.inputs.len()
+            if b.rows & INSTANCED != 0 { for i: u64 in 0..(if b.rows & PROJECTIVE != 0 { 4u64 } else { 3u64 }) { main.push_str(", @location(${at + 1 + i}) instance$i : vec4<f32>") } }
+            if b.rows & SKINNED != 0 { main.push_str(", @location(${at + 1}) joints : vec4<u32>, @location(${at + 2}) weights : vec4<f32>") }
+        }
+        for name in b.builtins {
+            if !first { main.push_str(", ") }
+            first = false
+            let word = g.names[name.to_u64()]
+            main.push_str("@builtin($word) $word : u32")
+        }
+        main.push_str(") -> VertexOutput {\n")
+        if b.rows & ROWS != 0 { main.push_str(if b.rows & MESHLET != 0 { "\trow = rowIn & 1048575u;\n" } else { "\trow = rowIn;\n" }) }
+        if b.rows & MATERIALS != 0 { main.push_str("\tmaterial = objects[row].info.x;\n") }
+        if b.rows & PULLED != 0 { main.push_str(g.pulled_inputs(mut b, shader)) }
+        v.finish(mut main)
+        if shader.fragment != NONE { main.push_bytes(fragment_code.view_of()) }
+    }
+
+    let program = Program { error: b.error.clone(), attributes: b.inputs.clone(), workgroup: b.workgroup, dispatch,
+        indirect: kernel && g.rows[shader.compute.id.to_u64()].c == INDIRECT }
+    let code = std.bytes.Bytes.new()
+    code.push_str("diagnostic(off, derivative_uniformity);\n")
+    if b.subgroups { code.push_str("enable subgroups;\n") }
+    if shader.clips.len() != 0 { code.push_str("enable clip_distances;\n") }
+    g.layout(mut b, mut program, mut code, shader.compute != NONE, kernel)
+    code.push_bytes(b.globals.view_of())
+    code.push_bytes(b.functions.view_of())
+    math_helpers(b.inverses, mut code)
+    code.push_bytes(main.view_of())
+    program.error = b.error.clone()
+    program.code = code.into_str_lossy()
+    program
+}
+
+// PULLED: the vertex inputs from the words of the geometry.
+priv fn Graph.pulled_inputs(g: Graph, mut b: Builder, shader: Shader) -> str {
+    let base = if b.rows & MESHLET != 0 { "indexBase" } else { "objects[row].info.z" }
+    let text = "\tlet vertex = geometry[$base + corner];\n\tlet start = objects[row].info.y + vertex * ${shader.stride}u;\n"
+    for i: u64 in 0..b.inputs.len() {
+        let type = b.inputs[i].type
+        let found = false
+        for a in shader.attributes {
+            if a.name != b.inputs[i].name { continue }
+            found = true
+            let words = ""
+            for k: u32 in 0..type_length(type) { words.push("${if k > 0 { ", " } else { "" }}geometry[start + ${a.offset + k}u]") }
+            text.push("\tlet in$i = bitcast<${wgslType(type)}>(${if type_length(type) == 1 { words } else { "vec${type_length(type)}<u32>($words)" }});\n")
+        }
+        if !found { b.fail("attribute(): the geometry has no ${g.names[b.inputs[i].name.to_u64()]}") }
+    }
+    text
+}
+
+// The first step of r188 NodeMaterial.setupPosition: morphReference().
+priv fn Graph.place_morph(g: Graph, mut b: Builder, mut v: Scope) {
+    if b.rows & MORPHED == 0 { return }
+    let vertex = g.expression(mut b, mut v, vertexIndex.id, 0)
+    let instance = g.expression(mut b, mut v, instanceIndex.id, 0)
+    let place = g.expression(mut b, mut v, positionLocal.id, 0)
+    v.line("let morphRow = objects[row].info.y * 12u;")
+    v.line("let morphCount = u32(morphWeight(morphRow));")
+    v.line("let morphWords = u32(morphWeight(morphRow + 1u));")
+    v.line("morphBits = u32(morphWeight(morphRow + 2u));")
+    v.line("let morphVertices = u32(morphWeight(morphRow + 3u));")
+    v.line("let morphAt = morphRow + 4u + $instance * (morphCount + 1u);")
+    v.line("morphBase = morphWeight(morphAt);")
+    v.line("var morphMove = vec3<f32>(0.0);")
+    v.line("var morphTurn = vec3<f32>(0.0);")
+    v.line("morphTint = vec4<f32>(0.0);")
+    v.line("for (var t = 0u; t < morphCount; t++) {")
+    v.line("\tlet w = morphWeight(morphAt + 1u + t);")
+    v.line("\tif (w == 0.0) { continue; }")
+    v.line("\tlet m = (t * morphVertices + $vertex) * morphWords;")
+    v.line("\tmorphMove += w * vec3<f32>(targets[m], targets[m + 1u], targets[m + 2u]);")
+    v.line("\tif ((morphBits & 2u) != 0u) { morphTurn += w * vec3<f32>(targets[m + 3u], targets[m + 4u], targets[m + 5u]); }")
+    v.line("\tif ((morphBits & 4u) != 0u) { let c = m + morphWords - 4u; morphTint += w * vec4<f32>(targets[c], targets[c + 1u], targets[c + 2u], targets[c + 3u]); }")
+    v.line("}")
+    v.line("if ((morphBits & 1u) != 0u) { $place = $place * morphBase + morphMove; }")
+    v.line("let morphPlace = $place;")
+    if g.number(normalLocal.id) != 0 {
+        let normal = g.expression(mut b, mut v, normalLocal.id, 0)
+        v.line("if ((morphBits & 2u) != 0u) { $normal = $normal * morphBase + morphTurn; }")
+    }
+}
+// The instance matrix of the vertex inputs: three vec4 rows (48 bytes), the last row 0 0 0 1; a projective
+// matrix keeps the old four vec4 columns.
+priv fn instance_matrix(projective: bool) -> str {
+    if projective { return "mat4x4<f32>(instance0, instance1, instance2, instance3)" }
+    "mat4x4<f32>(vec4<f32>(instance0.x, instance1.x, instance2.x, 0.0), vec4<f32>(instance0.y, instance1.y, instance2.y, 0.0), vec4<f32>(instance0.z, instance1.z, instance2.z, 0.0), vec4<f32>(instance0.w, instance1.w, instance2.w, 1.0))"
+}
+// Shader.rows: what r188 NodeMaterial.setupPosition does for an InstancedMesh and a SkinnedMesh, before positionNode.
+priv fn Graph.place_instance(g: Graph, mut b: Builder, mut v: Scope) {
+    if b.rows & (INSTANCED | SKINNED) == 0 { return }
+    let skinned = b.rows & SKINNED != 0
+    if skinned {
+        // ponytail: bone rows hold world space, so a skinned mesh does not use its matrix.
+        // PRD-016 owns SkinnedMesh and can move them to local space.
+        v.line("let bone = objects[row].info.w;")
+        v.line("let deform = weights.x * boneMatrix(bone + joints.x) + weights.y * boneMatrix(bone + joints.y) + weights.z * boneMatrix(bone + joints.z) + weights.w * boneMatrix(bone + joints.w);")
+    } else { v.line("let deform = ${instance_matrix(b.rows & PROJECTIVE != 0)};") }
+    let place = g.expression(mut b, mut v, positionLocal.id, 0)
+    v.line("$place = (deform * vec4<f32>($place, 1.0)).xyz;")
+    v.line("let turn = mat3x3<f32>(deform[0].xyz, deform[1].xyz, deform[2].xyz);")
+    if g.number(normalLocal.id) == 0 { return }
+    let normal = g.expression(mut b, mut v, normalLocal.id, 0)
+    // r188 transformNormal for an instance.
+    v.line(if skinned { "$normal = turn * $normal;" } else { "$normal = turn * ($normal / vec3<f32>(dot(turn[0], turn[0]), dot(turn[1], turn[1]), dot(turn[2], turn[2])));" })
+}
+
+// WGSL functions that MathNode.js also adds, from WGSLNodeBuilder.js's polyfills. See ../../core/LICENSE-three.
+priv fn math_helpers(used: u32, mut code: std.bytes.Bytes) {
+    if used & 1 != 0 {
+        code.push_str(r#"fn tsl_inverse_mat2( m : mat2x2<f32> ) -> mat2x2<f32> {
+	let det = m[ 0 ][ 0 ] * m[ 1 ][ 1 ] - m[ 0 ][ 1 ] * m[ 1 ][ 0 ];
+	return mat2x2<f32>( m[ 1 ][ 1 ], - m[ 0 ][ 1 ], - m[ 1 ][ 0 ], m[ 0 ][ 0 ] ) * ( 1.0 / det );
+}
+"#)
+    }
+    if used & 2 != 0 {
+        code.push_str(r#"fn tsl_inverse_mat3( m : mat3x3<f32> ) -> mat3x3<f32> {
+	let a00 = m[ 0 ][ 0 ]; let a01 = m[ 0 ][ 1 ]; let a02 = m[ 0 ][ 2 ];
+	let a10 = m[ 1 ][ 0 ]; let a11 = m[ 1 ][ 1 ]; let a12 = m[ 1 ][ 2 ];
+	let a20 = m[ 2 ][ 0 ]; let a21 = m[ 2 ][ 1 ]; let a22 = m[ 2 ][ 2 ];
+	let b01 = a22 * a11 - a12 * a21;
+	let b11 = - a22 * a10 + a12 * a20;
+	let b21 = a21 * a10 - a11 * a20;
+	let det = a00 * b01 + a01 * b11 + a02 * b21;
+	return mat3x3<f32>(
+		b01, ( - a22 * a01 + a02 * a21 ), ( a12 * a01 - a02 * a11 ),
+		b11, ( a22 * a00 - a02 * a20 ), ( - a12 * a00 + a02 * a10 ),
+		b21, ( - a21 * a00 + a01 * a20 ), ( a11 * a00 - a01 * a10 )
+	) * ( 1.0 / det );
+}
+"#)
+    }
+    if used & 4 != 0 {
+        code.push_str(r#"fn tsl_inverse_mat4( m : mat4x4<f32> ) -> mat4x4<f32> {
+	let a00 = m[ 0 ][ 0 ]; let a01 = m[ 0 ][ 1 ]; let a02 = m[ 0 ][ 2 ]; let a03 = m[ 0 ][ 3 ];
+	let a10 = m[ 1 ][ 0 ]; let a11 = m[ 1 ][ 1 ]; let a12 = m[ 1 ][ 2 ]; let a13 = m[ 1 ][ 3 ];
+	let a20 = m[ 2 ][ 0 ]; let a21 = m[ 2 ][ 1 ]; let a22 = m[ 2 ][ 2 ]; let a23 = m[ 2 ][ 3 ];
+	let a30 = m[ 3 ][ 0 ]; let a31 = m[ 3 ][ 1 ]; let a32 = m[ 3 ][ 2 ]; let a33 = m[ 3 ][ 3 ];
+	let b00 = a00 * a11 - a01 * a10;
+	let b01 = a00 * a12 - a02 * a10;
+	let b02 = a00 * a13 - a03 * a10;
+	let b03 = a01 * a12 - a02 * a11;
+	let b04 = a01 * a13 - a03 * a11;
+	let b05 = a02 * a13 - a03 * a12;
+	let b06 = a20 * a31 - a21 * a30;
+	let b07 = a20 * a32 - a22 * a30;
+	let b08 = a20 * a33 - a23 * a30;
+	let b09 = a21 * a32 - a22 * a31;
+	let b10 = a21 * a33 - a23 * a31;
+	let b11 = a22 * a33 - a23 * a32;
+	let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+	return mat4x4<f32>(
+		a11 * b11 - a12 * b10 + a13 * b09,
+		a02 * b10 - a01 * b11 - a03 * b09,
+		a31 * b05 - a32 * b04 + a33 * b03,
+		a22 * b04 - a21 * b05 - a23 * b03,
+		a12 * b08 - a10 * b11 - a13 * b07,
+		a00 * b11 - a02 * b08 + a03 * b07,
+		a32 * b02 - a30 * b05 - a33 * b01,
+		a20 * b05 - a22 * b02 + a23 * b01,
+		a10 * b10 - a11 * b08 + a13 * b06,
+		a01 * b08 - a00 * b10 - a03 * b06,
+		a30 * b04 - a31 * b02 + a33 * b00,
+		a21 * b02 - a20 * b04 - a23 * b00,
+		a11 * b07 - a10 * b09 - a12 * b06,
+		a00 * b09 - a01 * b07 + a02 * b06,
+		a31 * b01 - a30 * b03 - a32 * b00,
+		a20 * b03 - a21 * b01 + a22 * b00
+	) * ( 1.0 / det );
+}
+"#)
+    }
+}
+
+priv fn Builder.interstage(mut b: Builder, g: Graph, i: u64) -> str {
+    let n = b.varyings[i].to_u64()
+    let type = b.types[n]
+    if !is_plain(type) || component(type) == 3 { b.fail("varying(): cannot send ${type_name(type)}") }
+    // r188 WGSLNodeBuilder: the type and sampling of setInterpolation, or flat for any other type than a float.
+    let row = g.rows[b.ids[n].to_u64()]
+    let kind = if row.op == Op.Varying && row.c != 0 { g.names[row.c.to_u64()].clone() } else { "" }
+    let sampling = if row.op == Op.Varying && row.d != 0 { g.names[row.d.to_u64()].clone() } else { "" }
+    let marks = if kind != "" { if sampling != "" { " @interpolate($kind, $sampling)" } else { " @interpolate($kind)" } }
+        else if component(type) == 0 { "" } else { " @interpolate(flat, either)" }
+    "@location($i)$marks w$n : ${wgslType(type)}"
+}
+
+priv fn Graph.storageStride(g: Graph, type: u32) -> u32 {
+    let size = size_of(type)
+    let align = align_of(type)
+    if is_struct(type) {
+        size = 0
+        align = 1
+        for t in g.structs[(type - STRUCT).to_u64()].types {
+            let a = align_of(t)
+            if a > align { align = a }
+            size = (size + a - 1) / a * a + size_of(t)
+        }
+    }
+    (size + align - 1) / align * align
+}
+
+// One buffer for each uniform group, then the textures of the material.
+priv fn Graph.layout(g: Graph, mut b: Builder, mut program: Program, mut code: std.bytes.Bytes, compute: bool, kernel: bool) {
+    for i: u64 in 0..g.structs.len() {
+        if !b.types.contains(STRUCT + i.to_u32()) { continue }
+        code.push_str("struct S$i {\n")
+        for m: u64 in 0..g.structs[i].types.len() {
+            let t = wgslType(g.structs[i].types[m])
+            let field = if g.structs[i].atomic[m] { "atomic<$t>" } else { t.clone() }
+            code.push_str("\tm$m : $field,\n")
+        }
+        code.push_str("};\n")
+    }
+    if b.rows & ROWS != 0 {
+        let visibility = if b.row_in_fragment { VERTEX | FRAGMENT } else { VERTEX }
+        code.push_str("struct ObjectRow {\n\tmatrix : mat4x4<f32>,\n\tinfo : vec4<u32>,\n};\n@group($OBJECT) @binding(0) var<storage, read> objects : array<ObjectRow>;\nvar<private> row : u32;\n")
+        if b.rows & MATERIALS != 0 { code.push_str("var<private> material : u32;\n") }
+        program.bindings.push(Binding { group: OBJECT, binding: 0, kind: STORAGE_BUFFER, visibility })
+        code.push_str("fn normalMatrix(m : mat4x4<f32>) -> mat3x3<f32> {\n\tlet x = cross(m[1].xyz, m[2].xyz);\n\treturn mat3x3<f32>(x, cross(m[2].xyz, m[0].xyz), cross(m[0].xyz, m[1].xyz)) * (1.0 / dot(m[0].xyz, x));\n}\n")
+        if b.rows & (SKINNED | MORPHED) != 0 {
+            code.push_str("@group($OBJECT) @binding(1) var<storage, read> bones : array<mat3x4<f32>>;\nfn boneMatrix(i : u32) -> mat4x4<f32> {\n\tlet m = transpose(bones[i]);\n\treturn mat4x4<f32>(vec4<f32>(m[0], 0.0), vec4<f32>(m[1], 0.0), vec4<f32>(m[2], 0.0), vec4<f32>(m[3], 1.0));\n}\n")
+            program.bindings.push(Binding { group: OBJECT, binding: 1, kind: STORAGE_BUFFER, visibility: VERTEX })
+        }
+        if b.rows & MORPHED != 0 {
+            code.push_str("@group($OBJECT) @binding(2) var<storage, read> targets : array<f32>;\nfn morphWeight(i : u32) -> f32 { return bones[i / 12u][(i % 12u) / 4u][i % 4u]; }\nvar<private> morphBits : u32;\nvar<private> morphBase : f32;\nvar<private> morphTint : vec4<f32>;\nfn morphColor(c : vec4<f32>) -> vec4<f32> {\n\tif ((morphBits & 4u) == 0u) { return c; }\n\tlet all = c * morphBase + morphTint;\n\treturn vec4<f32>(all.xyz, select(c.w, all.w, (morphBits & 8u) != 0u));\n}\n")
+            program.bindings.push(Binding { group: OBJECT, binding: 2, kind: STORAGE_BUFFER, visibility: VERTEX })
+        }
+        if b.rows & PULLED != 0 {
+            code.push_str("@group($OBJECT) @binding(1) var<storage, read> geometry : array<u32>;\n")
+            program.bindings.push(Binding { group: OBJECT, binding: 1, kind: STORAGE_BUFFER, visibility: VERTEX })
+        }
+    }
+    for group: u32 in 0..3 {
+        if b.used[group.to_u64()] == 0 { continue }
+        let end: u32 = 0
+        let list = group == MATERIAL && b.rows & MATERIALS != 0
+        code.push_str("struct G$group {\n")
+        for slot: u64 in 0..g.cache.uniforms.len() {
+            let id = g.cache.uniforms[slot]
+            let row = g.rows[id.to_u64()]
+            if row.c != group { continue }
+            let element = if row.op == Op.UniformArray { stored(padded(row.type)) } else { stored(row.type) }
+            let align = if row.op == Op.UniformArray { 16 } else { align_of(element) }
+            let offset = (end + align - 1) / align * align
+            end = offset + size_of(element) * std.num.max(row.b, 1)
+            program.members.push(Member { group, slot: slot.to_u32(), offset, type: row.type, count: row.b })
+            code.push_str("\t${if row.op == Op.UniformArray || (list && offset == 0) { "@align(16) " } else { "" }}m$slot : ${wgslType(if row.b == 0 { element } else { element | row.b << 16 })},\n")
+        }
+        let binding: u32 = if group == OBJECT && b.rows & ROWS != 0 { 2 } else { 0 }
+        // The first member of a list has 16 byte alignment, so the size below is also the step of the array.
+        code.push_str("};\n@group($group) @binding($binding) var${if list { "<storage, read>" } else { "<uniform>" }} g$group : ${if list { "array<G$group>" } else { "G$group" }};\n")
+        program.bindings.push(Binding { group, binding, kind: if list { STORAGE_BUFFER } else { UNIFORM_BUFFER }, visibility: b.used[group.to_u64()], size: (end + 15) / 16 * 16, read_only: list })
+    }
+    let first = g.cache.uniforms.len().to_u32()
+    for i: u32 in 0..b.texture_stages.len().to_u32() {
+        let visibility = b.texture_stages[i.to_u64()]
+        if visibility == 0 { continue }
+        let depth = b.depths.contains(i)
+        let array = b.arrays.contains(i)
+        let cube = g.cubeSource(g.cache.textures[i.to_u64()])
+        let volume = g.volumeSource(g.cache.textures[i.to_u64()])
+        let deep = g.depthSource(g.cache.textures[i.to_u64()])
+        if g.imageSource(g.cache.textures[i.to_u64()]) {
+            let id = g.cache.textures[i.to_u64()]
+            let texel = g.imageFormat(id)
+            if texel.to_u64() == IMAGE_FORMATS.len() { b.fail("storageTexture(): WebGPU cannot store the format of the texture"); continue }
+            let access: u32 = 0
+            for r in g.cache.order {
+                let row = g.rows[r.to_u64()]
+                if row.op == Op.Texture && row.a == id && row.flags & IMAGE != 0 { access |= if row.flags & IMAGE_BOTH != 0 { 3 } else if row.flags & IMAGE_READS != 0 { 2 } else { 1 } }
+            }
+            code.push_str("@group($MATERIAL) @binding(${1 + 2 * i}) var x$i : ${if volume { "texture_storage_3d" } else { "texture_storage_2d" }}<${IMAGE_FORMATS[texel.to_u64()]}, ${if access == 1 { "write" } else if access == 2 { "read" } else { "read_write" }}>;\n")
+            program.bindings.push(Binding { group: MATERIAL, binding: 1 + 2 * i, kind: TEXTURE_STORE, visibility, slot: first + i, texel, access, volume })
+            continue
+        }
+        if deep != 0 {
+            code.push_str("@group($MATERIAL) @binding(${1 + 2 * i}) var x$i : ${if deep == 2 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" }};\n")
+            program.bindings.push(Binding { group: MATERIAL, binding: 1 + 2 * i, kind: if deep == 2 { DEPTH_SAMPLES } else { DEPTH_2D }, visibility, slot: first + i })
+            let uses = g.textureUses(g.cache.textures[i.to_u64()])
+            if uses & 2 != 0 {
+                code.push_str("@group($MATERIAL) @binding(${2 + 2 * i}) var y$i : sampler_comparison;\n")
+                program.bindings.push(Binding { group: MATERIAL, binding: 2 + 2 * i, kind: COMPARISON, visibility, slot: first + i })
+            } else if uses & 1 != 0 {
+                code.push_str("@group($MATERIAL) @binding(${2 + 2 * i}) var y$i : sampler;\n")
+                program.bindings.push(Binding { group: MATERIAL, binding: 2 + 2 * i, kind: DEPTH_SAMPLER, visibility, slot: first + i })
+            }
+            continue
+        }
+        code.push_str("@group($MATERIAL) @binding(${1 + 2 * i}) var x$i : ${if depth { "texture_depth_2d_array" } else if array { "texture_2d_array<f32>" } else if cube { "texture_cube<f32>" } else if volume { "texture_3d<f32>" } else { "texture_2d<f32>" }};\n")
+        code.push_str("@group($MATERIAL) @binding(${2 + 2 * i}) var y$i : ${if depth { "sampler_comparison" } else { "sampler" }};\n")
+        let source = g.cache.textures[i.to_u64()]
+        let builtin = if source >= BUILTIN_TEXTURE_SOURCE { source } else { 0 }
+        program.bindings.push(Binding { group: MATERIAL, binding: 1 + 2 * i, kind: if depth { DEPTH_ARRAY } else if array { TEXTURE_ARRAY } else if cube { TEXTURE_CUBE } else if volume { TEXTURE_3D } else { TEXTURE_2D }, visibility, slot: first + i, builtin })
+        program.bindings.push(Binding { group: MATERIAL, binding: 2 + 2 * i, kind: if depth { COMPARISON } else { SAMPLER }, visibility, slot: first + i, builtin })
+    }
+    // Storage buffers: group 3, one binding for each buffer. As in r188, a vertex or fragment shader only reads them,
+    // except the atomic buffers of a fragment shader.
+    for i: u64 in 0..g.cache.storages.len() {
+        let visibility = if compute { COMPUTE } else if i < b.storage_stages.len() { b.storage_stages[i] } else { 0 }
+        if visibility == 0 { continue }
+        let row = g.rows[g.cache.storages[i].to_u64()]
+        // A buffer key can have several rows: atomic when any is atomic, writable when any is writable.
+        let atomic_element = false
+        let writable = false
+        for id in g.cache.order {
+            let other = g.rows[id.to_u64()]
+            if other.op == Op.Storage && other.a == row.a {
+                if other.c & 1 != 0 { atomic_element = true }
+                if other.c & 2 == 0 && (compute || other.c & 1 != 0) { writable = true }
+            }
+        }
+        let struct_buffer = row.flags & STRUCT_BUFFER != 0
+        let element = if atomic_element { "atomic<${wgslType(row.type)}>" } else { wgslType(row.type) }
+        let access = if writable { "read_write" } else { "read" }
+        if struct_buffer { code.push_str("@group(3) @binding($i) var<storage, $access> s$i : ${wgslType(row.type)};\n") }
+        else { code.push_str("@group(3) @binding($i) var<storage, $access> s$i : array<$element>;\n") }
+        let stride = g.storageStride(row.type)
+        // A storage slot points into the slots list of build(): after the uniforms and the textures.
+        let slot = g.cache.uniforms.len().to_u32() + g.cache.textures.len().to_u32() + i.to_u32()
+        program.bindings.push(Binding { group: 3, binding: i.to_u32(), kind: STORAGE_BUFFER, visibility, slot, size: if struct_buffer { 0 } else { row.b * stride }, read_only: !writable })
+        program.storage_types.push(row.type)
+    }
+    if compute {
+        for i: u64 in 0..g.cache.workgroups.len() {
+            let row = g.rows[g.cache.workgroups[i].to_u64()]
+            let atomic_element = row.c & 1 != 0
+            for id in g.cache.order {
+                let other = g.rows[id.to_u64()]
+                if other.op == Op.Workgroup && other.a == row.a && other.c & 1 != 0 { atomic_element = true }
+            }
+            let element = if atomic_element { "atomic<${wgslType(row.type)}>" } else { wgslType(row.type) }
+            code.push_str("var<workgroup> w$i : array<$element, ${row.b}>;\n")
+        }
+        if !kernel {
+            code.push_str("@group(3) @binding(${g.cache.storages.len()}) var<storage, read_write> result : array<vec4<f32>>;\n")
+            let slot = g.cache.uniforms.len().to_u32() + g.cache.textures.len().to_u32() + g.cache.storages.len().to_u32()
+            program.bindings.push(Binding { group: 3, binding: g.cache.storages.len().to_u32(), kind: STORAGE_BUFFER, visibility: COMPUTE, slot })
+        }
+    }
+}
+
+// ---------- uniform data ----------
+priv fn word(type: u32, x: f64) -> u32 {
+    match component(type) {
+        0 => x.to_f32().to_bits()
+        // As a JavaScript typed array: a number outside of the range wraps.
+        1 | 2 => (x.to_i64().to_u64() & 0xffffffff).to_u32()
+        _ => if x != 0.0 { 1 } else { 0 }
+    }
+}
+// Writes the values of one uniform group as the shader reads them. `slots` comes from build().
+pub fn write_uniforms(key: u32, group: u32, slots: [u32], mut out: [u32]) {
+    edit { g =>
+        for m in g.cache.programs[key.to_u64()].members {
+            if m.group != group { continue }
+            let row = g.rows[slots[m.slot.to_u64()].to_u64()]
+            let n = type_length(m.type)
+            // Only mat3 needs padding within a value, one word after each three-word column.
+            let element = if is_matrix(m.type) && shape(m.type) > 5 { 16 } else { 4 }
+            for e: u32 in 0..std.num.max(m.count, 1) {
+                for i: u32 in 0..n {
+                    let at = m.offset / 4 + e * element + i + (if m.type == MAT3 { i / 3 } else { 0 })
+                    out[at.to_u64()] = word(m.type, g.values[(row.a + e * n + i).to_u64()])
+                }
+            }
+        }
+    }
+}

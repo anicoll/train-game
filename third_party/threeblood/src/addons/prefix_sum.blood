@@ -1,0 +1,34 @@
+// r188 examples/jsm/gpgpu/PrefixSum.js, uint input and internal output. See LICENSE-three.
+namespace three
+
+pub struct PrefixSumOptions { isInclusive: bool = true }
+pub struct PrefixSumBuffers { outputBuffer: tsl.Node, unvectorizedOutputBuffer: tsl.Node }
+pub struct PrefixSum {
+    workgroupSize: u32 = 64
+    _storageBuffers: PrefixSumBuffers
+    priv singleThreadPrefixFn: tsl.Node
+}
+
+pub fn PrefixSum.new(inputAttribute: StorageBufferAttribute, options: PrefixSumOptions = PrefixSumOptions {}) -> PrefixSum {
+    let count = inputAttribute.count()
+    let outputAttribute = StorageBufferAttribute.new(count, 1)
+    let unvectorizedDataBuffer = tsl.storage(inputAttribute, "uint").setName("PrefixSumInput")
+    let outputBuffer = tsl.storage(outputAttribute, "uvec4").setName("PrefixSumOutputVec")
+    let unvectorizedOutputBuffer = tsl.storage(outputAttribute, "uint").setName("PrefixSumOutput")
+    let isInclusive = options.isInclusive
+    // r188 _getSingleThreadPrefixFn works without subgroup support.
+    let singleThreadPrefixFn = tsl.Fn({ _ =>
+        let sum = tsl.uint(0u32).toVar("sum")
+        let _ = tsl.Loop(tsl.LoopRange { start: tsl.uint(0u32), end: tsl.uint(count), type: "uint", condition: "<" }) { i =>
+            let value = unvectorizedDataBuffer.element(i)
+            if isInclusive { let _ = sum.addAssign(value) }
+            let _ = unvectorizedOutputBuffer.element(i).assign(sum)
+            if !isInclusive { let _ = sum.addAssign(value) }
+        }
+    }).call().compute(1u32).setName("Prefix Sum / Single Thread")
+    PrefixSum { _storageBuffers: PrefixSumBuffers { outputBuffer, unvectorizedOutputBuffer }, singleThreadPrefixFn }
+}
+
+pub fn PrefixSum.compute(p: PrefixSum, mut renderer: WebGPURenderer) {
+    renderer.compute(p.singleThreadPrefixFn)
+}

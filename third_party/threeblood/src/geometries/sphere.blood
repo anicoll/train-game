@@ -1,0 +1,78 @@
+// Port of three r188 SphereGeometry. See LICENSE-three.
+namespace three
+
+pub struct SphereGeometryParameters {
+    radius: f64
+    widthSegments: f64
+    heightSegments: f64
+    phiStart: f64
+    phiLength: f64
+    thetaStart: f64
+    thetaLength: f64
+}
+
+pub fn SphereGeometry.new(radius: f64 = 1.0, widthSegments: f64 = 32.0, heightSegments: f64 = 16.0, phiStart: f64 = 0.0, phiLength: f64 = 6.283185307179586, thetaStart: f64 = 0.0, thetaLength: f64 = 3.141592653589793) -> BufferGeometry {
+    let ws = std.f64.max(3.0, std.f64.floor(widthSegments))
+    let hs = std.f64.max(2.0, std.f64.floor(heightSegments))
+    let thetaEnd = std.f64.min(thetaStart + thetaLength, std.f64.PI)
+    let wsu = ws.to_u64()
+    let hsu = hs.to_u64()
+    let cols = wsu + 1
+
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+    out.positions.reserve(cols * (hsu + 1) * 3)
+    out.normals.reserve(cols * (hsu + 1) * 3)
+    out.uvs.reserve(cols * (hsu + 1) * 2)
+    out.indices.reserve(wsu * hsu * 6)
+
+    for iy in 0..=hsu {
+        let v = iy.to_f64() / hs
+        let theta = thetaStart + v * thetaLength
+        let y = radius * std.f64.cos(theta)
+        let ringRadius = std.f64.sqrt(radius * radius - y * y)
+
+        let uOffset: f64 = if iy == 0 && thetaStart == 0.0 {
+            0.5 / ws
+        } else if iy == hsu && thetaEnd == std.f64.PI {
+            -0.5 / ws
+        } else {
+            0.0
+        }
+
+        for ix in 0..=wsu {
+            let u = ix.to_f64() / ws
+            let phi = phiStart + u * phiLength
+            let x = -ringRadius * std.f64.cos(phi)
+            let z = ringRadius * std.f64.sin(phi)
+            shapeVertex(mut out, x, y, z)
+            let (nx, ny, nz) = unit(x, y, z)
+            shapeNormal(mut out, nx, ny, nz)
+            shapeUV(mut out, u + uOffset, 1.0 - v)
+        }
+    }
+
+    for iy in 0..hsu {
+        for ix in 0..wsu {
+            let a = (ix + 1 + cols * iy).to_u32()
+            let b = (ix + cols * iy).to_u32()
+            let c = (ix + cols * (iy + 1)).to_u32()
+            let d = (ix + 1 + cols * (iy + 1)).to_u32()
+            if iy != 0 || thetaStart > 0.0 { shapeTriangle(mut out, a, b, d) }
+            if iy != hsu - 1 || thetaEnd < std.f64.PI { shapeTriangle(mut out, b, c, d) }
+        }
+    }
+
+    let g = shapeToGeometry(move out, "SphereGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Sphere(SphereGeometryParameters { radius, widthSegments, heightSegments, phiStart, phiLength, thetaStart, thetaLength })) }
+    g
+}
+
+pub fn SphereGeometry.parameters(g: BufferGeometry) -> Option<SphereGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Sphere(v) => .Some(SphereGeometryParameters { radius: v.radius, widthSegments: v.widthSegments, heightSegments: v.heightSegments, phiStart: v.phiStart, phiLength: v.phiLength, thetaStart: v.thetaStart, thetaLength: v.thetaLength }), _ => .None }, .None => .None } }
+}
+
+pub fn SphereGeometry.fromJSON(data: SphereGeometryParameters) -> BufferGeometry {
+    SphereGeometry.new(data.radius, data.widthSegments, data.heightSegments, data.phiStart, data.phiLength, data.thetaStart, data.thetaLength)
+}

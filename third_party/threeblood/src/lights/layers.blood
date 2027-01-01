@@ -1,0 +1,148 @@
+// The layers of MeshPhysicalMaterial: iridescence, anisotropy, sheen, clearcoat, retroreflection and rough diffuse.
+// The formulas are those of r188 src/nodes/functions/PhysicalLightingModel.js and src/nodes/functions/BSDF.
+// See ../core/LICENSE-three.
+namespace three
+
+priv const PI2: f64 = 6.283185307179586
+
+// r188 V_GGX_SmithCorrelated_Anisotropic and D_GGX_Anisotropic. `toward` is the light, `half` is between it and the view.
+priv fn stretchedLobe(alpha: tsl.Node, normal: tsl.Node, toward: tsl.Node, view: tsl.Node, half: tsl.Node, dotNL: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    let t = tsl.anisotropyT()
+    let b = tsl.anisotropyB()
+    let along = tsl.alphaT().max(alpha).toVar()
+    let gv = dotNL.mul(length3(tsl.vec3(along.mul(t.dot(view)), alpha.mul(b.dot(view)), dotNV)))
+    let gl = dotNV.mul(length3(tsl.vec3(along.mul(t.dot(toward)), alpha.mul(b.dot(toward)), dotNL)))
+    let a2 = along.mul(alpha).toVar()
+    let v = tsl.vec3(alpha.mul(t.dot(half)), along.mul(b.dot(half)), a2.mul(normal.dot(half).clamp())).toVar()
+    let w2 = a2.div(v.dot(v)).toVar()
+    tsl.div(0.5f64, gv.add(gl).max(1e-6f64)).mul(a2.mul(w2.mul(w2)).mul(PER_PI))
+}
+// r188 BRDF_GGX without the Fresnel term.
+priv fn lobeOf(features: u32, alpha: tsl.Node, normal: tsl.Node, toward: tsl.Node, view: tsl.Node, half: tsl.Node, dotNL: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    if features & LOOK_ANISOTROPY != 0 { stretchedLobe(alpha, normal, toward, view, half, dotNL, dotNV) }
+    else { visibility(alpha, dotNL, dotNV).mul(distribution(alpha, normal.dot(half).clamp())) }
+}
+
+// ---------- sheen ----------
+priv fn sheenLobe(normal: tsl.Node, half: tsl.Node, dotNL: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    let r = tsl.sheenRoughness()
+    let inverse = tsl.div(1f64, r.mul(r)).toVar()
+    let dotNH = normal.dot(half).clamp()
+    let sin2 = oneMinus(dotNH.mul(dotNH)).max(0.0078125f64)
+    let d = inverse.add(2f64).mul(sin2.pow(inverse.mul(0.5f64))).div(PI2)
+    let v = tsl.div(1f64, dotNL.add(dotNV).sub(dotNL.mul(dotNV)).mul(4f64)).clamp()
+    tsl.sheen().mul(d).mul(v)
+}
+// r188 IBLSheenBRDF.
+priv fn sheenAlbedo(dotNV: tsl.Node) -> tsl.Node {
+    let r = tsl.sheenRoughness()
+    let r2 = r.mul(r)
+    let inverse = tsl.div(1f64, r.add(0.1f64))
+    let a = r.mul(1.0678f64).add(-1.9362f64).add(r2.mul(0.4573f64)).sub(inverse.mul(0.8469f64))
+    let b = r.mul(0.5538f64).add(-0.6014f64).sub(r2.mul(0.4670f64)).sub(inverse.mul(0.1255f64))
+    tsl.math("exp", tsl.FLOATS, 0, a.mul(dotNV).add(b)).clamp()
+}
+// The light that the sheen leaves for the layers below it.
+priv fn belowSheen(albedo: tsl.Node) -> tsl.Node {
+    let s = tsl.sheen()
+    oneMinus(s.x().max(s.y()).max(s.z()).mul(albedo))
+}
+
+// ---------- iridescence ----------
+priv fn square(x: tsl.Node) -> tsl.Node { let v = x.toVar(); v.mul(v) }
+priv fn cosine(x: tsl.Node) -> tsl.Node { tsl.math("cos", tsl.FLOATS, 0, x) }
+priv fn exponent(x: tsl.Node) -> tsl.Node { tsl.math("exp", tsl.FLOATS, 0, x) }
+// r188 evalSensitivity.
+priv fn sensitivity(opd: tsl.Node, shift: tsl.Node) -> tsl.Node {
+    let phase = opd.mul(PI2*1.0e-9).toVar()
+    let p2 = phase.mul(phase).toVar()
+    let far = tsl.float(9.7470e-14*std.f64.sqrt(PI2*4.5282e9))
+    let x = far.mul(cosine(phase.mul(2.2399e6f64).add(shift.x()))).mul(exponent(p2.mul(-4.5282e9f64)))
+    let v = tsl.vec3(4.3278e9f64, tsl.float(9.3046e9f64), tsl.float(6.6121e9f64))
+    let xyz = tsl.vec3(5.4856e-13f64, tsl.float(4.4201e-13f64), tsl.float(5.2481e-13f64)).mul(v.mul(PI2).sqrt())
+        .mul(cosine(tsl.vec3(1.6810e6f64, tsl.float(1.7953e6f64), tsl.float(2.2084e6f64)).mul(phase).add(shift))).mul(exponent(v.mul(p2.mul(-1f64))))
+    let c = xyz.add(tsl.vec3(x, tsl.float(0f64), tsl.float(0f64))).div(1.0685e-7f64).toVar()
+    // XYZ to linear sRGB, one row for each color.
+    tsl.vec3(tsl.dot(c, tsl.vec3(3.2404542f64, tsl.float(-1.5371385f64), tsl.float(-0.4985314f64)))
+        tsl.dot(c, tsl.vec3(-0.9692660f64, tsl.float(1.8760108f64), tsl.float(0.0415560f64)))
+        tsl.dot(c, tsl.vec3(0.0556434f64, tsl.float(-0.2040259f64), tsl.float(1.0572252f64))))
+}
+priv fn mirrorOf(inner: tsl.Node, outer: tsl.Node) -> tsl.Node { square(inner.sub(outer).div(inner.add(outer))) }
+// The phase that light loses at a denser layer.
+priv fn halfTurn(inner: tsl.Node, outer: tsl.Node) -> tsl.Node { inner.lessThan(outer).select(tsl.float(3.141592653589793f64), tsl.float(0f64)) }
+// r188 evalIridescence with air outside.
+priv fn thinFilm(cos1: tsl.Node, baseF0: tsl.Node) -> tsl.Node {
+    let thickness = tsl.iridescenceThickness()
+    let result = tsl.vec3(1f64).toVar()
+    let ior = tsl.mix(tsl.float(1f64), tsl.iridescenceIOR(), step3(tsl.float(0f64), tsl.float(0.03f64), thickness)).toVar()
+    let cos2 = oneMinus(square(tsl.div(1f64, ior)).mul(oneMinus(cos1.mul(cos1)))).toVar()
+    let _ = tsl.If(cos2.greaterThanEqual(0f64)) { =>
+        let cosine2 = cos2.sqrt().toVar()
+        let one = tsl.float(1f64)
+        let r12 = schlick(mirrorOf(ior, one), one, cos1).toVar()
+        let t121 = oneMinus(r12).toVar()
+        let phi21 = tsl.sub(3.141592653589793f64, halfTurn(ior, one))
+        let root = baseF0.max(0f64).min(0.9999f64).sqrt().toVar()
+        let base = root.add(1f64).div(oneMinus(root)).toVar()
+        let r23 = schlick(mirrorOf(base, tsl.vec3(ior)), one, cosine2).toVar()
+        let phi = tsl.vec3(halfTurn(base.x(), ior), halfTurn(base.y(), ior), halfTurn(base.z(), ior)).add(phi21).toVar()
+        let opd = ior.mul(thickness).mul(cosine2).mul(2f64).toVar()
+        let r123 = r12.mul(r23).max(1e-5f64).min(0.9999f64).toVar()
+        let step = r123.sqrt().toVar()
+        let rs = square(t121).mul(r23).div(oneMinus(r123)).toVar()
+        let cm = rs.sub(t121).toVar()
+        let sum = rs.add(r12).toVar()
+        for m in [1.0f64, 2.0] {
+            cm.mulAssign(step)
+            sum.addAssign(cm.mul(sensitivity(opd.mul(m), phi.mul(m)).mul(2f64)))
+        }
+        result.assign(sum.max(0f64))
+    }
+    result
+}
+// r188 Schlick_to_F0 with f90 1.
+priv fn unschlick(f: tsl.Node, dotVH: tsl.Node) -> tsl.Node {
+    let x = oneMinus(dotVH).clamp().toVar()
+    let x5 = x.mul(x).mul(x).mul(x).mul(x).max(0f64).min(0.9999f64).toVar()
+    f.sub(x5).div(oneMinus(x5))
+}
+
+// ---------- rough diffuse (EON) ----------
+priv const EON_LOW: f64 = 1e-7
+priv const FON_A: f64 = 0.2877934092108062
+priv const FON_AVERAGE: f64 = 0.07248821245692394
+priv fn eonScale(r: tsl.Node) -> tsl.Node { tsl.div(1f64, r.mul(FON_A).add(1f64)) }
+priv fn fonAlbedo(mu: tsl.Node, r: tsl.Node, a: tsl.Node) -> tsl.Node {
+    let c = oneMinus(mu).toVar()
+    let g = c.mul(c.mul(c.mul(c.mul(0.0714429953f64).sub(0.332181442f64)).add(0.491881867f64)).add(0.0571085289f64))
+    a.mul(r.mul(g).add(1f64))
+}
+priv fn eonBounces(rho: tsl.Node, average: tsl.Node) -> tsl.Node { rho.mul(rho).mul(average).div(oneMinus(rho.mul(oneMinus(average))).max(EON_LOW)) }
+// r188 BRDF_EON.
+priv fn roughDiffuse(color: tsl.Node, toward: tsl.Node, view: tsl.Node, dotNL: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    let r = tsl.diffuseRoughness()
+    let rho = color.clamp().toVar()
+    let s = toward.dot(view).sub(dotNL.mul(dotNV)).toVar()
+    let sOverT = s.greaterThan(0f64).select(s.div(dotNL.max(dotNV).max(EON_LOW)), s)
+    let a = eonScale(r).toVar()
+    let single = rho.mul(PER_PI).mul(a).mul(r.mul(sOverT).add(1f64))
+    let average = a.mul(r.mul(FON_AVERAGE).add(1f64)).toVar()
+    let many = eonBounces(rho, average).mul(PER_PI).mul(oneMinus(fonAlbedo(dotNV, r, a)).max(EON_LOW)).mul(oneMinus(fonAlbedo(dotNL, r, a)).max(EON_LOW)).div(oneMinus(average).max(EON_LOW))
+    r.lessThanEqual(EON_LOW).select(rho.mul(PER_PI), single.add(many))
+}
+// r188 EON_DirectionalAlbedo.
+priv fn roughDiffuseAlbedo(color: tsl.Node, dotNV: tsl.Node) -> tsl.Node {
+    let r = tsl.diffuseRoughness()
+    let rho = color.clamp().toVar()
+    let a = eonScale(r).toVar()
+    let along = fonAlbedo(dotNV, r, a).toVar()
+    let average = a.mul(r.mul(FON_AVERAGE).add(1f64)).toVar()
+    r.lessThanEqual(EON_LOW).select(rho, rho.mul(along).add(eonBounces(rho, average).mul(oneMinus(along))))
+}
+// r188 bentNormalView.
+priv fn bentNormal(normal: tsl.Node, view: tsl.Node, roughness: tsl.Node) -> tsl.Node {
+    let b = tsl.anisotropyB()
+    let bent = tsl.normalize(tsl.cross(tsl.cross(b, view), b))
+    let amount = square(square(oneMinus(tsl.anisotropy().mul(oneMinus(roughness)))))
+    tsl.normalize(tsl.mix(bent, normal, amount))
+}

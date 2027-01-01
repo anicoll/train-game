@@ -1,0 +1,612 @@
+// Port of three r188 ExtrudeGeometry. See LICENSE-three.
+namespace three
+
+// The r188 UVGenerator: two functions that the app may replace.
+@derive(Copy)
+pub struct UVGenerator {
+    generateTopUV: fn(BufferGeometry, [f64], f64, f64, f64) -> Vec<Vector2>
+    generateSideWallUV: fn(BufferGeometry, [f64], f64, f64, f64, f64) -> Vec<Vector2>
+}
+
+pub struct ExtrudeGeometryOptions {
+    curveSegments: Option<f64> = .None
+    steps: Option<f64> = .None
+    depth: Option<f64> = .None
+    bevelEnabled: Option<bool> = .None
+    bevelThickness: Option<f64> = .None
+    bevelSize: Option<f64> = .None
+    bevelOffset: Option<f64> = .None
+    bevelSegments: Option<f64> = .None
+    extrudePath: Option<Curve> = .None
+    UVGenerator: Option<UVGenerator> = .None
+}
+
+pub struct ExtrudeGeometryParameters {
+    shapes: Vec<Shape>
+    options: ExtrudeGeometryOptions
+}
+
+// What toJSON() writes. std.json.decode<ExtrudeGeometryJSON>(text) reads it. A UVGenerator has no JSON.
+@derive(std.Json)
+pub struct ExtrudeGeometryOptionsJSON {
+    pub curveSegments: Option<f64> = .None
+    pub steps: Option<f64> = .None
+    pub depth: Option<f64> = .None
+    pub bevelEnabled: Option<bool> = .None
+    pub bevelThickness: Option<f64> = .None
+    pub bevelSize: Option<f64> = .None
+    pub bevelOffset: Option<f64> = .None
+    pub bevelSegments: Option<f64> = .None
+    pub extrudePath: Option<std.json.Value> = .None
+}
+@derive(std.Json)
+pub struct ExtrudeGeometryJSON {
+    pub shapes: Vec<str>
+    pub options: ExtrudeGeometryOptionsJSON = ExtrudeGeometryOptionsJSON {}
+}
+
+// What the geometry keeps of its constructor arguments. options is the app's options value with
+// only the fields it set; ownsShapes is true when the constructor made the default Shape.
+pub struct ExtrudeGeometryData {
+    shapes: Vec<Shape>
+    options: ExtrudeGeometryOptions
+    ownsShapes: bool = false
+    // True when fromJSON() made options.extrudePath.
+    ownsPath: bool = false
+}
+
+const EXTRUDE_GEOMETRY_DEFAULT_POINTS: [Vector2; 4] = [
+    Vector2 { x: 0.5, y: 0.5 }, Vector2 { x: -0.5, y: 0.5 }, Vector2 { x: -0.5, y: -0.5 }, Vector2 { x: 0.5, y: -0.5 }
+]
+
+pub struct DefaultExtrudeGeometrySource {}
+priv fn defaultExtrudeGeometryList(source: DefaultExtrudeGeometrySource) -> ShapeList {
+    let _ = source
+    let shape = Shape.new(.Some(EXTRUDE_GEOMETRY_DEFAULT_POINTS))
+    let out: Vec<Shape> = Vec.with_capacity(1)
+    out.push(shape)
+    ShapeList { shapes: out, many: true, owned: true }
+}
+impl ShapeSource for DefaultExtrudeGeometrySource {
+    fn shapeList(source: DefaultExtrudeGeometrySource) -> ShapeList { defaultExtrudeGeometryList(source) }
+}
+
+// A JS array read: a missing or fractional index gives undefined, which becomes NaN in f32.
+priv fn vertexNumber(p: [f64], i: f64) -> f64 {
+    if i >= 0.0 && i == std.f64.floor(i) && i < p.len().to_f64() { p[i.to_u64()] } else { std.f64.NAN }
+}
+
+priv fn worldTopUV(geometry: BufferGeometry, vertices: [f64], indexA: f64, indexB: f64, indexC: f64) -> Vec<Vector2> {
+    let _ = geometry
+    let out: Vec<Vector2> = Vec.with_capacity(3)
+    out.push(Vector2 { x: vertexNumber(vertices, indexA * 3.0), y: vertexNumber(vertices, indexA * 3.0 + 1.0) })
+    out.push(Vector2 { x: vertexNumber(vertices, indexB * 3.0), y: vertexNumber(vertices, indexB * 3.0 + 1.0) })
+    out.push(Vector2 { x: vertexNumber(vertices, indexC * 3.0), y: vertexNumber(vertices, indexC * 3.0 + 1.0) })
+    out
+}
+
+priv fn worldSideWallUV(geometry: BufferGeometry, vertices: [f64], indexA: f64, indexB: f64, indexC: f64, indexD: f64) -> Vec<Vector2> {
+    let _ = geometry
+    let a_x = vertexNumber(vertices, indexA * 3.0)
+    let a_y = vertexNumber(vertices, indexA * 3.0 + 1.0)
+    let a_z = vertexNumber(vertices, indexA * 3.0 + 2.0)
+    let b_x = vertexNumber(vertices, indexB * 3.0)
+    let b_y = vertexNumber(vertices, indexB * 3.0 + 1.0)
+    let b_z = vertexNumber(vertices, indexB * 3.0 + 2.0)
+    let c_x = vertexNumber(vertices, indexC * 3.0)
+    let c_y = vertexNumber(vertices, indexC * 3.0 + 1.0)
+    let c_z = vertexNumber(vertices, indexC * 3.0 + 2.0)
+    let d_x = vertexNumber(vertices, indexD * 3.0)
+    let d_y = vertexNumber(vertices, indexD * 3.0 + 1.0)
+    let d_z = vertexNumber(vertices, indexD * 3.0 + 2.0)
+    let out: Vec<Vector2> = Vec.with_capacity(4)
+    if std.f64.abs(a_y - b_y) < std.f64.abs(a_x - b_x) {
+        out.push(Vector2 { x: a_x, y: 1.0 - a_z })
+        out.push(Vector2 { x: b_x, y: 1.0 - b_z })
+        out.push(Vector2 { x: c_x, y: 1.0 - c_z })
+        out.push(Vector2 { x: d_x, y: 1.0 - d_z })
+    } else {
+        out.push(Vector2 { x: a_y, y: 1.0 - a_z })
+        out.push(Vector2 { x: b_y, y: 1.0 - b_z })
+        out.push(Vector2 { x: c_y, y: 1.0 - c_z })
+        out.push(Vector2 { x: d_y, y: 1.0 - d_z })
+    }
+    out
+}
+
+priv fn worldUVGenerator() -> UVGenerator {
+    UVGenerator { generateTopUV: worldTopUV, generateSideWallUV: worldSideWallUV }
+}
+
+priv fn scalePt2(pt: Vector2, vec: Vector2, size: f64) -> Vector2 {
+    Vector2 { x: pt.x + vec.x * size, y: pt.y + vec.y * size }
+}
+
+priv const BEVEL_THRESHOLD_SQ: f64 = 1e-20
+
+// Merges index-adjacent points closer than the scaled threshold, as r188 does in place.
+priv fn mergeOverlappingPoints(mut points: Vec<Vector2>) {
+    if points.len() == 0 { return }
+    let prev = points[0]
+    let i: i64 = 1
+    while i <= points.len().to_i64() {
+        let len = points.len().to_i64()
+        let currentIndex = (i % len).to_u64()
+        let currentPos = points[currentIndex]
+        let dx = currentPos.x - prev.x
+        let dy = currentPos.y - prev.y
+        let distSq = dx * dx + dy * dy
+        let scalingFactorSqrt = mathMax(mathMax(std.f64.abs(currentPos.x), std.f64.abs(currentPos.y)),
+            mathMax(std.f64.abs(prev.x), std.f64.abs(prev.y)))
+        let thresholdSqScaled = BEVEL_THRESHOLD_SQ * scalingFactorSqrt * scalingFactorSqrt
+        if distSq <= thresholdSqScaled {
+            let _ = points.remove(currentIndex) ?? Vector2 {}
+            i -= 1
+        } else {
+            prev = currentPos
+        }
+        i += 1
+    }
+}
+
+// Direction for the bevel offset of inPt: the intersection of the two edge parallels one unit to
+// the left. Port of r188 getBevelVec.
+priv fn getBevelVec(inPt: Vector2, inPrev: Vector2, inNext: Vector2) -> Vector2 {
+    let EPSILON = 2.220446049250313e-16
+    let v_prev_x = inPt.x - inPrev.x
+    let v_prev_y = inPt.y - inPrev.y
+    let v_next_x = inNext.x - inPt.x
+    let v_next_y = inNext.y - inPt.y
+    let v_prev_lensq = v_prev_x * v_prev_x + v_prev_y * v_prev_y
+    let collinear0 = v_prev_x * v_next_y - v_prev_y * v_next_x
+    let v_trans_x = 0.0
+    let v_trans_y = 0.0
+    let shrink_by = 1.0
+    if std.f64.abs(collinear0) > EPSILON {
+        let v_prev_len = std.f64.sqrt(v_prev_lensq)
+        let v_next_len = std.f64.sqrt(v_next_x * v_next_x + v_next_y * v_next_y)
+        let ptPrevShift_x = inPrev.x - v_prev_y / v_prev_len
+        let ptPrevShift_y = inPrev.y + v_prev_x / v_prev_len
+        let ptNextShift_x = inNext.x - v_next_y / v_next_len
+        let ptNextShift_y = inNext.y + v_next_x / v_next_len
+        let sf = ((ptNextShift_x - ptPrevShift_x) * v_next_y - (ptNextShift_y - ptPrevShift_y) * v_next_x) /
+            (v_prev_x * v_next_y - v_prev_y * v_next_x)
+        v_trans_x = ptPrevShift_x + v_prev_x * sf - inPt.x
+        v_trans_y = ptPrevShift_y + v_prev_y * sf - inPt.y
+        let v_trans_lensq = v_trans_x * v_trans_x + v_trans_y * v_trans_y
+        if v_trans_lensq <= 2.0 {
+            return Vector2 { x: v_trans_x, y: v_trans_y }
+        } else {
+            shrink_by = std.f64.sqrt(v_trans_lensq / 2.0)
+        }
+    } else {
+        let direction_eq = false
+        if v_prev_x > EPSILON {
+            if v_next_x > EPSILON { direction_eq = true }
+        } else {
+            if v_prev_x < -EPSILON {
+                if v_next_x < -EPSILON { direction_eq = true }
+            } else {
+                if mathSign(v_prev_y) == mathSign(v_next_y) { direction_eq = true }
+            }
+        }
+        if direction_eq {
+            v_trans_x = -v_prev_y
+            v_trans_y = v_prev_x
+            shrink_by = std.f64.sqrt(v_prev_lensq)
+        } else {
+            v_trans_x = v_prev_x
+            v_trans_y = v_prev_y
+            shrink_by = std.f64.sqrt(v_prev_lensq / 2.0)
+        }
+    }
+    Vector2 { x: v_trans_x / shrink_by, y: v_trans_y / shrink_by }
+}
+
+priv fn contourMovements(contour: [Vector2]) -> Vec<Vector2> {
+    let out: Vec<Vector2> = Vec.with_capacity(contour.len())
+    let il = contour.len()
+    for i: u64 in 0..il {
+        let j = if i == 0 { il - 1 } else { i - 1 }
+        let k = if i + 1 == il { 0 } else { i + 1 }
+        out.push(getBevelVec(contour[i], contour[j], contour[k]))
+    }
+    out
+}
+
+priv fn emptyFrenetFrames() -> FrenetFrames {
+    FrenetFrames { tangents: Vec.new(), normals: Vec.new(), binormals: Vec.new() }
+}
+
+// The vertex buffer being built: the placeholder holds the layers and the output arrays collect
+// the triangles in r188 order. geometry is the scope passed to the UV generator.
+priv struct ExtrudeBuild {
+    geometry: BufferGeometry
+    uvGenerator: UVGenerator
+    placeholder: Vec<f64>
+    vertices: Vec<f64>
+    uvs: Vec<f64>
+}
+
+priv fn ExtrudeBuild.v(mut b: ExtrudeBuild, x: f64, y: f64, z: f64) {
+    b.placeholder.push(x)
+    b.placeholder.push(y)
+    b.placeholder.push(z)
+}
+
+priv fn ExtrudeBuild.addVertex(mut b: ExtrudeBuild, index: f64) {
+    let x = vertexNumber(b.placeholder.view_of(), index * 3.0)
+    let y = vertexNumber(b.placeholder.view_of(), index * 3.0 + 1.0)
+    let z = vertexNumber(b.placeholder.view_of(), index * 3.0 + 2.0)
+    b.vertices.push(x)
+    b.vertices.push(y)
+    b.vertices.push(z)
+}
+
+priv fn ExtrudeBuild.addUV(mut b: ExtrudeBuild, vector2: Vector2) {
+    b.uvs.push(vector2.x)
+    b.uvs.push(vector2.y)
+}
+
+priv fn ExtrudeBuild.f3(mut b: ExtrudeBuild, a: f64, bb: f64, c: f64) {
+    b.addVertex(a)
+    b.addVertex(bb)
+    b.addVertex(c)
+    let nextIndex = (b.vertices.len() / 3).to_f64()
+    let generator = b.uvGenerator.generateTopUV
+    let uvs = generator(b.geometry, b.vertices.view_of(), nextIndex - 3.0, nextIndex - 2.0, nextIndex - 1.0)
+    b.addUV(uvs[0])
+    b.addUV(uvs[1])
+    b.addUV(uvs[2])
+}
+
+priv fn ExtrudeBuild.f4(mut b: ExtrudeBuild, a: f64, bb: f64, c: f64, d: f64) {
+    b.addVertex(a)
+    b.addVertex(bb)
+    b.addVertex(d)
+    b.addVertex(bb)
+    b.addVertex(c)
+    b.addVertex(d)
+    let nextIndex = (b.vertices.len() / 3).to_f64()
+    let generator = b.uvGenerator.generateSideWallUV
+    let uvs = generator(b.geometry, b.vertices.view_of(), nextIndex - 6.0, nextIndex - 3.0, nextIndex - 2.0, nextIndex - 1.0)
+    b.addUV(uvs[0])
+    b.addUV(uvs[1])
+    b.addUV(uvs[3])
+    b.addUV(uvs[1])
+    b.addUV(uvs[2])
+    b.addUV(uvs[3])
+}
+
+priv fn sidewalls(mut b: ExtrudeBuild, contour: [Vector2], layeroffset: f64, vlen: f64, steps: f64, bevelSegments: f64) {
+    let count = contour.len().to_f64()
+    let i = contour.len().to_i64()
+    while i > 0 {
+        i -= 1
+        let j = i.to_f64()
+        let k = if i - 1 < 0 { count - 1.0 } else { (i - 1).to_f64() }
+        let sl = steps + bevelSegments * 2.0
+        let s = 0.0
+        while s < sl {
+            let slen1 = vlen * s
+            let slen2 = vlen * (s + 1.0)
+            let a = layeroffset + j + slen1
+            let bb = layeroffset + k + slen1
+            let c = layeroffset + k + slen2
+            let d = layeroffset + j + slen2
+            b.f4(a, bb, c, d)
+            s += 1.0
+        }
+    }
+}
+
+priv fn extrudeAddShape(mut b: ExtrudeBuild, shape: Shape, options: ExtrudeGeometryOptions) {
+    b.placeholder.clear()
+    let curveSegments = options.curveSegments ?? 12.0
+    let steps = options.steps ?? 1.0
+    let depth = options.depth ?? 1.0
+    let bevelEnabledIn = options.bevelEnabled ?? true
+    let bevelThicknessIn = options.bevelThickness ?? 0.2
+    let bevelSizeIn = options.bevelSize ?? (bevelThicknessIn - 0.1)
+    let bevelOffsetIn = options.bevelOffset ?? 0.0
+    let bevelSegmentsIn = options.bevelSegments ?? 3.0
+    let bevelEnabled = bevelEnabledIn
+    let bevelThickness = bevelThicknessIn
+    let bevelSize = bevelSizeIn
+    let bevelOffset = bevelOffsetIn
+    let bevelSegments = bevelSegmentsIn
+    let extrudeByPath = false
+    let extrudePts: Vec<Vector3> = Vec.new()
+    let frames: Option<FrenetFrames> = .None
+
+    if options.extrudePath is .Some(path) {
+        extrudePts = Curve.getSpacedPoints(path, steps)
+        extrudeByPath = true
+        bevelEnabled = false
+        let isClosed = if Curve.isCatmullRomCurve3(path) { Curve.closed(path) } else { false }
+        frames = .Some(Curve.computeFrenetFrames(path, steps, isClosed))
+    }
+
+    if !bevelEnabled {
+        bevelSegments = 0.0
+        bevelThickness = 0.0
+        bevelSize = 0.0
+        bevelOffset = 0.0
+    }
+
+    let points = Shape.extractPoints(shape, curveSegments)
+    let vertices = points.shape
+    let holes = points.holes
+
+    if !ShapeUtils.isClockWise(vertices) {
+        vertices.reverse()
+    }
+    for h: u64 in 0..holes.len() {
+        if ShapeUtils.isClockWise(holes[h]) {
+            holes[h].reverse()
+        }
+    }
+
+    mergeOverlappingPoints(mut vertices)
+    for h: u64 in 0..holes.len() {
+        mergeOverlappingPoints(mut holes[h])
+    }
+
+    let numHoles = holes.len()
+    let contour: Vec<Vector2> = vertices.clone()
+    for h: u64 in 0..numHoles {
+        let ahole = holes[h]
+        for pt in ahole {
+            vertices.push(pt)
+        }
+    }
+
+    let vlen = vertices.len()
+    let vlen_f = vlen.to_f64()
+
+    let contourMoves = contourMovements(contour.view_of())
+    let holesMoves: Vec<Vec<Vector2>> = Vec.with_capacity(numHoles)
+    let verticesMoves: Vec<Vector2> = Vec.with_capacity(vlen)
+    for pt in contourMoves { verticesMoves.push(pt) }
+    for h: u64 in 0..numHoles {
+        let one = contourMovements(holes[h].view_of())
+        for pt in one { verticesMoves.push(pt) }
+        holesMoves.push(one)
+    }
+
+    let faces: Vec<[u32; 3]> = Vec.new()
+    if bevelSegments == 0.0 {
+        faces = ShapeUtils.triangulateShape(contour, holes)
+        dropDupEndPoint(mut contour)
+        for h: u64 in 0..numHoles {
+            dropDupEndPoint(mut holes[h])
+        }
+    } else {
+        let contractedContourVertices: Vec<Vector2> = Vec.new()
+        let expandedHoleVertices: Vec<Vec<Vector2>> = Vec.new()
+        let bl = 0.0
+        while bl < bevelSegments {
+            let t = bl / bevelSegments
+            let z = bevelThickness * std.f64.cos(t * std.f64.PI / 2.0)
+            let bsLayer = bevelSize * std.f64.sin(t * std.f64.PI / 2.0) + bevelOffset
+            for i: u64 in 0..contour.len() {
+                let vert = scalePt2(contour[i], contourMoves[i], bsLayer)
+                b.v(vert.x, vert.y, -z)
+                if t == 0.0 { contractedContourVertices.push(vert) }
+            }
+            for h: u64 in 0..numHoles {
+                let ahole = holes[h]
+                let oneHoleMovements = holesMoves[h]
+                let oneHoleVertices: Vec<Vector2> = Vec.new()
+                for i: u64 in 0..ahole.len() {
+                    let vert = scalePt2(ahole[i], oneHoleMovements[i], bsLayer)
+                    b.v(vert.x, vert.y, -z)
+                    if t == 0.0 { oneHoleVertices.push(vert) }
+                }
+                if t == 0.0 { expandedHoleVertices.push(oneHoleVertices) }
+            }
+            bl += 1.0
+        }
+        faces = ShapeUtils.triangulateShape(contractedContourVertices, expandedHoleVertices)
+    }
+
+    let flen = faces.len()
+    let bs = bevelSize + bevelOffset
+    let fr = frames ?? emptyFrenetFrames()
+
+    // Back facing vertices.
+    for i: u64 in 0..vlen {
+        let vert = if bevelEnabled { scalePt2(vertices[i], verticesMoves[i], bs) } else { vertices[i] }
+        if !extrudeByPath {
+            b.v(vert.x, vert.y, 0.0)
+        } else {
+            let n0 = if fr.normals.len() > 0 { fr.normals[0] } else { Vector3 {} }
+            let b0 = if fr.binormals.len() > 0 { fr.binormals[0] } else { Vector3 {} }
+            let p0 = if extrudePts.len() > 0 { extrudePts[0] } else { Vector3 {} }
+            let nx = n0.x * vert.x
+            let ny = n0.y * vert.x
+            let nz = n0.z * vert.x
+            let bx = b0.x * vert.y
+            let by = b0.y * vert.y
+            let bz = b0.z * vert.y
+            b.v((p0.x + nx) + bx, (p0.y + ny) + by, (p0.z + nz) + bz)
+        }
+    }
+
+    // Stepped vertices, including front facing vertices.
+    let sIndex = 1.0
+    while sIndex <= steps {
+        let si = sIndex.to_u64()
+        for i: u64 in 0..vlen {
+            let vert = if bevelEnabled { scalePt2(vertices[i], verticesMoves[i], bs) } else { vertices[i] }
+            if !extrudeByPath {
+                b.v(vert.x, vert.y, depth / steps * sIndex)
+            } else {
+                let ni = if si < fr.normals.len() { fr.normals[si] } else { Vector3 {} }
+                let bi = if si < fr.binormals.len() { fr.binormals[si] } else { Vector3 {} }
+                let pi = if si < extrudePts.len() { extrudePts[si] } else { Vector3 {} }
+                let nx = ni.x * vert.x
+                let ny = ni.y * vert.x
+                let nz = ni.z * vert.x
+                let bx = bi.x * vert.y
+                let by = bi.y * vert.y
+                let bz = bi.z * vert.y
+                b.v((pi.x + nx) + bx, (pi.y + ny) + by, (pi.z + nz) + bz)
+            }
+        }
+        sIndex += 1.0
+    }
+
+    // Bevel segment planes.
+    let bp = bevelSegments - 1.0
+    while bp >= 0.0 {
+        let t = bp / bevelSegments
+        let z = bevelThickness * std.f64.cos(t * std.f64.PI / 2.0)
+        let bsLayer = bevelSize * std.f64.sin(t * std.f64.PI / 2.0) + bevelOffset
+        for i: u64 in 0..contour.len() {
+            let vert = scalePt2(contour[i], contourMoves[i], bsLayer)
+            b.v(vert.x, vert.y, depth + z)
+        }
+        for h: u64 in 0..holes.len() {
+            let ahole = holes[h]
+            let oneHoleMovements = holesMoves[h]
+            for i: u64 in 0..ahole.len() {
+                let vert = scalePt2(ahole[i], oneHoleMovements[i], bsLayer)
+                b.v(vert.x, vert.y, depth + z)
+            }
+        }
+        bp -= 1.0
+    }
+
+    // Top and bottom faces.
+    let lidStart = (b.vertices.len() / 3).to_f64()
+    if bevelEnabled {
+        let offset = vlen_f * 0.0
+        for face in faces { b.f3(face[2].to_f64() + offset, face[1].to_f64() + offset, face[0].to_f64() + offset) }
+        let layer = steps + bevelSegments * 2.0
+        let topOffset = vlen_f * layer
+        for face in faces { b.f3(face[0].to_f64() + topOffset, face[1].to_f64() + topOffset, face[2].to_f64() + topOffset) }
+    } else {
+        for face in faces { b.f3(face[2].to_f64(), face[1].to_f64(), face[0].to_f64()) }
+        let topOffset = vlen_f * steps
+        for face in faces { b.f3(face[0].to_f64() + topOffset, face[1].to_f64() + topOffset, face[2].to_f64() + topOffset) }
+    }
+    let lidEnd = (b.vertices.len() / 3).to_f64()
+    let _ = b.geometry.addGroup(lidStart, lidEnd - lidStart, 0.0)
+
+    // Faces for the z-sides of the shape.
+    let sideStart = (b.vertices.len() / 3).to_f64()
+    let layeroffset = 0.0
+    sidewalls(mut b, contour.view_of(), layeroffset, vlen_f, steps, bevelSegments)
+    layeroffset += contour.len().to_f64()
+    for h: u64 in 0..holes.len() {
+        let ahole = holes[h]
+        sidewalls(mut b, ahole.view_of(), layeroffset, vlen_f, steps, bevelSegments)
+        layeroffset += ahole.len().to_f64()
+    }
+    let sideEnd = (b.vertices.len() / 3).to_f64()
+    let _ = b.geometry.addGroup(sideStart, sideEnd - sideStart, 1.0)
+    let _ = flen
+}
+
+// Blood has no generic parameter defaults: new() always takes the Shape or the list of Shapes.
+// newDefault() builds the r188 default square.
+pub fn ExtrudeGeometry.new<S: ShapeSource>(shapes: S, options: ExtrudeGeometryOptions = ExtrudeGeometryOptions {}) -> BufferGeometry {
+    extrudeGeometryBuild(S.shapeList(shapes), options, false)
+}
+
+pub fn ExtrudeGeometry.newDefault(options: ExtrudeGeometryOptions = ExtrudeGeometryOptions {}) -> BufferGeometry {
+    extrudeGeometryBuild(defaultExtrudeGeometryList(DefaultExtrudeGeometrySource {}), options, false)
+}
+
+priv fn extrudeGeometryBuild(input: ShapeList, options: ExtrudeGeometryOptions, ownsPath: bool) -> BufferGeometry {
+    let g = BufferGeometry.new()
+    let kept = listed(input.shapes, input.many, input.owned)
+    geomEdit(g) { s =>
+        s.typeName = "ExtrudeGeometry".clone()
+        s.shapeParameters = .Some(ShapeParameters.Extrude(ExtrudeGeometryData {
+            shapes: kept.shapes.clone(), options: options.clone(), ownsShapes: input.owned, ownsPath
+        }))
+    }
+    let generator = options.UVGenerator ?? worldUVGenerator()
+    let b = ExtrudeBuild { geometry: g, uvGenerator: generator, placeholder: Vec.new(), vertices: Vec.new(), uvs: Vec.new() }
+    for i: u64 in 0..input.shapes.len() {
+        extrudeAddShape(mut b, input.shapes[i], options)
+    }
+    let positions: Vec<f32> = Vec.with_capacity(b.vertices.len())
+    for v in b.vertices { positions.push(v.to_f32()) }
+    let uvs: Vec<f32> = Vec.with_capacity(b.uvs.len())
+    for v in b.uvs { uvs.push(v.to_f32()) }
+    let _ = g.setAttribute("position", Float32BufferAttribute.new(positions, 3.0, false))
+    let _ = g.setAttribute("uv", Float32BufferAttribute.new(uvs, 2.0, false))
+    g.computeVertexNormals()
+    g
+}
+
+pub fn ExtrudeGeometry.parameters(g: BufferGeometry) -> Option<ExtrudeGeometryParameters> {
+    geomEdit(g) { s =>
+        match s.shapeParameters {
+            .Some(sp) => match sp {
+                .Extrude(v) => .Some(ExtrudeGeometryParameters { shapes: v.shapes.clone(), options: v.options.clone() }),
+                _ => .None,
+            },
+            .None => .None,
+        }
+    }
+}
+
+pub fn ExtrudeGeometry.fromJSON(data: ExtrudeGeometryJSON, shapes: Map<str, Shape>) -> BufferGeometry {
+    let geometryShapes: Vec<Shape> = Vec.with_capacity(data.shapes.len())
+    for id in data.shapes {
+        // r188 throws for a shape that is not in the map.
+        geometryShapes.push(present(shapes.get_cloned_str(id)))
+    }
+    let o = data.options
+    let extrudePath: Option<Curve> = .None
+    if o.extrudePath is .Some(json) { extrudePath = .Some(curveOfJson(json)) }
+    extrudeGeometryBuild(listed(geometryShapes, true, false), ExtrudeGeometryOptions {
+        curveSegments: o.curveSegments, steps: o.steps, depth: o.depth, bevelEnabled: o.bevelEnabled, bevelThickness: o.bevelThickness
+        bevelSize: o.bevelSize, bevelOffset: o.bevelOffset, bevelSegments: o.bevelSegments, extrudePath
+    }, extrudePath is .Some(_))
+}
+
+// The options object of ExtrudeGeometry.toJSON: only the fields the app set. r188 copies functions
+// through and JSON.stringify drops them, which leaves an empty UVGenerator object.
+priv fn pushOptionNum(mut out: str, mut first: bool, key: str, value: f64) {
+    if !first { out.push(",") }
+    first = false
+    out.push(std.json.encode(key))
+    out.push(":")
+    pushNumber(mut out, value)
+}
+priv fn pushOptionBool(mut out: str, mut first: bool, key: str, value: bool) {
+    if !first { out.push(",") }
+    first = false
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(if value { "true" } else { "false" })
+}
+priv fn pushExtrudeOptionsJson(mut out: str, options: ExtrudeGeometryOptions) {
+    out.push("{")
+    let first = true
+    if options.curveSegments is .Some(v) { pushOptionNum(mut out, mut first, "curveSegments", v) }
+    if options.steps is .Some(v) { pushOptionNum(mut out, mut first, "steps", v) }
+    if options.depth is .Some(v) { pushOptionNum(mut out, mut first, "depth", v) }
+    if options.bevelEnabled is .Some(v) { pushOptionBool(mut out, mut first, "bevelEnabled", v) }
+    if options.bevelThickness is .Some(v) { pushOptionNum(mut out, mut first, "bevelThickness", v) }
+    if options.bevelSize is .Some(v) { pushOptionNum(mut out, mut first, "bevelSize", v) }
+    if options.bevelOffset is .Some(v) { pushOptionNum(mut out, mut first, "bevelOffset", v) }
+    if options.bevelSegments is .Some(v) { pushOptionNum(mut out, mut first, "bevelSegments", v) }
+    if options.extrudePath is .Some(path) {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"extrudePath\":")
+        pushCurveJson(mut out, path)
+    }
+    if options.UVGenerator is .Some(_) {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"UVGenerator\":{}")
+    }
+    out.push("}")
+}

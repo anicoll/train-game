@@ -1,0 +1,203 @@
+// Properties that r188 gives as live objects. A Ref is a Copy handle to values in a store, so
+// cube.position().setX(2.0) moves the cube. get copies the value out, and put writes it back.
+namespace three
+
+// Every Ref holds its node. An access checks the generation of the node, because an app can save cube.position
+// and use it after the cube is gone. The address is only valid after that check.
+@inline(always) @overflow(wrap) priv fn check(o: Object3D) {
+    if get32(o.page+GENERATION+o.slot.to_u64()*4) != o.generation { std.web.stale() }
+    observeRig(o)
+}
+@inline(always) @overflow(wrap) priv fn flagsOf(o: Object3D) -> u64 { o.page+FLAGS+o.slot.to_u64()*4 }
+@inline(always) priv fn mark(o: Object3D, bits: u32) { if bits != 0 { put32(flagsOf(o), get32(flagsOf(o)) | bits) } }
+
+@derive(Copy, Eq) pub struct Vector3Ref { priv at: u64, priv node: Object3D, priv bits: u32 }
+// The value while the object lives.
+fn Vector3Ref.known(v: Vector3Ref) -> Option<Vector3> { if isLive(v.node) { .Some(v.get()) } else { .None } }
+// r188 gives the camera of a render the depth range of WebGPU. Here the renderer converts the matrix, so this does too.
+fn Matrix4Ref.known(m: Matrix4Ref) -> Option<Matrix4> {
+    if !isLive(m.node) { return .None }
+    let value = m.get()
+    let camera = m.node
+    if !hasState(camera, CAMERA) || depthMapped(camera) { return .Some(value) }
+    if m != camera.projectionMatrix() && m != camera.projectionMatrixInverse() { return .Some(value) }
+    let clip = camera.projectionMatrix().get()
+    for col: u64 in 0..4 { clip.elements[col*4+2] = (clip.elements[col*4+2]+clip.elements[col*4+3])*0.5 }
+    if m == camera.projectionMatrixInverse() { let _ = clip.invert() }
+    .Some(clip)
+}
+@inline(always) @overflow(wrap) priv fn Vector3Ref.write(v: Vector3Ref, offset: u64, value: f64) {
+    check(v.node)
+    std.web.store<f64>(v.at+offset, value)
+    put32(flagsOf(v.node), get32(flagsOf(v.node)) | v.bits)
+}
+@inline(always) pub fn Vector3Ref.x(v: Vector3Ref) -> f64 { check(v.node); std.web.load<f64>(v.at) }
+@inline(always) pub fn Vector3Ref.y(v: Vector3Ref) -> f64 { check(v.node); std.web.load<f64>(v.at+8) }
+@inline(always) pub fn Vector3Ref.z(v: Vector3Ref) -> f64 { check(v.node); std.web.load<f64>(v.at+16) }
+@inline(always) pub fn Vector3Ref.setX(v: Vector3Ref, x: f64) { v.write(0, x) }
+@inline(always) pub fn Vector3Ref.setY(v: Vector3Ref, y: f64) { v.write(8, y) }
+@inline(always) pub fn Vector3Ref.setZ(v: Vector3Ref, z: f64) { v.write(16, z) }
+@inline(always) pub fn Vector3Ref.get(v: Vector3Ref) -> Vector3 { check(v.node); std.web.load<Vector3>(v.at) }
+@inline(always) pub fn Vector3Ref.put(v: Vector3Ref, value: Vector3) { let _ = v.set(value.x, value.y, value.z) }
+@inline(always) pub fn Vector3Ref.set(v: Vector3Ref, x: f64, y: f64, z: f64) -> Vector3Ref {
+    v.write(0, x)
+    v.write(8, y)
+    v.write(16, z)
+    v
+}
+
+// A rotation and a quaternion of one node wait for a read before they follow each other.
+// part is the word of a rotation in the scene record, for example scene.backgroundRotation. It has no quaternion.
+@derive(Copy, Eq) pub struct EulerRef { priv node: Object3D, priv part: u64 }
+@derive(Copy, Eq) pub struct QuaternionRef { priv node: Object3D }
+
+@inline(always) priv fn EulerRef.at(e: EulerRef) -> u64 { if e.part == 0 { cell(e.node, EULER, 24) } else { partOf(e.node, SCENE)+e.part*8 } }
+@inline(always) priv fn EulerRef.orderAt(e: EulerRef) -> u64 { if e.part == 0 { cell(e.node, ORDERS, 4) } else { e.at()+24 } }
+
+priv fn orderName(index: u32) -> str {
+    match index { 0 => "XYZ", 1 => "YZX", 2 => "ZXY", 3 => "XZY", 4 => "YXZ", _ => "ZYX" }
+}
+priv fn orderIndex(order: str) -> Option<u32> {
+    for i: u32 in 0..6 { if orderName(i) == order { return .Some(i) } }
+    .None
+}
+priv fn loadEuler(at: u64, order: u64) -> Euler {
+    Euler { x: std.web.load<f64>(at), y: std.web.load<f64>(at+8), z: std.web.load<f64>(at+16), order: orderName(get32(order)) }
+}
+priv fn storeEuler(at: u64, e: Euler) { std.web.store<Xyz>(at, Xyz { x: e.x, y: e.y, z: e.z }) }
+
+@inline(always) priv fn EulerRef.ready(e: EulerRef) {
+    if e.part == 0 && get32(cell(e.node, FLAGS, 4)) & EULER_OLD != 0 { readEuler(e.node) }
+}
+@inline(never) priv fn readEuler(o: Object3D) {
+    let at = cell(o, EULER, 24)
+    let value = loadEuler(at, cell(o, ORDERS, 4))
+    fromQuaternion(std.web.load<Quaternion>(cell(o, QUATERNION, 32)), mut value)
+    storeEuler(at, value)
+    put32(flagsOf(o), get32(flagsOf(o)) & ~EULER_OLD)
+}
+@inline(always) @overflow(wrap) priv fn EulerRef.write(e: EulerRef, offset: u64, value: f64) {
+    e.ready()
+    std.web.store<f64>(e.at()+offset, value)
+    if e.part == 0 { mark(e.node, MOVED | QUATERNION_OLD) }
+}
+pub fn EulerRef.x(e: EulerRef) -> f64 { e.ready(); std.web.load<f64>(e.at()) }
+pub fn EulerRef.y(e: EulerRef) -> f64 { e.ready(); std.web.load<f64>(e.at()+8) }
+pub fn EulerRef.z(e: EulerRef) -> f64 { e.ready(); std.web.load<f64>(e.at()+16) }
+pub fn EulerRef.order(e: EulerRef) -> str { orderName(get32(e.orderAt())) }
+pub fn EulerRef.setX(e: EulerRef, x: f64) { e.write(0, x) }
+pub fn EulerRef.setY(e: EulerRef, y: f64) { e.write(8, y) }
+pub fn EulerRef.setZ(e: EulerRef, z: f64) { e.write(16, z) }
+pub fn EulerRef.setOrder(e: EulerRef, order: str) {
+    e.ready()
+    // r188 warns about an unknown order and keeps the quaternion.
+    if orderIndex(order) is .Some(index) {
+        put32(e.orderAt(), index)
+        if e.part == 0 { mark(e.node, MOVED | QUATERNION_OLD) }
+    }
+}
+pub fn EulerRef.get(e: EulerRef) -> Euler { e.ready(); loadEuler(e.at(), e.orderAt()) }
+pub fn EulerRef.put(e: EulerRef, value: Euler) { let _ = e.set(value.x, value.y, value.z, value.order) }
+pub fn EulerRef.set(e: EulerRef, x: f64, y: f64, z: f64, order: str = "") -> EulerRef {
+    if order.len != 0 { if orderIndex(order) is .Some(index) { put32(e.orderAt(), index) } }
+    std.web.store<Xyz>(e.at(), Xyz { x, y, z })
+    if e.part == 0 { put32(flagsOf(e.node), (get32(flagsOf(e.node)) & ~EULER_OLD) | MOVED | QUATERNION_OLD) }
+    e
+}
+
+@inline(always) priv fn QuaternionRef.at(q: QuaternionRef) -> u64 { cell(q.node, QUATERNION, 32) }
+@inline(always) priv fn QuaternionRef.ready(q: QuaternionRef) {
+    if get32(cell(q.node, FLAGS, 4)) & QUATERNION_OLD != 0 { readQuaternionOf(q.node) }
+}
+@inline(always) priv fn signed(value: f64, plus: u32) -> f64 { if plus != 0 { value } else { -value } }
+@inline(never) priv fn readQuaternionOf(o: Object3D) {
+    let euler = cell(o, EULER, 24)
+    let at = cell(o, QUATERNION, 32)
+    // Quaternion.setFromEuler of r188 without a comparison of the order name. The masks name the orders with a plus.
+    let half = std.web.load<f64>(euler) * 0.5
+    let cx = if half == 0.0 { 1.0 } else { std.f64.cos(half) }
+    let sx = if half == 0.0 { half } else { std.f64.sin(half) }
+    half = std.web.load<f64>(euler+8) * 0.5
+    let cy = if half == 0.0 { 1.0 } else { std.f64.cos(half) }
+    let sy = if half == 0.0 { half } else { std.f64.sin(half) }
+    half = std.web.load<f64>(euler+16) * 0.5
+    let cz = if half == 0.0 { 1.0 } else { std.f64.cos(half) }
+    let sz = if half == 0.0 { half } else { std.f64.sin(half) }
+    let order = 1u32 << get32(cell(o, ORDERS, 4))
+    put(at, sx*cy*cz + signed(cx*sy*sz, order & 19))
+    put(at+8, cx*sy*cz + signed(sx*cy*sz, order & 38))
+    put(at+16, cx*cy*sz + signed(sx*sy*cz, order & 13))
+    put(at+24, cx*cy*cz + signed(sx*sy*sz, order & 56))
+    put32(flagsOf(o), get32(flagsOf(o)) & ~QUATERNION_OLD)
+}
+@inline(always) @overflow(wrap) priv fn QuaternionRef.write(q: QuaternionRef, offset: u64, value: f64) {
+    q.ready()
+    std.web.store<f64>(q.at()+offset, value)
+    mark(q.node, MOVED | EULER_OLD)
+}
+pub fn QuaternionRef.x(q: QuaternionRef) -> f64 { q.ready(); std.web.load<f64>(q.at()) }
+pub fn QuaternionRef.y(q: QuaternionRef) -> f64 { q.ready(); std.web.load<f64>(q.at()+8) }
+pub fn QuaternionRef.z(q: QuaternionRef) -> f64 { q.ready(); std.web.load<f64>(q.at()+16) }
+pub fn QuaternionRef.w(q: QuaternionRef) -> f64 { q.ready(); std.web.load<f64>(q.at()+24) }
+pub fn QuaternionRef.setX(q: QuaternionRef, x: f64) { q.write(0, x) }
+pub fn QuaternionRef.setY(q: QuaternionRef, y: f64) { q.write(8, y) }
+pub fn QuaternionRef.setZ(q: QuaternionRef, z: f64) { q.write(16, z) }
+pub fn QuaternionRef.setW(q: QuaternionRef, w: f64) { q.write(24, w) }
+pub fn QuaternionRef.get(q: QuaternionRef) -> Quaternion { q.ready(); std.web.load<Quaternion>(q.at()) }
+pub fn QuaternionRef.put(q: QuaternionRef, value: Quaternion) { let _ = q.set(value.x, value.y, value.z, value.w) }
+@inline pub fn QuaternionRef.set(q: QuaternionRef, x: f64, y: f64, z: f64, w: f64) -> QuaternionRef {
+    std.web.store<Xyzw>(q.at(), Xyzw { x, y, z, w })
+    put32(flagsOf(q.node), (get32(flagsOf(q.node)) & ~QUATERNION_OLD) | MOVED | EULER_OLD)
+    q
+}
+
+// bits says what a write makes stale.
+@derive(Copy, Eq) pub struct Matrix4Ref { priv at: u64, priv node: Object3D, priv bits: u32 }
+@derive(Copy, Eq) pub struct Elements { priv at: u64, priv node: Object3D, priv bits: u32, priv count: u32 }
+pub fn Matrix4Ref.elements(m: Matrix4Ref) -> Elements { Elements { at: m.at, node: m.node, bits: m.bits, count: 16 } }
+pub fn Matrix4Ref.get(m: Matrix4Ref) -> Matrix4 { check(m.node); std.web.load<Matrix4>(m.at) }
+pub fn Matrix4Ref.put(m: Matrix4Ref, value: Matrix4) {
+    check(m.node)
+    std.web.store<M16>(m.at, M16 { e: value.elements })
+    mark(m.node, m.bits)
+}
+@inline(always) pub fn Elements.at(e: Elements, index: u64) -> f64 { check(e.node); assert index < e.count.to_u64(); std.web.load<f64>(e.at+index*8) }
+pub fn Elements.setAt(e: Elements, index: u64, value: f64) {
+    check(e.node)
+    assert index < e.count.to_u64()
+    std.web.store<f64>(e.at+index*8, value)
+    mark(e.node, e.bits)
+}
+pub fn Elements.length(e: Elements) -> u64 { e.count.to_u64() }
+
+@derive(Copy, Eq) pub struct Matrix3Ref { priv at: u64, priv node: Object3D }
+pub fn Matrix3Ref.elements(m: Matrix3Ref) -> Elements { Elements { at: m.at, node: m.node, bits: 0, count: 9 } }
+
+// node is .None for a material. The store keeps materials, so their address stays valid.
+@derive(Copy, Eq) pub struct ColorRef { priv at: u64, priv node: Option<Object3D>, priv fog: Option<Fog> = .None }
+@inline(always) priv fn ColorRef.place(c: ColorRef) -> u64 {
+    if c.node is .Some(node) { check(node) }
+    if c.fog is .Some(fog) { let _ = fogAt(fog) }
+    c.at
+}
+pub fn ColorRef.r(c: ColorRef) -> f64 { std.web.load<f64>(c.place()) }
+pub fn ColorRef.g(c: ColorRef) -> f64 { std.web.load<f64>(c.place()+8) }
+pub fn ColorRef.b(c: ColorRef) -> f64 { std.web.load<f64>(c.place()+16) }
+pub fn ColorRef.setR(c: ColorRef, r: f64) { std.web.store<f64>(c.place(), r) }
+pub fn ColorRef.setG(c: ColorRef, g: f64) { std.web.store<f64>(c.place()+8, g) }
+pub fn ColorRef.setB(c: ColorRef, b: f64) { std.web.store<f64>(c.place()+16, b) }
+pub fn ColorRef.get(c: ColorRef) -> Color { Color { r: c.r(), g: c.g(), b: c.b() } }
+pub fn ColorRef.put(c: ColorRef, value: Color) {
+    std.web.store<Xyz>(c.place(), Xyz { x: value.r, y: value.g, z: value.b })
+}
+
+// The value of an r188 property that can be null. Null here is the trap use_after_free, as a TypeError is in r188.
+pub fn present<T: Clone>(value: Option<T>) -> T {
+    match value {
+        .Some(found) => found.clone(),
+        .None => {
+            std.web.stale()
+            present<T>(.None)
+        }
+    }
+}

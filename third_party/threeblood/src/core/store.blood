@@ -1,0 +1,548 @@
+// Scene nodes in packed columns. Object3D is a Copy handle to one slot of a page, and pages do not move.
+namespace three
+
+priv const PAGE: u64 = 1024
+priv const NONE: u32 = 0xffffffff
+
+// Byte offset of each column in a page.
+priv const FLAGS: u64 = 0
+priv const PARENT: u64 = 4096
+priv const GENERATION: u64 = 8192
+// Place in the draw order of the root, size of the subtree, and the order version that wrote both.
+priv const PLACE: u64 = 12288
+priv const SIZE: u64 = 16384
+priv const VERSION: u64 = 20480
+priv const STATE: u64 = 24576
+priv const LAYERS: u64 = 28672
+priv const ID: u64 = 32768
+priv const COUNT: u64 = 36864
+priv const CHILD_COUNT: u64 = 40960
+priv const CHILD_ROOM: u64 = 45056
+// Index of rotation.order in the ORDERS list of refs.blood.
+priv const ORDERS: u64 = 49152
+priv const CHILDREN: u64 = 53248
+priv const MATERIAL: u64 = 61440
+// Records that few nodes have: names and events, the values of one node kind, the two view matrices.
+priv const EXTRA: u64 = 69632
+priv const PART: u64 = 77824
+priv const VIEWS: u64 = 86016
+priv const RENDER_ORDER: u64 = 94208
+priv const POSITION: u64 = 102400
+priv const SCALE: u64 = 126976
+priv const EULER: u64 = 151552
+priv const UP: u64 = 176128
+priv const PIVOT: u64 = 200704
+priv const QUATERNION: u64 = 225280
+priv const GEOMETRY: u64 = 258048
+priv const LOCAL: u64 = 323584
+priv const WORLD: u64 = 454656
+priv const RIG: u64 = 585728
+priv const BYTES: u64 = 593920
+
+// FLAGS bits. The first group drives updateMatrixWorld.
+priv const AUTO: u32 = 1            // matrixAutoUpdate
+priv const WORLD_AUTO: u32 = 2      // matrixWorldAutoUpdate
+priv const NEEDS: u32 = 4           // matrixWorldNeedsUpdate
+priv const SHIFTED: u32 = 8        // position changed after the last compose
+priv const MOVED: u32 = 24         // SHIFTED, and the other columns of the local matrix changed too
+priv const SLID: u32 = 32          // the position column of world does not match local and the parent
+priv const STALE: u32 = 96         // SLID, and the other columns of world do not match
+priv const WROTE: u32 = 384        // the app wrote matrixWorld, so the children are stale
+priv const EULER_OLD: u32 = 512    // rotation waits for a read of the last quaternion write
+priv const QUATERNION_OLD: u32 = 1024
+priv const HOOK: u32 = 2048        // cameras, skinned meshes and nodes with a pivot leave the fast path
+// Written for each node of a pass before its children read them. PASS_SLID and PASS_WORLD are SLID and STALE of a child, shifted.
+priv const PASS_CHANGED: u32 = 4096
+priv const PASS_SLID: u32 = 8192
+priv const PASS_WORLD: u32 = 24576
+// Unlike PASS_WORLD this survives another matrix update before the next render.
+priv const DRAW_MOVED: u32 = 32768
+
+// STATE bits: the plain switches, then the node kind.
+priv const VISIBLE: u32 = 1
+priv const CAST_SHADOW: u32 = 2
+priv const RECEIVE_SHADOW: u32 = 4
+priv const CULLED: u32 = 8          // frustumCulled
+priv const STATIC: u32 = 16
+priv const OCCLUSION: u32 = 32      // occlusionTest
+priv const DISPOSED: u32 = 64       // the slot is free after the node leaves its parent
+priv const SKELETON: u32 = 128      // the root of a skinned hierarchy
+priv const HAS_PIVOT: u32 = 256
+priv const SCENE: u32 = 1024
+priv const GROUP: u32 = 2048
+priv const MESH: u32 = 4096
+priv const INSTANCED: u32 = 8192
+priv const SKINNED: u32 = 16384
+priv const BONE: u32 = 32768
+priv const CAMERA: u32 = 65536
+priv const AMBIENT: u32 = 131072
+priv const DIRECTIONAL: u32 = 262144 // every light but an ambient one: the kind is in the light record
+priv const LEVELS: u32 = 524288     // LOD
+// PRD-023 objects beyond meshes. The chain of a line is in PART: 0 Line, 1 LineSegments, 2 LineLoop.
+priv const LINE: u32 = 536870912
+priv const POINTS: u32 = 1073741824
+priv const SPRITE: u32 = 2147483648
+priv const HELPER: u32 = 512         // a helper with a record in extra.helper
+priv const HOOKED: u32 = 16777216   // has a render or a shadow callback
+priv const AUDIO_LISTENER: u32 = 134217728
+priv const AUDIO_PLAYER: u32 = 268435456
+priv const AUDIO_STATE: u32 = AUDIO_LISTENER | AUDIO_PLAYER
+
+@derive(Copy, Eq) pub struct Object3D { priv page: u64 = 0, priv slot: u32 = 0, priv generation: u32 = 0 }
+
+@derive(Copy) @repr(C) priv struct Xyz { x: f64, y: f64, z: f64 }
+@derive(Copy) @repr(C) priv struct Xyzw { x: f64, y: f64, z: f64, w: f64 }
+@derive(Copy) @repr(C) priv struct M16 { e: [f64; 16] }
+
+// The store header: page table, pages, slots used, first free slot, next id, order array, its room, its end, its version,
+// running walks, and the list of nodes that wait for the end of the walks.
+priv const TABLE: u64 = 0
+priv const PAGES: u64 = 8
+priv const USED: u64 = 16
+priv const FREE: u64 = 24
+priv const NEXT_ID: u64 = 32
+priv const ORDER: u64 = 40
+priv const ORDER_ROOM: u64 = 48
+priv const ORDER_END: u64 = 56
+priv const ORDER_VERSION: u64 = 64
+priv const WALKS: u64 = 72
+priv const WAITING: u64 = 80
+// The address of the geometry that the sprites share.
+priv const SPRITE_SHAPE: u64 = 88
+// How many helpers live. Without one, the matrix pass does not look for them.
+priv const HELPERS: u64 = 96
+// Shared materials and geometries can affect any list. One counter avoids per-resource subscriber lists.
+priv const DRAW_VERSION: u64 = ACTIVE_RIGS+8
+@overflow(wrap) priv fn drawsChanged() {
+    let s = std.web.root(0)
+    if s != 0 { put64(s+DRAW_VERSION, get64(s+DRAW_VERSION)+1) }
+}
+
+@inline(always) priv fn get32(at: u64) -> u32 { std.web.load<u32>(at) }
+@inline(always) priv fn put32(at: u64, value: u32) { std.web.store<u32>(at, value) }
+@inline(always) priv fn get64(at: u64) -> u64 { std.web.load<u64>(at) }
+@inline(always) priv fn put64(at: u64, value: u64) { std.web.store<u64>(at, value) }
+
+@cold priv fn openStore() -> u64 {
+    let s = std.web.cells<u64>(18)
+    for i: u64 in 0..18 { put64(s+i*8, 0) }
+    put64(s+TABLE, std.web.cells<u64>(1024))
+    put64(s+FREE, NONE.to_u64())
+    put64(s+ORDER_VERSION, 1)
+    std.web.setRoot(0, s)
+    s
+}
+@inline priv fn nodeStore() -> u64 {
+    let s = std.web.root(0)
+    if s == 0 { openStore() } else { s }
+}
+
+fn isLive(o: Object3D) -> bool { o.page != 0 && get32(o.page+GENERATION+o.slot.to_u64()*4) == o.generation }
+// The address of a node's entry in a column.
+@inline(always) @overflow(wrap) priv fn cell(o: Object3D, column: u64, size: u64) -> u64 {
+    if get32(o.page+GENERATION+o.slot.to_u64()*4) != o.generation { std.web.stale() }
+    if column == FLAGS || column == POSITION || column == SCALE || column == QUATERNION || column == LOCAL || column == WORLD || column == EULER { observeRig(o) }
+    o.page+column+o.slot.to_u64()*size
+}
+@inline(always) @overflow(wrap) priv fn indexOf(o: Object3D) -> u32 { get32(o.page+BYTES)+o.slot }
+@inline(always) @overflow(wrap) priv fn pageOf(table: u64, index: u32) -> u64 { get64(table+(index >> 10).to_u64()*8) }
+@inline(always) @overflow(wrap) priv fn nodeAt(index: u32) -> Object3D {
+    let page = pageOf(get64(nodeStore()+TABLE), index)
+    let slot = index & 1023
+    Object3D { page, slot, generation: get32(page+GENERATION+slot.to_u64()*4) }
+}
+@inline(always) @overflow(wrap) priv fn setFlags(o: Object3D, bits: u32) {
+    let at = cell(o, FLAGS, 4)
+    put32(at, get32(at) | bits)
+}
+@inline(always) priv fn setFlag(o: Object3D, bit: u32, on: bool) {
+    let at = cell(o, FLAGS, 4)
+    put32(at, if on { get32(at) | bit } else { get32(at) & ~bit })
+}
+@inline(always) priv fn hasFlag(o: Object3D, bit: u32) -> bool { get32(cell(o, FLAGS, 4)) & bit != 0 }
+
+@overflow(wrap) priv fn openNode(kind: u32) -> Object3D {
+    let s = nodeStore()
+    let free = get64(s+FREE).to_u32()
+    let index = free
+    if free != NONE { put64(s+FREE, get32(pageOf(get64(s+TABLE), free)+PARENT+(free & 1023).to_u64()*4).to_u64()) }
+    else {
+        index = get64(s+USED).to_u32()
+        put64(s+USED, get64(s+USED)+1)
+        if index & 1023 == 0 {
+            // ponytail: the table holds 1,024 pages, so 1,048,576 live nodes. Make it grow when an app needs more.
+            let number = (index >> 10).to_u64()
+            assert number < 1024
+            assert std.mem.size_of<BufferGeometry>() <= 64
+            let page = std.web.cells<u8>(BYTES+64)
+            for i: u64 in 0..PAGE { put32(page+GENERATION+i*4, 1) }
+            put32(page+BYTES, index)
+            put64(get64(s+TABLE)+number*8, page)
+        }
+    }
+    let o = nodeAt(index)
+    put64(o.page+RIG+o.slot.to_u64()*8, 0)
+    put32(cell(o, FLAGS, 4), AUTO | WORLD_AUTO)
+    put32(cell(o, PARENT, 4), NONE)
+    put32(cell(o, VERSION, 4), 0)
+    put32(cell(o, STATE, 4), VISIBLE | CULLED | kind)
+    put32(cell(o, LAYERS, 4), 1)
+    put32(cell(o, COUNT, 4), 1)
+    put32(cell(o, ORDERS, 4), 0)
+    for column in [CHILDREN, MATERIAL, EXTRA, PART, VIEWS, RENDER_ORDER] { put64(cell(o, column, 8), 0) }
+    put32(cell(o, ID, 4), get64(s+NEXT_ID).to_u32())
+    put64(s+NEXT_ID, get64(s+NEXT_ID)+1)
+    put32(cell(o, CHILD_COUNT, 4), 0)
+    put32(cell(o, CHILD_ROOM, 4), 0)
+    std.web.store<Xyz>(cell(o, POSITION, 24), Xyz { x: 0.0, y: 0.0, z: 0.0 })
+    std.web.store<Xyz>(cell(o, SCALE, 24), Xyz { x: 1.0, y: 1.0, z: 1.0 })
+    std.web.store<Xyz>(cell(o, EULER, 24), Xyz { x: 0.0, y: 0.0, z: 0.0 })
+    std.web.store<Xyz>(cell(o, UP, 24), Xyz { x: 0.0, y: 1.0, z: 0.0 })
+    std.web.store<Xyzw>(cell(o, QUATERNION, 32), Xyzw { x: 0.0, y: 0.0, z: 0.0, w: 1.0 })
+    let identity = M16 { e: [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0] }
+    std.web.store<M16>(cell(o, LOCAL, 128), identity)
+    std.web.store<M16>(cell(o, WORLD, 128), identity)
+    o
+}
+
+@inline(always) @overflow(wrap) priv fn put(at: u64, value: f64) { std.web.store<f64>(at, value) }
+// A native pair needs 16-byte alignment, and the position column has a stride of 24 bytes.
+@inline(always) @overflow(wrap) priv fn copyPosition(position: u64, matrix: u64) {
+    put(matrix+96, std.web.load<f64>(position))
+    put(matrix+104, std.web.load<f64>(position+8))
+    put(matrix+112, std.web.load<f64>(position+16))
+}
+// Matrix4.compose of r188 on addresses.
+@inline(always) @overflow(wrap) priv fn composeAt(position: u64, quaternion: u64, scale: u64, out: u64) {
+    let q = std.web.load<Xyzw>(quaternion)
+    let x = q.x+q.x
+    let y = q.y+q.y
+    let z = q.z+q.z
+    let xx = q.x*x
+    let xy = q.x*y
+    let xz = q.x*z
+    let yy = q.y*y
+    let yz = q.y*z
+    let zz = q.z*z
+    let wx = q.w*x
+    let wy = q.w*y
+    let wz = q.w*z
+    let s = std.web.load<Xyz>(scale)
+    put(out, (1.0-(yy+zz))*s.x)
+    put(out+8, (xy+wz)*s.x)
+    put(out+16, (xz-wy)*s.x)
+    put(out+24, 0.0)
+    put(out+32, (xy-wz)*s.y)
+    put(out+40, (1.0-(xx+zz))*s.y)
+    put(out+48, (yz+wx)*s.y)
+    put(out+56, 0.0)
+    put(out+64, (xz+wy)*s.z)
+    put(out+72, (yz-wx)*s.z)
+    put(out+80, (1.0-(xx+yy))*s.z)
+    put(out+88, 0.0)
+    copyPosition(position, out)
+    put(out+120, 1.0)
+}
+@inline(always) @overflow(wrap) priv fn copyMatrix(from: u64, to: u64) {
+    for i: u64 in 0..8 { std.web.store<simd<f64, 2>>(to+i*16, pair(from+i*16)) }
+}
+@inline(always) @overflow(wrap) priv fn pair(at: u64) -> simd<f64, 2> { std.web.load<simd<f64, 2>>(at) }
+// Writes a times b to out, in the r188 order of additions. out can be b.
+@inline(always) @overflow(wrap) priv fn multiplyAt(a: u64, b: u64, out: u64, float32: bool = false, fourthRow: u64 = 0) {
+    let top = [pair(a), pair(a+32), pair(a+64), pair(a+96)]
+    let low = [pair(a+16), pair(a+48), pair(a+80), pair(a+112)]
+    for c: u64 in 0..4 {
+        let at = c*32
+        let x = std.simd.f64x2.splat(std.web.load<f64>(b+at))
+        let y = std.simd.f64x2.splat(std.web.load<f64>(b+at+8))
+        let z = std.simd.f64x2.splat(std.web.load<f64>(b+at+16))
+        let w = std.simd.f64x2.splat(std.web.load<f64>(b+at+24))
+        let ab = top[0]*x+top[1]*y+top[2]*z+top[3]*w
+        let cd = low[0]*x+low[1]*y+low[2]*z+low[3]*w
+        if float32 {
+            let hi = std.simd.f64x2.to_array(ab)
+            let lo = std.simd.f64x2.to_array(cd)
+            if fourthRow != 0 {
+                std.web.store<f32>(out+c*4, hi[0].to_f32())
+                std.web.store<f32>(out+16+c*4, hi[1].to_f32())
+                std.web.store<f32>(out+32+c*4, lo[0].to_f32())
+                std.web.store<f32>(fourthRow+c*4, lo[1].to_f32())
+            } else {
+                std.web.store<[f32; 4]>(out+c*16, [hi[0].to_f32(), hi[1].to_f32(), lo[0].to_f32(), lo[1].to_f32()])
+            }
+        } else {
+            std.web.store<simd<f64, 2>>(out+at, ab)
+            std.web.store<simd<f64, 2>>(out+at+16, cd)
+        }
+    }
+}
+
+// Column 3 of the product, when the other columns did not change.
+@inline(always) @overflow(wrap) priv fn slideAt(a: u64, b: u64, out: u64) {
+    let x = std.simd.f64x2.splat(std.web.load<f64>(b+96))
+    let y = std.simd.f64x2.splat(std.web.load<f64>(b+104))
+    let z = std.simd.f64x2.splat(std.web.load<f64>(b+112))
+    let w = std.simd.f64x2.splat(std.web.load<f64>(b+120))
+    std.web.store<simd<f64, 2>>(out+96, pair(a)*x+pair(a+32)*y+pair(a+64)*z+pair(a+96)*w)
+    std.web.store<simd<f64, 2>>(out+112, pair(a+16)*x+pair(a+48)*y+pair(a+80)*z+pair(a+112)*w)
+}
+
+// One node of a pass. above holds the pass bits of the parent, and parentWorld is 0 for a root.
+@inline(always) @overflow(wrap) priv fn updateNode(page: u64, i: u64, above: u32, parentWorld: u64) {
+    let at = page+FLAGS+i*4
+    let f = get32(at) & ~(PASS_CHANGED | PASS_WORLD)
+    if f & (AUTO | SHIFTED) == (AUTO | SHIFTED) {
+        if f & (MOVED | HOOK) == SHIFTED {
+            let local = page+LOCAL+i*128
+            let position = page+POSITION+i*24
+            copyPosition(position, local)
+            f = (f & ~SHIFTED) | SLID
+        } else {
+            composeNode(page, i, f)
+            f = (f & ~(MOVED | QUATERNION_OLD)) | STALE
+        }
+    }
+    f = f | ((above & PASS_WORLD) >> 8)
+    if f & (AUTO | NEEDS) != 0 || above & PASS_CHANGED != 0 {
+        f = (f & ~NEEDS) | PASS_CHANGED
+        if f & (SLID | WORLD_AUTO) == (SLID | WORLD_AUTO) {
+            let local = page+LOCAL+i*128
+            let world = page+WORLD+i*128
+            if f & STALE == SLID {
+                if parentWorld == 0 {
+                    std.web.store<simd<f64, 2>>(world+96, pair(local+96))
+                    std.web.store<simd<f64, 2>>(world+112, pair(local+112))
+                } else { slideAt(parentWorld, local, world) }
+            } else if parentWorld == 0 { copyMatrix(local, world) }
+            else { multiplyAt(parentWorld, local, world) }
+            f = (f & ~STALE) | ((f & STALE) << 8) | DRAW_MOVED
+        }
+    }
+    f = (f & ~WROTE) | ((f & WROTE) << 6)
+    put32(at, f)
+    if f & HOOK != 0 && (f & PASS_WORLD != 0 || get32(page+STATE+i*4) & AUDIO_STATE != 0) { afterWorld(page, i) }
+}
+
+@inline(always) @overflow(wrap) priv fn composeNode(page: u64, i: u64, f: u32) {
+    if f & (QUATERNION_OLD | HOOK) != 0 { composeSlow(page, i) }
+    else {
+        composeAt(page+POSITION+i*24, page+QUATERNION+i*32, page+SCALE+i*24, page+LOCAL+i*128)
+    }
+}
+@inline(never) priv fn composeSlow(page: u64, i: u64) {
+    let o = Object3D { page, slot: i.to_u32(), generation: get32(page+GENERATION+i*4) }
+    let _ = o.quaternion().x()
+    composeAt(page+POSITION+i*24, page+QUATERNION+i*32, page+SCALE+i*24, page+LOCAL+i*128)
+    if get32(page+STATE+i*4) & HAS_PIVOT != 0 {
+        let m = std.web.load<M16>(page+LOCAL+i*128)
+        let p = std.web.load<Xyz>(page+PIVOT+i*24)
+        m.e[12] += p.x-m.e[0]*p.x-m.e[4]*p.y-m.e[8]*p.z
+        m.e[13] += p.y-m.e[1]*p.x-m.e[5]*p.y-m.e[9]*p.z
+        m.e[14] += p.z-m.e[2]*p.x-m.e[6]*p.y-m.e[10]*p.z
+        std.web.store<M16>(page+LOCAL+i*128, m)
+    }
+}
+@inline(never) priv fn afterWorld(page: u64, i: u64) {
+    let state = get32(page+STATE+i*4)
+    if state & CAMERA != 0 { updateView(page+WORLD+i*128, get64(page+PART+i*8)) }
+    else if state & SKINNED != 0 { refreshBind(std.web.load<Matrix4>(page+WORLD+i*128), get64(page+PART+i*8)) }
+    else if state & AUDIO_STATE != 0 { audioWorld(Object3D { page, slot: i.to_u32(), generation: get32(page+GENERATION+i*4) }) }
+}
+
+// Writes the subtree of root in r188 traverse order at the end of the order array. SIZE counts children during the walk.
+@overflow(wrap) priv fn orderTree(s: u64, root: Object3D) {
+    let version = get64(s+ORDER_VERSION).to_u32()
+    let end = get64(s+ORDER_END)
+    let room = get64(s+ORDER_ROOM)
+    let table = get64(s+TABLE)
+    if end+get64(s+USED) > room {
+        // Every root writes its part again after this.
+        room = get64(s+USED)*4+1024
+        if room > get64(s+ORDER_ROOM) {
+            std.web.drop(get64(s+ORDER))
+            put64(s+ORDER, std.web.cells<u32>(room))
+            put64(s+ORDER_ROOM, room)
+        }
+        version += 1
+        put64(s+ORDER_VERSION, version.to_u64())
+        end = 0
+    }
+    let order = get64(s+ORDER)
+    let first = indexOf(root)
+    let index = first
+    let page = root.page
+    let i = root.slot.to_u64()
+    put32(page+PLACE+i*4, end.to_u32())
+    put32(page+SIZE+i*4, 0)
+    put32(order+end*4, index)
+    end += 1
+    while true {
+        let next = get32(page+SIZE+i*4)
+        if next < get32(page+CHILD_COUNT+i*4) {
+            put32(page+SIZE+i*4, next+1)
+            index = get32(get64(page+CHILDREN+i*8)+next.to_u64()*4)
+            page = pageOf(table, index)
+            i = (index & 1023).to_u64()
+            put32(page+PLACE+i*4, end.to_u32())
+            put32(page+SIZE+i*4, 0)
+            put32(order+end*4, index)
+            end += 1
+        } else {
+            put32(page+SIZE+i*4, end.to_u32()-get32(page+PLACE+i*4))
+            if index == first { break }
+            index = get32(page+PARENT+i*4)
+            page = pageOf(table, index)
+            i = (index & 1023).to_u64()
+        }
+    }
+    put64(s+ORDER_END, end)
+    put32(root.page+VERSION+root.slot.to_u64()*4, version)
+}
+
+priv fn rootOf(o: Object3D) -> Object3D {
+    let node = o
+    while true {
+        let parent = get32(node.page+PARENT+node.slot.to_u64()*4)
+        if parent == NONE { break }
+        node = nodeAt(parent)
+    }
+    node
+}
+priv fn forgetOrder(o: Object3D) {
+    invalidateRigs()
+    let root = rootOf(o)
+    put32(root.page+VERSION+root.slot.to_u64()*4, 0)
+}
+
+// Updates one node without its children. Returns true when r188 would force the children.
+@overflow(wrap) priv fn updateOne(o: Object3D, force: bool) -> bool {
+    let at = cell(o, FLAGS, 4)
+    let parent = get32(o.page+PARENT+o.slot.to_u64()*4)
+    let above = 0u64
+    let pass = if force { PASS_CHANGED } else { 0u32 }
+    if parent != NONE {
+        let page = pageOf(get64(nodeStore()+TABLE), parent)
+        let i = (parent & 1023).to_u64()
+        above = page+WORLD+i*128
+        // The app wrote the world matrix of the parent, and no pass took it to the children yet.
+        pass = pass | ((get32(page+FLAGS+i*4) & WROTE) << 6)
+    }
+    updateNode(o.page, o.slot.to_u64(), pass, above)
+    get32(at) & PASS_CHANGED != 0
+}
+
+// Updates all descendants. updateOne or updateBelow of the parent ran before.
+@overflow(wrap) priv fn updateBelow(o: Object3D) {
+    let slot = o.slot.to_u64()
+    if get32(o.page+CHILD_COUNT+slot*4) == 0 { return }
+    let s = nodeStore()
+    let root = rootOf(o)
+    if get32(root.page+VERSION+root.slot.to_u64()*4) != get64(s+ORDER_VERSION).to_u32() { orderTree(s, root) }
+    let table = get64(s+TABLE)
+    let at = get64(s+ORDER)+get32(o.page+PLACE+slot*4).to_u64()*4
+    let end = at+get32(o.page+SIZE+slot*4).to_u64()*4
+    at += 4
+    let watch = get64(s+HELPERS) != 0
+    while at < end {
+        let index = get32(at)
+        let page = pageOf(table, index)
+        let k = (index & 1023).to_u64()
+        if watch && get32(page+STATE+k*4) & HELPER != 0 { helperBeforeMatrixWorld(nodeAt(index)) }
+        let up = get32(page+PARENT+k*4)
+        let upPage = pageOf(table, up)
+        let u = (up & 1023).to_u64()
+        let rig = get64(page+RIG+k*8)
+        if rig != 0 {
+            if !watch { at += 4*stageRig(rig,upPage+WORLD+u*128); continue }
+            finishRig(rig)
+        }
+        updateNode(page, k, get32(upPage+FLAGS+u*4), upPage+WORLD+u*128)
+        at += 4
+    }
+}
+
+// The children keep their old world matrix. Mark them for the next pass that reaches them.
+@overflow(wrap) priv fn leaveBelow(o: Object3D) {
+    if get32(cell(o, FLAGS, 4)) & PASS_WORLD == 0 { return }
+    for i: u32 in 0..childCount(o) { setFlags(childAt(o, i), STALE) }
+}
+
+@overflow(wrap) priv fn pushChild(o: Object3D, child: Object3D) {
+    let at = cell(o, CHILD_COUNT, 4)
+    let count = get32(at)
+    let list = cell(o, CHILDREN, 8)
+    if count == get32(cell(o, CHILD_ROOM, 4)) {
+        let room = if count == 0 { 4u32 } else { count*2 }
+        let grown = std.web.cells<u32>(room.to_u64())
+        for i: u64 in 0..count.to_u64() { put32(grown+i*4, get32(get64(list)+i*4)) }
+        std.web.drop(get64(list))
+        put64(list, grown)
+        put32(cell(o, CHILD_ROOM, 4), room)
+    }
+    put32(get64(list)+count.to_u64()*4, indexOf(child))
+    put32(at, count+1)
+}
+
+@inline(always) priv fn childCount(o: Object3D) -> u32 { get32(cell(o, CHILD_COUNT, 4)) }
+@inline(always) @overflow(wrap) priv fn childAt(o: Object3D, i: u32) -> Object3D {
+    nodeAt(get32(get64(cell(o, CHILDREN, 8))+i.to_u64()*4))
+}
+@overflow(wrap) priv fn dropChild(o: Object3D, i: u32) {
+    let count = childCount(o)
+    let list = get64(cell(o, CHILDREN, 8))
+    for k: u32 in i+1..count { put32(list+(k-1).to_u64()*4, get32(list+k.to_u64()*4)) }
+    put32(cell(o, CHILD_COUNT, 4), count-1)
+}
+@inline priv fn parentOf(o: Object3D) -> Option<Object3D> {
+    let parent = get32(cell(o, PARENT, 4))
+    if parent == NONE { .None } else { .Some(nodeAt(parent)) }
+}
+
+// App code runs in listeners, tree walks and render callbacks, and it can dispose a node that its caller still uses.
+// So a node that ends between openWalk and closeWalk keeps its slot until the last walk closes.
+priv fn openWalk() {
+    let s = nodeStore()
+    put64(s+WALKS, get64(s+WALKS)+1)
+}
+priv fn closeWalk() {
+    let s = nodeStore()
+    put64(s+WALKS, get64(s+WALKS)-1)
+    if get64(s+WALKS) != 0 || get64(s+WAITING) == 0 { return }
+    let list = std.web.Ref.from_id<Vec<Object3D>>(get64(s+WAITING))
+    put64(s+WAITING, 0)
+    let nodes = list.edit { l => l.clone() }
+    list.free()
+    for o in nodes { endNode(o) }
+}
+// Frees a disposed node that has no parent. The node can be free already, or have a parent again.
+priv fn endNode(o: Object3D) {
+    if get32(o.page+GENERATION+o.slot.to_u64()*4) != o.generation { return }
+    if !hasState(o, DISPOSED) || parentOf(o) is .Some(_) { return }
+    let s = nodeStore()
+    if get64(s+WALKS) == 0 { freeNode(o); return }
+    if get64(s+WAITING) == 0 { put64(s+WAITING, std.web.Ref.new(Vec.new<Object3D>()).id()) }
+    std.web.Ref.from_id<Vec<Object3D>>(get64(s+WAITING)).edit { l => l.push(o) }
+}
+// Every later use of this handle, or of a copy, is a stale handle.
+@overflow(wrap) priv fn freeNode(o: Object3D) {
+    forgetOrder(o)
+    let i = childCount(o)
+    while i > 0 {
+        i -= 1
+        let child = childAt(o, i)
+        put32(cell(child, PARENT, 4), NONE)
+        put32(cell(child, VERSION, 4), 0)
+        setFlags(child, STALE)
+        if get32(cell(child, STATE, 4)) & DISPOSED != 0 { freeNode(child) }
+    }
+    dropRecords(o)
+    // GpuCache.releaseAll walks all slots.
+    put64(cell(o, PART, 8), 0)
+    std.web.drop(get64(cell(o, CHILDREN, 8)))
+    std.web.drop(get64(cell(o, VIEWS, 8)))
+    let s = nodeStore()
+    let index = indexOf(o)
+    put32(cell(o, PARENT, 4), get64(s+FREE).to_u32())
+    put64(s+FREE, index.to_u64())
+    put32(cell(o, GENERATION, 4), o.generation+1)
+}

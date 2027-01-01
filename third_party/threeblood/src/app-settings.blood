@@ -1,0 +1,9 @@
+namespace three
+
+// The build writes these values when threeblood.json has an app section.
+pub struct AppSettings {}
+pub fn AppSettings.name() -> str { "ThreeBlood" }
+pub fn AppSettings.id() -> str { "org.threeblood.app" }
+pub fn AppSettings.version() -> str { "1.0" }
+pub fn AppSettings.build() -> u32 { 1 }
+pub fn AppSettings.company() -> str { "" }

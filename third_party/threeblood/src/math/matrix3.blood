@@ -1,0 +1,211 @@
+// Port of three r188 Matrix3. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Matrix3 { elements: [f64; 9] }
+
+pub fn Matrix3.new(n11: f64 = 1.0, n12: f64 = 0.0, n13: f64 = 0.0, n21: f64 = 0.0, n22: f64 = 1.0, n23: f64 = 0.0, n31: f64 = 0.0, n32: f64 = 0.0, n33: f64 = 1.0) -> Matrix3 {
+    Matrix3 { elements: [n11, n21, n31, n12, n22, n32, n13, n23, n33] }
+}
+
+pub fn Matrix3.isMatrix3(m: Matrix3) -> bool { let _ = m; true }
+
+pub fn Matrix3.set(mut m: Matrix3, n11: f64, n12: f64, n13: f64, n21: f64, n22: f64, n23: f64, n31: f64, n32: f64, n33: f64) -> view Matrix3 from { m } {
+    m.elements[0] = n11
+    m.elements[1] = n21
+    m.elements[2] = n31
+    m.elements[3] = n12
+    m.elements[4] = n22
+    m.elements[5] = n32
+    m.elements[6] = n13
+    m.elements[7] = n23
+    m.elements[8] = n33
+    m
+}
+
+pub fn Matrix3.identity(mut m: Matrix3) -> view Matrix3 from { m } {
+    m.set(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+pub fn Matrix3.extractBasis(mut m: Matrix3, mut xAxis: Vector3, mut yAxis: Vector3, mut zAxis: Vector3) -> view Matrix3 from { m } {
+    xAxis.setFromMatrix3Column(m, 0)
+    yAxis.setFromMatrix3Column(m, 1)
+    zAxis.setFromMatrix3Column(m, 2)
+    m
+}
+
+pub fn Matrix3.setFromMatrix4(mut mat: Matrix3, m: Matrix4) -> view Matrix3 from { mat } {
+    let me = m.elements
+    mat.set(
+        me[0], me[4], me[8],
+        me[1], me[5], me[9],
+        me[2], me[6], me[10]
+    )
+}
+
+pub fn Matrix3.multiply(mut mat: Matrix3, m: Matrix3) -> view Matrix3 from { mat } {
+    let a = mat.clone()
+    mat.multiplyMatrices(a, m)
+}
+
+pub fn Matrix3.premultiply(mut mat: Matrix3, m: Matrix3) -> view Matrix3 from { mat } {
+    let a = mat.clone()
+    mat.multiplyMatrices(m, a)
+}
+
+pub fn Matrix3.multiplyMatrices(mut m: Matrix3, a: Matrix3, b: Matrix3) -> view Matrix3 from { m } {
+    let ae = a.elements
+    let be = b.elements
+    let a11 = ae[0]; let a12 = ae[3]; let a13 = ae[6]
+    let a21 = ae[1]; let a22 = ae[4]; let a23 = ae[7]
+    let a31 = ae[2]; let a32 = ae[5]; let a33 = ae[8]
+    let b11 = be[0]; let b12 = be[3]; let b13 = be[6]
+    let b21 = be[1]; let b22 = be[4]; let b23 = be[7]
+    let b31 = be[2]; let b32 = be[5]; let b33 = be[8]
+    m.elements[0] = a11 * b11 + a12 * b21 + a13 * b31
+    m.elements[3] = a11 * b12 + a12 * b22 + a13 * b32
+    m.elements[6] = a11 * b13 + a12 * b23 + a13 * b33
+    m.elements[1] = a21 * b11 + a22 * b21 + a23 * b31
+    m.elements[4] = a21 * b12 + a22 * b22 + a23 * b32
+    m.elements[7] = a21 * b13 + a22 * b23 + a23 * b33
+    m.elements[2] = a31 * b11 + a32 * b21 + a33 * b31
+    m.elements[5] = a31 * b12 + a32 * b22 + a33 * b32
+    m.elements[8] = a31 * b13 + a32 * b23 + a33 * b33
+    m
+}
+
+pub fn Matrix3.multiplyScalar(mut m: Matrix3, s: f64) -> view Matrix3 from { m } {
+    for i: u64 in 0..9 { m.elements[i] *= s }
+    m
+}
+
+pub fn Matrix3.determinant(m: Matrix3) -> f64 {
+    let te = m.elements
+    let a = te[0]; let b = te[1]; let c = te[2]
+    let d = te[3]; let e = te[4]; let f = te[5]
+    let g = te[6]; let h = te[7]; let i = te[8]
+    a * e * i - a * f * h - b * d * i + b * f * g + c * d * h - c * e * g
+}
+
+pub fn Matrix3.invert(mut m: Matrix3) -> view Matrix3 from { m } {
+    let te = m.elements
+    let n11 = te[0]; let n21 = te[1]; let n31 = te[2]
+    let n12 = te[3]; let n22 = te[4]; let n32 = te[5]
+    let n13 = te[6]; let n23 = te[7]; let n33 = te[8]
+    let t11 = n33 * n22 - n32 * n23
+    let t12 = n32 * n13 - n33 * n12
+    let t13 = n23 * n12 - n22 * n13
+    let det = n11 * t11 + n21 * t12 + n31 * t13
+    if det == 0.0 { return m.set(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    let detInv = 1.0 / det
+    m.elements[0] = t11 * detInv
+    m.elements[1] = (n31 * n23 - n33 * n21) * detInv
+    m.elements[2] = (n32 * n21 - n31 * n22) * detInv
+    m.elements[3] = t12 * detInv
+    m.elements[4] = (n33 * n11 - n31 * n13) * detInv
+    m.elements[5] = (n31 * n12 - n32 * n11) * detInv
+    m.elements[6] = t13 * detInv
+    m.elements[7] = (n21 * n13 - n23 * n11) * detInv
+    m.elements[8] = (n22 * n11 - n21 * n12) * detInv
+    m
+}
+
+pub fn Matrix3.transpose(mut m: Matrix3) -> view Matrix3 from { m } {
+    let tmp1 = m.elements[1]; m.elements[1] = m.elements[3]; m.elements[3] = tmp1
+    let tmp2 = m.elements[2]; m.elements[2] = m.elements[6]; m.elements[6] = tmp2
+    let tmp3 = m.elements[5]; m.elements[5] = m.elements[7]; m.elements[7] = tmp3
+    m
+}
+
+pub fn Matrix3.getNormalMatrix(mut m: Matrix3, matrix4: Matrix4) -> view Matrix3 from { m } {
+    m.setFromMatrix4(matrix4)
+    m.invert()
+    m.transpose()
+}
+
+pub fn Matrix3.transposeIntoArray(m: Matrix3, mut r: [f64]) -> [f64] {
+    let e = m.elements
+    r[0] = e[0]
+    r[1] = e[3]
+    r[2] = e[6]
+    r[3] = e[1]
+    r[4] = e[4]
+    r[5] = e[7]
+    r[6] = e[2]
+    r[7] = e[5]
+    r[8] = e[8]
+    r
+}
+
+pub fn Matrix3.setUvTransform(mut m: Matrix3, tx: f64, ty: f64, sx: f64, sy: f64, rotation: f64, cx: f64, cy: f64) -> view Matrix3 from { m } {
+    let c = std.f64.cos(rotation)
+    let s = std.f64.sin(rotation)
+    m.set(
+        sx * c, sx * s, -sx * (c * cx + s * cy) + cx + tx,
+        -sy * s, sy * c, -sy * (-s * cx + c * cy) + cy + ty,
+        0.0, 0.0, 1.0
+    )
+}
+
+pub fn Matrix3.scale(mut m: Matrix3, sx: f64, sy: f64) -> view Matrix3 from { m } {
+    let t = Matrix3.new()
+    t.makeScale(sx, sy)
+    m.premultiply(t)
+}
+
+pub fn Matrix3.rotate(mut m: Matrix3, theta: f64) -> view Matrix3 from { m } {
+    let t = Matrix3.new()
+    t.makeRotation(-theta)
+    m.premultiply(t)
+}
+
+pub fn Matrix3.translate(mut m: Matrix3, tx: f64, ty: f64) -> view Matrix3 from { m } {
+    let t = Matrix3.new()
+    t.makeTranslation(tx, ty)
+    m.premultiply(t)
+}
+
+pub fn Matrix3.makeTranslation<T: CoordinatePair>(mut m: Matrix3, x: T, y: f64 = 0.0) -> view Matrix3 from { m } {
+    let (px, py) = x.pair(y)
+    m.set(
+        1.0, 0.0, px,
+        0.0, 1.0, py,
+        0.0, 0.0, 1.0
+    )
+}
+
+pub fn Matrix3.makeRotation(mut m: Matrix3, theta: f64) -> view Matrix3 from { m } {
+    let c = std.f64.cos(theta)
+    let s = std.f64.sin(theta)
+    m.set(
+        c, -s, 0.0,
+        s, c, 0.0,
+        0.0, 0.0, 1.0
+    )
+}
+
+pub fn Matrix3.makeScale(mut m: Matrix3, x: f64, y: f64) -> view Matrix3 from { m } {
+    m.set(
+        x, 0.0, 0.0,
+        0.0, y, 0.0,
+        0.0, 0.0, 1.0
+    )
+}
+
+pub fn Matrix3.equals(m: Matrix3, matrix: Matrix3) -> bool {
+    let te = m.elements
+    let me = matrix.elements
+    for i: u64 in 0..9 { if te[i] != me[i] { return false } }
+    true
+}
+
+pub fn Matrix3.fromArray(mut m: Matrix3, array: [f64], offset: u64 = 0) -> view Matrix3 from { m } {
+    for i: u64 in 0..9 { m.elements[i] = array[i + offset] }
+    m
+}
+
+pub fn Matrix3.toArray(m: Matrix3, mut array: [f64], offset: u64 = 0) -> [f64] {
+    let te = m.elements
+    for i: u64 in 0..9 { array[i + offset] = te[i] }
+    array
+}

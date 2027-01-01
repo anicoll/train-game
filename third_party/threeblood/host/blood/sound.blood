@@ -1,0 +1,37 @@
+namespace host
+
+// The sound graph is Rust code in host/native/sound/, because Blood has no library with a filter graph and 3D sound.
+extern service SoundLibrary {
+    fn new() -> u64 = "threeblood_sound_new"
+    fn run(sound: u64, code: u32, words: u64, count: u64, mut error: [u8]) -> u64 = "threeblood_sound_run"
+    fn sample(sound: u64) = "threeblood_sound_sample"
+    fn take(sound: u64, mut words: [u32]) -> u64 = "threeblood_sound_take"
+    fn free(sound: u64) = "threeblood_sound_free"
+}
+
+// The library starts with the first sound command: a program without sound opens no device.
+struct Sound { handle: u64, records: Vec<u32> }
+fn Sound.new() -> Sound { Sound { handle: 0, records: [] } }
+
+fn Sound.run(mut sound: Sound, code: u32, w: Words) needs { SoundLibrary } fails { Fail } {
+    if sound.handle == 0 {
+        sound.handle = SoundLibrary.new()
+        sound.records = Vec.filled(131072, 0)
+    }
+    let error: Vec<u8> = Vec.filled(1000, 0u8)
+    let length = SoundLibrary.run(sound.handle, code, w.at, (w.end - w.at) / 4, mut error[..])
+    if length != 0 { fail refused(std.text.from_utf8_lossy(error[..std.num.min(length, 1000)])) }
+}
+
+// Once for each frame: the analysers, and the records of the library for the app.
+fn Sound.poll(mut sound: Sound, mut inbox: Inbox) needs { SoundLibrary } {
+    if sound.handle == 0 { return }
+    SoundLibrary.sample(sound.handle)
+    let count = SoundLibrary.take(sound.handle, mut sound.records[..])
+    let at: u64 = 0
+    while at + 2 <= count {
+        let next = at + sound.records[at + 1].to_u64()
+        inbox.push(sound.records[at], sound.records[at + 2..next])
+        at = next
+    }
+}

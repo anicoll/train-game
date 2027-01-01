@@ -1,0 +1,52 @@
+// Port of three r188 Sprite. See LICENSE-three. PRD-023 part b.
+namespace three
+
+// All sprites share one geometry, as in r188, so sprites with one material draw in one batch.
+priv fn spriteShape() -> BufferGeometry {
+    let s = nodeStore()
+    if get64(s+SPRITE_SHAPE) == 0 { let at = std.web.cells<BufferGeometry>(1); std.web.store<BufferGeometry>(at, BufferGeometry {}); put64(s+SPRITE_SHAPE, at) }
+    let known = std.web.load<BufferGeometry>(get64(s+SPRITE_SHAPE))
+    // An app can dispose it with its last sprite.
+    if geometryLive(known) { return known }
+    let geometry = BufferGeometry.new()
+    let positions: Vec<f32> = Vec.with_capacity<f32>(12)
+    for v in [[-0.5f32, -0.5f32, 0.0f32], [0.5f32, -0.5f32, 0.0f32], [0.5f32, 0.5f32, 0.0f32], [-0.5f32, 0.5f32, 0.0f32]] {
+        positions.push(v[0]); positions.push(v[1]); positions.push(v[2])
+    }
+    let uvs: Vec<f32> = Vec.with_capacity<f32>(8)
+    for v in [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]] {
+        uvs.push(v[0]); uvs.push(v[1])
+    }
+    let _ = geometry.setAttribute("position", Float32BufferAttribute.new(positions, 3.0, false))
+    let _ = geometry.setAttribute("uv", Float32BufferAttribute.new(uvs, 2.0, false))
+    let index: Vec<u32> = [0u32, 1, 2, 0, 2, 3]
+    let _ = geometry.setIndex(move index)
+    std.web.store<BufferGeometry>(get64(s+SPRITE_SHAPE), geometry)
+    geometry
+}
+
+pub fn Sprite.new(material: Option<Material> = .None) -> Object3D {
+    let object = openNode(SPRITE)
+    let center = std.web.cells<f64>(2)
+    std.web.store<f64>(center, 0.5)
+    std.web.store<f64>(center+8, 0.5)
+    put64(cell(object, PART, 8), center)
+    std.web.store<BufferGeometry>(cell(object, GEOMETRY, 64), spriteShape())
+    std.web.store<Material>(cell(object, MATERIAL, 8), material ?? SpriteMaterial.new())
+    object
+}
+pub fn Object3D.isSprite(object: Object3D) -> bool { hasState(object, SPRITE) }
+pub fn Object3D.center(sprite: Object3D) -> three.Vector2Ref {
+    if !hasState(sprite, SPRITE) { std.web.stale() }
+    Vector2Ref { at: get64(cell(sprite, PART, 8)) }
+}
+pub fn Object3D.setCenter(sprite: Object3D, center: Vector2) { sprite.center().put(center) }
+
+// The row of a sprite on the GPU. Its shader reads the lengths of the first two columns and the place, so the third column
+// carries 0.5 - center.
+priv fn spriteRow(world: u64, sprite: Object3D, to: u64) {
+    for k: u64 in 0..16 { std.web.store<f64>(to+k*8, std.web.load<f64>(world+k*8)) }
+    let center = get64(cell(sprite, PART, 8))
+    std.web.store<f64>(to+64, 0.5-std.web.load<f64>(center))
+    std.web.store<f64>(to+72, 0.5-std.web.load<f64>(center+8))
+}

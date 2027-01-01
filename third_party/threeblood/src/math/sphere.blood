@@ -1,0 +1,136 @@
+// Port of three r188 Sphere. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Sphere { center: Vector3 = Vector3 {}, radius: f64 = -1.0 }
+
+pub fn Sphere.new(center: Vector3 = Vector3 {}, radius: f64 = -1.0) -> Sphere { Sphere { center, radius } }
+
+pub fn Sphere.isSphere(s: Sphere) -> bool { let _ = s; true }
+
+pub fn Sphere.set(mut s: Sphere, center: Vector3, radius: f64) -> view Sphere from { s } {
+    s.center = center
+    s.radius = radius
+    s
+}
+
+// A center whose three components are all NaN stands for the omitted optionalCenter.
+pub fn Sphere.setFromPoints(mut s: Sphere, points: [Vector3], optionalCenter: Vector3 = Vector3.new(std.f64.NAN, std.f64.NAN, std.f64.NAN)) -> view Sphere from { s } {
+    let given = !(optionalCenter.x != optionalCenter.x && optionalCenter.y != optionalCenter.y && optionalCenter.z != optionalCenter.z)
+    if given {
+        s.center = optionalCenter
+    } else {
+        let box = Box3.new()
+        let _ = box.setFromPoints(points)
+        let _ = box.getCenter(mut s.center)
+    }
+    let maxRadiusSq: f64 = 0.0
+    for p in points {
+        maxRadiusSq = mathMax(maxRadiusSq, s.center.distanceToSquared(p))
+    }
+    s.radius = std.f64.sqrt(maxRadiusSq)
+    s
+}
+
+pub fn Sphere.isEmpty(s: Sphere) -> bool { s.radius < 0.0 }
+
+pub fn Sphere.makeEmpty(mut s: Sphere) -> view Sphere from { s } {
+    s.center.set(0.0, 0.0, 0.0)
+    s.radius = -1.0
+    s
+}
+
+pub fn Sphere.containsPoint(s: Sphere, point: Vector3) -> bool {
+    s.radius >= 0.0 && point.distanceToSquared(s.center) <= s.radius * s.radius
+}
+
+pub fn Sphere.distanceToPoint(s: Sphere, point: Vector3) -> f64 {
+    point.distanceTo(s.center) - s.radius
+}
+
+pub fn Sphere.intersectsSphere(s: Sphere, sphere: Sphere) -> bool {
+    if s.isEmpty() || sphere.isEmpty() { return false }
+    let radiusSum = s.radius + sphere.radius
+    sphere.center.distanceToSquared(s.center) <= radiusSum * radiusSum
+}
+
+pub fn Sphere.intersectsBox(s: Sphere, box: Box3) -> bool {
+    box.intersectsSphere(s)
+}
+
+pub fn Sphere.intersectsPlane(s: Sphere, plane: Plane) -> bool {
+    std.f64.abs(plane.distanceToPoint(s.center)) <= s.radius
+}
+
+pub fn Sphere.clampPoint(s: Sphere, point: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    let deltaLengthSq = s.center.distanceToSquared(point)
+    target.set(point.x, point.y, point.z)
+    if deltaLengthSq > s.radius * s.radius {
+        target.sub(s.center)
+        target.normalize()
+        target.multiplyScalar(s.radius)
+        target.add(s.center)
+    }
+    target
+}
+
+pub fn Sphere.getBoundingBox(s: Sphere, mut target: Box3) -> view Box3 from { target } {
+    if s.isEmpty() {
+        let _ = target.makeEmpty()
+        return target
+    }
+    let _ = target.set(s.center, s.center)
+    target.expandByScalar(s.radius)
+}
+
+pub fn Sphere.applyMatrix4(mut s: Sphere, matrix: Matrix4) -> view Sphere from { s } {
+    s.center.applyMatrix4(matrix)
+    s.radius = s.radius * matrix.getMaxScaleOnAxis()
+    s
+}
+
+pub fn Sphere.translate(mut s: Sphere, offset: Vector3) -> view Sphere from { s } {
+    s.center.add(offset)
+    s
+}
+
+pub fn Sphere.expandByPoint(mut s: Sphere, point: Vector3) -> view Sphere from { s } {
+    if s.isEmpty() {
+        s.center = point
+        s.radius = 0.0
+        return s
+    }
+    let v1 = Vector3 { x: point.x - s.center.x, y: point.y - s.center.y, z: point.z - s.center.z }
+    let lengthSq = v1.lengthSq()
+    if lengthSq > s.radius * s.radius {
+        let length = std.f64.sqrt(lengthSq)
+        let delta = (length - s.radius) * 0.5
+        s.center.addScaledVector(v1, delta / length)
+        s.radius += delta
+    }
+    s
+}
+
+pub fn Sphere.union(mut s: Sphere, sphere: Sphere) -> view Sphere from { s } {
+    if sphere.isEmpty() { return s }
+    if s.isEmpty() {
+        s.center = sphere.center
+        s.radius = sphere.radius
+        return s
+    }
+    if s.center.equals(sphere.center) {
+        s.radius = mathMax(s.radius, sphere.radius)
+    } else {
+        let v2 = Vector3 { x: sphere.center.x - s.center.x, y: sphere.center.y - s.center.y, z: sphere.center.z - s.center.z }
+        v2.setLength(sphere.radius)
+        let p = Vector3 { x: sphere.center.x + v2.x, y: sphere.center.y + v2.y, z: sphere.center.z + v2.z }
+        s.expandByPoint(p)
+        p.set(sphere.center.x - v2.x, sphere.center.y - v2.y, sphere.center.z - v2.z)
+        s.expandByPoint(p)
+    }
+    s
+}
+
+pub fn Sphere.equals(s: Sphere, sphere: Sphere) -> bool {
+    sphere.center.equals(s.center) && sphere.radius == s.radius
+}

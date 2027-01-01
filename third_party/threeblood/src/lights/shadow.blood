@@ -1,0 +1,353 @@
+// Ports of three r188 LightShadow and its classes, and of SunLightShadow. See ../core/LICENSE-three.
+namespace three
+
+// Words of a shadow: 0 generation, 1 next free or its owner (0 the app, 1 a light, 2 a light and its maps are gone), 2 kind, 3 camera, 5 the shadow made its camera, 6 intensity, 7 bias, 8 normalBias,
+// 9 radius, 10 blurSamples, 11 mapSize, 13 mapType, 14 autoUpdate, 15 needsUpdate, 16 focus, 17 aspect, 18 cascade node,
+// 19 matrix, 35 the clip matrix of the frustum, 51 has a frustum, 52 two cascades of a sun.
+// Free records are linked from std.web.root(7).
+// Words 136 to 139: filterNode, biasNode, the place of the light in the light list of the render, and the colorNode of the light.
+priv const SHADOW_WORDS: u64 = 140
+// Words of a cascade: 0 camera, 2 matrix, 18 clip matrix, 34 begin, end and fade start, 38 viewport.
+priv const SUN_CASCADE: u64 = 52
+priv const SUN_WORDS: u64 = 42
+
+@derive(Copy, Eq) pub struct LightShadow { priv at: u64, priv generation: u64 }
+
+
+// The kind of shadow of a kind of light is the kind of the light.
+priv fn shadowKind(kind: u32) -> Option<u32> {
+    if kind == L_DIRECTIONAL || kind == L_POINT || kind == L_SUN { .Some(kind) } else if spotKind(kind) { .Some(L_SPOT) } else { .None }
+}
+priv fn openShadowRecord(kind: u32, camera: Object3D, own: bool) -> LightShadow {
+    let at = std.web.root(7)
+    if at != 0 { std.web.setRoot(7, get64(at+8)) } else { at = std.web.cells<u64>(SHADOW_WORDS); put64(at, 1) }
+    for i: u64 in 1..SHADOW_WORDS { put64(at+i*8, 0) }
+    put64(at+16, kind.to_u64())
+    std.web.store<Object3D>(at+24, camera)
+    put64(at+40, if own { 1 } else { 0 })
+    put(at+48, 1.0)
+    put(at+72, 1.0)
+    put64(at+80, 8)
+    put(at+88, 512.0)
+    put(at+96, 512.0)
+    put64(at+104, UnsignedByteType.to_u64())
+    put64(at+112, 1)
+    put(at+128, 1.0)
+    put(at+136, 1.0)
+    std.web.store<Matrix4>(at+152, Matrix4.new())
+    if kind == L_SUN {
+        put(at+88, 1024.0)
+        put(at+96, 1024.0)
+        for i: u64 in 0..2 {
+            let c = at+(SUN_CASCADE+i*SUN_WORDS)*8
+            std.web.store<Object3D>(c, OrthographicCamera.new())
+            std.web.store<Matrix4>(c+16, Matrix4.new())
+            // r188 has one unit viewport, and a new Vector4 for the second cascade. The w of a Vector4 is 1.
+            for k: u64 in 0..2 { put(c+(34+k*4+3)*8, 1.0) }
+            if i == 0 { put(c+40*8, 1.0) }
+        }
+    }
+    LightShadow { at, generation: get64(at) }
+}
+pub fn LightShadow.new(camera: Object3D) -> LightShadow { openShadowRecord(L_LIGHT, camera, false) }
+fn LightShadow.open(kind: u32) -> LightShadow {
+    openShadowRecord(kind, if kind == L_POINT { PerspectiveCamera.new(90.0, 1.0, 0.5, 500.0) }
+        else if kind == L_SPOT { PerspectiveCamera.new(50.0, 1.0, 0.5, 500.0) }
+        else { OrthographicCamera.new(-5.0, 5.0, 5.0, -5.0, 0.5, 500.0) }, true)
+}
+// Stops the app when the shadow is disposed, also when a new shadow has its record.
+@inline fn LightShadow.place(shadow: LightShadow) -> u64 {
+    if get64(shadow.at) != shadow.generation { std.web.stale() }
+    shadow.at
+}
+fn LightShadow.kind(shadow: LightShadow) -> u32 { get64(shadow.place()+16).to_u32() }
+priv fn LightShadow.dropCamera(shadow: LightShadow) {
+    if get64(shadow.at+40) != 0 { shadow.camera().dispose() }
+    put64(shadow.at+40, 0)
+}
+// Frees the maps, as in r188. A shadow that no light has also ends here. A light ends its own shadow.
+pub fn LightShadow.dispose(shadow: LightShadow) {
+    let at = shadow.place()
+    if get64(at+8) != 0 { put64(at+8, 2); return }
+    shadow.dropCamera()
+    // Without a garbage collector, the cascades end with their shadow.
+    if shadow.shadowNode() is .Some(node) { shadow.setShadowNode(.None); node.end() }
+    shadow.holdNode(136, tsl.NONE)
+    shadow.holdNode(137, tsl.NONE)
+    shadow.holdNode(139, tsl.NONE)
+    if shadow.kind() == L_SUN { for i: u32 in 0..2 { shadow.getCamera(i).dispose() } }
+    put64(at, shadow.generation+1)
+    put64(at+8, std.web.root(7))
+    std.web.setRoot(7, at)
+}
+
+pub fn LightShadow.isDirectionalLightShadow(shadow: LightShadow) -> bool { shadow.kind() == L_DIRECTIONAL }
+pub fn LightShadow.isSpotLightShadow(shadow: LightShadow) -> bool { shadow.kind() == L_SPOT }
+pub fn LightShadow.isPointLightShadow(shadow: LightShadow) -> bool { shadow.kind() == L_POINT }
+pub fn LightShadow.isSunLightShadow(shadow: LightShadow) -> bool { shadow.kind() == L_SUN }
+
+pub fn LightShadow.camera(shadow: LightShadow) -> Object3D { std.web.load<Object3D>(shadow.place()+24) }
+pub fn LightShadow.setCamera(shadow: LightShadow, camera: Object3D) {
+    if shadow.camera() == camera { return }
+    shadow.dropCamera()
+    std.web.store<Object3D>(shadow.at+24, camera)
+}
+pub fn LightShadow.intensity(shadow: LightShadow) -> f64 { std.web.load<f64>(shadow.place()+48) }
+pub fn LightShadow.setIntensity(shadow: LightShadow, intensity: f64) { put(shadow.place()+48, intensity) }
+pub fn LightShadow.bias(shadow: LightShadow) -> f64 { std.web.load<f64>(shadow.place()+56) }
+pub fn LightShadow.setBias(shadow: LightShadow, bias: f64) { put(shadow.place()+56, bias) }
+pub fn LightShadow.normalBias(shadow: LightShadow) -> f64 { std.web.load<f64>(shadow.place()+64) }
+pub fn LightShadow.setNormalBias(shadow: LightShadow, normalBias: f64) { put(shadow.place()+64, normalBias) }
+pub fn LightShadow.radius(shadow: LightShadow) -> f64 { std.web.load<f64>(shadow.place()+72) }
+pub fn LightShadow.setRadius(shadow: LightShadow, radius: f64) { put(shadow.place()+72, radius) }
+pub fn LightShadow.blurSamples(shadow: LightShadow) -> u32 { get64(shadow.place()+80).to_u32() }
+pub fn LightShadow.setBlurSamples(shadow: LightShadow, blurSamples: u32) { put64(shadow.place()+80, blurSamples.to_u64()) }
+pub fn LightShadow.mapType(shadow: LightShadow) -> u32 { get64(shadow.place()+104).to_u32() }
+pub fn LightShadow.setMapType(shadow: LightShadow, mapType: u32) { put64(shadow.place()+104, mapType.to_u64()) }
+pub fn LightShadow.autoUpdate(shadow: LightShadow) -> bool { get64(shadow.place()+112) != 0 }
+pub fn LightShadow.setAutoUpdate(shadow: LightShadow, autoUpdate: bool) { put64(shadow.place()+112, if autoUpdate { 1 } else { 0 }) }
+pub fn LightShadow.needsUpdate(shadow: LightShadow) -> bool { get64(shadow.place()+120) != 0 }
+pub fn LightShadow.setNeedsUpdate(shadow: LightShadow, needsUpdate: bool) { put64(shadow.place()+120, if needsUpdate { 1 } else { 0 }) }
+priv fn LightShadow.spot(shadow: LightShadow) -> u64 {
+    if !shadow.isSpotLightShadow() { std.web.stale() }
+    shadow.at
+}
+pub fn LightShadow.focus(shadow: LightShadow) -> f64 { std.web.load<f64>(shadow.spot()+128) }
+pub fn LightShadow.setFocus(shadow: LightShadow, focus: f64) { put(shadow.spot()+128, focus) }
+pub fn LightShadow.aspect(shadow: LightShadow) -> f64 { std.web.load<f64>(shadow.spot()+136) }
+pub fn LightShadow.setAspect(shadow: LightShadow, aspect: f64) { put(shadow.spot()+136, aspect) }
+pub fn LightShadow.matrix(shadow: LightShadow) -> Matrix4Ref { Matrix4Ref { at: shadow.place()+152, node: shadow.camera(), bits: 0 } }
+pub fn LightShadow.setMatrix(shadow: LightShadow, matrix: Matrix4) { shadow.matrix().put(matrix) }
+
+// shadow.mapSize, a live Vector2.
+@derive(Copy, Eq) pub struct MapSizeRef { priv shadow: LightShadow }
+pub fn LightShadow.mapSize(shadow: LightShadow) -> MapSizeRef { MapSizeRef { shadow } }
+pub fn LightShadow.setMapSize(shadow: LightShadow, mapSize: Vector2) { shadow.mapSize().put(mapSize) }
+pub fn MapSizeRef.x(v: MapSizeRef) -> f64 { std.web.load<f64>(v.shadow.place()+88) }
+pub fn MapSizeRef.y(v: MapSizeRef) -> f64 { std.web.load<f64>(v.shadow.place()+96) }
+pub fn MapSizeRef.setX(v: MapSizeRef, x: f64) { put(v.shadow.place()+88, x) }
+pub fn MapSizeRef.setY(v: MapSizeRef, y: f64) { put(v.shadow.place()+96, y) }
+pub fn MapSizeRef.width(v: MapSizeRef) -> f64 { v.x() }
+pub fn MapSizeRef.height(v: MapSizeRef) -> f64 { v.y() }
+pub fn MapSizeRef.setWidth(v: MapSizeRef, width: f64) { v.setX(width) }
+pub fn MapSizeRef.setHeight(v: MapSizeRef, height: f64) { v.setY(height) }
+pub fn MapSizeRef.set(v: MapSizeRef, x: f64, y: f64) -> MapSizeRef { v.setX(x); v.setY(y); v }
+pub fn MapSizeRef.setScalar(v: MapSizeRef, scalar: f64) -> MapSizeRef { v.set(scalar, scalar) }
+pub fn MapSizeRef.get(v: MapSizeRef) -> Vector2 { Vector2 { x: v.x(), y: v.y() } }
+pub fn MapSizeRef.put(v: MapSizeRef, value: Vector2) { let _ = v.set(value.x, value.y) }
+
+pub fn LightShadow.shadowNode(shadow: LightShadow) -> Option<CSMShadowNode> {
+    let id = get64(shadow.place()+144)
+    if id == 0 { .None } else { .Some(CSMShadowNode { id }) }
+}
+pub fn LightShadow.setShadowNode(shadow: LightShadow, shadowNode: Option<CSMShadowNode>) {
+    put64(shadow.place()+144, if shadowNode is .Some(node) { node.id } else { 0u64 })
+}
+
+// ---------- viewports and matrices ----------
+fn LightShadow.cascade(shadow: LightShadow, index: u32) -> u64 {
+    assert index < 2
+    shadow.place()+(SUN_CASCADE+index.to_u64()*SUN_WORDS)*8
+}
+pub fn LightShadow.getViewportCount(shadow: LightShadow) -> u32 { if shadow.isSunLightShadow() { 2 } else { 1 } }
+pub fn LightShadow.getFrameExtents(shadow: LightShadow) -> Vector2 { Vector2 { x: shadow.getViewportCount().to_f64(), y: 1.0 } }
+pub fn LightShadow.getCamera(shadow: LightShadow, viewportIndex: u32 = 0) -> Object3D {
+    if shadow.isSunLightShadow() { std.web.load<Object3D>(shadow.cascade(viewportIndex)) } else { shadow.camera() }
+}
+pub fn LightShadow.getMatrix(shadow: LightShadow, cascadeIndex: u32 = 0) -> Matrix4 { std.web.load<Matrix4>(shadow.cascade(cascadeIndex)+16) }
+pub fn LightShadow.getViewport(shadow: LightShadow, viewportIndex: u32) -> Vector4 {
+    if shadow.isSunLightShadow() { std.web.load<Vector4>(shadow.cascade(viewportIndex)+304) } else { Vector4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 } }
+}
+pub fn LightShadow.getFrustum(shadow: LightShadow, cascadeIndex: u32 = 0) -> Frustum {
+    let frustum = Frustum.new()
+    // r188 fills the frustum in updateMatrices.
+    if get64(shadow.place()+408) == 0 { return frustum }
+    let camera = shadow.getCamera(cascadeIndex)
+    let clip = std.web.load<Matrix4>(if shadow.isSunLightShadow() { shadow.cascade(cascadeIndex)+144 } else { shadow.at+280 })
+    frustum.setFromProjectionMatrix(clip, camera.coordinateSystem() ?? WebGLCoordinateSystem, camera.reversedDepth())
+    frustum
+}
+// Writes the shadow matrix and the clip matrix. The viewport is a part of the map.
+fn LightShadow.updateMatrix(shadow: LightShadow, camera: Object3D, matrix: u64, clip: u64, viewport: Vector4) {
+    let screen = Matrix4.new()
+    screen.multiplyMatrices(camera.projectionMatrix().get(), camera.matrixWorldInverse().get())
+    std.web.store<Matrix4>(clip, screen)
+    put64(shadow.at+408, 1)
+    let extents = shadow.getFrameExtents()
+    let sx = 0.5*viewport.z/extents.x
+    let sy = 0.5*viewport.w/extents.y
+    let m = Matrix4.new()
+    let z = if depthMapped(camera) { [1.0f64, 0.0] } else { [0.5f64, 0.5] }
+    m.set(sx, 0.0, 0.0, sx+viewport.x/extents.x, 0.0, sy, 0.0, sy+viewport.y/extents.y, 0.0, 0.0, z[0], z[1], 0.0, 0.0, 0.0, 1.0)
+    m.multiply(screen)
+    std.web.store<Matrix4>(matrix, m)
+}
+priv fn worldPosition(o: Object3D) -> Vector3 {
+    let e = o.matrixWorld().elements()
+    Vector3 { x: e.at(12), y: e.at(13), z: e.at(14) }
+}
+// viewCamera is an argument of the r188 SunLightShadow only.
+pub fn LightShadow.updateMatrices(shadow: LightShadow, light: Object3D, viewCamera: Option<Object3D> = .None) {
+    if shadow.isSunLightShadow() {
+        if viewCamera is .Some(view) { shadow.updateCascades(light, view) }
+        return
+    }
+    let camera = shadow.camera()
+    if shadow.isSpotLightShadow() {
+        let fov = RAD2DEG*2.0*light.angle()*shadow.focus()
+        let aspect = shadow.mapSize().width()/shadow.mapSize().height()*shadow.aspect()
+        let far = if light.distance() != 0.0 { light.distance() } else { camera.far() }
+        if fov != camera.fov() || aspect != camera.aspect() || far != camera.far() {
+            camera.setFov(fov)
+            camera.setAspect(aspect)
+            camera.setFar(far)
+            camera.updateProjectionMatrix()
+        }
+    }
+    camera.position().put(worldPosition(light))
+    camera.lookAt(worldPosition(light.target()))
+    camera.updateMatrixWorld()
+    shadow.updateMatrix(camera, shadow.at+152, shadow.at+280, Vector4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 })
+}
+
+// r188 SunLightShadow.updateMatrices: two cascades that fit the view of the camera.
+priv fn LightShadow.updateCascades(shadow: LightShadow, light: Object3D, view: Object3D) {
+    let size = shadow.mapSize().get()
+    let edge = std.f64.ceil(shadow.radius())+1.0
+    let insetX = std.f64.min(0.25, edge/size.x)
+    let insetY = std.f64.min(0.25, edge/size.y)
+    let resolutionX = size.x*(1.0-2.0*insetX)
+    let resolutionY = size.y*(1.0-2.0*insetY)
+    let resolution = std.f64.min(resolutionX, resolutionY)
+    let camera = shadow.camera()
+    let near = view.near()
+    let far = std.f64.max(near+1e-6, std.f64.min(camera.far(), view.far()))
+    let half = near+(far-near)*0.5
+    let splits = [near, (half+(if near > 0.0 { near*std.f64.pow(far/near, 0.5) } else { half }))*0.5, far]
+    let direction = worldPosition(light)
+    direction.negate()
+    direction.normalize()
+    let up = if std.f64.abs(direction.y) > 0.99 { Vector3 { x: 0.0, y: 0.0, z: 1.0 } } else { Vector3 { x: 0.0, y: 1.0, z: 0.0 } }
+    let orientation = Matrix4.new()
+    orientation.lookAt(Vector3 {}, direction, up)
+    let toLight = orientation.clone()
+    toLight.transpose()
+    toLight.multiply(view.matrixWorld().get())
+    let zNear = if view.reversedDepth() { 1.0 } else if view.coordinateSystem() == .Some(WebGPUCoordinateSystem) { 0.0 } else { -1.0 }
+    let inverse = view.projectionMatrixInverse().get()
+    let nears = [Vector3 {}, Vector3 {}, Vector3 {}, Vector3 {}]
+    let fars = [Vector3 {}, Vector3 {}, Vector3 {}, Vector3 {}]
+    let ceiling = -std.f64.INFINITY
+    for i: u64 in 0..4 {
+        let a = Vector3 { x: if i < 2 { 1.0 } else { -1.0 }, y: if i == 0 || i == 3 { 1.0 } else { -1.0 }, z: zNear }
+        a.applyMatrix4(inverse)
+        let b = if view.isPerspectiveCamera() { Vector3 { x: a.x*far/near, y: a.y*far/near, z: a.z*far/near } } else { Vector3 { x: a.x, y: a.y, z: -far } }
+        a.applyMatrix4(toLight)
+        b.applyMatrix4(toLight)
+        ceiling = std.f64.max(ceiling, std.f64.max(a.z, b.z))
+        nears[i] = a
+        fars[i] = b
+    }
+    // Casters outside the view still cast into it.
+    ceiling += far
+    let fade = 0.0f64
+    for i: u32 in 0..2 {
+        let k = i.to_u64()
+        let at = shadow.cascade(i)
+        let viewport = Vector4 { x: i.to_f64()+insetX, y: insetY, z: 1.0-2.0*insetX, w: 1.0-2.0*insetY }
+        std.web.store<Vector4>(at+304, viewport)
+        // A cascade covers the fade band of the one before it.
+        let from = if i == 0 { splits[0] } else { fade }
+        let to = splits[k+1]
+        fade = to-0.1*(to-splits[k])
+        std.web.store<Vector4>(at+272, Vector4 { x: if i == 0 { -1e10 } else { from }, y: to, z: fade, w: 0.0 })
+        let corners = [Vector3 {}, Vector3 {}, Vector3 {}, Vector3 {}, Vector3 {}, Vector3 {}, Vector3 {}, Vector3 {}]
+        let center = Vector3 {}
+        for j: u64 in 0..4 {
+            corners[j*2].lerpVectors(nears[j], fars[j], (from-near)/(far-near))
+            corners[j*2+1].lerpVectors(nears[j], fars[j], (to-near)/(far-near))
+            center.add(corners[j*2])
+            center.add(corners[j*2+1])
+        }
+        center.multiplyScalar(0.125)
+        let square = 0.0f64
+        let low = std.f64.INFINITY
+        for c in corners {
+            square = std.f64.max(square, c.distanceToSquared(center))
+            low = std.f64.min(low, c.z)
+        }
+        let radius = std.f64.sqrt(square)
+        // Whole texels, so the shadow does not swim when the camera moves.
+        if resolution > 1.0 {
+            radius /= 1.0-1.0/resolution
+            let x = 2.0*radius/resolutionX
+            let y = 2.0*radius/resolutionY
+            center.x = std.f64.floor(center.x/x+0.5)*x
+            center.y = std.f64.floor(center.y/y+0.5)*y
+        }
+        center.z = ceiling+camera.near()
+        center.applyMatrix4(orientation)
+        let own = shadow.getCamera(i)
+        own.position().put(center)
+        own.setRotationFromMatrix(orientation)
+        own.setLeft(-radius)
+        own.setRight(radius)
+        own.setTop(radius)
+        own.setBottom(-radius)
+        own.setNear(camera.near())
+        own.setFar(ceiling-low+2.0*camera.near())
+        own.setCoordinateSystem(camera.coordinateSystem())
+        own.setReversedDepth(camera.reversedDepth())
+        own.updateProjectionMatrix()
+        own.updateMatrixWorld()
+        shadow.updateMatrix(own, at+16, at+144, viewport)
+    }
+}
+
+// ---------- copies ----------
+// r188 LightShadow.copy keeps the matrix, the shadow node and the maps of the target.
+pub fn LightShadow.copyFrom(shadow: LightShadow, source: LightShadow) -> LightShadow {
+    let to = shadow.place()
+    let from = source.place()
+    let camera = source.camera().duplicate()
+    shadow.dropCamera()
+    std.web.store<Object3D>(to+24, camera)
+    put64(to+40, 1)
+    for i: u64 in 6..16 { put64(to+i*8, get64(from+i*8)) }
+    for word: u64 in 136..138 { shadow.holdNode(word, source.heldNode(word)) }
+    if shadow.isSpotLightShadow() && source.isSpotLightShadow() { for i: u64 in 16..18 { put64(to+i*8, get64(from+i*8)) } }
+    shadow
+}
+pub fn LightShadow.duplicate(shadow: LightShadow) -> LightShadow {
+    if shadow.kind() == L_LIGHT { return openShadowRecord(L_LIGHT, shadow.camera(), false).copyFrom(shadow) }
+    LightShadow.open(shadow.kind()).copyFrom(shadow)
+}
+
+priv fn jsonBool(value: bool) -> std.json.Value { std.json.Value.Bool { value } }
+priv fn jsonNumbers(values: [f64]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in values { items.push(jsonNumber(v)) }
+    std.json.Value.List(move items)
+}
+// The part of r188 camera.toJSON(false).object that a shadow keeps.
+priv fn cameraJSON(camera: Object3D) -> std.json.Value {
+    let meta = ObjectJSONMeta {}
+    objectJsonRecord(objectJson(camera, mut meta), ["matrix"])
+}
+pub fn LightShadow.toJSON(shadow: LightShadow) -> std.json.Value {
+    let o = std.json.object()
+    o.push("intensity", jsonNumber(shadow.intensity()))
+    o.push("bias", jsonNumber(shadow.bias()))
+    o.push("normalBias", jsonNumber(shadow.normalBias()))
+    o.push("radius", jsonNumber(shadow.radius()))
+    o.push("autoUpdate", jsonBool(shadow.autoUpdate()))
+    o.push("blurSamples", jsonNumber(shadow.blurSamples().to_f64()))
+    o.push("mapSize", jsonNumbers([shadow.mapSize().x(), shadow.mapSize().y()]))
+    o.push("mapType", jsonNumber(shadow.mapType().to_f64()))
+    o.push("camera", cameraJSON(shadow.camera()))
+    if shadow.isSpotLightShadow() {
+        o.push("focus", jsonNumber(shadow.focus()))
+        o.push("aspect", jsonNumber(shadow.aspect()))
+    }
+    o.finish()
+}

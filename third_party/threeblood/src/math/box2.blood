@@ -1,0 +1,127 @@
+// Port of three r188 Box2. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Box2 {
+    min: Vector2 = Vector2 { x: std.f64.INFINITY, y: std.f64.INFINITY }
+    max: Vector2 = Vector2 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY }
+}
+
+pub fn Box2.new(min: Vector2 = Vector2.new(std.f64.INFINITY, std.f64.INFINITY), max: Vector2 = Vector2.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)) -> Box2 {
+    Box2 { min, max }
+}
+
+pub fn Box2.isBox2(b: Box2) -> bool { let _ = b; true }
+
+pub fn Box2.set(mut b: Box2, min: Vector2, max: Vector2) -> view Box2 from { b } {
+    b.min = min
+    b.max = max
+    b
+}
+
+pub fn Box2.setFromPoints(mut b: Box2, points: [Vector2]) -> view Box2 from { b } {
+    b.makeEmpty()
+    for p in points { let _ = b.expandByPoint(p) }
+    b
+}
+
+pub fn Box2.setFromCenterAndSize(mut b: Box2, center: Vector2, size: Vector2) -> view Box2 from { b } {
+    let halfSize = Vector2 { x: size.x * 0.5, y: size.y * 0.5 }
+    b.min.set(center.x - halfSize.x, center.y - halfSize.y)
+    b.max.set(center.x + halfSize.x, center.y + halfSize.y)
+    b
+}
+
+pub fn Box2.makeEmpty(mut b: Box2) -> view Box2 from { b } {
+    b.min.x = std.f64.INFINITY
+    b.min.y = std.f64.INFINITY
+    b.max.x = std.f64.NEG_INFINITY
+    b.max.y = std.f64.NEG_INFINITY
+    b
+}
+
+pub fn Box2.isEmpty(b: Box2) -> bool {
+    b.max.x < b.min.x || b.max.y < b.min.y
+}
+
+pub fn Box2.getCenter(b: Box2, mut target: Vector2) -> view Vector2 from { target } {
+    if b.isEmpty() { return target.set(0.0, 0.0) }
+    target.addVectors(b.min, b.max)
+    target.multiplyScalar(0.5)
+}
+
+pub fn Box2.getSize(b: Box2, mut target: Vector2) -> view Vector2 from { target } {
+    if b.isEmpty() { return target.set(0.0, 0.0) }
+    target.subVectors(b.max, b.min)
+}
+
+pub fn Box2.expandByPoint(mut b: Box2, point: Vector2) -> view Box2 from { b } {
+    b.min.min(point)
+    b.max.max(point)
+    b
+}
+
+pub fn Box2.expandByVector(mut b: Box2, vector: Vector2) -> view Box2 from { b } {
+    b.min.sub(vector)
+    b.max.add(vector)
+    b
+}
+
+pub fn Box2.expandByScalar(mut b: Box2, scalar: f64) -> view Box2 from { b } {
+    b.min.addScalar(-scalar)
+    b.max.addScalar(scalar)
+    b
+}
+
+pub fn Box2.containsPoint(b: Box2, point: Vector2) -> bool {
+    point.x >= b.min.x && point.x <= b.max.x && point.y >= b.min.y && point.y <= b.max.y
+}
+
+pub fn Box2.containsBox(b: Box2, box: Box2) -> bool {
+    b.min.x <= box.min.x && box.max.x <= b.max.x && b.min.y <= box.min.y && box.max.y <= b.max.y
+}
+
+pub fn Box2.getParameter(b: Box2, point: Vector2, mut target: Vector2) -> view Vector2 from { target } {
+    target.set(
+        (point.x - b.min.x) / (b.max.x - b.min.x),
+        (point.y - b.min.y) / (b.max.y - b.min.y)
+    )
+}
+
+pub fn Box2.intersectsBox(b: Box2, box: Box2) -> bool {
+    box.max.x >= b.min.x && box.min.x <= b.max.x && box.max.y >= b.min.y && box.min.y <= b.max.y
+}
+
+pub fn Box2.clampPoint(b: Box2, point: Vector2, mut target: Vector2) -> view Vector2 from { target } {
+    target.set(point.x, point.y)
+    target.clamp(b.min, b.max)
+}
+
+pub fn Box2.distanceToPoint(b: Box2, point: Vector2) -> f64 {
+    let temp = Vector2 {}
+    let _ = b.clampPoint(point, mut temp)
+    temp.distanceTo(point)
+}
+
+pub fn Box2.intersect(mut b: Box2, box: Box2) -> view Box2 from { b } {
+    b.min.max(box.min)
+    b.max.min(box.max)
+    if b.isEmpty() { b.makeEmpty() }
+    b
+}
+
+pub fn Box2.union(mut b: Box2, box: Box2) -> view Box2 from { b } {
+    b.min.min(box.min)
+    b.max.max(box.max)
+    b
+}
+
+pub fn Box2.translate(mut b: Box2, offset: Vector2) -> view Box2 from { b } {
+    b.min.add(offset)
+    b.max.add(offset)
+    b
+}
+
+pub fn Box2.equals(b: Box2, box: Box2) -> bool {
+    box.min.equals(b.min) && box.max.equals(b.max)
+}

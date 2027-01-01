@@ -1,0 +1,1035 @@
+// Port of three r188 ObjectLoader (src/loaders/ObjectLoader.js). See ../../core/LICENSE-three.
+namespace three
+
+pub fn ObjectLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }
+
+// r188 takes a geometry class with a static fromJSON(data, shapes); Blood takes that function.
+pub fn ObjectLoader.registerGeometry(type: str, geometryClass: fn(std.json.Value, Map<str, Shape>) -> BufferGeometry) {
+    jsonStatics().edit { mut g => g.geometries.insert(type.clone(), geometryClass) }
+}
+
+pub fn ObjectLoader.parse(l: Loader, json: std.json.Value, onLoad: Option<fn(Object3D) -> ()> = .None) -> Object3D {
+    let animations = l.parseAnimations(olField(json, "animations"))
+    let shapes = l.parseShapes(olField(json, "shapes"))
+    let geometries = l.parseGeometries(olField(json, "geometries"), shapes)
+    let statics = jsonStatics()
+    statics.edit { s => { s.parseReady = false; s.parseCallback = .None; s.parseResult = Object3D {} } }
+    let before = statics.edit { s => s.pendingImages.len() }
+    let images = l.parseImages(olField(json, "images"), .Some(olImagesSettled))
+    let pending = statics.edit { s => s.pendingImages.len() > before }
+    let textures = l.parseTextures(olField(json, "textures"), images)
+    let materials = l.parseMaterials(olField(json, "materials"), textures)
+    let object = l.parseObject(olField(json, "object"), geometries, materials, textures, animations)
+    let skeletons = l.parseSkeletons(olField(json, "skeletons"), object)
+    l.bindSkeletons(object, skeletons)
+    l.bindLightTargets(object)
+    if onLoad is .Some(callback) {
+        if pending {
+            statics.edit { s => { s.parseResult = object; s.parseReady = true; s.parseCallback = .Some(callback) } }
+        } else {
+            callback(object)
+        }
+    }
+    object
+}
+
+priv fn olField(json: std.json.Value, key: str) -> std.json.Value {
+    if std.json.Value.get_view(json, key) is .Some(v) { return v.to_owned() }
+    std.json.Value.Null
+}
+
+priv fn olImagesSettled() {
+    let statics = jsonStatics()
+    let fire: Option<fn(Object3D) -> ()> = statics.edit { s => {
+        if s.parseReady && s.parseCallback is .Some(_) {
+            let callback = s.parseCallback
+            s.parseCallback = .None
+            s.parseReady = false
+            callback
+        } else { .None }
+    } }
+    if fire is .Some(callback) { callback(statics.edit { s => s.parseResult }) }
+}
+
+// ---------- shapes ----------
+
+pub fn Loader.parseShapes(l: Loader, json: std.json.Value) -> Map<str, Shape> {
+    let _ = l
+    let shapes: Map<str, Shape> = Map.new()
+    for item in olItems(json) {
+        let shape = olShape(item)
+        shapes.insert(shape.uuid(), shape)
+    }
+    shapes
+}
+
+priv fn olItems(json: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while std.json.Value.at_view(json, i) is .Some(v) { out.push(v.to_owned()); i += 1 }
+    out
+}
+
+priv fn olShape(json: std.json.Value) -> Shape {
+    let shape = Shape.new()
+    let _ = Path.fromJSON(shape.path, json)
+    shape.setAutoClose(jBool(json, "autoClose") ?? false)
+    if jNum(json, "arcLengthDivisions") is .Some(v) { let _ = shape.setArcLengthDivisions(v) }
+    if std.json.Value.get_view(json, "uuid") is .Some(v) {
+        if v.as_str() is .Some(uuid) { shapeExtra(shape).edit { e => e.uuid = uuid.clone() } }
+    }
+    for holeJson in jsonList(json, "holes") {
+        let path = Path.new()
+        let _ = path.fromJSON(holeJson)
+        shape.holes().push(path)
+    }
+    shape
+}
+
+// ---------- skeletons ----------
+
+pub fn Loader.parseSkeletons(l: Loader, json: std.json.Value, object: Object3D) -> Map<str, Skeleton> {
+    let _ = l
+    let skeletons: Map<str, Skeleton> = Map.new()
+    let bones: Map<str, Object3D> = Map.new()
+    object.traverse { child => if child.isBone() { bones.insert(child.uuid(), child) } }
+    for item in olItems(json) {
+        let skeleton = Skeleton.new()
+        let parsed = std.json.decode<SkeletonJSON>(std.json.Value.encode(item)) ?? SkeletonJSON {}
+        let _ = skeleton.fromJSON(parsed, olSkeletonBones(item, bones))
+        skeletons.insert(skeleton.uuid(), skeleton)
+    }
+    skeletons
+}
+
+// r188 passes the whole bone lookup table to Skeleton.fromJSON, which reads only json.bones.
+priv fn olSkeletonBones(json: std.json.Value, bones: Map<str, Object3D>) -> Vec<Object3D> {
+    let out: Vec<Object3D> = Vec.new()
+    for uuidValue in jsonList(json, "bones") {
+        if uuidValue.as_str() is .Some(uuid) {
+            if bones.get_cloned_str(uuid) is .Some(bone) { out.push(bone) }
+        }
+    }
+    out
+}
+
+// ---------- geometries ----------
+
+pub fn Loader.parseGeometries(l: Loader, json: std.json.Value, shapes: Map<str, Shape>) -> Map<str, BufferGeometry> {
+    let geometries: Map<str, BufferGeometry> = Map.new()
+    for data in olItems(json) {
+        let geometry = olGeometry(l, data, shapes)
+        if jStr(data, "uuid") is .Some(uuid) { geomEdit(geometry) { s => { s.uuid = uuid.clone() } } }
+        if jStr(data, "name") is .Some(name) { geomEdit(geometry) { s => { s.name = name.clone() } } }
+        if std.json.Value.get_view(data, "userData") is .Some(userData) {
+            if userData is .Object { keys, values } {
+                let mapped: Map<str, str> = Map.new()
+                for i: u64 in 0..keys.len() {
+                    let key: str = keys.get(i)
+                    let value: std.json.Value = values.get(i)
+                    if value.as_str() is .Some(v) { mapped.insert(key.clone(), v.clone()) }
+                    else { mapped.insert(key.clone(), std.json.Value.encode(value)) }
+                }
+                let _ = geometry.setUserData(mapped)
+            }
+        }
+        geometries.insert(geometry.uuid(), geometry)
+    }
+    geometries
+}
+
+priv fn olGeometry(l: Loader, data: std.json.Value, shapes: Map<str, Shape>) -> BufferGeometry {
+    let type = jStr(data, "type") ?? ""
+    if type == "BufferGeometry" || type == "InstancedBufferGeometry" { return BufferGeometryLoader.parse(l, data) }
+    if type == "BoxGeometry" {
+        return BoxGeometry.new(jNumOr(data, "width", 1.0), jNumOr(data, "height", 1.0), jNumOr(data, "depth", 1.0), jNumOr(data, "widthSegments", 1.0), jNumOr(data, "heightSegments", 1.0), jNumOr(data, "depthSegments", 1.0))
+    }
+    if type == "CapsuleGeometry" {
+        return CapsuleGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "height", 1.0), jNumOr(data, "capSegments", 4.0), jNumOr(data, "radialSegments", 8.0), jNumOr(data, "heightSegments", 1.0))
+    }
+    if type == "CircleGeometry" {
+        return CircleGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "segments", 32.0), jNumOr(data, "thetaStart", 0.0), jNumOr(data, "thetaLength", std.f64.PI * 2.0))
+    }
+    if type == "ConeGeometry" {
+        return ConeGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "height", 1.0), jNumOr(data, "radialSegments", 32.0), jNumOr(data, "heightSegments", 1.0), jBool(data, "openEnded") ?? false, jNumOr(data, "thetaStart", 0.0), jNumOr(data, "thetaLength", std.f64.PI * 2.0))
+    }
+    if type == "CylinderGeometry" {
+        return CylinderGeometry.new(jNumOr(data, "radiusTop", 1.0), jNumOr(data, "radiusBottom", 1.0), jNumOr(data, "height", 1.0), jNumOr(data, "radialSegments", 32.0), jNumOr(data, "heightSegments", 1.0), jBool(data, "openEnded") ?? false, jNumOr(data, "thetaStart", 0.0), jNumOr(data, "thetaLength", std.f64.PI * 2.0))
+    }
+    if type == "DodecahedronGeometry" { return DodecahedronGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "detail", 0.0)) }
+    if type == "ExtrudeGeometry" { return ExtrudeGeometry.fromJSON(olExtrudeJSON(data), shapes) }
+    if type == "IcosahedronGeometry" { return IcosahedronGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "detail", 0.0)) }
+    if type == "LatheGeometry" {
+        let points: Vec<Vector2> = Vec.new()
+        if std.json.Value.get_view(data, "points") is .Some(list) {
+            for item in olItems(list) { points.push(olVector2(item)) }
+        }
+        if points.len() == 0u64 {
+            points.push(Vector2.new(0.0, -0.5))
+            points.push(Vector2.new(0.5, 0.0))
+            points.push(Vector2.new(0.0, 0.5))
+        }
+        return LatheGeometry.fromJSON(LatheGeometryParameters { points, segments: jNumOr(data, "segments", 12.0), phiStart: jNumOr(data, "phiStart", 0.0), phiLength: jNumOr(data, "phiLength", std.f64.PI * 2.0) })
+    }
+    if type == "OctahedronGeometry" { return OctahedronGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "detail", 0.0)) }
+    if type == "PlaneGeometry" {
+        return PlaneGeometry.new(jNumOr(data, "width", 1.0), jNumOr(data, "height", 1.0), jNumOr(data, "widthSegments", 1.0), jNumOr(data, "heightSegments", 1.0))
+    }
+    if type == "PolyhedronGeometry" { return PolyhedronGeometry.fromJSON(olPolyhedronParameters(data)) }
+    if type == "RingGeometry" {
+        return RingGeometry.new(jNumOr(data, "innerRadius", 0.5), jNumOr(data, "outerRadius", 1.0), jNumOr(data, "thetaSegments", 32.0), jNumOr(data, "phiSegments", 1.0), jNumOr(data, "thetaStart", 0.0), jNumOr(data, "thetaLength", std.f64.PI * 2.0))
+    }
+    if type == "ShapeGeometry" {
+        let uuids: Vec<str> = Vec.new()
+        for item in jsonList(data, "shapes") { if item.as_str() is .Some(uuid) { uuids.push(uuid.clone()) } }
+        return ShapeGeometry.fromJSON(ShapeGeometryJSON { shapes: uuids, curveSegments: jNumOr(data, "curveSegments", 12.0) }, shapes)
+    }
+    if type == "SphereGeometry" {
+        return SphereGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "widthSegments", 32.0), jNumOr(data, "heightSegments", 16.0), jNumOr(data, "phiStart", 0.0), jNumOr(data, "phiLength", std.f64.PI * 2.0), jNumOr(data, "thetaStart", 0.0), jNumOr(data, "thetaLength", std.f64.PI))
+    }
+    if type == "TetrahedronGeometry" { return TetrahedronGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "detail", 0.0)) }
+    if type == "TorusGeometry" {
+        return TorusGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "tube", 0.4), jNumOr(data, "radialSegments", 12.0), jNumOr(data, "tubularSegments", 48.0), jNumOr(data, "arc", std.f64.PI * 2.0), jNumOr(data, "thetaStart", 0.0), jNumOr(data, "thetaLength", std.f64.PI * 2.0))
+    }
+    if type == "TorusKnotGeometry" {
+        return TorusKnotGeometry.new(jNumOr(data, "radius", 1.0), jNumOr(data, "tube", 0.4), jNumOr(data, "tubularSegments", 64.0), jNumOr(data, "radialSegments", 8.0), jNumOr(data, "p", 2.0), jNumOr(data, "q", 3.0))
+    }
+    if type == "TubeGeometry" {
+        let path = olField(data, "path")
+        return TubeGeometry.fromJSON(TubeGeometryJSON { path, tubularSegments: jNumOr(data, "tubularSegments", 64.0), radius: jNumOr(data, "radius", 1.0), radialSegments: jNumOr(data, "radialSegments", 8.0), closed: jBool(data, "closed") ?? false })
+    }
+    let custom: Option<fn(std.json.Value, Map<str, Shape>) -> BufferGeometry> = jsonStatics().edit { g => g.geometries.get_cloned_str(type) }
+    if custom is .Some(factory) { return factory(data.clone(), shapes) }
+    BufferGeometry.new()
+}
+
+priv fn olExtrudeJSON(data: std.json.Value) -> ExtrudeGeometryJSON {
+    let uuids: Vec<str> = Vec.new()
+    for item in jsonList(data, "shapes") { if item.as_str() is .Some(uuid) { uuids.push(uuid.clone()) } }
+    let options = ExtrudeGeometryOptionsJSON {}
+    if std.json.Value.get_view(data, "options") is .Some(o) {
+        if jNum(o, "curveSegments") is .Some(v) { options.curveSegments = .Some(v) }
+        if jNum(o, "steps") is .Some(v) { options.steps = .Some(v) }
+        if jNum(o, "depth") is .Some(v) { options.depth = .Some(v) }
+        if jBool(o, "bevelEnabled") is .Some(v) { options.bevelEnabled = .Some(v) }
+        if jNum(o, "bevelThickness") is .Some(v) { options.bevelThickness = .Some(v) }
+        if jNum(o, "bevelSize") is .Some(v) { options.bevelSize = .Some(v) }
+        if jNum(o, "bevelOffset") is .Some(v) { options.bevelOffset = .Some(v) }
+        if jNum(o, "bevelSegments") is .Some(v) { options.bevelSegments = .Some(v) }
+        if std.json.Value.get_view(o, "extrudePath") is .Some(v) { options.extrudePath = .Some(v.to_owned()) }
+    }
+    ExtrudeGeometryJSON { shapes: uuids, options }
+}
+
+priv fn olPolyhedronParameters(data: std.json.Value) -> PolyhedronGeometryParameters {
+    let vertices: Vec<f64> = Vec.new()
+    for item in jsonList(data, "vertices") { vertices.push(item.as_f64() ?? 0.0) }
+    let indices: Vec<u32> = Vec.new()
+    for item in jsonList(data, "indices") { indices.push((item.as_f64() ?? 0.0).to_u32()) }
+    PolyhedronGeometryParameters { vertices, indices, radius: jNumOr(data, "radius", 1.0), detail: jNumOr(data, "detail", 0.0) }
+}
+
+// ---------- materials ----------
+
+pub fn Loader.parseMaterials(l: Loader, json: std.json.Value, textures: Map<str, Texture>) -> Map<str, Material> {
+    let materials: Map<str, Material> = Map.new()
+    let seen: Map<str, Material> = Map.new()
+    let nodeObject = jsonState(l).edit { s => s.nodeObject }
+    let loader = if nodeObject {
+        let nl = NodeMaterialLoader.new(.Some(l.manager()))
+        let nodeMats = jsonState(l).edit { s => s.nodeMaterials.clone() }
+        let nodeList = jsonState(l).edit { s => s.nodeInstances.clone() }
+        let _ = nl.setNodeMaterials(nodeMats)
+        let _ = nl.setNodes(nodeList)
+        nl
+    } else {
+        MaterialLoader.new(.Some(l.manager()))
+    }
+    let _ = loader.setTextures(textures)
+    for data in olItems(json) {
+        let uuid = jStr(data, "uuid") ?? ""
+        if seen.get_cloned_str(uuid) is .Some(known) {
+            materials.insert(uuid, known)
+        } else {
+            let material = if nodeObject { NodeMaterialLoader.parse(loader, data) } else { MaterialLoader.parse(loader, data) }
+            seen.insert(uuid.clone(), material)
+            materials.insert(uuid, material)
+        }
+    }
+    materials
+}
+
+// ---------- animations ----------
+
+pub fn Loader.parseAnimations(l: Loader, json: std.json.Value) -> Map<str, AnimationClip> {
+    let _ = l
+    let animations: Map<str, AnimationClip> = Map.new()
+    for item in olItems(json) {
+        let clip = AnimationClip.parse(clipFromJson(item))
+        animations.insert(clip.uuid(), clip)
+    }
+    animations
+}
+
+// ---------- images ----------
+
+pub fn Loader.parseImages(l: Loader, json: std.json.Value, onLoad: Option<fn() -> ()> = .None) -> Map<str, TextureSource> {
+    let images: Map<str, TextureSource> = Map.new()
+    let entries = olItems(json)
+    if entries.len() == 0u64 { return images }
+    let statics = jsonStatics()
+    let hasCallback = onLoad is .Some(_)
+    let callback: fn() -> () = if onLoad is .Some(cb) { cb } else { olNoCallback }
+    let waiter = olWaiter(statics, callback, hasCallback)
+    for entry in entries {
+        let uuid = jStr(entry, "uuid") ?? ""
+        let url = olField(entry, "url")
+        if url.as_str() is .Some(urlText) {
+            let source = TextureSource.new()
+            if urlText.len > 0 {
+                let texture = olRequestImage(l, urlText)
+                statics.edit { s => { s.pendingImages.push(PendingObjectImage { texture, source, waiter, cube: 0, face: 0 }); s.imageWaiters[waiter.to_u64()-1].remaining += 1u64 } }
+            } else {
+                source.setDataReady(true)
+            }
+            images.insert(uuid, source)
+        } else if url is .List { items } {
+            let source = TextureSource.new()
+            sourceSlot(source).edit { s => s.list = true }
+            let total = items.len()
+            let cubeIndex = statics.edit { s => {
+                let faces: Vec<Vec<u8>> = Vec.new()
+                let widths: Vec<u32> = Vec.new()
+                let heights: Vec<u32> = Vec.new()
+                for i: u64 in 0..total { faces.push(Vec.new<u8>()); widths.push(0u32); heights.push(0u32) }
+                s.cubeImages.push(CubeImageLoad { source, waiter: 0u32, faces, widths, heights })
+                s.cubeImages.len().to_u32()
+            } }
+            let face: u64 = 0
+            while face < total {
+                if std.json.Value.at_view(url, face) is .Some(faceValue) {
+                    if faceValue.as_str() is .Some(urlText) {
+                        statics.edit { s => s.cubeImages[cubeIndex.to_u64()-1].waiter = waiter }
+                        let texture = olRequestImage(l, urlText)
+                        statics.edit { s => { s.pendingImages.push(PendingObjectImage { texture, source, waiter, cube: cubeIndex, face: face.to_u32() }); s.imageWaiters[waiter.to_u64()-1].remaining += 1u64 } }
+                    } else if std.json.Value.get_view(faceValue, "data") is .Some(dataList) {
+                        let bytes = olImageBytes(jStr(faceValue, "type") ?? "", dataList.to_owned())
+                        let w = jU32(faceValue, "width") ?? 0u32
+                        let h = jU32(faceValue, "height") ?? 0u32
+                        statics.edit { s => {
+                            let i = cubeIndex.to_u64()-1
+                            s.cubeImages[i].faces[face] = bytes.clone()
+                            s.cubeImages[i].widths[face] = w
+                            s.cubeImages[i].heights[face] = h
+                            s.cubeImages[i].received += 1u64
+                        } }
+                    }
+                }
+                face += 1
+            }
+            let done: Option<Vec<u8>> = statics.edit { s => {
+                let i = cubeIndex.to_u64()-1
+                if s.cubeImages[i].received == total { .Some(olCubeBytes(s.cubeImages[i].faces.clone())) } else { .None }
+            } }
+            if done is .Some(bytes) {
+                let w = statics.edit { s => s.cubeImages[cubeIndex.to_u64()-1].widths[0] }
+                let h = statics.edit { s => s.cubeImages[cubeIndex.to_u64()-1].heights[0] }
+                source.setData(Image.new(bytes, w, h, total.to_u32()))
+                source.setDataReady(true)
+                let _ = statics.edit { s => { let _ = s.cubeImages.try_remove(cubeIndex.to_u64()-1); s.cubeImages.len() } }
+            }
+            images.insert(uuid, source)
+        } else if std.json.Value.get_view(url, "data") is .Some(dataList) {
+            let bytes = olImageBytes(jStr(url, "type") ?? "", dataList.to_owned())
+            let w = jU32(url, "width") ?? 0u32
+            let h = jU32(url, "height") ?? 0u32
+            let source = TextureSource.new(Image.new(bytes, w, h))
+            images.insert(uuid, source)
+        } else {
+            images.insert(uuid, TextureSource.new())
+        }
+    }
+    images
+}
+
+priv fn olNoCallback() {}
+
+priv fn olWaiter(statics: std.web.Ref<JsonStatics>, callback: fn() -> (), hasCallback: bool) -> u32 {
+    statics.edit { s =>
+        s.imageWaiters.push(ImageWaiter { remaining: 0u64, onLoad: callback, hasOnLoad: hasCallback, fired: false })
+        s.imageWaiters.len().to_u32()
+    }
+}
+
+priv fn olWaiterArrived(statics: std.web.Ref<JsonStatics>, waiter: u32) {
+    if waiter == 0u32 { return }
+    let fire: Option<fn() -> ()> = statics.edit { s => {
+        let out: Option<fn() -> ()> = .None
+        if waiter.to_u64() <= s.imageWaiters.len() {
+            let i = waiter.to_u64()-1
+            if s.imageWaiters[i].remaining > 0u64 { s.imageWaiters[i].remaining -= 1u64 }
+            if s.imageWaiters[i].remaining == 0u64 && !s.imageWaiters[i].fired {
+                s.imageWaiters[i].fired = true
+                if s.imageWaiters[i].hasOnLoad { out = .Some(s.imageWaiters[i].onLoad) }
+            }
+        }
+        out
+    } }
+    if fire is .Some(callback) { callback() }
+}
+
+priv fn olCubeBytes(faces: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for face in faces { out.push_bytes(face.view_of()) }
+    out
+}
+
+priv fn olImageBytes(typeName: str, data: std.json.Value) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let name = if typeName == "" { "Uint8Array" } else { typeName }
+    let typed = typedFromNumbers(name, data)
+    let length = TypedArray.byteLength(typed)
+    let at = typed.address()
+    for i: u64 in 0..length { out.push(std.web.load<u8>(at+i)) }
+    out
+}
+
+// The texture that holds the picture when it arrives.
+priv fn olRequestImage(l: Loader, url: str) -> Texture {
+    let imageLoader = ImageLoader.new()
+    let _ = imageLoader.setPriority(l.priority())
+    let _ = imageLoader.setCache(l.cache())
+    let _ = imageLoader.setCrossOrigin(l.crossOrigin())
+    imageLoader.setRequestHeader(l.requestHeader())
+    let resolved = if olAbsoluteUrl(url) { url } else { l.resourcePath().concat(url) }
+    Loader.load(imageLoader, resolved, .Some(olImageLoaded), .None, .None)
+}
+
+priv fn olAbsoluteUrl(url: str) -> bool {
+    if url.len >= 2u64 && url.byte(0u64) == 47u8 && url.byte(1u64) == 47u8 { return true }
+    let i: u64 = 0
+    while i < url.len {
+        let c = url.byte(i)
+        if c == 58u8 { return i > 0u64 }
+        if c == 47u8 { return false }
+        i += 1
+    }
+    false
+}
+
+priv fn olImageLoaded(t: Texture) {
+    let statics = jsonStatics()
+    let found: Option<PendingObjectImage> = statics.edit { s => {
+        let index: u64 = s.pendingImages.len()
+        for i: u64 in 0..s.pendingImages.len() {
+            if index == s.pendingImages.len() && s.pendingImages[i].texture == t { index = i }
+        }
+        if index == s.pendingImages.len() { .None } else { s.pendingImages.try_remove(index) }
+    } }
+    if found is .None { return }
+    let pending = found ?? present<PendingObjectImage>(.None)
+    let img = t.image()
+    if pending.cube == 0u32 {
+        pending.source.setData(img)
+        pending.source.setDataReady(true)
+    } else {
+        let cubeIndex = pending.cube
+        let complete: Option<(Vec<u8>, u32, u32, u32)> = statics.edit { s => {
+            let i = cubeIndex.to_u64()-1
+            s.cubeImages[i].faces[pending.face] = img.data()
+            s.cubeImages[i].widths[pending.face] = img.width()
+            s.cubeImages[i].heights[pending.face] = img.height()
+            s.cubeImages[i].received += 1u64
+            if s.cubeImages[i].received == s.cubeImages[i].faces.len() {
+                .Some((olCubeBytes(s.cubeImages[i].faces.clone()), s.cubeImages[i].widths[0], s.cubeImages[i].heights[0], s.cubeImages[i].faces.len().to_u32()))
+            } else { .None }
+        } }
+        if complete is .Some(done) {
+            pending.source.setData(Image.new(done.0, done.1, done.2, done.3))
+            pending.source.setDataReady(true)
+            let _ = statics.edit { s => { let _ = s.cubeImages.try_remove(cubeIndex.to_u64()-1); s.cubeImages.len() } }
+        }
+    }
+    olFinishWaiter(statics, pending.waiter)
+}
+
+priv fn olFinishWaiter(statics: std.web.Ref<JsonStatics>, waiter: u32) {
+    olWaiterArrived(statics, waiter)
+}
+
+// ---------- textures ----------
+
+pub fn Loader.parseTextures(l: Loader, json: std.json.Value, images: Map<str, TextureSource>) -> Map<str, Texture> {
+    let _ = l
+    let textures: Map<str, Texture> = Map.new()
+    for data in olItems(json) {
+        let uuid = jStr(data, "uuid") ?? ""
+        let source = olImageSource(data, images)
+        let hasImage = source.index != 0u32 && source.data().byteLength() > 0u64
+        let pending = source.index != 0u32 && olPendingSource(source)
+        let cube = source.index != 0u32 && sourceSlot(source).edit { s => s.list }
+        let texture: Texture = if cube {
+            CubeTexture.new()
+        } else if hasImage {
+            DataTexture.new()
+        } else {
+            Texture.new()
+        }
+        texture.setSource(source)
+        if hasImage || pending || (cube && source.data().depth() == 6u32) { texture.setNeedsUpdate(true) }
+        texture.setUuid(uuid)
+        if jStr(data, "name") is .Some(v) { texture.setName(v) }
+        if jNum(data, "mapping") is .Some(v) { texture.setMapping(v.to_u32()); } else if jStr(data, "mapping") is .Some(v) { texture.setMapping(olTextureConstant(v)) }
+        if jNum(data, "channel") is .Some(v) { texture.setChannel(v.to_u32()) }
+        if std.json.Value.get_view(data, "offset") is .Some(v) { texture.offset().put(olVector2At(v)) }
+        if std.json.Value.get_view(data, "repeat") is .Some(v) { texture.repeat().put(olVector2At(v)) }
+        if std.json.Value.get_view(data, "center") is .Some(v) { texture.center().put(olVector2At(v)) }
+        if jNum(data, "rotation") is .Some(v) { texture.setRotation(v) }
+        if std.json.Value.get_view(data, "wrap") is .Some(wrap) {
+            if std.json.Value.at_view(wrap, 0u64) is .Some(s) { texture.setWrapS(olWrappingConstant(s)) }
+            if std.json.Value.at_view(wrap, 1u64) is .Some(t) { texture.setWrapT(olWrappingConstant(t)) }
+        }
+        if std.json.Value.get_view(data, "magFilter") is .Some(v) { texture.setMagFilter(olFilterConstant(v)) }
+        if std.json.Value.get_view(data, "minFilter") is .Some(v) { texture.setMinFilter(olFilterConstant(v)) }
+        if jNum(data, "anisotropy") is .Some(v) { texture.setAnisotropy(v.to_u32()) }
+        if jStr(data, "colorSpace") is .Some(v) { texture.setColorSpace(v) }
+        if std.json.Value.get_view(data, "internalFormat") is .Some(v) {
+            if v.as_str() is .Some(name) { texture.setInternalFormat(.Some(name.clone())) } else { texture.setInternalFormat(.None) }
+        }
+        if jNum(data, "format") is .Some(v) { texture.setFormat(v.to_u32()) }
+        if jNum(data, "type") is .Some(v) { texture.setType(v.to_u32()) }
+        if jNum(data, "unpackAlignment") is .Some(v) { texture.setUnpackAlignment(v.to_u32()) }
+        if jBool(data, "flipY") is .Some(v) { texture.setFlipY(v) }
+        if jBool(data, "premultiplyAlpha") is .Some(v) { texture.setPremultiplyAlpha(v) }
+        if jBool(data, "generateMipmaps") is .Some(v) { texture.setGenerateMipmaps(v) }
+        if jBool(data, "mipmapsAutoUpdate") is .Some(v) { texture.setMipmapsAutoUpdate(v) }
+        if jBool(data, "normalized") is .Some(v) { texture.setNormalized(v) }
+        if jNum(data, "compareFunction") is .Some(v) { texture.setCompareFunction(.Some(v.to_u32())) } else if std.json.Value.get_view(data, "compareFunction") is .Some(v) { if v.is_null() { texture.setCompareFunction(.None) } }
+        if std.json.Value.get_view(data, "userData") is .Some(v) { texture.setUserData(v.to_owned()) }
+        textures.insert(uuid, texture)
+    }
+    textures
+}
+
+priv fn olImageSource(data: std.json.Value, images: Map<str, TextureSource>) -> TextureSource {
+    if jStr(data, "image") is .Some(uuid) {
+        if images.get_cloned_str(uuid) is .Some(source) { return source }
+    }
+    TextureSource.new()
+}
+
+priv fn olPendingSource(source: TextureSource) -> bool {
+    let statics = jsonStatics()
+    statics.edit { s => {
+        let out = false
+        for i: u64 in 0..s.pendingImages.len() { if s.pendingImages[i].source == source { out = true } }
+        for i: u64 in 0..s.cubeImages.len() { if s.cubeImages[i].source == source { out = true } }
+        out
+    } }
+}
+
+priv fn olTextureConstant(name: str) -> u32 {
+    if name == "UVMapping" { return UVMapping }
+    if name == "CubeReflectionMapping" { return CubeReflectionMapping }
+    if name == "CubeRefractionMapping" { return CubeRefractionMapping }
+    if name == "EquirectangularReflectionMapping" { return EquirectangularReflectionMapping }
+    if name == "EquirectangularRefractionMapping" { return EquirectangularRefractionMapping }
+    0u32
+}
+
+priv fn olWrappingConstant(v: std.json.Value) -> u32 {
+    if v.as_f64() is .Some(n) { return n.to_u32() }
+    if v.as_str() is .Some(name) {
+        if name == "RepeatWrapping" { return RepeatWrapping }
+        if name == "MirroredRepeatWrapping" { return MirroredRepeatWrapping }
+        if name == "ClampToEdgeWrapping" { return ClampToEdgeWrapping }
+    }
+    0u32
+}
+
+priv fn olFilterConstant(v: std.json.Value) -> u32 {
+    if v.as_f64() is .Some(n) { return n.to_u32() }
+    if v.as_str() is .Some(name) {
+        if name == "NearestFilter" { return NearestFilter }
+        if name == "NearestMipmapNearestFilter" { return NearestMipmapNearestFilter }
+        if name == "NearestMipmapLinearFilter" { return NearestMipmapLinearFilter }
+        if name == "LinearFilter" { return LinearFilter }
+        if name == "LinearMipmapNearestFilter" { return LinearMipmapNearestFilter }
+        if name == "LinearMipmapLinearFilter" { return LinearMipmapLinearFilter }
+    }
+    0u32
+}
+
+// ---------- object ----------
+
+pub fn Loader.parseObject(l: Loader, data: std.json.Value, geometries: Map<str, BufferGeometry>, materials: Map<str, Material>, textures: Map<str, Texture>, animations: Map<str, AnimationClip>) -> Object3D {
+    let type = jStr(data, "type") ?? ""
+    let geometry = olGeometryAt(data, geometries)
+    let material = olMaterialAt(data, materials)
+    let object: Object3D = if type == "Scene" {
+        olScene(data, textures)
+    } else if type == "PerspectiveCamera" {
+        let camera = PerspectiveCamera.new(jNumOr(data, "fov", 50.0), jNumOr(data, "aspect", 1.0), jNumOr(data, "near", 0.1), jNumOr(data, "far", 2000.0))
+        if jNum(data, "focus") is .Some(v) { camera.setFocus(v) }
+        if jNum(data, "zoom") is .Some(v) { camera.setZoom(v) }
+        if jNum(data, "filmGauge") is .Some(v) { camera.setFilmGauge(v) }
+        if jNum(data, "filmOffset") is .Some(v) { camera.setFilmOffset(v) }
+        if std.json.Value.get_view(data, "view") is .Some(view) { olSetView(camera, view) }
+        camera.updateProjectionMatrix()
+        camera
+    } else if type == "OrthographicCamera" {
+        let camera = OrthographicCamera.new(jNumOr(data, "left", -1.0), jNumOr(data, "right", 1.0), jNumOr(data, "top", 1.0), jNumOr(data, "bottom", -1.0), jNumOr(data, "near", 0.1), jNumOr(data, "far", 2000.0))
+        if jNum(data, "zoom") is .Some(v) { camera.setZoom(v) }
+        if std.json.Value.get_view(data, "view") is .Some(view) { olSetView(camera, view) }
+        camera.updateProjectionMatrix()
+        camera
+    } else if type == "AmbientLight" {
+        AmbientLight.new(.Hex { value: olColorHex(data) }, jNumOr(data, "intensity", 1.0))
+    } else if type == "DirectionalLight" {
+        let light = DirectionalLight.new(.Hex { value: olColorHex(data) }, jNumOr(data, "intensity", 1.0))
+        olLightTarget(light, jStr(data, "target") ?? "")
+        light
+    } else if type == "PointLight" {
+        PointLight.new(.Hex { value: olColorHex(data) }, jNumOr(data, "intensity", 1.0), jNumOr(data, "distance", 0.0), jNumOr(data, "decay", 2.0))
+    } else if type == "RectAreaLight" {
+        RectAreaLight.new(.Hex { value: olColorHex(data) }, jNumOr(data, "intensity", 1.0), jNumOr(data, "width", 10.0), jNumOr(data, "height", 10.0))
+    } else if type == "SpotLight" {
+        let light = SpotLight.new(.Hex { value: olColorHex(data) }, jNumOr(data, "intensity", 1.0), jNumOr(data, "distance", 0.0), jNumOr(data, "angle", std.f64.PI / 3.0), jNumOr(data, "penumbra", 0.0), jNumOr(data, "decay", 2.0))
+        olLightTarget(light, jStr(data, "target") ?? "")
+        if jStr(data, "map") is .Some(uuid) { light.setMap(textures.get_cloned_str(uuid)) }
+        light
+    } else if type == "HemisphereLight" {
+        HemisphereLight.new(.Hex { value: olColorHex(data) }, .Hex { value: olNumOrHex(data, "groundColor", 0xffffffu32) }, jNumOr(data, "intensity", 1.0))
+    } else if type == "LightProbe" {
+        let sh = SphericalHarmonics3.new()
+        if std.json.Value.get_view(data, "sh") is .Some(list) { let values = olArray27(list); let _ = sh.fromArray(values[0..27]) }
+        LightProbe.new(sh, jNumOr(data, "intensity", 1.0))
+    } else if type == "SkinnedMesh" {
+        let mesh = SkinnedMesh.new(geometry, material)
+        if jStr(data, "bindMode") is .Some(v) { mesh.setBindMode(v) }
+        if std.json.Value.get_view(data, "bindMatrix") is .Some(v) { let m = Matrix4 { elements: olArray16(v) }; mesh.bindMatrix().put(m) }
+        if jStr(data, "skeleton") is .Some(uuid) { let skeleton = Skeleton.new(); skeleton.setUuid(uuid); mesh.setSkeleton(skeleton) }
+        mesh
+    } else if type == "Mesh" {
+        Mesh.new(geometry, material)
+    } else if type == "InstancedMesh" {
+        // The draw count can be smaller than the stored instance buffers.
+        let count = jU32(data, "count") ?? 0u32
+        if std.json.Value.get_view(data, "instanceMatrix") is .Some(m) {
+            if std.json.Value.get_view(m, "array") is .Some(a) { count = (jsonListLen(a) / 16u64).to_u32() }
+        }
+        let mesh = InstancedMesh.new(geometry, material ?? MeshBasicMaterial.new(), count)
+        if std.json.Value.get_view(data, "instanceMatrix") is .Some(m) {
+            let values = jsonList(m, "array")
+            let cap = count.to_u64() * 16u64
+            let n = if values.len() < cap { values.len() } else { cap }
+            for i: u64 in 0..n { mesh.instanceMatrix().array().setAt(i, values[i].as_f64() ?? 0.0) }
+        }
+        if std.json.Value.get_view(data, "instanceColor") is .Some(c) {
+            let values = jsonList(c, "array")
+            let itemSize = (jU32(c, "itemSize") ?? 3u32).to_u64()
+            let n: u64 = if itemSize == 0u64 { 0u64 } else if values.len() / itemSize < count.to_u64() { values.len() / itemSize } else { count.to_u64() }
+            for i: u64 in 0..n {
+                let base = i * itemSize
+                let color = Color { r: values[base].as_f64() ?? 0.0, g: if itemSize > 1u64 { values[base+1u64].as_f64() ?? 0.0 } else { 0.0 }, b: if itemSize > 2u64 { values[base+2u64].as_f64() ?? 0.0 } else { 0.0 } }
+                let _ = mesh.setColorAt(i.to_u32(), color)
+            }
+        }
+        if std.json.Value.get_view(data, "morphTexture") is .Some(mt) {
+            if jStr(mt, "uuid") is .Some(uuid) { if textures.get_cloned_str(uuid) is .Some(t) { mesh.setMorphTexture(.Some(t)) } }
+        }
+        mesh
+    } else if type == "BatchedMesh" {
+        let mesh = BatchedMesh.new(jNumOr(data, "maxInstanceCount", 0.0), jNumOr(data, "maxVertexCount", 0.0), jNumOr(data, "maxIndexCount", -1.0), material)
+        let previous = mesh.geometry()
+        let _ = mesh.setGeometry(geometry)
+        if previous.ptr != 0 { previous.dispose() }
+        olRestoreBatchedMesh(mesh, data, textures)
+        mesh
+    } else if type == "LOD" {
+        LOD.new()
+    } else if type == "Line" {
+        Line.new(geometry, material)
+    } else if type == "LineLoop" {
+        LineLoop.new(geometry, material)
+    } else if type == "LineSegments" {
+        LineSegments.new(geometry, material)
+    } else if type == "PointCloud" || type == "Points" {
+        Points.new(geometry, material)
+    } else if type == "Sprite" {
+        let sprite = Sprite.new(material)
+        if std.json.Value.get_view(data, "center") is .Some(v) { sprite.center().put(olVector2At(v)) }
+        sprite
+    } else if type == "Group" {
+        Group.new()
+    } else if type == "Bone" {
+        Bone.new()
+    } else {
+        Object3D.new()
+    }
+
+    if jStr(data, "uuid") is .Some(uuid) { object.setUuid(uuid) }
+    if jStr(data, "name") is .Some(name) { object.setName(name) }
+    if std.json.Value.get_view(data, "pivot") is .Some(v) { object.setPivot(.Some(olVector3At(v))) }
+    if std.json.Value.get_view(data, "matrix") is .Some(v) {
+        let m = Matrix4 { elements: olArray16(v) }
+        object.setMatrix(m)
+        if jBool(data, "matrixAutoUpdate") is .Some(v) { object.setMatrixAutoUpdate(v) }
+        if object.matrixAutoUpdate() {
+            let position = Vector3 {}
+            let quaternion = Quaternion {}
+            let scale = Vector3 {}
+            let local = object.matrix().get()
+            local.decompose(mut position, mut quaternion, mut scale)
+            object.position().put(position)
+            object.quaternion().put(quaternion)
+            object.scale().put(scale)
+            if object.pivot() is .Some(pivot) {
+                let p = pivot.get()
+                let moved = p
+                let _ = moved.applyMatrix4(object.matrix().get())
+                let _ = moved.sub(p)
+                object.position().put(moved)
+            }
+        }
+    } else {
+        if std.json.Value.get_view(data, "position") is .Some(v) { object.position().put(olVector3At(v)) }
+        if std.json.Value.get_view(data, "rotation") is .Some(v) { object.rotation().put(olEulerAt(v)) }
+        if std.json.Value.get_view(data, "quaternion") is .Some(v) { object.quaternion().put(olQuaternionAt(v)) }
+        if std.json.Value.get_view(data, "scale") is .Some(v) { object.scale().put(olVector3At(v)) }
+    }
+    if jBool(data, "matrixWorldAutoUpdate") is .Some(v) { object.setMatrixWorldAutoUpdate(v) }
+    if std.json.Value.get_view(data, "up") is .Some(v) { object.up().put(olVector3At(v)) }
+    if std.json.Value.get_view(data, "morphTargetDictionary") is .Some(v) {
+        let dict: Map<str, u32> = Map.new()
+        if v is .Object { keys, values } {
+            for i: u64 in 0..keys.len() {
+                if values[i].as_f64() is .Some(n) { dict.insert(keys[i].clone(), n.to_u32()) }
+            }
+        }
+        object.setMorphTargetDictionary(.Some(dict))
+    }
+    if std.json.Value.get_view(data, "morphTargetInfluences") is .Some(v) {
+        let influences: Vec<f64> = Vec.new()
+        for item in olItems(v) { influences.push(item.as_f64() ?? 0.0) }
+        object.setMorphTargetInfluences(.Some(influences))
+    }
+    if jBool(data, "castShadow") is .Some(v) { object.setCastShadow(v) }
+    if jBool(data, "receiveShadow") is .Some(v) { object.setReceiveShadow(v) }
+    if std.json.Value.get_view(data, "shadow") is .Some(shadow) {
+        if object.isDirectionalLight() || object.isSpotLight() || object.isPointLight() || object.isSunLight() {
+            olShadow(object, shadow, l)
+        }
+    }
+    if jBool(data, "visible") is .Some(v) { object.setVisible(v) }
+    if jBool(data, "frustumCulled") is .Some(v) { object.setFrustumCulled(v) }
+    if jNum(data, "renderOrder") is .Some(v) { object.setRenderOrder(v) }
+    if jBool(data, "static") is .Some(v) { object.setStatic(v) }
+    if jU32(data, "count") is .Some(v) { object.setCount(v) }
+    if std.json.Value.get_view(data, "userData") is .Some(v) { object.setUserData(v.to_owned()) }
+    if jNum(data, "layers") is .Some(v) { object.layers().setMask(v.to_u32()) }
+    for child in jsonList(data, "children") {
+        let _ = object.add(l.parseObject(child, geometries, materials, textures, animations))
+    }
+    if std.json.Value.get_view(data, "animations") is .Some(list) {
+        let clips: Vec<AnimationClip> = Vec.new()
+        for item in olItems(list) {
+            if item.as_str() is .Some(uuid) {
+                if animations.get_cloned_str(uuid) is .Some(clip) { clips.push(clip) }
+            }
+        }
+        object.setAnimations(clips)
+    }
+    if type == "LOD" {
+        if jBool(data, "autoUpdate") is .Some(v) { object.setAutoUpdate(v) }
+        if jBool(data, "transition") is .Some(v) { object.setTransition(v) }
+        for level in jsonList(data, "levels") {
+            let uuid = jStr(level, "object") ?? ""
+            if object.getObjectByProperty("uuid", uuid) is .Some(child) {
+                let _ = object.addLevel(child, jNumOr(level, "distance", 0.0), jNumOr(level, "hysteresis", 0.0))
+            }
+        }
+    }
+    object
+}
+
+priv fn olGeometryAt(data: std.json.Value, geometries: Map<str, BufferGeometry>) -> BufferGeometry {
+    if jStr(data, "geometry") is .Some(uuid) {
+        if geometries.get_cloned_str(uuid) is .Some(g) { return g }
+    }
+    BufferGeometry.new()
+}
+
+priv fn olMaterialAt(data: std.json.Value, materials: Map<str, Material>) -> Option<Material> {
+    if std.json.Value.get_view(data, "material") is .Some(v) {
+        if v.as_str() is .Some(uuid) { return materials.get_cloned_str(uuid) }
+        if v is .List { items } {
+            let list: Vec<Material> = Vec.new()
+            for i: u64 in 0..items.len() {
+                if items[i].as_str() is .Some(uuid) {
+                    if materials.get_cloned_str(uuid) is .Some(m) { list.push(m) } else { list.push(Material.none()) }
+                } else { list.push(Material.none()) }
+            }
+            return .Some(Material.list(list))
+        }
+    }
+    .None
+}
+
+priv fn olRestoreBatchedMesh(mesh: Object3D, data: std.json.Value, textures: Map<str, Texture>) {
+    let part = batchOf(mesh)
+    put64(part+BW_CULL, if jBool(data, "perObjectFrustumCulled") ?? true { 1u64 } else { 0u64 })
+    put64(part+BW_SORT, if jBool(data, "sortObjects") ?? true { 1u64 } else { 0u64 })
+    let infos = jsonList(data, "geometryInfo")
+    batchGrowGeometries(part, infos.len())
+    for i: u64 in 0..infos.len() {
+        let entry = infos[i]
+        let info = BGeometry {
+            vertexStart: jNum(entry, "vertexStart") ?? -1.0
+            vertexCount: jNum(entry, "vertexCount") ?? -1.0
+            reservedVertexCount: jNum(entry, "reservedVertexCount") ?? -1.0
+            indexStart: jNum(entry, "indexStart") ?? -1.0
+            indexCount: jNum(entry, "indexCount") ?? -1.0
+            reservedIndexCount: jNum(entry, "reservedIndexCount") ?? -1.0
+            start: jNum(entry, "start") ?? -1.0
+            count: jNum(entry, "count") ?? -1.0
+            active: if jBool(entry, "active") ?? false { 1u64 } else { 0u64 }
+        }
+        if std.json.Value.get_view(entry, "boundingBox") is .Some(b) {
+            let box = Box3.new()
+            let _ = Box3.fromJSON(mut box, b.to_owned())
+            info.box = box
+            info.hasBox = 1
+        }
+        if std.json.Value.get_view(entry, "boundingSphere") is .Some(s) {
+            let sphere = Sphere.new()
+            let _ = Sphere.fromJSON(mut sphere, s.to_owned())
+            info.sphere = sphere
+            info.hasSphere = 1
+        }
+        batchGeoPut(part, i, info)
+    }
+    put64(part+BW_GEOMETRY_COUNT, infos.len())
+    let insts = jsonList(data, "instanceInfo")
+    batchGrowInstances(part, insts.len())
+    for i: u64 in 0..insts.len() {
+        let entry = insts[i]
+        let info = BInstance {
+            visible: if jBool(entry, "visible") ?? true { 1u64 } else { 0u64 }
+            active: if jBool(entry, "active") ?? true { 1u64 } else { 0u64 }
+            geometry: (jNum(entry, "geometryIndex") ?? 0.0).to_u64()
+        }
+        batchInstPut(part, i, info)
+    }
+    put64(part+BW_INSTANCE_LEN, insts.len())
+    batchAux(part).edit { a =>
+        let instances: Vec<u32> = Vec.new()
+        for item in jsonList(data, "availableInstanceIds") { instances.push((item.as_f64() ?? 0.0).to_u32()) }
+        std.slice.sort(mut instances)
+        a.freeInstances = instances
+        let geometries: Vec<u32> = Vec.new()
+        for item in jsonList(data, "availableGeometryIds") { geometries.push((item.as_f64() ?? 0.0).to_u32()) }
+        std.slice.sort(mut geometries)
+        a.freeGeometries = geometries
+    }
+    std.web.store<i64>(part+BW_NEXT_INDEX, (jNum(data, "nextIndexStart") ?? 0.0).to_i64())
+    std.web.store<i64>(part+BW_NEXT_VERTEX, (jNum(data, "nextVertexStart") ?? 0.0).to_i64())
+    put64(part+BW_INITIALIZED, if jBool(data, "geometryInitialized") ?? false { 1u64 } else { 0u64 })
+    let maxInst = get64(part+BW_MAX_INSTANCE)
+    let room = if maxInst == 0 { 1u64 } else { maxInst }
+    for key in ["matricesTexture", "indirectTexture", "colorsTexture"] {
+        if std.json.Value.get_view(data, key) is .Some(tv) {
+            let uuid = jStr(tv, "uuid") ?? ""
+            if textures.get_cloned_str(uuid) is .Some(t) {
+                batchAux(part).edit { a =>
+                    a.jsonIds.push(uuid.clone())
+                    a.jsonIds.push(jStr(tv, "image") ?? t.source().uuid())
+                }
+                let bytes = t.source().data().data()
+                let dst = get64(part+BW_MATRICES)
+                let capacity = room*64u64
+                if key == "colorsTexture" {
+                    dst = std.web.cells<f32>(room*4u64)
+                    for i: u64 in 0..room*4u64 { std.web.store<f32>(dst+i*4u64, 1.0f32) }
+                    put64(part+BW_COLORS, dst)
+                    capacity = room*16u64
+                } else if key == "indirectTexture" {
+                    dst = get64(part+BW_ORDER)
+                    capacity = maxInst*4u64
+                    put64(part+BW_ORDER_LEN, if bytes.len() < capacity { bytes.len()/4u64 } else { maxInst })
+                }
+                let n = if bytes.len() < capacity { bytes.len() } else { capacity }
+                for i: u64 in 0..n { std.web.store<u8>(dst+i, bytes[i]) }
+            }
+        }
+    }
+    batchUpdateProjective(part)
+    if std.json.Value.get_view(data, "boundingSphere") is .Some(v) {
+        let sphere = Sphere.new()
+        let _ = Sphere.fromJSON(mut sphere, v.to_owned())
+        batchSetSphere(mesh, .Some(sphere))
+    }
+    if std.json.Value.get_view(data, "boundingBox") is .Some(v) {
+        let box = Box3.new()
+        let _ = Box3.fromJSON(mut box, v.to_owned())
+        batchSetBox(mesh, .Some(box))
+    }
+}
+
+priv fn olScene(data: std.json.Value, textures: Map<str, Texture>) -> Object3D {
+    let scene = Scene.new()
+    if std.json.Value.get_view(data, "background") is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if n == std.f64.floor(n) {
+                let color = Color {}
+                let _ = color.setHex(n.to_u32())
+                scene.setBackground(.Some(Background.Color { color }))
+            }
+        } else if v.as_str() is .Some(uuid) {
+            if textures.get_cloned_str(uuid) is .Some(t) { scene.setBackground(.Some(Background.Texture { texture: t })) }
+        }
+    }
+    if jStr(data, "environment") is .Some(uuid) {
+        if textures.get_cloned_str(uuid) is .Some(t) { scene.setEnvironment(.Some(t)) }
+    }
+    if std.json.Value.get_view(data, "fog") is .Some(fog) {
+        let fogType = jStr(fog, "type") ?? ""
+        let color = olNumOrHex(fog, "color", 0xffffffu32)
+        let made = if fogType == "Fog" {
+            Fog.new(.Hex { value: color }, jNum(fog, "near") ?? 1.0, jNum(fog, "far") ?? 1000.0)
+        } else if fogType == "FogExp2" {
+            FogExp2.new(.Hex { value: color }, jNum(fog, "density") ?? 0.00025)
+        } else {
+            Fog.new(.Hex { value: 0xffffffu32 })
+        }
+        if jStr(fog, "name") is .Some(name) { if name.len > 0 { made.setName(name) } }
+        scene.setFog(.Some(made))
+    }
+    if jNum(data, "backgroundBlurriness") is .Some(v) { scene.setBackgroundBlurriness(v) }
+    if jNum(data, "backgroundIntensity") is .Some(v) { scene.setBackgroundIntensity(v) }
+    if std.json.Value.get_view(data, "backgroundRotation") is .Some(v) { scene.backgroundRotation().put(olEulerAt(v)) }
+    if jNum(data, "environmentIntensity") is .Some(v) { scene.setEnvironmentIntensity(v) }
+    if std.json.Value.get_view(data, "environmentRotation") is .Some(v) { scene.environmentRotation().put(olEulerAt(v)) }
+    scene
+}
+
+priv fn olLightTarget(light: Object3D, uuid: str) {
+    let target = Object3D.new()
+    target.setUuid(uuid)
+    light.setTarget(target)
+}
+
+priv fn olSetView(camera: Object3D, view: std.json.Value) {
+    if jBool(view, "enabled") ?? false {
+        camera.setViewOffset(jNumOr(view, "fullWidth", 1.0), jNumOr(view, "fullHeight", 1.0), jNumOr(view, "offsetX", 0.0), jNumOr(view, "offsetY", 0.0), jNumOr(view, "width", 1.0), jNumOr(view, "height", 1.0))
+    } else {
+        camera.clearViewOffset()
+    }
+}
+
+priv fn olShadow(object: Object3D, data: std.json.Value, l: Loader) {
+    let shadow = object.shadow()
+    if jNum(data, "intensity") is .Some(v) { shadow.setIntensity(v) }
+    if jNum(data, "bias") is .Some(v) { shadow.setBias(v) }
+    if jNum(data, "normalBias") is .Some(v) { shadow.setNormalBias(v) }
+    if jNum(data, "radius") is .Some(v) { shadow.setRadius(v) }
+    if jBool(data, "autoUpdate") is .Some(v) { shadow.setAutoUpdate(v) }
+    if jU32(data, "blurSamples") is .Some(v) { shadow.setBlurSamples(v) }
+    if jNum(data, "focus") is .Some(v) { shadow.setFocus(v) }
+    if jNum(data, "aspect") is .Some(v) { shadow.setAspect(v) }
+    if std.json.Value.get_view(data, "mapSize") is .Some(v) { shadow.setMapSize(olVector2At(v)) }
+    if jU32(data, "mapType") is .Some(v) { shadow.setMapType(v) }
+    if std.json.Value.get_view(data, "camera") is .Some(v) {
+        let emptyGeometries: Map<str, BufferGeometry> = Map.new()
+        let emptyMaterials: Map<str, Material> = Map.new()
+        let emptyTextures: Map<str, Texture> = Map.new()
+        let emptyAnimations: Map<str, AnimationClip> = Map.new()
+        shadow.setCamera(l.parseObject(v, emptyGeometries, emptyMaterials, emptyTextures, emptyAnimations))
+    }
+}
+
+// ---------- bind ----------
+
+pub fn Loader.bindSkeletons(l: Loader, object: Object3D, skeletons: Map<str, Skeleton>) {
+    let _ = l
+    if skeletons.len() == 0u64 { return }
+    object.traverse { child => {
+        if child.isSkinnedMesh() && child.hasSkeleton() {
+            let uuid = child.skeleton().uuid()
+            if skeletons.get_cloned_str(uuid) is .Some(skeleton) { child.bind(skeleton, .Some(child.bindMatrix().get())) }
+        }
+    } }
+}
+
+pub fn Loader.bindLightTargets(l: Loader, object: Object3D) {
+    let _ = l
+    object.traverse { child => {
+        if child.isDirectionalLight() || child.isSpotLight() {
+            let uuid = child.target().uuid()
+            if object.getObjectByProperty("uuid", uuid) is .Some(target) {
+                child.setTarget(target)
+            } else {
+                child.setTarget(Object3D.new())
+            }
+        }
+    } }
+}
+
+// ---------- small JSON readers ----------
+
+priv fn jNumOr(json: std.json.Value, key: str, fallback: f64) -> f64 { jNum(json, key) ?? fallback }
+
+priv fn jBool(json: std.json.Value, key: str) -> Option<bool> { jFlag(json, key) }
+
+priv fn olColorHex(data: std.json.Value) -> u32 { olNumOrHex(data, "color", 0xffffffu32) }
+
+priv fn olNumOrHex(json: std.json.Value, key: str, fallback: u32) -> u32 {
+    if jNum(json, key) is .Some(v) { return v.to_u32() }
+    fallback
+}
+
+priv fn olAt(v: std.json.Value, index: u64) -> f64 {
+    if std.json.Value.at_view(v, index) is .Some(item) {
+        if item.as_f64() is .Some(n) { return n }
+    }
+    0.0
+}
+
+priv fn olVector2At(v: std.json.Value) -> Vector2 { Vector2.new(olAt(v, 0u64), olAt(v, 1u64)) }
+priv fn olVector3At(v: std.json.Value) -> Vector3 { Vector3.new(olAt(v, 0u64), olAt(v, 1u64), olAt(v, 2u64)) }
+priv fn olQuaternionAt(v: std.json.Value) -> Quaternion {
+    let w = if std.json.Value.at_view(v, 3u64) is .Some(_) { olAt(v, 3u64) } else { 1.0 }
+    Quaternion.new(olAt(v, 0u64), olAt(v, 1u64), olAt(v, 2u64), w)
+}
+priv fn olEulerAt(v: std.json.Value) -> Euler {
+    let order = if std.json.Value.at_view(v, 3u64) is .Some(item) { item.as_str() ?? "XYZ" } else { "XYZ" }
+    Euler.new(olAt(v, 0u64), olAt(v, 1u64), olAt(v, 2u64), order)
+}
+
+priv fn olVector2(v: std.json.Value) -> Vector2 {
+    Vector2.new(jNum(v, "x") ?? 0.0, jNum(v, "y") ?? 0.0)
+}
+
+priv fn olArray16(v: std.json.Value) -> [f64; 16] {
+    let out: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let i: u64 = 0
+    while i < 16u64 {
+        if std.json.Value.at_view(v, i) is .Some(item) {
+            if item.as_f64() is .Some(n) { out[i] = n }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn olArray27(v: std.json.Value) -> [f64; 27] {
+    let out: [f64; 27] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0
+    while i < 27u64 {
+        if std.json.Value.at_view(v, i) is .Some(item) {
+            if item.as_f64() is .Some(n) { out[i] = n }
+        }
+        i += 1u64
+    }
+    out
+}

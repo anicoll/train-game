@@ -1,0 +1,173 @@
+// The rows of the compute nodes: storage buffers, workgroup arrays, atomics, barriers, subgroups and dispatch.
+// r188 sources: src/nodes/gpgpu/*.js, src/nodes/accessors/StorageBufferNode.js, src/nodes/tsl/TSLCore.js.
+// See ../../core/LICENSE-three.
+namespace tsl
+
+// A storage buffer or a workgroup array has a key: two nodes with one key are one buffer.
+// A handle that the host binds has the top bit set, so it never meets a node id.
+const HANDLE: u32 = 0x80000000
+priv const INSTANCED_STORAGE: u32 = 512
+
+// 0 when the name is not an element type of a buffer.
+pub fn buffer_type(name: str, type: str) -> u32 {
+    let t = type_from_name(type)
+    if t == 0 { edit { g => g.fail("TSL: $name(): \"$type\" is not a storage buffer type") } }
+    t
+}
+
+// r188 new StorageBufferNode(value, type): the host binds the buffer of `value`.
+pub fn storageRow(type: u32, value: u32) -> Node { edit { g => g.push(Row { op: .Storage, type, a: value | HANDLE }) } }
+// r188 StorageStructNode.js: a storage buffer bound as one struct value.
+pub fn storageStruct<V: StorageValue>(value: V, structType: StructTypeNode) -> Node {
+    edit { g => g.push(Row { op: .Storage, type: STRUCT + structType.typeId(), a: value.storageId() | HANDLE, flags: STRUCT_BUFFER }) }
+}
+// r188 instancedArray(count, type): the host allocates `count` elements of `type`.
+pub fn arrayRow(type: u32, count: u32, instanced: bool = true) -> Node {
+    edit { g =>
+        let key = g.rows.len().to_u32()
+        g.push(Row { op: .Storage, type, a: key, b: count, flags: if instanced { INSTANCED_STORAGE } else { 0 } })
+    }
+}
+// Materialize the attribute only when a geometry asks for the array node's value.
+pub fn storageAttribute(node: Node) -> three.StorageBufferAttribute {
+    let row = edit { g => g.rows[node.id.to_u64()] }
+    assert row.op == Op.Storage && row.type < STRUCT
+    three.arrayAttribute(row.a, row.b, type_length(row.type), row.flags & INSTANCED_STORAGE != 0)
+}
+// BufferAttributeNode.toAttribute reads the same storage in the vertex stage.
+pub fn Node.toAttribute(node: Node) -> Node {
+    let row = edit { g => g.rows[node.id.to_u64()] }
+    let instanced = if row.a & HANDLE != 0 { three.storageIsInstanced(row.a & ~HANDLE) } else { row.flags & INSTANCED_STORAGE != 0 }
+    node.element(if instanced { instanceIndex } else { vertexIndex })
+}
+// r188 workgroupArray(type, count): a `count` array in workgroup memory.
+pub fn workgroupRow(type: u32, count: u32) -> Node {
+    edit { g =>
+        let key = g.rows.len().to_u32()
+        g.push(Row { op: .Workgroup, type, a: key, b: count })
+    }
+}
+// r188 toAtomic(): the elements of a storage buffer or of a workgroup array are atomic.
+// As in r188 it changes the node itself and returns it, so an alias made before the call is atomic too.
+pub fn Node.toAtomic(node: Node) -> Node {
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.c & 2 != 0 { let _ = g.fail("TSL: toAtomic(): a read-only storage buffer cannot be atomic") }
+        else if is_matrix(row.type) { let _ = g.fail("TSL: toAtomic(): a matrix cannot be atomic") }
+        else if row.op is .Storage | .Workgroup { g.rows[node.id.to_u64()].c |= 1 }
+        else { let _ = g.fail("TSL: toAtomic(): the node is not a storage buffer or a workgroup array") }
+    }
+    node
+}
+// r188 toReadOnly(): a storage buffer that the shader only reads. `row.c` bit 1.
+// As in r188 it changes the node itself and returns it.
+pub fn Node.toReadOnly(node: Node) -> Node {
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op == Op.Texture && row.flags & IMAGE != 0 { g.rows[node.id.to_u64()].flags = row.flags & ~IMAGE_BOTH | IMAGE_READS }
+        else if row.op != Op.Storage { let _ = g.fail("TSL: toReadOnly(): the node is not a storage buffer") }
+        else if row.c & 1 != 0 { let _ = g.fail("TSL: toReadOnly(): an atomic storage buffer cannot be read-only") }
+        else { g.rows[node.id.to_u64()].c |= 2 }
+    }
+    node
+}
+
+priv fn Node.opens(node: Node, name: str, both: bool) -> Node {
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op == Op.Texture && row.flags & IMAGE != 0 { g.rows[node.id.to_u64()].flags = row.flags & ~(IMAGE_READS | IMAGE_BOTH) | (if both { IMAGE_BOTH } else { 0 }) }
+        else if row.op == Op.Storage { g.rows[node.id.to_u64()].c &= ~2u32 }
+        else { let _ = g.fail("TSL: $name(): the node is not a storage buffer or a storage texture") }
+    }
+    node
+}
+pub fn Node.toReadWrite(node: Node) -> Node { node.opens("toReadWrite", true) }
+pub fn Node.toWriteOnly(node: Node) -> Node { node.opens("toWriteOnly", false) }
+// A value of three.NodeAccess.
+pub fn Node.setAccess(node: Node, value: str) -> Node {
+    if value == three.NodeAccess.READ_ONLY { node.toReadOnly() } else if value == three.NodeAccess.READ_WRITE { node.toReadWrite() } else { node.toWriteOnly() }
+}
+
+// r188 AtomicFunctionNode: a call with a pointer to an element of an atomic buffer or array.
+// Without a value it loads, as atomicLoad does.
+pub fn atomicRow(method: str, pointer: Node, value: Node) -> Node {
+    let node = edit { g =>
+        let d = g.name(method)
+        g.push(Row { op: .Atomic, a: pointer.id, b: value.id, d })
+    }
+    // A result that nobody reads is still a statement. Bind it where a code block is open.
+    if (edit { g => g.block }) != 0 { let _ = statement("atomicFunc()", Row { op: .Run, a: node.id }) }
+    node
+}
+
+// r188 BarrierNode: workgroupBarrier(), storageBarrier() or textureBarrier().
+pub fn barrierRow(name: str) -> Node {
+    let a = edit { g => g.name(name) }
+    statement("$name()", Row { op: .Barrier, a })
+}
+
+// r188 SubgroupFunctionNode: one call of a subgroup function. `type` is the result type, 0 for the type of `a`.
+pub fn subgroupRow(method: str, a: Node, b: Node, type: u32) -> Node {
+    edit { g =>
+        let d = g.name(method)
+        g.push(Row { op: .Subgroup, a: a.id, b: b.id, d, type })
+    }
+}
+
+// The size of a dispatch, `row.c` of a Compute row. ONCE is computeKernel, which has no count of its own.
+pub const ONCE: u32 = 0
+// `row.b` invocations. 0 dispatches no workgroup.
+pub const COUNTED: u32 = 1
+// Three numbers of workgroups, at `row.b` in the values.
+pub const GROUPS: u32 = 2
+// The first three u32 of the storage buffer with the key `row.b`.
+pub const INDIRECT: u32 = 3
+// What r188 compute() takes as `count`: a number, [x, y, z] or an indirect buffer.
+pub trait DispatchSize { fn dispatch(v: Self) -> (u32, u32) }
+impl DispatchSize for u32 { fn dispatch(v: u32) -> (u32, u32) { (COUNTED, v) } }
+impl DispatchSize for i64 {
+    fn dispatch(v: i64) -> (u32, u32) {
+        if v < 0 || v > 4294967295 { edit { g => g.fail("TSL: compute(): $v is not a number of invocations") }; return (COUNTED, 0) }
+        (COUNTED, v.to_u32())
+    }
+}
+impl DispatchSize for f64 { fn dispatch(v: f64) -> (u32, u32) { v.to_i64().dispatch() } }
+impl DispatchSize for [u32; 1] { fn dispatch(v: [u32; 1]) -> (u32, u32) { groups(v[0], 1, 1) } }
+impl DispatchSize for [u32; 2] { fn dispatch(v: [u32; 2]) -> (u32, u32) { groups(v[0], v[1], 1) } }
+impl DispatchSize for [u32; 3] { fn dispatch(v: [u32; 3]) -> (u32, u32) { groups(v[0], v[1], v[2]) } }
+// The node of storage() or instancedArray(). r188 takes the IndirectStorageBufferAttribute of that node.
+impl DispatchSize for Node {
+    fn dispatch(v: Node) -> (u32, u32) {
+        edit { g =>
+            let row = g.rows[v.id.to_u64()]
+            if row.op != Op.Storage { let _ = g.fail("TSL: compute(): the count is a number, [x, y, z] or a storage buffer") }
+            (INDIRECT, row.a)
+        }
+    }
+}
+priv fn groups(x: u32, y: u32, z: u32) -> (u32, u32) {
+    edit { g =>
+        let at = g.values.len().to_u32()
+        g.values.push(x.to_f64())
+        g.values.push(y.to_f64())
+        g.values.push(z.to_f64())
+        (GROUPS, at)
+    }
+}
+
+// r188 compute(node, count, workgroupSize): the body, the dispatch and the workgroup size x | y << 10 | z << 20.
+pub fn computeRow(body: Node, size: u32, dispatch: (u32, u32)) -> Node {
+    let (kind, count) = dispatch
+    edit { g =>
+        if size & 0x3ff == 0 || size >> 10 & 0x3ff == 0 || size >> 20 & 0x3ff == 0 {
+            g.fail("TSL: compute(): workgroupSize must have a positive size in 1, 2 or 3 dimensions")
+        }
+        g.push(Row { op: .Compute, a: body.id, b: count, c: kind, d: size })
+    }
+}
+
+pub fn storageElementCount(node: Node) -> u32 {
+    let row = edit { g => g.rows[node.id.to_u64()] }
+    assert row.op == Op.Storage
+    if row.a & HANDLE != 0 { three.storageCount(row.a & ~HANDLE) } else { row.b }
+}

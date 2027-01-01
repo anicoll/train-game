@@ -1,0 +1,38 @@
+// Port of three r188 Spherical. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Spherical { radius: f64 = 1.0, phi: f64 = 0.0, theta: f64 = 0.0 }
+
+pub fn Spherical.new(radius: f64 = 1.0, phi: f64 = 0.0, theta: f64 = 0.0) -> Spherical {
+    Spherical { radius, phi, theta }
+}
+
+pub fn Spherical.set(mut s: Spherical, radius: f64, phi: f64, theta: f64) -> view Spherical from { s } {
+    s.radius = radius
+    s.phi = phi
+    s.theta = theta
+    s
+}
+
+pub fn Spherical.makeSafe(mut s: Spherical) -> view Spherical from { s } {
+    let EPS: f64 = 0.000001
+    s.phi = mathClamp(s.phi, EPS, std.f64.PI - EPS)
+    s
+}
+
+pub fn Spherical.setFromVector3(mut s: Spherical, v: Vector3) -> view Spherical from { s } {
+    s.setFromCartesianCoords(v.x, v.y, v.z)
+}
+
+pub fn Spherical.setFromCartesianCoords(mut s: Spherical, x: f64, y: f64, z: f64) -> view Spherical from { s } {
+    s.radius = std.f64.sqrt(x * x + y * y + z * z)
+    if s.radius == 0.0 {
+        s.theta = 0.0
+        s.phi = 0.0
+    } else {
+        s.theta = std.f64.atan2(x, z)
+        s.phi = std.f64.acos(mathClamp(y / s.radius, -1.0, 1.0))
+    }
+    s
+}

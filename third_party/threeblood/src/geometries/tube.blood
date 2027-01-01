@@ -1,0 +1,123 @@
+// Port of three r188 TubeGeometry. See LICENSE-three.
+namespace three
+
+pub struct TubeGeometryParameters {
+    path: Curve
+    tubularSegments: f64
+    radius: f64
+    radialSegments: f64
+    closed: bool
+}
+
+// r188 keeps the Frenet frames on the geometry for an app to read.
+pub struct TubeGeometryData {
+    path: Curve
+    tubularSegments: f64
+    radius: f64
+    radialSegments: f64
+    closed: bool
+    tangents: Vec<Vector3>
+    normals: Vec<Vector3>
+    binormals: Vec<Vector3>
+    // True when the constructor made the default path, so the geometry frees it.
+    ownsPath: bool = false
+}
+
+priv fn tubeSegment(mut out: ShapeData, path: Curve, frames: FrenetFrames, index: u64, tubularSegments: f64, radius: f64, radialSegments: f64) {
+    let p = Curve.getPointAt(path, index.to_f64() / tubularSegments)
+    let nxBase = frames.normals[index].x
+    let nyBase = frames.normals[index].y
+    let nzBase = frames.normals[index].z
+    let bxBase = frames.binormals[index].x
+    let byBase = frames.binormals[index].y
+    let bzBase = frames.binormals[index].z
+    let count = radialSegments.to_u64()
+    for j in 0..=count {
+        let v = j.to_f64() / radialSegments * std.f64.PI * 2.0
+        let sin = std.f64.sin(v)
+        let cos = -std.f64.cos(v)
+        let nx0 = cos * nxBase + sin * bxBase
+        let ny0 = cos * nyBase + sin * byBase
+        let nz0 = cos * nzBase + sin * bzBase
+        let (nx, ny, nz) = unit(nx0, ny0, nz0)
+        shapeNormal(mut out, nx, ny, nz)
+        shapeVertex(mut out, p.x + radius * nx, p.y + radius * ny, p.z + radius * nz)
+    }
+}
+
+priv fn tubeShape(path: Curve, frames: FrenetFrames, tubularSegments: f64, radius: f64, radialSegments: f64, closed: bool) -> ShapeData {
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+    let tubular = tubularSegments.to_u64()
+    let radial = radialSegments.to_u64()
+    for i in 0..tubular {
+        tubeSegment(mut out, path, frames, i, tubularSegments, radius, radialSegments)
+    }
+    tubeSegment(mut out, path, frames, if closed { 0 } else { tubular }, tubularSegments, radius, radialSegments)
+
+    for i in 0..=tubular {
+        for j in 0..=radial {
+            shapeUV(mut out, i.to_f64() / tubularSegments, j.to_f64() / radialSegments)
+        }
+    }
+
+    let stride = radial + 1
+    for j in 1..=tubular {
+        for i in 1..=radial {
+            let a = (stride * (j - 1) + (i - 1)).to_u32()
+            let b = (stride * j + (i - 1)).to_u32()
+            let c = (stride * j + i).to_u32()
+            let d = (stride * (j - 1) + i).to_u32()
+            shapeTriangle(mut out, a, b, d)
+            shapeTriangle(mut out, b, c, d)
+        }
+    }
+    out
+}
+
+pub fn TubeGeometry.new(path: Curve = Curve {}, tubularSegments: f64 = 64.0, radius: f64 = 1.0, radialSegments: f64 = 8.0, closed: bool = false) -> BufferGeometry {
+    let ownsPath = path.cell == 0u64
+    tubeBuild(if ownsPath {
+        QuadraticBezierCurve3.new(Vector3.new(-1.0, -1.0, 0.0), Vector3.new(-1.0, 1.0, 0.0), Vector3.new(1.0, 1.0, 0.0))
+    } else { path }, tubularSegments, radius, radialSegments, closed, ownsPath)
+}
+priv fn tubeBuild(curve: Curve, tubularSegments: f64, radius: f64, radialSegments: f64, closed: bool, ownsPath: bool) -> BufferGeometry {
+    let frames = Curve.computeFrenetFrames(curve, tubularSegments, closed)
+    let out = tubeShape(curve, frames, tubularSegments, radius, radialSegments, closed)
+    let g = shapeToGeometry(move out, "TubeGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Tube(TubeGeometryData {
+        path: curve.clone(), tubularSegments, radius, radialSegments, closed, ownsPath,
+        tangents: frames.tangents.clone(), normals: frames.normals.clone(), binormals: frames.binormals.clone()
+    })) }
+    g
+}
+
+// What toJSON() writes. std.json.decode<TubeGeometryJSON>(text) reads it.
+@derive(std.Json)
+pub struct TubeGeometryJSON {
+    pub path: std.json.Value
+    pub tubularSegments: f64
+    pub radius: f64
+    pub radialSegments: f64
+    pub closed: bool
+}
+pub fn TubeGeometry.fromJSON(data: TubeGeometryJSON) -> BufferGeometry {
+    tubeBuild(curveOfJson(data.path), data.tubularSegments, data.radius, data.radialSegments, data.closed, true)
+}
+
+pub fn TubeGeometry.parameters(g: BufferGeometry) -> Option<TubeGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Tube(v) => .Some(TubeGeometryParameters { path: v.path.clone(), tubularSegments: v.tubularSegments, radius: v.radius, radialSegments: v.radialSegments, closed: v.closed }), _ => .None }, .None => .None } }
+}
+
+pub fn BufferGeometry.tangents(g: BufferGeometry) -> Vec<Vector3> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Tube(v) => v.tangents.clone(), _ => Vec.new() }, .None => Vec.new() } }
+}
+
+pub fn BufferGeometry.normals(g: BufferGeometry) -> Vec<Vector3> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Tube(v) => v.normals.clone(), _ => Vec.new() }, .None => Vec.new() } }
+}
+
+pub fn BufferGeometry.binormals(g: BufferGeometry) -> Vec<Vector3> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Tube(v) => v.binormals.clone(), _ => Vec.new() }, .None => Vec.new() } }
+}

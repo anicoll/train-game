@@ -1,0 +1,55 @@
+// Port of three r188 SplineCurve. See LICENSE-three.
+namespace three
+
+pub struct SplineCurve { points: Vec<Vector3>, isSplineCurve: bool }
+
+pub fn SplineCurve.new(points: Option<[Vector2]> = .None) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "SplineCurve"
+        d.kind = CURVE_KIND_SPLINE
+        d.isSplineCurve = true
+        if points is .Some(list) {
+            for p in list { d.points.push(Vector3.new(p.x, p.y, 0.0)) }
+        }
+    }}
+    c
+}
+
+priv fn splinePoint(d: view CurveData, t: f64, mut target: Vector3) -> Vector3 {
+    let points = d.points.clone()
+    let n = points.len().to_i64()
+    if n == 0 {
+        target.set(0.0, 0.0, 0.0)
+        return target
+    }
+    if n == 1 {
+        let only = points[0]
+        target.set(only.x, only.y, 0.0)
+        return target
+    }
+    let p = (n - 1).to_f64() * t
+    let intPoint = std.f64.floor(p).to_i64()
+    let weight = p - intPoint.to_f64()
+    let i0 = if intPoint == 0 { intPoint } else { intPoint - 1 }
+    let i1 = intPoint
+    let i2 = if intPoint > n - 2 { n - 1 } else { intPoint + 1 }
+    let i3 = if intPoint > n - 3 { n - 1 } else { intPoint + 2 }
+    if i0 < 0 { i0 = 0 }
+    if i1 < 0 { i1 = 0 }
+    if i2 < 0 { i2 = 0 }
+    if i3 < 0 { i3 = 0 }
+    if i0 >= n { i0 = n - 1 }
+    if i1 >= n { i1 = n - 1 }
+    if i2 >= n { i2 = n - 1 }
+    if i3 >= n { i3 = n - 1 }
+    let p0 = points[i0.to_u64()]
+    let p1 = points[i1.to_u64()]
+    let p2 = points[i2.to_u64()]
+    let p3 = points[i3.to_u64()]
+    target.set(
+        CatmullRom(weight, p0.x, p1.x, p2.x, p3.x),
+        CatmullRom(weight, p0.y, p1.y, p2.y, p3.y),
+        0.0)
+    target
+}

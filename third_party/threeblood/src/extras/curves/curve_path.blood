@@ -1,0 +1,147 @@
+// Port of three r188 CurvePath. See LICENSE-three.
+namespace three
+
+// Marker struct for tools/api-status.mjs. CurvePath values are Curve handles with kind
+// CURVE_KIND_CURVEPATH.
+pub struct CurvePath { autoClose: bool, curves: Vec<Curve> }
+
+// Anything add accepts: a Curve or the 2D Path wrapper over one.
+pub trait CurveSource { fn curveOf(c: Self) -> Curve; }
+impl CurveSource for Curve { fn curveOf(c: Curve) -> Curve { c } }
+
+pub fn CurvePath.new() -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "CurvePath"
+        d.kind = CURVE_KIND_CURVEPATH
+    }}
+    c
+}
+
+pub fn Curve.add<T: CurveSource>(c: Curve, curve: T) {
+    CurvePath.add(c, curve)
+}
+
+pub fn CurvePath.add<T: CurveSource>(c: Curve, curve: T) { appendChild(c, T.curveOf(curve)) }
+
+pub fn Curve.closePath(c: Curve) -> Curve {
+    let _ = CurvePath.closePath(c)
+    c
+}
+
+// The closing segment is 2D only when the path's first endpoint is a Vector2. Nested
+// CurvePath children resolve through their own first child, like r188's startPoint.isVector2.
+priv fn curveIs2D(c: Curve) -> bool {
+    let pathKind = editCurve(c) { d => isPathKind(d) }
+    if pathKind {
+        let children = childrenOf(c)
+        return children.len() == 0 || curveIs2D(children[0])
+    }
+    editCurve(c) { d =>
+        !(d.isLineCurve3 || d.isCatmullRomCurve3 || d.isCubicBezierCurve3 || d.isQuadraticBezierCurve3)
+    }
+}
+
+pub fn CurvePath.closePath(c: Curve) -> Curve {
+    let children = childrenOf(c)
+    let count = children.len()
+    if count == 0 { return c }
+    let startPoint = Curve.getPoint(children[0], 0.0)
+    let endPoint = Curve.getPoint(children[count - 1], 1.0)
+    if !startPoint.equals(endPoint) {
+        appendMade(c, if curveIs2D(children[0]) {
+            LineCurve.new(Vector2.new(endPoint.x, endPoint.y), Vector2.new(startPoint.x, startPoint.y))
+        } else { LineCurve3.new(endPoint, startPoint) })
+    }
+    c
+}
+
+pub fn Curve.getCurveLengths(c: Curve) -> Vec<f64> {
+    CurvePath.getCurveLengths(c)
+}
+
+pub fn CurvePath.getCurveLengths(c: Curve) -> Vec<f64> {
+    editCurve(c) { mut d => {
+        if d.cacheLengths.len() == d.curves.len() { return d.cacheLengths.clone() }
+        let lengths: Vec<f64> = Vec.new()
+        let sums = 0.0
+        let i: u64 = 0
+        while i < d.curves.len() {
+            sums += Curve.getLength(d.curves[i])
+            lengths.push(sums)
+            i += 1
+        }
+        d.cacheLengths = lengths.clone()
+        lengths
+    }}
+}
+
+priv fn curvePathLengths(c: Curve) -> Vec<f64> {
+    CurvePath.getCurveLengths(c)
+}
+
+priv fn curvePathLength(c: Curve) -> f64 {
+    let lens = CurvePath.getCurveLengths(c)
+    if lens.len() == 0 { return 0.0 }
+    lens[lens.len() - 1]
+}
+
+priv fn curvePathGetPoint(c: Curve, t: f64, mut target: Vector3) -> Vector3 {
+    let count = editCurve(c) { d => d.curves.len() }
+    if count == 0 { return target }
+    let curveLengths = CurvePath.getCurveLengths(c)
+    if curveLengths.len() == 0 { return target }
+    let total = curveLengths[curveLengths.len() - 1]
+    let dist = t * total
+    editCurve(c) { mut d => {
+        let result = target
+        let i: u64 = 0
+        while i < curveLengths.len() {
+            if curveLengths[i] >= dist {
+                let diff = curveLengths[i] - dist
+                let segmentLength = Curve.getLength(d.curves[i])
+                let u = if segmentLength == 0.0 { 0.0 } else { 1.0 - diff / segmentLength }
+                result = Curve.getPointAt(d.curves[i], u, target)
+                break
+            }
+            i += 1
+        }
+        result
+    }}
+}
+
+priv fn childResolution(child: Curve, divisions: f64) -> f64 {
+    editCurve(child) { d =>
+        if d.isEllipseCurve { divisions * 2.0 }
+        else if d.isLineCurve || d.isLineCurve3 { 1.0 }
+        else if d.isSplineCurve { divisions * d.points.len().to_f64() }
+        else { divisions }
+    }
+}
+
+priv fn curvePathPointsData(d: view CurveData, divisions: f64) -> Vec<Vector3> {
+    let points: Vec<Vector3> = Vec.new()
+    let last = Vector3 {}
+    let hasLast = false
+    let i: u64 = 0
+    while i < d.curves.len() {
+        let child = d.curves[i]
+        let resolution = childResolution(child, divisions)
+        let pts = Curve.getPoints(child, resolution)
+        let j: u64 = 0
+        while j < pts.len() {
+            let point = pts[j]
+            if !(hasLast && last.equals(point)) {
+                points.push(point)
+                last = point
+                hasLast = true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if d.autoClose && points.len() > 1 && !points[points.len() - 1].equals(points[0]) {
+        points.push(points[0])
+    }
+    points
+}

@@ -1,0 +1,456 @@
+// Port of three r188 Curve. See LICENSE-three.
+// Blood has no class inheritance. One Curve value is a Copy handle to heap state that holds
+// every curve kind, with a private kind tag, like Material holds every built-in material. The
+// subclass names are marker structs in the other files of this folder that host the r188
+// constructors and property names.
+namespace three
+
+priv const CURVE_KIND_CURVE: u64 = 0
+priv const CURVE_KIND_CURVEPATH: u64 = 1
+priv const CURVE_KIND_PATH: u64 = 2
+priv const CURVE_KIND_ELLIPSE: u64 = 3
+priv const CURVE_KIND_ARC: u64 = 4
+priv const CURVE_KIND_LINE: u64 = 5
+priv const CURVE_KIND_LINE3: u64 = 6
+priv const CURVE_KIND_SPLINE: u64 = 7
+priv const CURVE_KIND_CATMULL: u64 = 8
+priv const CURVE_KIND_CUBIC: u64 = 9
+priv const CURVE_KIND_CUBIC3: u64 = 10
+priv const CURVE_KIND_QUAD: u64 = 11
+priv const CURVE_KIND_QUAD3: u64 = 12
+
+priv struct CurveData {
+    type: str = "Curve"
+    arcLengthDivisions: f64 = 200.0
+    needsUpdate: bool = false
+    curves: Vec<Curve>
+    autoClose: bool = false
+    currentPoint: Vector2 = Vector2 {}
+    aX: f64 = 0.0
+    aY: f64 = 0.0
+    xRadius: f64 = 1.0
+    yRadius: f64 = 1.0
+    aStartAngle: f64 = 0.0
+    aEndAngle: f64 = 6.283185307179586
+    aClockwise: bool = false
+    aRotation: f64 = 0.0
+    v0: Vector3 = Vector3 {}
+    v1: Vector3 = Vector3 {}
+    v2: Vector3 = Vector3 {}
+    v3: Vector3 = Vector3 {}
+    points: Vec<Vector3>
+    closed: bool = false
+    curveType: str = "centripetal"
+    tension: f64 = 0.5
+    isEllipseCurve: bool = false
+    isArcCurve: bool = false
+    isLineCurve: bool = false
+    isLineCurve3: bool = false
+    isSplineCurve: bool = false
+    isCatmullRomCurve3: bool = false
+    isCubicBezierCurve: bool = false
+    isCubicBezierCurve3: bool = false
+    isQuadraticBezierCurve: bool = false
+    isQuadraticBezierCurve3: bool = false
+    kind: u64 = 0
+    // The number of paths that hold the curve.
+    parents: u32 = 0
+    // A path made it, not the app.
+    made: bool = false
+    cacheArcLengths: Vec<f64>
+    cacheLengths: Vec<f64>
+}
+
+// A Curve is a Copy handle, like a JavaScript object reference: every copy, and every path that holds
+// it, sees the same curve. It lives until dispose(), as geometries and materials do. A cell holds the
+// generation, the next free cell and the CurveData. Free cells are linked from std.web.root(11).
+@derive(Copy, Eq) pub struct Curve { priv cell: u64 = 0, priv generation: u64 = 0 }
+
+pub struct FrenetFrames { tangents: Vec<Vector3>, normals: Vec<Vector3>, binormals: Vec<Vector3> }
+
+priv fn emptyCurveData() -> CurveData {
+    CurveData {
+        curves: Vec.new(),
+        points: Vec.new(),
+        cacheArcLengths: Vec.new(),
+        cacheLengths: Vec.new()
+    }
+}
+
+priv fn newCurve() -> Curve {
+    if std.web.root(11) == 0 {
+        std.web.setRoot(11, std.web.cells<u64>(1))
+        std.web.store<u64>(std.web.root(11), 0)
+    }
+    let free = std.web.root(11)
+    let cell = std.web.load<u64>(free)
+    if cell == 0 {
+        cell = std.web.cells<u8>(16 + std.mem.size_of<CurveData>())
+        std.web.store<u64>(cell, 1)
+    } else {
+        std.web.store<u64>(free, std.web.load<u64>(cell + 8))
+    }
+    std.web.store<CurveData>(cell + 16, emptyCurveData())
+    Curve { cell, generation: std.web.load<u64>(cell) }
+}
+
+// Stops the app when the curve is disposed, also when a new curve has its cell.
+priv fn dataOf(c: Curve) -> u64 {
+    if c.cell == 0 || std.web.load<u64>(c.cell) != c.generation { std.web.stale() }
+    c.cell + 16
+}
+
+priv fn editCurve<R>(c: Curve, apply: (mut CurveData) -> R from { apply }) -> R {
+    let at = dataOf(c)
+    let value = std.web.load<CurveData>(at)
+    let result = apply(mut value)
+    std.web.store<CurveData>(at, move value)
+    result
+}
+
+priv fn appendChild(c: Curve, child: Curve) {
+    editCurve(child) { mut d => { d.parents += 1 } }
+    editCurve(c) { mut d => { d.curves.push(child) } }
+}
+// A segment that a path makes itself goes away with its last path.
+priv fn appendMade(c: Curve, child: Curve) {
+    editCurve(child) { mut d => { d.made = true } }
+    appendChild(c, child)
+}
+
+// Not in r188, where the garbage collector does it. Frees the curve. A path also frees the segments that
+// lineTo, arc and closePath made, unless another path holds them. Curves that the app added, or that it
+// keeps with retain(), stay until the app disposes them.
+pub fn Curve.dispose(c: Curve) {
+    let value = std.web.load<CurveData>(dataOf(c))
+    std.web.store<u64>(c.cell, c.generation + 1)
+    std.web.store<u64>(c.cell + 8, std.web.load<u64>(std.web.root(11)))
+    std.web.store<u64>(std.web.root(11), c.cell)
+    releaseCurves(value.curves)
+}
+// Not in r188. Keeps a segment that a path made after path.dispose(), until the app disposes it.
+pub fn Curve.retain(c: Curve) -> Curve {
+    editCurve(c) { mut d => { d.made = false } }
+    c
+}
+priv fn releaseCurves(curves: [Curve]) {
+    for child in curves {
+        // The app can dispose a child before its path.
+        if std.web.load<u64>(child.cell) != child.generation { continue }
+        let last = editCurve(child) { mut d => { d.parents -= 1; d.made && d.parents == 0 } }
+        if last { child.dispose() }
+    }
+}
+
+priv fn isPathKind(d: view CurveData) -> bool {
+    d.kind == CURVE_KIND_CURVEPATH || d.kind == CURVE_KIND_PATH
+}
+
+priv fn pointData(d: view CurveData, t: f64, mut target: Vector3) -> Vector3 {
+    if d.kind == CURVE_KIND_ELLIPSE || d.kind == CURVE_KIND_ARC { return ellipsePoint(d, t, mut target) }
+    if d.kind == CURVE_KIND_LINE || d.kind == CURVE_KIND_LINE3 { return linePoint(d, t, mut target) }
+    if d.kind == CURVE_KIND_SPLINE { return splinePoint(d, t, mut target) }
+    if d.kind == CURVE_KIND_CATMULL { return catmullRomPoint(d, t, mut target) }
+    if d.kind == CURVE_KIND_CUBIC || d.kind == CURVE_KIND_CUBIC3 { return cubicBezierPoint(d, t, mut target) }
+    if d.kind == CURVE_KIND_QUAD || d.kind == CURVE_KIND_QUAD3 { return quadraticBezierPoint(d, t, mut target) }
+    target
+}
+
+pub fn Curve.new() -> Curve { newCurve() }
+
+// Blood reserves the names clone and copy. The build step accepts the r188 names, see PRD-002.
+// As in r188, a path gets its own copy of each curve, and the arc lengths start empty.
+pub fn Curve.copyFrom(c: Curve, source: Curve) -> Curve {
+    let children = [child.duplicate() for child in childrenOf(source)]
+    let from = editCurve(source) { d => d.clone() }
+    let old = childrenOf(c)
+    editCurve(c) { mut d => {
+        d = CurveData {
+            type: d.type.clone(), kind: d.kind, parents: d.parents, made: d.made, needsUpdate: d.needsUpdate,
+            curves: Vec.new(), cacheArcLengths: Vec.new(), cacheLengths: Vec.new(), ..from.clone()
+        }
+    }}
+    releaseCurves(old)
+    for child in children { appendMade(c, child) }
+    c
+}
+pub fn Curve.duplicate(c: Curve) -> Curve {
+    let copy = newCurve()
+    let (kind, type) = editCurve(c) { d => (d.kind, d.type.clone()) }
+    editCurve(copy) { mut d => { d.kind = kind; d.type = type.clone() } }
+    copy.copyFrom(c)
+}
+
+// Property getters and setters. Blood properties on a Copy handle are explicit accessors.
+pub fn Curve.type(c: Curve) -> str { editCurve(c) { d => d.type.clone() } }
+pub fn Curve.setType(c: Curve, value: str) { editCurve(c) { mut d => { d.type = value.clone() } } }
+pub fn Curve.arcLengthDivisions(c: Curve) -> f64 { editCurve(c) { d => d.arcLengthDivisions } }
+pub fn Curve.setArcLengthDivisions(c: Curve, value: f64) { editCurve(c) { mut d => { d.arcLengthDivisions = value } } }
+pub fn Curve.needsUpdate(c: Curve) -> bool { editCurve(c) { d => d.needsUpdate } }
+pub fn Curve.setNeedsUpdate(c: Curve, value: bool) { editCurve(c) { mut d => { d.needsUpdate = value } } }
+priv fn childrenOf(c: Curve) -> Vec<Curve> { editCurve(c) { d => d.curves.clone() } }
+// path.curves, a view as scene.children is. Reading it changes no owner.
+@derive(Copy) pub struct CurveList { priv path: Curve, priv next: u64 }
+pub fn Curve.curves(c: Curve) -> CurveList { CurveList { path: c, next: 0 } }
+pub fn CurveList.length(list: CurveList) -> u64 { editCurve(list.path) { d => d.curves.len() } }
+pub fn CurveList.at(list: CurveList, index: u64) -> Curve {
+    assert index < list.length()
+    editCurve(list.path) { d => d.curves[index] }
+}
+impl std.Iter<Curve> for CurveList {
+    fn next(mut s: Self) -> Option<Curve> {
+        if s.next >= s.length() { return .None }
+        s.next += 1
+        .Some(s.at(s.next - 1))
+    }
+}
+pub fn Curve.autoClose(c: Curve) -> bool { editCurve(c) { d => d.autoClose } }
+pub fn Curve.setAutoClose(c: Curve, value: bool) { editCurve(c) { mut d => { d.autoClose = value } } }
+pub fn Curve.currentPoint(c: Curve) -> Vector2 { editCurve(c) { d => d.currentPoint } }
+pub fn Curve.setCurrentPoint(c: Curve, value: Vector2) { editCurve(c) { mut d => { d.currentPoint = value } } }
+pub fn Curve.aX(c: Curve) -> f64 { editCurve(c) { d => d.aX } }
+pub fn Curve.setAX(c: Curve, value: f64) { editCurve(c) { mut d => { d.aX = value } } }
+pub fn Curve.aY(c: Curve) -> f64 { editCurve(c) { d => d.aY } }
+pub fn Curve.setAY(c: Curve, value: f64) { editCurve(c) { mut d => { d.aY = value } } }
+pub fn Curve.xRadius(c: Curve) -> f64 { editCurve(c) { d => d.xRadius } }
+pub fn Curve.setXRadius(c: Curve, value: f64) { editCurve(c) { mut d => { d.xRadius = value } } }
+pub fn Curve.yRadius(c: Curve) -> f64 { editCurve(c) { d => d.yRadius } }
+pub fn Curve.setYRadius(c: Curve, value: f64) { editCurve(c) { mut d => { d.yRadius = value } } }
+pub fn Curve.aStartAngle(c: Curve) -> f64 { editCurve(c) { d => d.aStartAngle } }
+pub fn Curve.setAStartAngle(c: Curve, value: f64) { editCurve(c) { mut d => { d.aStartAngle = value } } }
+pub fn Curve.aEndAngle(c: Curve) -> f64 { editCurve(c) { d => d.aEndAngle } }
+pub fn Curve.setAEndAngle(c: Curve, value: f64) { editCurve(c) { mut d => { d.aEndAngle = value } } }
+pub fn Curve.aClockwise(c: Curve) -> bool { editCurve(c) { d => d.aClockwise } }
+pub fn Curve.setAClockwise(c: Curve, value: bool) { editCurve(c) { mut d => { d.aClockwise = value } } }
+pub fn Curve.aRotation(c: Curve) -> f64 { editCurve(c) { d => d.aRotation } }
+pub fn Curve.setARotation(c: Curve, value: f64) { editCurve(c) { mut d => { d.aRotation = value } } }
+pub fn Curve.v0(c: Curve) -> Vector3 { editCurve(c) { d => d.v0 } }
+pub fn Curve.setV0(c: Curve, value: Vector3) { editCurve(c) { mut d => { d.v0 = value } } }
+pub fn Curve.v1(c: Curve) -> Vector3 { editCurve(c) { d => d.v1 } }
+pub fn Curve.setV1(c: Curve, value: Vector3) { editCurve(c) { mut d => { d.v1 = value } } }
+pub fn Curve.v2(c: Curve) -> Vector3 { editCurve(c) { d => d.v2 } }
+pub fn Curve.setV2(c: Curve, value: Vector3) { editCurve(c) { mut d => { d.v2 = value } } }
+pub fn Curve.v3(c: Curve) -> Vector3 { editCurve(c) { d => d.v3 } }
+pub fn Curve.setV3(c: Curve, value: Vector3) { editCurve(c) { mut d => { d.v3 = value } } }
+pub fn Curve.points(c: Curve) -> Vec<Vector3> { editCurve(c) { d => d.points.clone() } }
+pub fn Curve.setPoints(c: Curve, value: Vec<Vector3>) { editCurve(c) { mut d => { d.points = value.clone() } } }
+pub fn Curve.closed(c: Curve) -> bool { editCurve(c) { d => d.closed } }
+pub fn Curve.setClosed(c: Curve, value: bool) { editCurve(c) { mut d => { d.closed = value } } }
+pub fn Curve.curveType(c: Curve) -> str { editCurve(c) { d => d.curveType.clone() } }
+pub fn Curve.setCurveType(c: Curve, value: str) { editCurve(c) { mut d => { d.curveType = value.clone() } } }
+pub fn Curve.tension(c: Curve) -> f64 { editCurve(c) { d => d.tension } }
+pub fn Curve.setTension(c: Curve, value: f64) { editCurve(c) { mut d => { d.tension = value } } }
+pub fn Curve.isEllipseCurve(c: Curve) -> bool { editCurve(c) { d => d.isEllipseCurve } }
+pub fn Curve.isArcCurve(c: Curve) -> bool { editCurve(c) { d => d.isArcCurve } }
+pub fn Curve.isLineCurve(c: Curve) -> bool { editCurve(c) { d => d.isLineCurve } }
+pub fn Curve.isLineCurve3(c: Curve) -> bool { editCurve(c) { d => d.isLineCurve3 } }
+pub fn Curve.isSplineCurve(c: Curve) -> bool { editCurve(c) { d => d.isSplineCurve } }
+pub fn Curve.isCatmullRomCurve3(c: Curve) -> bool { editCurve(c) { d => d.isCatmullRomCurve3 } }
+pub fn Curve.isCubicBezierCurve(c: Curve) -> bool { editCurve(c) { d => d.isCubicBezierCurve } }
+pub fn Curve.isCubicBezierCurve3(c: Curve) -> bool { editCurve(c) { d => d.isCubicBezierCurve3 } }
+pub fn Curve.isQuadraticBezierCurve(c: Curve) -> bool { editCurve(c) { d => d.isQuadraticBezierCurve } }
+pub fn Curve.isQuadraticBezierCurve3(c: Curve) -> bool { editCurve(c) { d => d.isQuadraticBezierCurve3 } }
+
+pub fn Curve.getPoint(c: Curve, t: f64, optionalTarget: Vector3 = Vector3 {}) -> Vector3 {
+    let target = optionalTarget
+    let pathKind = editCurve(c) { d => isPathKind(d) }
+    if pathKind { return curvePathGetPoint(c, t, mut target) }
+    editCurve(c) { d => pointData(d, t, mut target) }
+}
+
+pub fn Curve.getPointAt(c: Curve, u: f64, optionalTarget: Vector3 = Vector3 {}) -> Vector3 {
+    let isLine = editCurve(c) { d => d.kind == CURVE_KIND_LINE || d.kind == CURVE_KIND_LINE3 }
+    if isLine { return Curve.getPoint(c, u, optionalTarget) }
+    let t = Curve.getUtoTmapping(c, u)
+    Curve.getPoint(c, t, optionalTarget)
+}
+
+pub fn Curve.getPoints(c: Curve, divisions: f64 = -1.0) -> Vec<Vector3> {
+    let pathKind = editCurve(c) { d => isPathKind(d) }
+    let divisor = if divisions < 0.0 { if pathKind { 12.0 } else { 5.0 } } else { divisions }
+    if pathKind { return editCurve(c) { d => curvePathPointsData(d, divisor) } }
+    let points: Vec<Vector3> = Vec.new()
+    let count = divisor.to_u64()
+    let i: u64 = 0
+    while i <= count {
+        points.push(Curve.getPoint(c, i.to_f64() / divisor))
+        i += 1
+    }
+    points
+}
+
+pub fn Curve.getSpacedPoints(c: Curve, divisions: f64 = -1.0) -> Vec<Vector3> {
+    let pathKind = editCurve(c) { d => isPathKind(d) }
+    let d = if divisions < 0.0 { if pathKind { 40.0 } else { 5.0 } } else { divisions }
+    let points: Vec<Vector3> = Vec.new()
+    let count = d.to_u64()
+    let i: u64 = 0
+    while i <= count {
+        if pathKind { points.push(Curve.getPoint(c, i.to_f64() / d)) }
+        else { points.push(Curve.getPointAt(c, i.to_f64() / d)) }
+        i += 1
+    }
+    if pathKind && Curve.autoClose(c) { points.push(points[0]) }
+    points
+}
+
+pub fn Curve.getLength(c: Curve) -> f64 {
+    let pathKind = editCurve(c) { d => isPathKind(d) }
+    if pathKind { return curvePathLength(c) }
+    let lengths = Curve.getLengths(c)
+    lengths[lengths.len() - 1]
+}
+
+pub fn Curve.getLengths(c: Curve, divisions: f64 = -1.0) -> Vec<f64> {
+    let arcDivisions = editCurve(c) { d => d.arcLengthDivisions }
+    let d = if divisions < 0.0 { arcDivisions } else { divisions }
+    let count = d.to_u64()
+    let cacheLen = editCurve(c) { d => d.cacheArcLengths.len() }
+    let needs = editCurve(c) { d => d.needsUpdate }
+    if count + 1 == cacheLen && !needs {
+        return editCurve(c) { d => d.cacheArcLengths.clone() }
+    }
+    let cache: Vec<f64> = Vec.new()
+    cache.push(0.0)
+    let last = Curve.getPoint(c, 0.0)
+    let sum = 0.0
+    let p: u64 = 1
+    while p <= count {
+        let current = Curve.getPoint(c, p.to_f64() / d)
+        sum += current.distanceTo(last)
+        cache.push(sum)
+        last = current
+        p += 1
+    }
+    editCurve(c) { mut d => {
+        d.needsUpdate = false
+        d.cacheArcLengths = cache.clone()
+    }}
+    cache
+}
+
+pub fn Curve.updateArcLengths(c: Curve) {
+    let pathKind = editCurve(c) { d => isPathKind(d) }
+    editCurve(c) { mut d => { d.needsUpdate = true } }
+    if pathKind {
+        editCurve(c) { mut d => { d.cacheLengths.clear() } }
+        let _ = curvePathLengths(c)
+    } else {
+        let _ = Curve.getLengths(c)
+    }
+}
+
+pub fn Curve.getUtoTmapping(c: Curve, u: f64, distance: f64 = std.f64.NAN) -> f64 {
+    let arcLengths = Curve.getLengths(c)
+    let il = arcLengths.len()
+    let useDistance = distance == distance && distance != 0.0
+    let targetArcLength = if useDistance { distance } else { u * arcLengths[il - 1] }
+    let low: i64 = 0
+    let high: i64 = il.to_i64() - 1
+    while low <= high {
+        let mid = low + (high - low) / 2
+        let comparison = arcLengths[mid.to_u64()] - targetArcLength
+        if comparison < 0.0 { low = mid + 1 }
+        else if comparison > 0.0 { high = mid - 1 }
+        else { high = mid; break }
+    }
+    if high < 0 { return std.f64.NAN }
+    let idx = high.to_u64()
+    if arcLengths[idx] == targetArcLength {
+        return idx.to_f64() / (il - 1).to_f64()
+    }
+    if idx + 1 >= il { return std.f64.NAN }
+    let lengthBefore = arcLengths[idx]
+    let lengthAfter = arcLengths[idx + 1]
+    let segmentLength = lengthAfter - lengthBefore
+    let segmentFraction = (targetArcLength - lengthBefore) / segmentLength
+    (idx.to_f64() + segmentFraction) / (il - 1).to_f64()
+}
+
+pub fn Curve.getTangent(c: Curve, t: f64, optionalTarget: Vector3 = Vector3 {}) -> Vector3 {
+    let target = optionalTarget
+    let isLine = editCurve(c) { d => d.kind == CURVE_KIND_LINE || d.kind == CURVE_KIND_LINE3 }
+    if isLine {
+        let v1 = editCurve(c) { d => d.v1 }
+        let v2 = editCurve(c) { d => d.v2 }
+        target.subVectors(v2, v1)
+        target.normalize()
+        return target
+    }
+    let delta = 0.0001
+    let t1 = t - delta
+    let t2 = t + delta
+    if t1 < 0.0 { t1 = 0.0 }
+    if t2 > 1.0 { t2 = 1.0 }
+    let pt1 = Curve.getPoint(c, t1)
+    let pt2 = Curve.getPoint(c, t2)
+    target.set(pt2.x - pt1.x, pt2.y - pt1.y, pt2.z - pt1.z)
+    target.normalize()
+    target
+}
+
+pub fn Curve.getTangentAt(c: Curve, u: f64, optionalTarget: Vector3 = Vector3 {}) -> Vector3 {
+    let isLine = editCurve(c) { d => d.kind == CURVE_KIND_LINE || d.kind == CURVE_KIND_LINE3 }
+    if isLine { return Curve.getTangent(c, u, optionalTarget) }
+    let t = Curve.getUtoTmapping(c, u)
+    Curve.getTangent(c, t, optionalTarget)
+}
+
+pub fn Curve.computeFrenetFrames(c: Curve, segments: f64, closed: bool = false) -> FrenetFrames {
+    let count = segments.to_u64()
+    let tangents: Vec<Vector3> = Vec.new()
+    let normals: Vec<Vector3> = Vec.new()
+    let binormals: Vec<Vector3> = Vec.new()
+    let normal = Vector3 {}
+    let vec = Vector3 {}
+    let mat = Matrix4.new()
+    let i: u64 = 0
+    while i <= count {
+        let u = i.to_f64() / segments
+        tangents.push(Curve.getTangentAt(c, u))
+        i += 1
+    }
+    let min = std.f64.MAX
+    let tx = std.f64.abs(tangents[0].x)
+    let ty = std.f64.abs(tangents[0].y)
+    let tz = std.f64.abs(tangents[0].z)
+    if tx <= min { min = tx; normal.set(1.0, 0.0, 0.0) }
+    if ty <= min { min = ty; normal.set(0.0, 1.0, 0.0) }
+    if tz <= min { normal.set(0.0, 0.0, 1.0) }
+    vec.crossVectors(tangents[0], normal)
+    vec.normalize()
+    let firstNormal = Vector3 {}
+    firstNormal.crossVectors(tangents[0], vec)
+    let firstBinormal = Vector3 {}
+    firstBinormal.crossVectors(tangents[0], firstNormal)
+    normals.push(firstNormal)
+    binormals.push(firstBinormal)
+    let i: u64 = 1
+    while i <= count {
+        normals.push(normals[i - 1])
+        binormals.push(binormals[i - 1])
+        vec.crossVectors(tangents[i - 1], tangents[i])
+        if vec.length() > std.f64.EPSILON {
+            vec.normalize()
+            let theta = std.f64.acos(mathClamp(tangents[i - 1].dot(tangents[i]), -1.0, 1.0))
+            mat.makeRotationAxis(vec, theta)
+            normals[i].applyMatrix4(mat)
+        }
+        binormals[i].crossVectors(tangents[i], normals[i])
+        i += 1
+    }
+    if closed {
+        let theta = std.f64.acos(mathClamp(normals[0].dot(normals[count]), -1.0, 1.0))
+        theta /= count.to_f64()
+        vec.crossVectors(normals[0], normals[count])
+        if tangents[0].dot(vec) > 0.0 { theta = -theta }
+        let i: u64 = 1
+        while i <= count {
+            mat.makeRotationAxis(tangents[i], theta * i.to_f64())
+            normals[i].applyMatrix4(mat)
+            binormals[i].crossVectors(tangents[i], normals[i])
+            i += 1
+        }
+    }
+    FrenetFrames { tangents, normals, binormals }
+}

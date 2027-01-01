@@ -1,0 +1,135 @@
+// Ports of three r188 Fog and FogExp2, and Scene.fog. Both classes share one handle and kind, as
+// the material classes share Material.
+namespace three
+
+// A fog record is 10 words: 0 kind (0 Fog, 1 FogExp2), 1-3 color rgb, 4 near, 5 far, 6 density, 7 name record
+// (0 when empty), 8 generation, 9 the scenes that hold a fog that scene.clone() made (0: the app owns the fog).
+// The color is a live ColorRef, as in a material: an assignment copies the values. Free records are linked by word 1
+// from std.web.root(15).
+priv struct FogName { value: str }
+
+@derive(Copy, Eq) pub struct Fog { priv at: u64, priv generation: u64 }
+
+// Stops the app when the fog is disposed, also when a new fog has its record.
+@inline priv fn fogAt(fog: Fog) -> u64 {
+    if get64(fog.at+64) != fog.generation { std.web.stale() }
+    fog.at
+}
+priv fn fogKind(fog: Fog) -> u32 { std.web.load<u32>(fogAt(fog)) }
+priv fn fogNewRecord(kind: u32, color: Color, near: f64, far: f64, density: f64) -> Fog {
+    let at = std.web.root(15)
+    if at != 0 { std.web.setRoot(15, get64(at+8)) }
+    else { at = std.web.cells<u64>(10); put64(at+64, 1) }
+    put64(at, kind.to_u64())
+    std.web.store<f64>(at+8, color.r)
+    std.web.store<f64>(at+16, color.g)
+    std.web.store<f64>(at+24, color.b)
+    std.web.store<f64>(at+32, near)
+    std.web.store<f64>(at+40, far)
+    std.web.store<f64>(at+48, density)
+    put64(at+56, 0)
+    put64(at+72, 0)
+    Fog { at, generation: get64(at+64) }
+}
+// Not in r188, where the garbage collector does it. A fog that scene.clone() made goes away
+// with the last scene that holds it, unless the app keeps it with retain().
+pub fn Fog.dispose(fog: Fog) {
+    let at = fogAt(fog)
+    if get64(at+56) != 0 { std.web.load<std.web.Ref<FogName>>(at+56).free() }
+    put64(at+64, fog.generation+1)
+    put64(at+8, std.web.root(15))
+    std.web.setRoot(15, at)
+}
+
+// Not in r188. Keeps a fog that scene.clone() made after its scenes are gone, until the app disposes it.
+pub fn Fog.retain(fog: Fog) -> Fog {
+    put64(fogAt(fog)+72, 0)
+    fog
+}
+
+pub fn Fog.new(color: ColorInput, near: f64 = 1.0, far: f64 = 1000.0) -> Fog {
+    let fog = fogNewRecord(0u32, Color { r: 1.0, g: 1.0, b: 1.0 }, near, far, 0.00025)
+    fog.color().setInput(color)
+    fog
+}
+
+pub fn FogExp2.new(color: ColorInput, density: f64 = 0.00025) -> Fog {
+    let fog = fogNewRecord(1u32, Color { r: 1.0, g: 1.0, b: 1.0 }, 1.0, 1000.0, density)
+    fog.color().setInput(color)
+    fog
+}
+
+pub fn Fog.isFog(fog: Fog) -> bool { fogKind(fog) == 0 }
+pub fn Fog.isFogExp2(fog: Fog) -> bool { fogKind(fog) == 1 }
+pub fn Fog.name(fog: Fog) -> str {
+    if get64(fogAt(fog)+56) == 0 { "" } else { std.web.load<std.web.Ref<FogName>>(fogAt(fog)+56).edit { n => n.value.clone() } }
+}
+pub fn Fog.setName(fog: Fog, name: str) {
+    let slot = fogAt(fog)+56
+    if get64(slot) == 0 {
+        std.web.store<std.web.Ref<FogName>>(slot, std.web.Ref.new(FogName { value: name.clone() }))
+    } else {
+        std.web.load<std.web.Ref<FogName>>(slot).edit { n => n.value = name.clone() }
+    }
+}
+pub fn Fog.color(fog: Fog) -> ColorRef { ColorRef { at: fogAt(fog)+8, node: .None, fog: .Some(fog) } }
+pub fn Fog.setColor(fog: Fog, color: Color) { fog.color().put(color) }
+pub fn Fog.near(fog: Fog) -> f64 { std.web.load<f64>(fogAt(fog)+32) }
+pub fn Fog.setNear(fog: Fog, near: f64) { std.web.store<f64>(fogAt(fog)+32, near) }
+pub fn Fog.far(fog: Fog) -> f64 { std.web.load<f64>(fogAt(fog)+40) }
+pub fn Fog.setFar(fog: Fog, far: f64) { std.web.store<f64>(fogAt(fog)+40, far) }
+pub fn Fog.density(fog: Fog) -> f64 { std.web.load<f64>(fogAt(fog)+48) }
+pub fn Fog.setDensity(fog: Fog, density: f64) { std.web.store<f64>(fogAt(fog)+48, density) }
+
+// r188 clone copies the geometry colour and range/density but leaves name empty.
+pub fn Fog.duplicate(fog: Fog) -> Fog {
+    let color = fog.color().get()
+    if fogKind(fog) == 1 { return fogNewRecord(1u32, color, 1.0, 1000.0, fog.density()) }
+    fogNewRecord(0u32, color, fog.near(), fog.far(), 0.00025)
+}
+
+pub fn Fog.toJSON(fog: Fog) -> std.json.Value {
+    let object = std.json.object()
+    let hex = fog.color().get().getHex()
+    if fogKind(fog) == 1 {
+        object.push("type", std.json.Value.Str { value: "FogExp2" })
+        object.push("name", std.json.Value.Str { value: fog.name() })
+        object.push("color", std.json.Value.from_f64(hex))
+        object.push("density", std.json.Value.from_f64(fog.density()))
+    } else {
+        object.push("type", std.json.Value.Str { value: "Fog" })
+        object.push("name", std.json.Value.Str { value: fog.name() })
+        object.push("color", std.json.Value.from_f64(hex))
+        object.push("near", std.json.Value.from_f64(fog.near()))
+        object.push("far", std.json.Value.from_f64(fog.far()))
+    }
+    object.finish()
+}
+
+// Scene.fog: the record in word 16 of the scene, 0 for null, and its generation in word 17.
+priv fn sceneFogAt(at: u64) -> Option<Fog> {
+    if get64(at+128) == 0 { .None } else { .Some(Fog { at: get64(at+128), generation: get64(at+136) }) }
+}
+priv fn holdFog(at: u64, fog: Option<Fog>) {
+    let old = sceneFogAt(at)
+    if fog is .Some(f) {
+        if get64(fogAt(f)+72) != 0 { put64(f.at+72, get64(f.at+72)+1) }
+        put64(at+128, f.at)
+        put64(at+136, f.generation)
+    } else { put64(at+128, 0) }
+    // The app can dispose a fog that a scene still holds.
+    if old is .Some(f) && get64(f.at+64) == f.generation && get64(f.at+72) != 0 {
+        put64(f.at+72, get64(f.at+72)-1)
+        if get64(f.at+72) == 0 { f.dispose() }
+    }
+}
+// r188 clones the fog with the scene.
+priv fn cloneSceneFog(to: u64, from: u64) {
+    if sceneFogAt(from) is .Some(f) {
+        let made = f.duplicate()
+        holdFog(to, .Some(made))
+        put64(made.at+72, 1)
+    } else { holdFog(to, .None) }
+}
+pub fn Object3D.fog(scene: Object3D) -> Option<Fog> { sceneFogAt(partOf(scene, SCENE)) }
+pub fn Object3D.setFog(scene: Object3D, fog: Option<Fog>) { holdFog(partOf(scene, SCENE), fog) }

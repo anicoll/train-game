@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -R "$root/.tools/blood-037eb2aa20363c98c916fedfe5dfd4d4d20b1e56/std" "$root/src" "$root/vendor" "$work/"
+cp "$root/tools/runtime/state.blood" "$work/std/threeblood.blood"
+cp -R "$1" "$work/app"
+echo 'Workspace { members: ["std", "src", "app", "vendor/**"] }' > "$work/workspace.blood"
+"$root/tools/lower/build" "$work" app "$2" --release --emit cdylib --target wasm32-unknown-unknown -o module.wasm
+cp "$work/module.wasm" "$3"

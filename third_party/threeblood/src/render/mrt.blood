@@ -1,0 +1,77 @@
+// The nodes for the attachments of a render target: r188 MRTNode.js.
+namespace three
+
+priv struct MRTData { names: Vec<str> = [], nodes: Vec<tsl.Node> = [], blendNames: Vec<str> = [], blends: Vec<BlendMode> = [], clearNames: Vec<str> = [], clears: Vec<[f64; 4]> = [], changes: u32 = 0 }
+@derive(Copy, Eq) pub struct MRTNode { priv at: u64 }
+priv fn MRTNode.data(m: MRTNode) -> std.web.Ref<MRTData> { std.web.Ref.from_id<MRTData>(m.at) }
+
+// The names that the r188 examples use. MRTNode.set() adds any other name, because a Blood struct has fixed fields.
+pub struct MRTOutputs {
+    output: tsl.Node = tsl.NONE, normal: tsl.Node = tsl.NONE, emissive: tsl.Node = tsl.NONE, velocity: tsl.Node = tsl.NONE, diffuse: tsl.Node = tsl.NONE
+    position: tsl.Node = tsl.NONE, metalrough: tsl.Node = tsl.NONE, mask: tsl.Node = tsl.NONE, bloomIntensity: tsl.Node = tsl.NONE, depth: tsl.Node = tsl.NONE
+}
+pub fn MRTNode.new(outputNodes: MRTOutputs) -> MRTNode {
+    let m = MRTNode { at: std.web.Ref.new(MRTData {}).id() }
+    let o = outputNodes
+    let names = ["output", "normal", "emissive", "velocity", "diffuse", "position", "metalrough", "mask", "bloomIntensity", "depth"]
+    let nodes = [o.output, o.normal, o.emissive, o.velocity, o.diffuse, o.position, o.metalrough, o.mask, o.bloomIntensity, o.depth]
+    for i: u64 in 0..10 { if nodes[i] != tsl.NONE { let _ = m.set(names[i], nodes[i]) } }
+    m.setBlendMode("output", BlendMode.new(MaterialBlending))
+}
+pub fn MRTNode.isMRTNode(m: MRTNode) -> bool { let _ = m; true }
+pub fn MRTNode.set(m: MRTNode, name: str, node: tsl.Node) -> MRTNode {
+    m.data().edit { d =>
+        d.changes += 1
+        for i: u64 in 0..d.names.len() { if d.names[i] == name { d.nodes[i] = node; return m } }
+        d.names.push(name.clone())
+        d.nodes.push(node)
+        m
+    }
+}
+pub fn MRTNode.has(m: MRTNode, name: str) -> bool { m.data().edit { d => d.names.contains(name) } }
+pub fn MRTNode.get(m: MRTNode, name: str) -> Option<tsl.Node> {
+    m.data().edit { d => for i: u64 in 0..d.names.len() { if d.names[i] == name { return .Some(d.nodes[i]) } }; Option.None<tsl.Node> }
+}
+pub fn MRTNode.setBlendMode(m: MRTNode, name: str, blend: BlendMode) -> MRTNode {
+    m.data().edit { d =>
+        d.changes += 1
+        for i: u64 in 0..d.blendNames.len() { if d.blendNames[i] == name { d.blends[i] = blend.clone(); return m } }
+        d.blendNames.push(name.clone())
+        d.blends.push(blend.clone())
+        m
+    }
+}
+pub fn MRTNode.getBlendMode(m: MRTNode, name: str) -> BlendMode {
+    m.data().edit { d => for i: u64 in 0..d.blendNames.len() { if d.blendNames[i] == name { return d.blends[i].clone() } }; BlendMode.new(NoBlending) }
+}
+pub fn MRTNode.setClearColor(m: MRTNode, name: str, color: ColorInput, alpha: f64 = 1.0) -> MRTNode {
+    let c = colorValue(color)
+    let value = [c.r, c.g, c.b, alpha]
+    m.data().edit { d =>
+        for i: u64 in 0..d.clearNames.len() { if d.clearNames[i] == name { d.clears[i] = value; return m } }
+        d.clearNames.push(name.clone())
+        d.clears.push(value)
+        m
+    }
+}
+// r188 returns a Color4. Here it is the r, g, b and a of it.
+pub fn MRTNode.getClearColor(m: MRTNode, name: str) -> Option<[f64; 4]> {
+    m.data().edit { d => for i: u64 in 0..d.clearNames.len() { if d.clearNames[i] == name { return .Some(d.clears[i]) } }; Option.None<[f64; 4]> }
+}
+pub fn MRTNode.merge(m: MRTNode, mrtNode: MRTNode) -> MRTNode {
+    let both = MRTNode { at: std.web.Ref.new(m.data().edit { d => d.clone() }).id() }
+    let other = mrtNode.data().edit { d => d.clone() }
+    for i: u64 in 0..other.names.len() { let _ = both.set(other.names[i], other.nodes[i]) }
+    for i: u64 in 0..other.blendNames.len() { let _ = both.setBlendMode(other.blendNames[i], other.blends[i].clone()) }
+    both.data().edit { d => for i: u64 in 0..other.clearNames.len() {
+        let known = false
+        for k: u64 in 0..d.clearNames.len() { if d.clearNames[k] == other.clearNames[i] { d.clears[k] = other.clears[i]; known = true } }
+        if !known { d.clearNames.push(other.clearNames[i].clone()); d.clears.push(other.clears[i]) }
+    } }
+    both
+}
+pub fn MRTNode.dispose(m: MRTNode) { m.data().free() }
+fn MRTNode.changes(m: MRTNode) -> u32 { m.data().edit { d => d.changes } }
+
+pub fn WebGPURenderer.setMRT(mut r: WebGPURenderer, mrt: Option<MRTNode>) { r.mrt = mrt }
+pub fn WebGPURenderer.getMRT(r: WebGPURenderer) -> Option<MRTNode> { r.mrt }

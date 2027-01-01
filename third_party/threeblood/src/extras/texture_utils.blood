@@ -1,0 +1,130 @@
+// Port of three r188 extras/TextureUtils.js. See LICENSE-three.
+namespace three
+
+// TextureUtils is a static namespace in three.js.
+pub struct TextureUtils {}
+
+pub fn TextureUtils.new() -> TextureUtils { TextureUtils {} }
+
+// The aspect ratio of the texture image, 1 when it has no width, as in r188.
+priv fn textureImageAspect(texture: Texture) -> f64 {
+    let image = texture.image()
+    let width = image.width()
+    if width == 0u32 { return 1.0 }
+    width.to_f64() / image.height().to_f64()
+}
+
+pub fn TextureUtils.contain(texture: Texture, aspect: f64) -> Texture {
+    let imageAspect = textureImageAspect(texture)
+    let repeat = texture.repeat()
+    let offset = texture.offset()
+    if imageAspect > aspect {
+        repeat.setX(1.0)
+        repeat.setY(imageAspect / aspect)
+        offset.setX(0.0)
+        offset.setY((1.0 - repeat.y()) / 2.0)
+    } else {
+        repeat.setX(aspect / imageAspect)
+        repeat.setY(1.0)
+        offset.setX((1.0 - repeat.x()) / 2.0)
+        offset.setY(0.0)
+    }
+    texture
+}
+
+pub fn TextureUtils.cover(texture: Texture, aspect: f64) -> Texture {
+    let imageAspect = textureImageAspect(texture)
+    let repeat = texture.repeat()
+    let offset = texture.offset()
+    if imageAspect > aspect {
+        repeat.setX(aspect / imageAspect)
+        repeat.setY(1.0)
+        offset.setX((1.0 - repeat.x()) / 2.0)
+        offset.setY(0.0)
+    } else {
+        repeat.setX(1.0)
+        repeat.setY(imageAspect / aspect)
+        offset.setX(0.0)
+        offset.setY((1.0 - repeat.y()) / 2.0)
+    }
+    texture
+}
+
+pub fn TextureUtils.fill(texture: Texture) -> Texture {
+    let repeat = texture.repeat()
+    let offset = texture.offset()
+    repeat.setX(1.0)
+    repeat.setY(1.0)
+    offset.setX(0.0)
+    offset.setY(0.0)
+    texture
+}
+
+priv fn textureTypeBytes(type: u32) -> (f64, f64) {
+    if type == UnsignedByteType || type == ByteType { return (1.0, 1.0) }
+    if type == UnsignedShortType || type == ShortType || type == HalfFloatType { return (2.0, 1.0) }
+    if type == UnsignedShort4444Type || type == UnsignedShort5551Type { return (2.0, 4.0) }
+    if type == UnsignedIntType || type == IntType || type == FloatType { return (4.0, 1.0) }
+    if type == UnsignedInt5999Type || type == UnsignedInt101111Type { return (4.0, 3.0) }
+    // r188 throws for an unknown type; a missing value stops the app like a missing property.
+    std.web.stale()
+    (0.0, 1.0)
+}
+
+pub fn TextureUtils.getByteLength(width: f64, height: f64, format: u32, type: u32) -> f64 {
+    let (byteLength, components) = textureTypeBytes(type)
+    if format == AlphaFormat { return width * height }
+    if format == RedFormat || format == RedIntegerFormat { return ((width * height) / components) * byteLength }
+    if format == RGFormat || format == RGIntegerFormat { return ((width * height * 2.0) / components) * byteLength }
+    if format == RGBFormat { return ((width * height * 3.0) / components) * byteLength }
+    if format == RGBAFormat || format == RGBAIntegerFormat { return ((width * height * 4.0) / components) * byteLength }
+    if format == RGB_S3TC_DXT1_Format || format == RGBA_S3TC_DXT1_Format {
+        return std.f64.floor((width + 3.0) / 4.0) * std.f64.floor((height + 3.0) / 4.0) * 8.0
+    }
+    if format == RGBA_S3TC_DXT3_Format || format == RGBA_S3TC_DXT5_Format {
+        return std.f64.floor((width + 3.0) / 4.0) * std.f64.floor((height + 3.0) / 4.0) * 16.0
+    }
+    if format == RGB_PVRTC_2BPPV1_Format || format == RGBA_PVRTC_2BPPV1_Format {
+        return (std.f64.max(width, 16.0) * std.f64.max(height, 8.0)) / 4.0
+    }
+    if format == RGB_PVRTC_4BPPV1_Format || format == RGBA_PVRTC_4BPPV1_Format {
+        return (std.f64.max(width, 8.0) * std.f64.max(height, 8.0)) / 2.0
+    }
+    if format == RGB_ETC1_Format || format == RGB_ETC2_Format || format == R11_EAC_Format || format == SIGNED_R11_EAC_Format {
+        return std.f64.floor((width + 3.0) / 4.0) * std.f64.floor((height + 3.0) / 4.0) * 8.0
+    }
+    if format == RGBA_ETC2_EAC_Format || format == RG11_EAC_Format || format == SIGNED_RG11_EAC_Format {
+        return std.f64.floor((width + 3.0) / 4.0) * std.f64.floor((height + 3.0) / 4.0) * 16.0
+    }
+    // ASTC: each block is 16 bytes; the block size is in the format value.
+    if format == RGBA_ASTC_4x4_Format { return astc(width, height, 4.0, 4.0) }
+    if format == RGBA_ASTC_5x4_Format { return astc(width, height, 5.0, 4.0) }
+    if format == RGBA_ASTC_5x5_Format { return astc(width, height, 5.0, 5.0) }
+    if format == RGBA_ASTC_6x5_Format { return astc(width, height, 6.0, 5.0) }
+    if format == RGBA_ASTC_6x6_Format { return astc(width, height, 6.0, 6.0) }
+    if format == RGBA_ASTC_8x5_Format { return astc(width, height, 8.0, 5.0) }
+    if format == RGBA_ASTC_8x6_Format { return astc(width, height, 8.0, 6.0) }
+    if format == RGBA_ASTC_8x8_Format { return astc(width, height, 8.0, 8.0) }
+    if format == RGBA_ASTC_10x5_Format { return astc(width, height, 10.0, 5.0) }
+    if format == RGBA_ASTC_10x6_Format { return astc(width, height, 10.0, 6.0) }
+    if format == RGBA_ASTC_10x8_Format { return astc(width, height, 10.0, 8.0) }
+    if format == RGBA_ASTC_10x10_Format { return astc(width, height, 10.0, 10.0) }
+    if format == RGBA_ASTC_12x10_Format { return astc(width, height, 12.0, 10.0) }
+    if format == RGBA_ASTC_12x12_Format { return astc(width, height, 12.0, 12.0) }
+    if format == RGBA_BPTC_Format || format == RGB_BPTC_SIGNED_Format || format == RGB_BPTC_UNSIGNED_Format {
+        return std.f64.ceil(width / 4.0) * std.f64.ceil(height / 4.0) * 16.0
+    }
+    if format == RED_RGTC1_Format || format == SIGNED_RED_RGTC1_Format {
+        return std.f64.ceil(width / 4.0) * std.f64.ceil(height / 4.0) * 8.0
+    }
+    if format == RED_GREEN_RGTC2_Format || format == SIGNED_RED_GREEN_RGTC2_Format {
+        return std.f64.ceil(width / 4.0) * std.f64.ceil(height / 4.0) * 16.0
+    }
+    // r188 throws for a format without a byte length.
+    std.web.stale()
+    0.0
+}
+
+priv fn astc(width: f64, height: f64, blockWidth: f64, blockHeight: f64) -> f64 {
+    std.f64.floor((width + blockWidth - 1.0) / blockWidth) * std.f64.floor((height + blockHeight - 1.0) / blockHeight) * 16.0
+}

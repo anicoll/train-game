@@ -1,0 +1,48 @@
+// A list of lights for one material: r188 LightsNode.js. All lights of a scene stay in one buffer, and a mask picks the ones of the list.
+// ponytail: the mask has 32 lights, and a light must be in the scene. Use a second light buffer when an app needs more.
+namespace three
+
+priv struct LightsData { lights: Vec<Object3D>, mask: tsl.Node, ambient: tsl.Node }
+// `model`: the lighting model that context() gives to the materials of the list, or 0.
+@derive(Copy, Eq) pub struct LightsNode { priv id: u64, priv model: u64 = 0 }
+pub struct LightsContext { lightingModel: LightingModel }
+priv fn lightsData(l: LightsNode) -> std.web.Ref<LightsData> { std.web.Ref.from_id<LightsData>(l.id) }
+
+pub fn LightsNode.new() -> LightsNode {
+    let mask = tsl.edit { g => g.uniform(tsl.scalar(tsl.UINT, 0.0), tsl.RENDER) }
+    let ambient = tsl.edit { g => g.uniform(Vector3 {}.value(), tsl.RENDER) }
+    let l = LightsNode { id: std.web.Ref.new(LightsData { lights: [], mask, ambient }).id() }
+    tsl.edit { g => g.light_lists.push(l.id) }
+    l
+}
+pub fn LightsNode.context(l: LightsNode, flowContextData: LightsContext) -> LightsNode { LightsNode { id: l.id, model: flowContextData.lightingModel.id } }
+pub fn LightsNode.isLightsNode(l: LightsNode) -> bool { l.id != 0 }
+pub fn LightsNode.setLights(l: LightsNode, lights: Vec<Object3D>) -> LightsNode {
+    lightsData(l).edit { d => d.lights = lights.clone() }
+    // A material without lights has another shader, so the draws choose again.
+    cacheRef().edit { c => c.memos.clear(); c.contextMemos.clear() }
+    l
+}
+pub fn LightsNode.getLights(l: LightsNode) -> Vec<Object3D> { lightsData(l).edit { d => d.lights.clone() } }
+pub fn LightsNode.hasLights(l: LightsNode) -> bool { lightsData(l).edit { d => d.lights.len() != 0 } }
+
+// Before a render: `rows` has the lights of the scene in the order of the light buffer.
+fn refreshLists(rows: Vec<Object3D>) {
+    let lists = tsl.edit { g => g.light_lists.clone() }
+    for id in lists {
+        let l = LightsNode { id }
+        let mask = 0u32
+        let sum = Vector3 {}
+        for light in l.getLights() {
+            if lightKind(light) == L_AMBIENT {
+                let c = light.color().get()
+                let i = light.intensity()
+                sum = Vector3.new(sum.x+c.r*i, sum.y+c.g*i, sum.z+c.b*i)
+            }
+            for i: u64 in 0..std.num.min(rows.len(), 32) { if rows[i] == light { mask |= 1u32 << i.to_u32() } }
+        }
+        let nodes = lightsData(l).edit { d => [d.mask, d.ambient] }
+        nodes[0].setValue(mask)
+        nodes[1].setValue(sum)
+    }
+}

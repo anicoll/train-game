@@ -1,0 +1,11 @@
+// Structural view of three's BufferAttribute / InterleavedBufferAttribute. PRD-014's geometry
+// types implement this trait; math code stays independent of that lane.
+namespace three
+
+pub trait BufferAttributeLike {
+    fn count(a: Self) -> u64 from {}
+    fn getX(a: Self, index: u64) -> f64 from {}
+    fn getY(a: Self, index: u64) -> f64 from {}
+    fn getZ(a: Self, index: u64) -> f64 from {}
+    fn getW(a: Self, index: u64) -> f64 from {}
+}

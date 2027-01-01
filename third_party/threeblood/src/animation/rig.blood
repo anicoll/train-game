@@ -1,0 +1,493 @@
+namespace three
+
+// A complete TRS clip on a closed bone subtree can wait until the palette is drawn.
+// Keep the sample, scene update and last drawn pose separate: all three can be observed.
+@derive(Copy) priv struct RigFrame {
+    generation: u64 = 0
+    time: f64 = 0.0
+    parent: Matrix4 = Matrix4 { elements: [0.0; 16] }
+}
+@derive(Copy) priv struct RigChannel {
+    times: u64 = 0
+    values: u64 = 0
+    count: u64 = 0
+}
+priv struct RigJoint {
+    node: Object3D
+    inverse: [simd<f32,4>;4]
+    parent: u64
+    position: RigChannel
+    rotation: RigChannel
+    scale: RigChannel
+}
+priv struct Rig {
+    source: Skeleton = Skeleton {}
+    copies: Vec<Skeleton> = Vec.new()
+    joints: Vec<RigJoint> = Vec.new()
+    targets: u64 = 0
+    // The ACL data of the clip, or 0.
+    packed: u64 = 0
+    clip: AnimationClip = AnimationClip {}
+    generation: u64 = 0
+    bank: u64 = 0
+    times: [f64; 2] = [0.0,0.0]
+    scene: RigFrame = RigFrame {}
+    drawn: RigFrame = RigFrame {}
+}
+priv const ACTIVE_RIGS: u64 = 104
+priv fn rigList() -> std.web.Ref<Vec<Skeleton>> {
+    let at = nodeStore()+ACTIVE_RIGS
+    if get64(at) == 0 { put64(at, std.web.Ref.new(Vec.new<Skeleton>()).id()) }
+    std.web.Ref.from_id<Vec<Skeleton>>(get64(at))
+}
+
+priv fn flushRigs() {
+    if std.web.root(0) == 0 || get64(nodeStore()+ACTIVE_RIGS) == 0 { return }
+    rigList().edit { list =>
+        for s in list {
+            finishRig(s.id)
+            rawSkeleton(s).edit { d => d.rig = Rig {} }
+        }
+        list.clear()
+    }
+}
+
+priv fn restoreWorld(d: SkeletonData, frame: RigFrame) {
+    for i: u64 in 0..d.bones.len() {
+        let node = d.bones[i]
+        let local = cell(node, LOCAL, 128)
+        let world = cell(node, WORLD, 128)
+        composeNode(node.page, node.slot.to_u64(), 0)
+        if i == 0 {
+            let m = Matrix4.new()
+            m.multiplyMatrices(frame.parent, std.web.load<Matrix4>(local))
+            std.web.store<Matrix4>(world, m)
+        } else { multiplyAt(d.rig.joints[i].parent, local, world) }
+        let at = flagsOf(node)
+        put32(at, (get32(at) & ~(MOVED | STALE | WROTE | NEEDS)) | PASS_WORLD | PASS_CHANGED)
+    }
+}
+
+// Disconnect before replay so saved refs and getters see the same f64 state.
+@inline(never) priv fn finishRig(id: u64) {
+    std.web.Ref.from_id<SkeletonData>(id).edit { d =>
+        if d.rig.targets != 0 {
+            for node in d.bones { put64(node.page+RIG+node.slot.to_u64()*8, 0) }
+            let targets = d.rig.targets
+            d.rig.targets = 0
+            let bank = d.rig.bank
+            clipRef(d.rig.clip).edit { c =>
+                for copy in d.rig.copies {
+                    rawSkeleton(copy).edit { other =>
+                        other.rig.source = Skeleton {}
+                        if other.rig.drawn.generation != 0 {
+                            sampleKeys(targets, c.pose, c.pose.len(), other.rig.drawn.time, bank, true)
+                            restoreWorld(d, other.rig.drawn)
+                            exactRows(mut other)
+                        }
+                    }
+                }
+                d.rig.copies.clear()
+                if d.rig.drawn.generation != 0 {
+                    sampleKeys(targets, c.pose, c.pose.len(), d.rig.drawn.time, bank, true)
+                    restoreWorld(d, d.rig.drawn)
+                    exactRows(mut d)
+                }
+                if d.rig.scene.generation != 0 && d.rig.scene.generation != d.rig.drawn.generation {
+                    sampleKeys(targets, c.pose, c.pose.len(), d.rig.scene.time, bank, true)
+                    restoreWorld(d, d.rig.scene)
+                }
+                if d.rig.generation > 1 { sampleKeys(targets, c.pose, c.pose.len(), d.rig.times[1-bank], 1-bank, true) }
+                sampleKeys(targets, c.pose, c.pose.len(), d.rig.times[bank], bank, true)
+            }
+        }
+    }
+}
+
+priv fn exactRows(mut d: SkeletonData) {
+    let base = std.web.address(d.boneMatrices.view_of())
+    for i: u64 in 0..d.bones.len() {
+        multiplyAt(cell(d.bones[i], WORLD, 128), std.web.address(d.boneInverses.view_of())+i*128, base+i*64, true)
+    }
+    d.packedCount = 0
+}
+
+// SkeletonUtils gives each primitive a separate skeleton over the same bones.
+priv fn linkPrimitives(sk: Skeleton, group: Object3D) {
+    rawSkeleton(sk).edit { d =>
+        for i: u32 in 0..childCount(group) {
+            let mesh = childAt(group,i)
+            if !mesh.isSkinnedMesh() || !mesh.hasSkeleton() || !plainBind(mesh) { continue }
+            let copy = mesh.skeleton()
+            if copy == sk { continue }
+            rawSkeleton(copy).edit { other =>
+                let n = d.bones.len()
+                if other.rig.source.id != 0 || other.rig.targets != 0 || other.bones.len() != n || other.boneInverses.len() != n ||
+                    other.boneMatrices.len() != n*16 || other.previousBoneMatrices is .Some(_) || other.boneTexture is .Some(_) { return }
+                for k: u64 in 0..n {
+                    if other.bones[k] != d.bones[k] || !other.boneInverses[k].equals(d.boneInverses[k]) { return }
+                }
+                other.rig.source = sk
+                other.rig.drawn = RigFrame {}
+                d.rig.copies.push(copy)
+            }
+        }
+    }
+}
+
+// Equal non-unit vectors can differ in the last f64 bit. Only GPU rows use this shortcut.
+priv fn constantChannel(key: PoseKey) -> bool {
+    if key.fixed { return true }
+    for i: u64 in 1..key.count {
+        for k: u64 in 0..key.size {
+            if get32(key.values+k*4) != get32(key.values+(i*key.size+k)*4) { return false }
+        }
+    }
+    true
+}
+
+priv fn planRig(mut d: SkeletonData, a: ActionData, keys: Vec<PoseKey>, packed: u64, bank: u64) -> bool {
+    let n = d.bones.len()
+    if n == 0 || n*3 != keys.len() || d.boneInverses.len() != n || d.boneMatrices.len() != n*16 ||
+        d.previousBoneMatrices is .Some(_) || d.boneTexture is .Some(_) || d.rig.targets != 0 { return false }
+    d.rig.joints.clear()
+    let children: u64 = 0
+    let pose = packedPose(packed, n)
+    for i: u64 in 0..n {
+        let o = d.bones[i]
+        if !isLive(o) || get64(o.page+RIG+o.slot.to_u64()*8) != 0 { return false }
+        if get32(flagsOf(o)) & (AUTO | WORLD_AUTO | HOOK | QUATERNION_OLD) != (AUTO | WORLD_AUTO) { return false }
+        children += childCount(o).to_u64()
+        let parent = parentOf(o) ?? return false
+        if i > 0 {
+            let found = false
+            for j: u64 in 0..i {
+                if o == d.bones[j] { return false }
+                if parent == d.bones[j] { found = true }
+            }
+            if !found { return false }
+        }
+        let p = RigChannel {}
+        let q = RigChannel {}
+        let s = RigChannel {}
+        let matched: u64 = 0
+        for j: u64 in 0..keys.len() {
+            let target = std.web.load<PoseTarget>(a.targets+j*std.mem.size_of<PoseTarget>())
+            if target.node != o { continue }
+            let key = keys[j]
+            if directChanged(target.data, target.buffer+(2-bank)*key.size*8, key.size) { return false }
+            let ch = RigChannel { times: key.times, values: key.values, count: key.count }
+            if constantChannel(key) { ch.count = 0 }
+            let channel: u64 = 0
+            if target.data == cell(o, POSITION, 24) { p = ch; channel = 1 }
+            else if target.data == cell(o, QUATERNION, 32) { q = ch }
+            else if target.data == cell(o, SCALE, 24) { s = ch; channel = 2 }
+            else { return false }
+            if pose != 0 && get32(packed+PACKED_HEAD+(i*3+channel)*4).to_u64() != key.index { pose = 0 }
+            matched += 1
+        }
+        if matched != 3 { return false }
+        d.rig.joints.push(RigJoint { node: o, inverse: rigMatrix32(d.boneInverses[i]), parent: cell(parent, WORLD, 128), position: p, rotation: q, scale: s })
+    }
+    // Every edge is accounted for. A weapon or other child needs the ordinary scene walk.
+    if children != n-1 { return false }
+    d.rig.targets = a.targets
+    d.rig.packed = pose
+    d.rig.clip = a.clip
+    d.rig.generation = 0
+    d.rig.scene = RigFrame {}
+    d.rig.drawn = RigFrame {}
+    true
+}
+
+priv fn findRig(a: ActionData, keys: Vec<PoseKey>, packed: u64, bank: u64) -> Skeleton {
+    let none = Skeleton {}
+    if keys.len() < 3 || get64(nodeStore()+HELPERS) != 0 { return none }
+    let root = std.web.load<PoseTarget>(a.targets).node
+    let up = parentOf(root) ?? return none
+    while up.isBone() { root = up; up = parentOf(root) ?? return none }
+    for i: u32 in 0..childCount(up) {
+        let group = childAt(up,i)
+        let mesh = if group.isSkinnedMesh() { group } else if childCount(group) > 0 { childAt(group,0) } else { continue }
+        if !mesh.isSkinnedMesh() || !mesh.hasSkeleton() || !plainBind(mesh) { continue }
+        let sk = mesh.skeleton()
+        if a.sampledBanks != 0 && sk != a.rig { continue }
+        if (rawSkeleton(sk).edit { d =>
+            // Allocate at binding time. The first two frames still populate both banks.
+            if a.sampledBanks == 0 {
+                if d.bones.len()*3 != keys.len() || d.bones[0] != root { return false }
+                if d.rig.targets != 0 || d.rig.source.id != 0 { return false }
+                d.rig.joints.clear()
+                d.rig.joints.reserve(d.bones.len())
+                d.rig.copies.reserve(childCount(group).to_u64())
+                return true
+            }
+            let ok = d.bones.len() > 0 && d.bones[0] == root && planRig(mut d,a,keys,packed,bank)
+            if ok { for node in d.bones { put64(node.page+RIG+node.slot.to_u64()*8, sk.id) } }
+            ok
+        }) {
+            if a.sampledBanks == 0 {
+                rigList().edit { list =>
+                    for old in list { if old == sk { return } }
+                    list.push(sk)
+                }
+            }
+            else { linkPrimitives(sk,group) }
+            return sk
+        }
+    }
+    none
+}
+
+priv fn deferRig(mut a: ActionData, keys: Vec<PoseKey>, packed: u64, t: f64, bank: u64) -> bool {
+    if !a.rigTried {
+        a.rigTried = true
+        if a.rig.id != 0 { a.rig = findRig(a,keys,packed,bank) }
+    }
+    if a.rig.id == 0 { return false }
+    rawSkeleton(a.rig).edit { d =>
+        let active = d.rig.targets == a.targets
+        if active {
+            d.rig.generation += 1
+            d.rig.bank = bank
+            d.rig.times[bank] = t
+        }
+        active
+    }
+}
+
+priv fn stageRig(id: u64, parent: u64) -> u64 {
+    std.web.Ref.from_id<SkeletonData>(id).edit { d =>
+        d.rig.scene = RigFrame { generation: d.rig.scene.generation+1, time: d.rig.times[d.rig.bank], parent: std.web.load<Matrix4>(parent) }
+        d.bones.len()
+    }
+}
+
+@inline(always) priv fn rigMatrix32(m: Matrix4) -> [simd<f32,4>;4] {
+    let out = [std.simd.f32x4.splat(0.0f32);4]
+    for i: u64 in 0..4 {
+        let k = i*4
+        out[i] = std.simd.f32x4.from_array([m.elements[k].to_f32(),m.elements[k+1].to_f32(),m.elements[k+2].to_f32(),m.elements[k+3].to_f32()])
+    }
+    out
+}
+
+@inline(always) priv fn product32(a: [simd<f32,4>;4], b: [simd<f32,4>;4]) -> [simd<f32,4>;4] {
+    let out = [std.simd.f32x4.splat(0.0f32);4]
+    for i: u64 in 0..4 {
+        let v = std.simd.f32x4.to_array(b[i])
+        out[i] = a[0]*std.simd.f32x4.splat(v[0])+a[1]*std.simd.f32x4.splat(v[1])+a[2]*std.simd.f32x4.splat(v[2])+a[3]*std.simd.f32x4.splat(v[3])
+    }
+    out
+}
+
+// product32 for a `b` with the last row 0 0 0 1, as local32 makes it: the same result without the terms of zero and one.
+@inline(always) priv fn affine32(a: [simd<f32,4>;4], b: [simd<f32,4>;4]) -> [simd<f32,4>;4] {
+    let out = [std.simd.f32x4.splat(0.0f32);4]
+    for i: u64 in 0..4 {
+        let v = std.simd.f32x4.to_array(b[i])
+        out[i] = a[0]*std.simd.f32x4.splat(v[0])+a[1]*std.simd.f32x4.splat(v[1])+a[2]*std.simd.f32x4.splat(v[2])
+    }
+    out[3] = out[3]+a[3]
+    out
+}
+
+@inline(always) priv fn readChannel(at: u64, quat: bool) -> simd<f32,4> {
+    if quat { std.simd.f32x4.from_array(std.web.load<[f32;4]>(at)) }
+    else {
+        let v = std.web.load<[f32;3]>(at)
+        std.simd.f32x4.from_array([v[0],v[1],v[2],1.0f32])
+    }
+}
+
+@inline(always) priv fn dot4(a: simd<f32,4>, b: simd<f32,4>) -> f32 {
+    let v = std.simd.f32x4.to_array(a*b)
+    v[0]+v[1]+v[2]+v[3]
+}
+
+@inline(always) @overflow(wrap) priv fn rigSample(ch: RigChannel, t: f64, quat: bool) -> [f32;4] {
+    let stride: u64 = if quat { 16 } else { 12 }
+    let lo: u64 = 1
+    let hi = ch.count-1
+    if ch.count < 2 || t < loadF32(ch.times) { return std.simd.f32x4.to_array(readChannel(ch.values,quat)) }
+    if !(t < loadF32(ch.times+hi*4)) { return std.simd.f32x4.to_array(readChannel(ch.values+hi*stride,quat)) }
+    // Most clips have keys at even times: try that key first. A wrong guess searches the whole list.
+    let first = loadF32(ch.times)
+    let guess = ((t-first)/(loadF32(ch.times+hi*4)-first)*hi.to_f64()).to_u64()+1
+    if guess <= hi && !(t < loadF32(ch.times+guess*4-4)) && t < loadF32(ch.times+guess*4) { lo = guess; hi = guess }
+    while lo < hi {
+        let m = (lo+hi)/2
+        if t < loadF32(ch.times+m*4) { hi = m } else { lo = m+1 }
+    }
+    let left = loadF32(ch.times+lo*4-4)
+    let alpha = ((t-left)/(loadF32(ch.times+lo*4)-left)).to_f32()
+    let at = ch.values+(lo-1)*stride
+    let a = readChannel(at,quat)
+    let b = readChannel(at+stride,quat)
+    let s = 1.0f32-alpha
+    let u = alpha
+    let normalize = false
+    if quat {
+        let x = std.simd.f32x4.to_array(a)
+        let y = std.simd.f32x4.to_array(b)
+        if x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3] { return x }
+        let dot = dot4(a,b)
+        if dot < 0.0f32 { b = b*std.simd.f32x4.splat(-1.0f32); dot = -dot }
+        if dot < 0.9995f32 {
+            let theta = std.f64.acos(dot.to_f64())
+            let sine = std.f64.sin(theta)
+            s = (std.f64.sin(s.to_f64()*theta)/sine).to_f32()
+            u = (std.f64.sin(u.to_f64()*theta)/sine).to_f32()
+        } else { normalize = true }
+    }
+    let v = a*std.simd.f32x4.splat(s)+b*std.simd.f32x4.splat(u)
+    if normalize { v = v*std.simd.f32x4.splat(1.0f32/std.f32.sqrt(dot4(v,v))) }
+    std.simd.f32x4.to_array(v)
+}
+
+@inline(always) priv fn local32(j: RigJoint, t: f64) -> [simd<f32,4>;4] {
+    matrix32(rigSample(j.position,t,false), rigSample(j.rotation,t,true), rigSample(j.scale,t,false))
+}
+
+@inline(always) priv fn matrix32(p: [f32;4], q: [f32;4], s: [f32;4]) -> [simd<f32,4>;4] {
+    let x = q[0]+q[0]
+    let y = q[1]+q[1]
+    let z = q[2]+q[2]
+    let xx = q[0]*x
+    let xy = q[0]*y
+    let xz = q[0]*z
+    let yy = q[1]*y
+    let yz = q[1]*z
+    let zz = q[2]*z
+    let wx = q[3]*x
+    let wy = q[3]*y
+    let wz = q[3]*z
+    [
+        std.simd.f32x4.from_array([1.0f32-(yy+zz),xy+wz,xz-wy,0.0f32])*std.simd.f32x4.splat(s[0]),
+        std.simd.f32x4.from_array([xy-wz,1.0f32-(xx+zz),yz+wx,0.0f32])*std.simd.f32x4.splat(s[1]),
+        std.simd.f32x4.from_array([xz+wy,yz-wx,1.0f32-(xx+yy),0.0f32])*std.simd.f32x4.splat(s[2]),
+        std.simd.f32x4.from_array([p[0],p[1],p[2],1.0f32])
+    ]
+}
+
+// What one pose pass reads and writes. A job touches only its own skeleton, so jobs can run at the same time.
+@derive(Copy) priv struct RigJob {
+    joints: u64
+    count: u64
+    bones: u64
+    root: [simd<f32,4>;4]
+    time: f64
+    first: bool
+    moved: bool
+    // The ACL data of the clip when the pose comes from it, or 0.
+    packed: u64
+    decode: fn(u64, f64, u64)
+}
+
+priv fn rigJob(d: SkeletonData) -> RigJob {
+    let first = d.rig.drawn.generation == 0
+    let packed: u64 = 0
+    let decode: fn(u64, f64, u64) = noDecoder
+    if d.rig.packed != 0 {
+        let playing = rigList().edit { list => list.len() }
+        poseDecoder().edit { p => if p.enabled && playing >= p.crowd { packed = d.rig.packed; decode = p.run } }
+    }
+    RigJob { packed, decode, joints: std.web.address(d.rig.joints.view_of()), count: d.rig.joints.len(), bones: std.web.address(d.boneMatrices.view_of()),
+        root: rigMatrix32(d.rig.scene.parent), time: d.rig.scene.time, first, moved: first || !d.rig.scene.parent.equals(d.rig.drawn.parent) }
+}
+
+priv fn poseJoints(job: RigJob) { if job.packed == 0 { poseRows(job, 0) } else { posePacked(job) } }
+@inline(never) priv fn posePacked(job: RigJob) {
+    let pose = [0.0f32; 1536]
+    let at = std.web.address(pose[0..1536])
+    let decode = job.decode
+    decode(job.packed, job.time, at)
+    poseRows(job, at)
+}
+
+// `pose` has the rotation, translation and scale of each joint, or is 0 to read the tracks.
+@inline(always) @overflow(wrap) priv fn poseRows(job: RigJob, pose: u64) {
+    for i: u64 in 0..job.count {
+        let j = std.web.load<RigJoint>(job.joints+i*std.mem.size_of<RigJoint>())
+        let at = j.node.page+WORLD+j.node.slot.to_u64()*128
+        let fixed = j.position.count == 0 && j.rotation.count == 0 && j.scale.count == 0
+        // The unused half of the world slot carries this pass's change bit.
+        let changed = !fixed || (if i == 0 { job.moved } else { get32(j.parent+64) != 0 })
+        put32(at+64, if changed { 1 } else { 0 })
+        if !changed { continue }
+        let local = j.node.page+LOCAL+j.node.slot.to_u64()*128
+        let transform = if fixed && !job.first { std.web.load<[simd<f32,4>;4]>(local) }
+            else if fixed || pose == 0 { local32(j,job.time) }
+            else { matrix32(std.web.load<[f32;4]>(pose+i*48+16), std.web.load<[f32;4]>(pose+i*48), std.web.load<[f32;4]>(pose+i*48+32)) }
+        if fixed && job.first { std.web.store<[simd<f32,4>;4]>(local,transform) }
+        let parent = if i == 0 { job.root } else { std.web.load<[simd<f32,4>;4]>(j.parent) }
+        let world = affine32(parent,transform)
+        std.web.store<[simd<f32,4>;4]>(at,world)
+        let skin = product32(world,j.inverse)
+        let a = std.simd.f32x4.to_array(skin[0])
+        let b = std.simd.f32x4.to_array(skin[1])
+        let c = std.simd.f32x4.to_array(skin[2])
+        let e = std.simd.f32x4.to_array(skin[3])
+        for r: u64 in 0..3 {
+            std.web.store<[f32;4]>(job.bones+i*48+r*16,[a[r],b[r],c[r],e[r]])
+        }
+    }
+}
+
+// One job of the list that the runner of setRigRunner() got. The runner may call it on any thread.
+pub fn rigRunJob(at: u64) { poseJoints(std.web.load<RigJob>(at)) }
+
+priv const RIG_RUNNER: u64 = DRAW_VERSION+8
+priv struct RigRunner {
+    run: fn(u64, u64, u64)
+    jobs: Vec<RigJob> = Vec.new()
+}
+
+// A native program with threads can pose the skeletons of a frame together: `run(jobs, count, stride)` calls
+// rigRunJob(jobs + i * stride) once for each i, and returns when all calls have returned.
+pub fn setRigRunner(run: fn(u64, u64, u64)) {
+    let at = nodeStore()+RIG_RUNNER
+    if get64(at) == 0 { put64(at, std.web.Ref.new(RigRunner { run }).id()) }
+    else { std.web.Ref.from_id<RigRunner>(get64(at)).edit { r => r.run = run } }
+}
+
+// The first skeleton that a frame draws poses all those that the frame before drew. One that was not drawn
+// then, or is not drawn now, waits for its own draw as before.
+priv fn runRigs() {
+    let at = nodeStore()+RIG_RUNNER
+    if get64(at) == 0 || get64(nodeStore()+ACTIVE_RIGS) == 0 { return }
+    std.web.Ref.from_id<RigRunner>(get64(at)).edit { r =>
+        r.jobs.clear()
+        rigList().edit { list =>
+            for s in list {
+                rawSkeleton(s).edit { d =>
+                    let rig = d.rig
+                    if rig.targets != 0 && rig.source.id == 0 && rig.scene.generation == rig.drawn.generation+1 && rig.drawn.generation != 0 {
+                        r.jobs.push(rigJob(d))
+                        d.packedCount = d.bones.len()
+                        d.rig.drawn = d.rig.scene
+                    }
+                }
+            }
+        }
+        if r.jobs.len() != 0 { let run = r.run; run(std.web.address(r.jobs.view_of()), r.jobs.len(), std.mem.size_of<RigJob>()) }
+    }
+}
+
+@overflow(wrap) priv fn drawRig(mut d: SkeletonData) -> bool {
+    if d.rig.targets == 0 || d.rig.scene.generation == 0 { return false }
+    if d.rig.drawn.generation == d.rig.scene.generation { return true }
+    poseJoints(rigJob(d))
+    d.packedCount = d.bones.len()
+    d.rig.drawn = d.rig.scene
+    true
+}
+
+@inline(always) @overflow(wrap) priv fn observeRig(node: Object3D) {
+    let id = get64(node.page+RIG+node.slot.to_u64()*8)
+    if id != 0 { finishRig(id) }
+}
+
+priv fn invalidateRigs() {
+    if std.web.root(0) != 0 && get64(nodeStore()+ACTIVE_RIGS) != 0 && (rigList().edit { list => list.len() != 0 }) { invalidatePose() }
+}

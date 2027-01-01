@@ -1,0 +1,211 @@
+namespace three
+
+// Key arrays belong to the clip's tracks. Only destinations vary by character.
+priv struct PoseKey {
+    index: u64
+    grid: u64
+    times: u64
+    values: u64
+    count: u64
+    size: u64
+    fixed: bool
+}
+@derive(Copy) priv struct PoseTarget {
+    buffer: u64
+    node: Object3D
+    data: u64
+    flags: u64
+    bits: u32
+    clear: u32
+}
+
+// A track can belong to several clips, and a binding to several actions.
+priv fn invalidatePose() {
+    flushRigs()
+    let at = animRoot()+32
+    put64(at, get64(at)+1)
+}
+
+priv fn fixedKey(values: u64, size: u64, count: u64) -> bool {
+    if count == 1 { return true }
+    if count != 2 { return false }
+    for j: u64 in 0..size {
+        let at = values+j*4
+        if get32(at) != get32(at+size*4) { return false }
+        // Equal non-unit vector keys can still round differently in LinearInterpolant.
+        let x = loadF32(at)
+        if !std.f64.is_finite(x) || (size == 3 && x != 0.0 && x != 1.0 && x != -1.0) { return false }
+    }
+    true
+}
+
+priv fn sameGrid(a: PoseKey, b: PoseKey) -> bool {
+    if a.count != b.count { return false }
+    for i: u64 in 0..a.count {
+        if get32(a.times+i*4) != get32(b.times+i*4) { return false }
+    }
+    true
+}
+
+priv fn compilePose(mut c: ClipData, d: ActionData) -> bool {
+    c.pose.clear()
+    if c.tracks.len() != d.trackCount { return false }
+    for group: u64 in 0..3 {
+        for i: u64 in 0..d.trackCount {
+            let tr = d.tracksAt+i*TRACK_BYTES
+            let packed = hotAt(tr, W_KIND_INTERP)
+            let size = hotAt(tr, W_VALUE_SIZE)
+            let n = hotAt(tr, W_TIMES_LEN)
+            let values = hotAt(tr, W_VALUES)
+            let times = hotAt(tr, W_TIMES)
+            if group == 0 {
+                if n == 0 || packed >> 32 != 2301 { return false }
+                if !(size == 4 && packed.to_u32() == TRACK_QUATERNION || size == 3 && packed.to_u32() == TRACK_VECTOR) { return false }
+                let track = c.tracks[i]
+                if track != d.held[i] || track.times().from != times || track.values().from != values { return false }
+            }
+            let fixed = fixedKey(values, size, n) && std.f64.is_finite(loadF32(times))
+            let bucket: u64 = if fixed { 2 } else if size == 4 { 0 } else { 1 }
+            if bucket == group { c.pose.push(PoseKey { index: i, grid: times, times, values, size, count: n, fixed }) }
+        }
+    }
+    // Keep fixed tracks last so warmed actions can stop at d.moving.
+    let first: u64 = 0
+    while first < c.pose.len() && !c.pose[first].fixed {
+        let end = first+1
+        for j in end..c.pose.len() {
+            if c.pose[j].fixed { break }
+            if sameGrid(c.pose[first], c.pose[j]) {
+                let grid = c.pose[first].times
+                c.pose[j].grid = grid
+                c.pose.swap(j, end)
+                end += 1
+            }
+        }
+        first = end
+    }
+    true
+}
+
+priv fn bindPose(mut d: ActionData, c: ClipData) -> bool {
+    if c.pose.len() != d.trackCount { return false }
+    // Only cubic and Bezier samplers read the cold block. Validate every track before reuse.
+    assert std.mem.size_of<PoseTarget>() <= COLD_BYTES
+    for i: u64 in 0..d.trackCount {
+        if hotAt(d.tracksAt+i*TRACK_BYTES, W_KIND_INTERP) >> 32 != 2301 { return false }
+    }
+    d.targets = actionTracksCold(d.tracksAt, d.trackCount)
+    d.moving = 0
+    let destinations = Set.new<u64>()
+    for i: u64 in 0..c.pose.len() {
+        let key = c.pose[i]
+        let tr = d.tracksAt+key.index*TRACK_BYTES
+        let pm = hotAt(tr, W_MIXER)
+        if pm == 0 || hotAt(tr, W_VALUE_SIZE) != key.size || hotAt(tr, W_TIMES_LEN) != key.count { return false }
+        if hotAt(tr, W_VALUES) != key.values || hotAt(tr, W_TIMES) != key.times { return false }
+        let raw = pmBindingRawAt(pm)
+        let kind = get64(raw+BK_KIND)
+        let bits = get32(raw+BK_BITS)
+        if get64(raw+BK_COUNT) != key.size { return false }
+        if key.size == 4 {
+            if kind != BIND_QUATERNION { return false }
+        } else if kind != BIND_VECTOR || bits == NEEDS { return false }
+        let node = std.web.load<Object3D>(raw+BK_NODE)
+        if !node.isBone() { return false }
+        // Distinct paths can alias a property. Keep their application order in the general loop.
+        let data = get64(raw+BK_DATA)
+        if destinations.contains(data) { return false }
+        let _ = destinations.insert(data)
+        std.web.store<PoseTarget>(d.targets+i*std.mem.size_of<PoseTarget>(), PoseTarget { buffer: hotAt(tr, W_BUFFER), node, data,
+            flags: get64(raw+BK_FLAGS), bits, clear: get32(raw+BK_CLEAR) })
+        if !key.fixed { d.moving += 1 }
+    }
+    true
+}
+
+@overflow(wrap) priv fn runPose(mut d: ActionData, keys: Vec<PoseKey>, t: f64, bank: u64) {
+    // Both r188 accumulator banks must contain the constant before it can be skipped.
+    let count = if d.sampledBanks == 3 { d.moving } else { d.trackCount }
+    sampleKeys(d.targets, keys, count, t, bank, false)
+    d.sampledBanks = d.sampledBanks | (1u64 << bank)
+}
+
+@overflow(wrap) priv fn sampleKeys(targets: u64, keys: Vec<PoseKey>, count: u64, t: f64, bank: u64, force: bool) {
+    let grid: u64 = 0
+    let right: u64 = 0
+    let alpha = 0.0
+    for i: u64 in 0..count {
+        let key = keys[i]
+        let target = std.web.load<PoseTarget>(targets+i*std.mem.size_of<PoseTarget>())
+        let stride = key.size*8
+        let dst = target.buffer+(1+bank)*stride
+        let prev = target.buffer+(2-bank)*stride
+        if grid != key.grid || key.fixed {
+            grid = key.grid
+            if t < loadF32(grid) { right = 0 }
+            else if !(t < loadF32(grid+(key.count-1)*4)) { right = key.count }
+            else {
+                right = 1
+                let hi = key.count-1
+                while right < hi {
+                    let mid = (right+hi)/2
+                    if t < loadF32(grid+mid*4) { hi = mid } else { right = mid+1 }
+                }
+                let left = loadF32(grid+(right-1)*4)
+                alpha = (t-left)/(loadF32(grid+right*4)-left)
+            }
+        }
+        if right == 0 || right == key.count {
+            copyValueRaw(dst, key.values, if right == 0 { 0 } else { right-1 }, key.size, 0)
+        } else {
+            let at = key.values+(right-1)*key.size*4
+            if key.size == 3 { linear3(at, dst, alpha) }
+            else { sampleSlerpF32(at, 0, 4, dst, alpha) }
+        }
+        if force || directChanged(dst, prev, key.size) {
+            check(target.node)
+            // PropertyMixer banks and Vector3 slots have only eight-byte alignment.
+            std.web.store<[f64; 2]>(target.data, std.web.load<[f64; 2]>(dst))
+            if key.size == 4 { std.web.store<[f64; 2]>(target.data+16, std.web.load<[f64; 2]>(dst+16)) }
+            else { std.web.store<f64>(target.data+16, std.web.load<f64>(dst+16)) }
+            put32(target.flags, (get32(target.flags) & ~target.clear) | target.bits)
+        }
+    }
+}
+
+priv fn resetPose(mut d: ActionData) {
+    if d.rig.id != 0 { invalidateRigs(); d.rig = Skeleton {} }
+    d.poseRevision = 0
+}
+
+// A read of a bone ends the retained pose of its rig. The rig can come back once in each loop.
+priv fn retryRig(mut d: ActionData) {
+    if !d.rigTried || (d.rig.id != 0 && (rawSkeleton(d.rig).edit { s => s.rig.targets == d.targets })) { return }
+    d.rig = Skeleton {}
+    d.poseRevision = 0
+}
+
+priv fn samplePose(mut d: ActionData, time: f64, bank: u64) -> bool {
+    if d.trackCount == 0 || d.timeScaleVal != 1.0 || d.timeScaleActive || d.weightActive {
+        resetPose(mut d)
+        return false
+    }
+    let revision = get64(animRoot()+32)+1
+    clipRef(d.clip).edit { c =>
+        if d.poseRevision != revision {
+            d.rigTried = false
+            d.rig = Skeleton {}
+            d.sampledBanks = 0
+            if c.poseRevision != revision {
+                if compilePose(mut c, d) { c.poseRevision = revision; c.packedAt = livePacked(c) }
+                else { c.pose.clear() }
+            }
+            if !bindPose(mut d, c) { d.targets = 0 }
+            else { d.rig = findRig(d,c.pose,c.packedAt,bank) }
+            d.poseRevision = revision
+        }
+        let ready = d.targets != 0
+        if ready && !(d.sampledBanks == 3 && deferRig(mut d,c.pose,c.packedAt,time,bank)) { runPose(mut d, c.pose, time, bank) }
+        ready
+    }
+}

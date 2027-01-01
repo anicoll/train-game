@@ -1,0 +1,4 @@
+ThreeBlood vendored from https://github.com/ThreeNativeHQ/threeblood
+Upstream commit: 1a83c7db150e9c47ccd46a27cf59ce2c37a615c9
+Copied: src/ host/ tools/ vendor/ (see UPSTREAM-LICENSE). No submodule: this repo uses SHA-256 object format and this git cannot add a SHA-1 submodule.
+Local patch: tools/web/build accepts clang 23.1.x instead of exactly 23.1.7 (verified building with clang 23.1.5 + LLD 23.1.7).

@@ -1,0 +1,135 @@
+// The r188 constructors of the mesh material classes. Each starts from its class defaults and
+// applies the parameters, as r188 new MeshStandardMaterial(parameters) starts from _defaultValues
+// and calls setValues(parameters).
+namespace three
+
+pub fn MeshBasicMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_BASIC_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshBasicNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_BASIC_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshStandardMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_STANDARD_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshStandardNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_STANDARD_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshPhongMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_PHONG_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshPhongNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_PHONG_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshPhysicalMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_PHYSICAL_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshPhysicalNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_PHYSICAL_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshLambertMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_LAMBERT_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshLambertNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_LAMBERT_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshToonMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_TOON_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshToonNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_TOON_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshNormalMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_NORMAL_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshNormalNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_NORMAL_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshMatcapMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_MATCAP_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshMatcapNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_MATCAP_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshDepthMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_DEPTH_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn ShadowMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_SHADOW_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn ShadowNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_SHADOW_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn MeshSSSNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_MESH_SSS_NODE_MATERIAL)
+    material.setThicknessDistortionNode(.Some(tsl.float(0.1f64)))
+    material.setThicknessAmbientNode(.Some(tsl.float(0f64)))
+    material.setThicknessAttenuationNode(.Some(tsl.float(0.1f64)))
+    material.setThicknessPowerNode(.Some(tsl.float(2f64)))
+    material.setThicknessScaleNode(.Some(tsl.float(10f64)))
+    material.setValues(parameters)
+    material
+}
+
+pub fn VolumeNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_VOLUME_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}

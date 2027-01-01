@@ -1,0 +1,177 @@
+// Port of three r188 BoxGeometry. See LICENSE-three.
+namespace three
+
+pub fn BoxGeometry.new(width: f64 = 1.0, height: f64 = 1.0, depth: f64 = 1.0, widthSegments: f64 = 1.0, heightSegments: f64 = 1.0, depthSegments: f64 = 1.0) -> BufferGeometry {
+    let geometry = BufferGeometry.new()
+    let parameters = BoxGeometryParameters { width, height, depth, widthSegments, heightSegments, depthSegments }
+    geomEdit(geometry) { s =>
+        s.typeName = "BoxGeometry"
+        s.parameters = .Some(parameters.clone())
+    }
+    let wSeg = std.f64.floor(widthSegments).to_u64()
+    let hSeg = std.f64.floor(heightSegments).to_u64()
+    let dSeg = std.f64.floor(depthSegments).to_u64()
+    let uAxes: [u64; 6] = [2, 2, 0, 0, 0, 0]
+    let vAxes: [u64; 6] = [1, 1, 2, 2, 1, 1]
+    let wAxes: [u64; 6] = [0, 0, 1, 1, 2, 2]
+    let uDirs: [f64; 6] = [-1.0, 1.0, 1.0, 1.0, 1.0, -1.0]
+    let vDirs: [f64; 6] = [-1.0, -1.0, 1.0, -1.0, -1.0, -1.0]
+    let planeWidths: [f64; 6] = [depth, depth, width, width, width, width]
+    let planeHeights: [f64; 6] = [height, height, depth, depth, height, height]
+    let planeDepths: [f64; 6] = [width, -width, height, -height, depth, -depth]
+    let gridXs: [u64; 6] = [dSeg, dSeg, wSeg, wSeg, wSeg, wSeg]
+    let gridYs: [u64; 6] = [hSeg, hSeg, dSeg, dSeg, hSeg, hSeg]
+    let vertices: Vec<f32> = Vec.with_capacity(24 * 3)
+    let normals: Vec<f32> = Vec.with_capacity(24 * 3)
+    let uvs: Vec<f32> = Vec.with_capacity(24 * 2)
+    let indices: Vec<u32> = Vec.with_capacity(36)
+    let numberOfVertices: u64 = 0
+    let groupStart: u64 = 0
+    for side: u64 in 0..6 {
+        let u = uAxes[side]
+        let v = vAxes[side]
+        let w = wAxes[side]
+        let udir = uDirs[side]
+        let vdir = vDirs[side]
+        let sWidth = planeWidths[side]
+        let sHeight = planeHeights[side]
+        let sDepth = planeDepths[side]
+        let gridX = gridXs[side]
+        let gridY = gridYs[side]
+        let materialIndex = side.to_f64()
+        let segmentWidth = sWidth / gridX.to_f64()
+        let segmentHeight = sHeight / gridY.to_f64()
+        let widthHalf = sWidth * 0.5
+        let heightHalf = sHeight * 0.5
+        let depthHalf = sDepth * 0.5
+        let gridX1 = gridX + 1
+        let gridY1 = gridY + 1
+        let vertexCounter: u64 = 0
+        let groupCount: u64 = 0
+        for iy: u64 in 0..gridY1 {
+            let y = iy.to_f64() * segmentHeight - heightHalf
+            for ix: u64 in 0..gridX1 {
+                let x = ix.to_f64() * segmentWidth - widthHalf
+                let p: [f64; 3] = [0.0, 0.0, 0.0]
+                p[u] = x * udir
+                p[v] = y * vdir
+                p[w] = depthHalf
+                vertices.push(p[0].to_f32())
+                vertices.push(p[1].to_f32())
+                vertices.push(p[2].to_f32())
+                let n: [f64; 3] = [0.0, 0.0, 0.0]
+                n[w] = if sDepth > 0.0 { 1.0 } else { -1.0 }
+                normals.push(n[0].to_f32())
+                normals.push(n[1].to_f32())
+                normals.push(n[2].to_f32())
+                uvs.push((ix.to_f64() / gridX.to_f64()).to_f32())
+                uvs.push((1.0 - iy.to_f64() / gridY.to_f64()).to_f32())
+                vertexCounter += 1
+            }
+        }
+        for iy: u64 in 0..gridY {
+            for ix: u64 in 0..gridX {
+                let a = numberOfVertices + ix + gridX1 * iy
+                let b = numberOfVertices + ix + gridX1 * (iy + 1)
+                let c = numberOfVertices + (ix + 1) + gridX1 * (iy + 1)
+                let d = numberOfVertices + (ix + 1) + gridX1 * iy
+                indices.push(a.to_u32())
+                indices.push(b.to_u32())
+                indices.push(d.to_u32())
+                indices.push(b.to_u32())
+                indices.push(c.to_u32())
+                indices.push(d.to_u32())
+                groupCount += 6
+            }
+        }
+        geometry.addGroup(groupStart.to_f64(), groupCount.to_f64(), materialIndex)
+        groupStart += groupCount
+        numberOfVertices += vertexCounter
+    }
+    let _ = geometry.setIndex(indices)
+    let positions = Float32BufferAttribute.new(vertices, 3.0, false)
+    let _ = geometry.setAttribute("position", positions)
+    let normalsAttr = Float32BufferAttribute.new(normals, 3.0, false)
+    let _ = geometry.setAttribute("normal", normalsAttr)
+    let uvsAttr = Float32BufferAttribute.new(uvs, 2.0, false)
+    let _ = geometry.setAttribute("uv", uvsAttr)
+    geometry
+}
+
+pub fn BufferGeometry.parameters(g: BufferGeometry) -> BoxGeometryParameters {
+    if g.ptr == 0 { return BoxGeometryParameters {} }
+    geomEdit(g) { s =>
+        match s.parameters {
+            .None => BoxGeometryParameters {},
+            .Some(p) => BoxGeometryParameters { width: p.width, height: p.height, depth: p.depth,
+                widthSegments: p.widthSegments, heightSegments: p.heightSegments, depthSegments: p.depthSegments },
+        }
+    }
+}
+
+pub fn BoxGeometry.parameters(g: BufferGeometry) -> BoxGeometryParameters {
+    BufferGeometry.parameters(g)
+}
+
+pub fn BoxGeometry.fromJSON(data: BoxGeometryParameters) -> BufferGeometry {
+    BoxGeometry.new(data.width, data.height, data.depth, data.widthSegments, data.heightSegments, data.depthSegments)
+}
+
+priv fn push(mut out: Vec<u32>, value: f64) { out.push(value.to_f32().to_bits()) }
+
+// True when a skinned mesh can take its bones from the attributes.
+fn BufferGeometry.hasSkin(geometry: BufferGeometry) -> bool { geometry.getAttribute("skinIndex") is .Some(_) && geometry.getAttribute("skinWeight") is .Some(_) }
+// Words of one vertex: position xyz, normal xyz, then color rgb if the geometry has it, then lineDistance.
+fn BufferGeometry.vertexStride(geometry: BufferGeometry) -> u64 {
+    let t = geometry.type()
+    if t == "LineSegmentsGeometry" || t == "LineGeometry" { return geometry.wideVertexStride() }
+    let colored = false
+    if geometry.getAttribute("color") is .Some(c) { if !c.isInstancedBufferAttribute() { colored = true } }
+    let distant = false
+    if geometry.getAttribute("lineDistance") is .Some(d) { if !d.isInstancedBufferAttribute() { distant = true } }
+    6 + (if colored { 3 } else { 0 }) + (if distant { 1 } else { 0 })
+}
+// What the renderer uploads: the vertex words from `from` to `end`. A skinned vertex has the position, the normal, 4 joint
+// bytes and 4 weights.
+fn BufferGeometry.vertexWords(geometry: BufferGeometry, from: u64, end: u64, skinned: bool) -> Vec<u32> {
+    let t = geometry.type()
+    if t == "LineSegmentsGeometry" || t == "LineGeometry" { return wideLineVertexWords(geometry, from, end) }
+    let out: Vec<u32> = []
+    if geometry.getAttribute("position") is .Some(position) {
+        let normal = geometry.getAttribute("normal")
+        let color = geometry.getAttribute("color")
+        let distance = geometry.getAttribute("lineDistance")
+        for i: u64 in from..std.num.min(end, position.count().to_u64()) {
+            let at = i.to_f64()
+            for value in [position.getX(at), position.getY(at), position.getZ(at)] { push(mut out, value) }
+            if normal is .Some(n) { for value in [n.getX(at), n.getY(at), n.getZ(at)] { push(mut out, value) } }
+            else { for value in [0.0f64, 0.0, 1.0] { push(mut out, value) } }
+            if !skinned && color is .Some(c) && !c.isInstancedBufferAttribute() { for value in [c.getX(at), c.getY(at), c.getZ(at)] { push(mut out, value) } }
+            if !skinned && distance is .Some(d) && !d.isInstancedBufferAttribute() { push(mut out, d.getX(at)) }
+            if skinned && geometry.getAttribute("skinIndex") is .Some(joints) && geometry.getAttribute("skinWeight") is .Some(weights) {
+                let word = 0u32
+                for k: u32 in 0..4 {
+                    // ponytail: 256 bones for each mesh, as in the glTF loader. Use 16-bit joints when a model needs more.
+                    let joint = joints.getComponent(at, k.to_f64()).to_u32()
+                    assert joint < 256
+                    word |= joint << (k*8)
+                }
+                out.push(word)
+                for k: u64 in 0..4 { push(mut out, weights.getComponent(at, k.to_f64())) }
+            }
+        }
+    }
+    out
+}
+// The indices from `from` to `end`. A geometry without an index draws its vertices in order.
+fn BufferGeometry.indexWords(geometry: BufferGeometry, from: u64, end: u64) -> Vec<u32> {
+    let t = geometry.type()
+    if t == "LineSegmentsGeometry" || t == "LineGeometry" { return wideLineIndexWords(geometry, from, end) }
+    let out: Vec<u32> = []
+    if geometry.getAttribute("position") is .Some(position) {
+        if geometry.getIndex() is .Some(index) {
+            for i: u64 in from..std.num.min(end, index.count().to_u64()) { out.push(index.getX(i.to_f64()).to_u32()) }
+        } else { for i: u64 in from..std.num.min(end, position.count().to_u64()) { out.push(i.to_u32()) } }
+    }
+    out
+}

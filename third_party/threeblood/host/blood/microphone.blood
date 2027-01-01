@@ -1,0 +1,160 @@
+namespace host
+
+// Microphone capture with an SDL audio stream of the recording device. Records 8, 9 and 10.
+
+const CAPTURE_DEVICE: u32 = 8
+const CAPTURE_STATE: u32 = 9
+const CAPTURE_SAMPLES: u32 = 10
+const AUDIO_F32: u32 = 0x8120
+const DEFAULT_RECORDING: u32 = 0xfffffffe
+const CAPTURE_BLOCK: u64 = 512
+
+struct CaptureState {
+    id: u32
+    rate: u32
+    stream: u64
+    offset: u64
+}
+
+struct Microphones {
+    initialized: bool
+    captures: Vec<CaptureState>
+}
+
+fn Microphones.new() -> Microphones { Microphones { initialized: false, captures: [] } }
+
+fn Microphones.ensureAudio(mut microphones: Microphones) needs { Sdl } {
+    if microphones.initialized { return }
+    microphones.initialized = true
+    let _ = Sdl.init(INIT_AUDIO)
+}
+
+// Record 8 for each recording device: minimum Hz, maximum Hz and the name as text. Then an empty one.
+fn captureList(mut inbox: Inbox) needs { Sdl } {
+    let count: i32 = 0
+    let devices = Sdl.getAudioRecordingDevices(mut count)
+    if devices != 0 {
+        let total = if count > 0 { count.to_u64() } else { 0u64 }
+        for i: u64 in 0..total {
+            let device = std.web.load<u32>(devices + i * 4)
+            let payload: Vec<u32> = [0, 0]
+            pushText(mut payload, textAt(Sdl.getAudioDeviceName(device)))
+            inbox.push(CAPTURE_DEVICE, payload.view_of())
+        }
+        Sdl.free(devices)
+    }
+    inbox.push(CAPTURE_DEVICE, [])
+}
+
+// The device with this name. Empty selects the default. A name that is not in the list is none.
+fn captureDevice(name: str) -> Option<u32> needs { Sdl } {
+    if name.len() == 0 { return .Some(DEFAULT_RECORDING) }
+    let count: i32 = 0
+    let devices = Sdl.getAudioRecordingDevices(mut count)
+    if devices == 0 { return .None }
+    let total = if count > 0 { count.to_u64() } else { 0u64 }
+    let found: Option<u32> = .None
+    for i: u64 in 0..total {
+        let device = std.web.load<u32>(devices + i * 4)
+        if textAt(Sdl.getAudioDeviceName(device)) == name { found = .Some(device) }
+    }
+    Sdl.free(devices)
+    found
+}
+
+fn captureDenied(mut inbox: Inbox, id: u32, rate: u32) {
+    inbox.push(CAPTURE_STATE, [id, 3, rate])
+}
+
+fn Microphones.stop(mut microphones: Microphones, id: u32, mut inbox: Inbox) needs { Sdl } {
+    for i: u64 in 0..microphones.captures.len() {
+        if microphones.captures[i].id == id {
+            let rate = microphones.captures[i].rate
+            let stream = microphones.captures[i].stream
+            Sdl.destroyAudioStream(stream)
+            inbox.push(CAPTURE_STATE, [id, 2, rate])
+            microphones.captures.retain { capture => capture.id != id }
+            return
+        }
+    }
+}
+
+fn Microphones.start(mut microphones: Microphones, words: [u32], mut inbox: Inbox) -> Result<(), str> needs { Sdl } {
+    if words.len() == 0 { return .Err("Missing capture id") }
+    let id = words[0]
+    if words.len() < 3 { return .Err("Invalid capture start") }
+    let rate = words[1]
+    let length = words[2].to_u64()
+    if length > (words.len() - 3) * 4 { return .Err("Invalid device length") }
+    let bytes = Vec.with_capacity<u8>(length)
+    for i: u64 in 0..length {
+        let word = words[3 + i / 4]
+        bytes.push(((word >> ((i % 4) * 8).to_u32()) & 0xffu32).to_u8())
+    }
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { return .Err("Invalid device name") }
+    let name = std.text.from_utf8_lossy(bytes.view_of())
+    microphones.stop(id, mut inbox)
+    if rate == 0 {
+        captureDenied(mut inbox, id, rate)
+        return .Ok(())
+    }
+    let device = match captureDevice(name) {
+        .Some(device) => device,
+        .None => { captureDenied(mut inbox, id, rate); return .Ok(()) }
+    }
+    let spec = AudioSpec { format: AUDIO_F32, channels: 1, freq: rate.to_i32() }
+    let stream = Sdl.openAudioDeviceStream(device, spec, 0, 0)
+    if stream == 0 {
+        captureDenied(mut inbox, id, rate)
+        return .Ok(())
+    }
+    if !Sdl.resumeAudioStreamDevice(stream) {
+        Sdl.destroyAudioStream(stream)
+        captureDenied(mut inbox, id, rate)
+        return .Ok(())
+    }
+    microphones.captures.push(CaptureState { id, rate, stream, offset: 0u64 })
+    inbox.push(CAPTURE_STATE, [id, 1, rate])
+    .Ok(())
+}
+
+fn Microphones.run(mut microphones: Microphones, code: u32, words: [u32], mut inbox: Inbox) -> Result<(), str> needs { Sdl } {
+    microphones.ensureAudio()
+    if code == 85 {
+        captureList(mut inbox)
+        return .Ok(())
+    }
+    if code == 87 {
+        if words.len() == 0 { return .Err("Missing capture id") }
+        microphones.stop(words[0], mut inbox)
+        return .Ok(())
+    }
+    microphones.start(words, mut inbox)
+}
+
+// Takes all samples that arrived and sends records 10 in blocks of at most 512 samples.
+fn Microphones.poll(mut microphones: Microphones, mut inbox: Inbox) needs { Sdl } {
+    for i: u64 in 0..microphones.captures.len() {
+        let stream = microphones.captures[i].stream
+        let id = microphones.captures[i].id
+        let offset = microphones.captures[i].offset
+        let available = Sdl.getAudioStreamAvailable(stream)
+        while available >= 4 {
+            let samples = std.num.min(available.to_u64() / 4, CAPTURE_BLOCK)
+            let buffer: Vec<u32> = Vec.filled(samples, 0u32)
+            let got = Sdl.getAudioStreamData(stream, mut buffer[..], (samples * 4).to_i32())
+            if got <= 0 { break }
+            let count = (got / 4).to_u64()
+            if count == 0 { break }
+            let payload = Vec.with_capacity<u32>(3 + count)
+            payload.push(id)
+            payload.push((offset & 0xffffffff).to_u32())
+            payload.push((offset >> 32).to_u32())
+            for k: u64 in 0..count { payload.push(buffer[k]) }
+            inbox.push(CAPTURE_SAMPLES, payload.view_of())
+            offset += count
+            available = Sdl.getAudioStreamAvailable(stream)
+        }
+        microphones.captures[i].offset = offset
+    }
+}

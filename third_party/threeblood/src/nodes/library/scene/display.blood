@@ -1,0 +1,256 @@
+// r188 src/nodes/display/*, src/nodes/fog/Fog.js and src/nodes/geometry: the pure node builders.
+// See ../../core/LICENSE-three.
+namespace scene
+
+// ---------- color adjustment (r188 ColorAdjustment.js) ----------
+// ColorManagement's working luminance coefficients, LinearSRGB: REC709. ColorManagement itself is PRD-013.
+pub fn workingLuminanceCoefficients() -> tsl.Node { vec3n(0.2126, 0.7152, 0.0722) }
+pub fn luminanceOf(color: tsl.Node, coefficients: tsl.Node) -> tsl.Node { tsl.dot(color, coefficients) }
+pub fn luminance(color: tsl.Node, luminanceCoefficients: tsl.Node = tsl.NONE) -> tsl.Node {
+    let c = if luminanceCoefficients == tsl.NONE { workingLuminanceCoefficients() } else { luminanceCoefficients }
+    luminanceOf(color.toVec3(), c.toVec3())
+}
+pub fn grayscale(color: tsl.Node, luminanceCoefficients: tsl.Node = tsl.NONE) -> tsl.Node {
+    let c = if luminanceCoefficients == tsl.NONE { workingLuminanceCoefficients() } else { luminanceCoefficients }
+    luminanceOf(color.toVec3(), c.toVec3())
+}
+pub fn saturation(color: tsl.Node, adjustment: tsl.Node = tsl.NONE, luminanceCoefficients: tsl.Node = tsl.NONE) -> tsl.Node {
+    let c = color.toVec3()
+    let k = if luminanceCoefficients == tsl.NONE { workingLuminanceCoefficients() } else { luminanceCoefficients }
+    let t = if adjustment == tsl.NONE { tsl.float(1f64) } else { adjustment.toFloat() }
+    t.mix(luminanceOf(c, k.toVec3()), c).max(0.0f64)
+}
+pub fn vibrance(color: tsl.Node, adjustment: tsl.Node = tsl.NONE) -> tsl.Node {
+    let c = color.toVec3()
+    let t = if adjustment == tsl.NONE { tsl.float(0f64) } else { adjustment.toFloat() }
+    let average = tsl.add(c.r(), c.g(), c.b()).div(3.0f64)
+    let mx = c.r().max(c.g().max(c.b()))
+    let amt = mx.sub(average).mul(t).mul(-3.0f64)
+    amt.mix(c, mx).max(0.0f64)
+}
+pub fn hue(color: tsl.Node, adjustment: tsl.Node = tsl.NONE) -> tsl.Node {
+    let c = color.toVec3()
+    let t = if adjustment == tsl.NONE { tsl.float(1f64) } else { adjustment.toFloat() }
+    let k = vec3n(0.57735, 0.57735, 0.57735)
+    let cosAngle = t.cos()
+    let part = k.cross(c).mul(t.sin()).add(k.mul(tsl.dot(k, c).mul(oneMinus(cosAngle))))
+    tsl.vec3(c.mul(cosAngle).add(part)).max(0.0f64)
+}
+pub fn posterize(sourceNode: tsl.Node, stepsNode: tsl.Node) -> tsl.Node {
+    floor(sourceNode.mul(stepsNode)).div(stepsNode)
+}
+pub fn cdl(color: tsl.Node, slope: tsl.Node = tsl.NONE, offset: tsl.Node = tsl.NONE, power: tsl.Node = tsl.NONE, saturation: tsl.Node = tsl.NONE, luminanceCoefficients: tsl.Node = tsl.NONE) -> tsl.Node {
+    let c = color.toVec4()
+    let s = (if slope == tsl.NONE { tsl.vec3(1f64) } else { slope }).toVec3()
+    let o = (if offset == tsl.NONE { tsl.vec3(0f64) } else { offset }).toVec3()
+    let p = (if power == tsl.NONE { tsl.vec3(1f64) } else { power }).toVec3()
+    let sat = if saturation == tsl.NONE { tsl.float(1f64) } else { saturation.toFloat() }
+    let k = (if luminanceCoefficients == tsl.NONE { vec3n(0.2126, 0.7152, 0.0722) } else { luminanceCoefficients }).toVec3()
+    tsl.Fn({ _ =>
+        let luma = tsl.dot(c.xyz(), k)
+        let v = tsl.max(c.xyz().mul(s).add(o), 0.0f64)
+        let pv = v.pow(p)
+        tsl.If(v.x().greaterThan(0.0f64), { => v.x().assign(pv.x()) })
+        tsl.If(v.y().greaterThan(0.0f64), { => v.y().assign(pv.y()) })
+        tsl.If(v.z().greaterThan(0.0f64), { => v.z().assign(pv.z()) })
+        v.assign(luma.add(v.sub(luma).mul(sat)).max(0.0f64))
+        tsl.vec4(v, c.w())
+    }).call()
+}
+
+// ---------- blend modes (r188 BlendModes.js) ----------
+pub fn blendBurn(base: tsl.Node, blend: tsl.Node) -> tsl.Node {
+    let a = base.toVec3()
+    let b = blend.toVec3()
+    oneMinus(tsl.min(1.0f64, oneMinus(a).div(b)))
+}
+pub fn blendDodge(base: tsl.Node, blend: tsl.Node) -> tsl.Node {
+    let a = base.toVec3()
+    let b = blend.toVec3()
+    tsl.min(a.div(oneMinus(b)), 1.0f64)
+}
+pub fn blendScreen(base: tsl.Node, blend: tsl.Node) -> tsl.Node {
+    let a = base.toVec3()
+    let b = blend.toVec3()
+    oneMinus(oneMinus(a).mul(oneMinus(b)))
+}
+pub fn blendOverlay(base: tsl.Node, blend: tsl.Node) -> tsl.Node {
+    let a = base.toVec3()
+    let b = blend.toVec3()
+    let lo = a.mul(2.0f64).mul(b)
+    let hi = oneMinus(oneMinus(a).mul(2.0f64).mul(oneMinus(b)))
+    let t = step(tsl.float(0.5f64), a)
+    t.mix(lo, hi)
+}
+pub fn blendColor(base: tsl.Node, blend: tsl.Node) -> tsl.Node {
+    let a = base.toVec4()
+    let b = blend.toVec4()
+    let outAlpha = b.w().add(a.w().mul(oneMinus(b.w())))
+    tsl.vec4(b.xyz().mul(b.w()).add(a.xyz().mul(a.w()).mul(oneMinus(b.w()))).div(outAlpha), outAlpha)
+}
+
+// ---------- color space (r188 ColorSpaceFunctions.js) ----------
+// r188 mixes with a bool vector; WGSL's mix takes bools too, but this builder converts the third
+// operand to the float type, so select() gives the same numbers.
+pub fn sRGBTransferEOTF(color: tsl.Node) -> tsl.Node {
+    let c = color.toVec3()
+    let a = c.mul(0.9478672986f64).add(0.0521327014f64).pow(2.4f64)
+    let b = c.mul(0.0773993808f64)
+    tsl.select(c.lessThanEqual(0.04045f64), b, a)
+}
+pub fn sRGBTransferOETF(color: tsl.Node) -> tsl.Node {
+    let c = color.toVec3()
+    let a = c.pow(0.41666f64).mul(1.055f64).sub(0.055f64)
+    let b = c.mul(12.92f64)
+    tsl.select(c.lessThanEqual(0.0031308f64), b, a)
+}
+
+// ---------- premultiplied alpha (r188 PremultiplyAlphaFunctions.js) ----------
+pub fn premultiplyAlpha(color: tsl.Node) -> tsl.Node {
+    let c = color.toVec4()
+    tsl.vec4(c.xyz().mul(c.w()), c.w())
+}
+pub fn unpremultiplyAlpha(color: tsl.Node) -> tsl.Node {
+    let c = color.toVec4()
+    tsl.select(c.w().equal(0.0f64), tsl.vec4(0.0f64), tsl.vec4(c.xyz().div(c.w()), c.w()))
+}
+
+// ---------- dither (r188 DitherFunctions.js) ----------
+pub fn dither(color: tsl.Node) -> tsl.Node {
+    let c = color.toVec4()
+    let noise = fract(tsl.dot(tsl.vec2(171f64, n(231.0)), fragCoord().xy()).div(vec3n(103.0, 71.0, 97.0))).sub(0.5f64).div(255.0f64)
+    tsl.vec4(c.xyz().add(noise), c.w())
+}
+
+// ---------- tone mapping (r188 ToneMappingFunctions.js) ----------
+pub fn linearToneMapping(color: tsl.Node, exposure: tsl.Node) -> tsl.Node {
+    color.toVec3().mul(exposure.toFloat()).clamp()
+}
+pub fn reinhardToneMapping(color: tsl.Node, exposure: tsl.Node) -> tsl.Node {
+    let c = color.toVec3().mul(exposure.toFloat())
+    c.div(c.add(1.0f64)).clamp()
+}
+pub fn cineonToneMapping(color: tsl.Node, exposure: tsl.Node) -> tsl.Node {
+    let c = color.toVec3().mul(exposure.toFloat()).sub(0.004f64).max(0.0f64)
+    let a = c.mul(c.mul(6.2f64).add(0.5f64))
+    let b = c.mul(c.mul(6.2f64).add(1.7f64)).add(0.06f64)
+    a.div(b).pow(2.2f64)
+}
+pub fn rrtAndOdtFit(color: tsl.Node) -> tsl.Node {
+    let a = color.mul(color.add(0.0245786f64)).sub(0.000090537f64)
+    let b = color.mul(color.mul(0.983729f64).add(0.4329510f64)).add(0.238081f64)
+    a.div(b)
+}
+pub fn acesFilmicToneMapping(color: tsl.Node, exposure: tsl.Node) -> tsl.Node {
+    // Numbers, not nodes: a matrix of numbers is read in rows, as r188 Matrix3.set does.
+    let inputMat = tsl.mat3(n(0.59719), n(0.35458), n(0.04823), n(0.07600), n(0.90834), n(0.01566), n(0.02840), n(0.13383), n(0.83777))
+    let outputMat = tsl.mat3(n(1.60475), n(-0.53108), n(-0.07367), n(-0.10208), n(1.10813), n(-0.00605), n(-0.00327), n(-0.07276), n(1.07602))
+    let c = inputMat.mul(color.toVec3().mul(exposure.toFloat()).div(0.6f64))
+    outputMat.mul(rrtAndOdtFit(c)).clamp()
+}
+pub fn agxDefaultContrastApprox(x: tsl.Node) -> tsl.Node {
+    let v = x.toVec3()
+    let x2 = v.mul(v)
+    let x4 = x2.mul(x2)
+    let a = tsl.mul(15.5f64, x4.mul(x2))
+    let b = tsl.mul(40.14f64, x4.mul(v))
+    let c = tsl.mul(31.96f64, x4).sub(tsl.mul(6.868f64, x2.mul(v)))
+    let d = tsl.mul(0.4298f64, x2).add(tsl.mul(0.1191f64, v).sub(0.00232f64))
+    a.sub(b).add(c.add(d)).toVec3()
+}
+pub fn agxToneMapping(color: tsl.Node, exposure: tsl.Node) -> tsl.Node {
+    let linearRec2020ToLinearSRGB = tsl.mat3(tsl.vec3(1.6605f64, n(-0.1246), n(-0.0182)), tsl.vec3(-0.5876f64, n(1.1329), n(-0.1006)),
+        tsl.vec3(-0.0728f64, n(-0.0083), n(1.1187)))
+    let linearSRGBToLinearRec2020 = tsl.mat3(tsl.vec3(0.6274f64, n(0.0691), n(0.0164)), tsl.vec3(0.3293f64, n(0.9195), n(0.0880)),
+        tsl.vec3(0.0433f64, n(0.0113), n(0.8956)))
+    let inset = tsl.mat3(tsl.vec3(0.856627153315983f64, n(0.137318972929847), n(0.11189821299995)),
+        tsl.vec3(0.0951212405381588f64, n(0.761241990602591), n(0.0767994186031903)),
+        tsl.vec3(0.0482516061458583f64, n(0.101439036467562), n(0.811302368396859)))
+    let outset = tsl.mat3(tsl.vec3(1.1271005818144368f64, n(-0.1413297634984383), n(-0.14132976349843826)),
+        tsl.vec3(-0.11060664309660323f64, n(1.157823702216272), n(-0.11060664309660294)),
+        tsl.vec3(-0.016493938717834573f64, n(-0.016493938717834257), n(1.2519364065950405)))
+    let minEv = -12.47393f64
+    let maxEv = 4.026069f64
+    tsl.Fn({ _ =>
+        let tone = color.toVec3().toVar()
+        tone.mulAssign(exposure.toFloat())
+        tone.assign(linearSRGBToLinearRec2020.mul(tone))
+        tone.assign(inset.mul(tone))
+        tone.assign(tsl.max(tone, 1e-10f64))
+        tone.assign(log2(tone))
+        tone.assign(tone.sub(minEv).div(maxEv - minEv))
+        tone.assign(tsl.clamp(tone, tsl.float(0.0f64), tsl.float(1.0f64)))
+        tone.assign(agxDefaultContrastApprox(tone))
+        tone.assign(outset.mul(tone))
+        tone.assign(tsl.pow(tsl.max(tsl.vec3(0.0f64), tone), tsl.vec3(2.2f64)))
+        tone.assign(linearRec2020ToLinearSRGB.mul(tone))
+        tone.assign(tsl.clamp(tone, tsl.float(0.0f64), tsl.float(1.0f64)))
+        tone
+    }).call()
+}
+pub fn neutralToneMapping(color: tsl.Node, exposure: tsl.Node) -> tsl.Node {
+    let startCompression: f64 = 0.8 - 0.04
+    let desaturation: f64 = 0.15
+    tsl.Fn({ _ =>
+        let c = color.toVec3().mul(exposure.toFloat()).toVar()
+        let x = tsl.min(c.r(), tsl.min(c.g(), c.b()))
+        let offset = tsl.select(x.lessThan(0.08f64), x.sub(tsl.mul(6.25f64, x.mul(x))), tsl.float(0.04f64))
+        c.subAssign(offset)
+        let peak = tsl.max(c.r(), tsl.max(c.g(), c.b()))
+        let out = tsl.vec3(0.0f64).toVar()
+        tsl.If(peak.lessThan(startCompression), { => out.assign(c) }).Else({ =>
+            let d = 1.0 - startCompression
+            let newPeak = tsl.sub(1.0f64, tsl.div(d * d, peak.add(d - startCompression)))
+            c.mulAssign(newPeak.div(peak))
+            let g = tsl.sub(1.0f64, tsl.div(1.0f64, peak.sub(newPeak).mul(desaturation).add(1.0f64)))
+            out.assign(g.mix(c, tsl.vec3(newPeak)))
+        })
+        out
+    }).call()
+}
+
+// ---------- fog (r188 Fog.js) ----------
+// The distance along the view: positionView.z, or what the getViewZ of a context gives, negated.
+pub fn viewZ() -> tsl.Node {
+    let z = tsl.positionView.z()
+    tsl.edit { g => g.viewZs.push(z) }
+    negate(z)
+}
+pub fn rangeFogFactor(near: tsl.Node, far: tsl.Node) -> tsl.Node {
+    smoothstepOf(near.toFloat(), far.toFloat(), viewZ())
+}
+pub fn densityFogFactor(density: tsl.Node) -> tsl.Node {
+    let v = viewZ()
+    oneMinus(exp(negate(density.toFloat().mul(density.toFloat(), v, v))))
+}
+pub fn exponentialHeightFogFactor(density: tsl.Node, height: tsl.Node) -> tsl.Node {
+    let distance = height.toFloat().sub(tsl.positionWorld.y()).max(0.0f64)
+    let m = distance.mul(viewZ())
+    oneMinus(exp(negate(density.toFloat().mul(density.toFloat(), m, m))))
+}
+pub fn fog(color: tsl.Node, factor: tsl.Node) -> tsl.Node {
+    tsl.vec4(factor.toFloat().mix(tsl.output.xyz(), color.toVec3()), tsl.output.w())
+}
+
+// ---------- depth from view z (r188 ViewportDepthNode.js) ----------
+// The view z of a point in front of the camera is negative.
+pub fn viewZToOrthographicDepth(viewZ: tsl.Node, near: tsl.Node, far: tsl.Node) -> tsl.Node {
+    viewZ.add(near).div(near.sub(far))
+}
+pub fn viewZToReversedOrthographicDepth(viewZ: tsl.Node, near: tsl.Node, far: tsl.Node) -> tsl.Node {
+    viewZ.add(far).div(far.sub(near))
+}
+pub fn viewZToPerspectiveDepth(viewZ: tsl.Node, near: tsl.Node, far: tsl.Node) -> tsl.Node {
+    near.add(viewZ).mul(far).div(far.sub(near).mul(viewZ))
+}
+pub fn viewZToReversedPerspectiveDepth(viewZ: tsl.Node, near: tsl.Node, far: tsl.Node) -> tsl.Node {
+    near.mul(viewZ.add(far)).div(viewZ.mul(near.sub(far)))
+}
+pub fn viewZToLogarithmicDepth(viewZ: tsl.Node, near: tsl.Node, far: tsl.Node) -> tsl.Node {
+    let clamped = near.max(n(1e-6))
+    log2(viewZ.mul(-1.0f64).div(clamped)).div(log2(far.div(clamped)))
+}
+pub fn logarithmicDepthToViewZ(depth: tsl.Node, near: tsl.Node, far: tsl.Node) -> tsl.Node {
+    let exponent = depth.mul(log(far.div(near)))
+    tsl.pow(n(2.718281828459045), exponent).mul(near).mul(-1.0f64)
+}

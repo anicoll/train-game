@@ -1,0 +1,458 @@
+// KTX2Loader of r188 (examples/jsm/loaders/KTX2Loader.js) and the KTX 2.0 container of KTX-Parse.
+// The container and the texels are decoded in Blood, so the browser and the native host run the same code.
+// Basis Universal payloads (vkFormat 0, ETC1S/BasisLZ and UASTC LDR) and Zstd supercompression decode in
+// src/loaders/basis.blood; the first target is the RGBA32 texture of r188 for a renderer without compressed formats.
+namespace three
+
+// A free word of the runtime thread block, as CTL_ROOT_WORD in src/controls/common.blood. The table of KTX2Loader states.
+priv const KTX2_WORD: u64 = 56
+
+// The device features that detectSupport() reads. r188's workerConfig.
+@derive(Copy) pub struct KTX2LoaderWorkerConfig {
+    pub astcSupported: bool = false
+    pub astcHDRSupported: bool = false
+    pub etc1Supported: bool = false
+    pub etc2Supported: bool = false
+    pub dxtSupported: bool = false
+    pub bptcSupported: bool = false
+    pub pvrtcSupported: bool = false
+}
+
+priv struct KTX2State {
+    owner: u32 = 0
+    transcoderPath: str = ""
+    workerLimit: f64 = 4.0
+    workerConfig: Option<KTX2LoaderWorkerConfig> = .None
+    // The fields of r188 that hold the loaded transcoder and its workers. Blood decodes in process and
+    // loads nothing, so they stay empty unless an app sets them.
+    transcoderBinary: u64 = 0
+    transcoderPending: bool = false
+    workerPool: u32 = 0
+    workerSourceURL: str = ""
+}
+
+priv fn ktx2Table() -> std.web.Ref<Vec<std.web.Ref<KTX2State>>> {
+    let known = std.web.spareWord(KTX2_WORD)
+    if known != 0 { return std.web.Ref.from_id<Vec<std.web.Ref<KTX2State>>>(known) }
+    let table = std.web.Ref.new(Vec.new<std.web.Ref<KTX2State>>())
+    std.web.setSpareWord(KTX2_WORD, table.id())
+    table
+}
+
+priv fn ktx2State(l: Loader) -> std.web.Ref<KTX2State> {
+    let table = ktx2Table()
+    let found = table.edit { t => {
+        let hit: Option<std.web.Ref<KTX2State>> = .None
+        for i: u64 in 0..t.len() {
+            if (t[i].edit { s => s.owner }) == l.index { hit = .Some(t[i].clone()) }
+        }
+        hit
+    } }
+    if found is .Some(state) { return state }
+    let state = std.web.Ref.new(KTX2State { owner: l.index })
+    table.edit { t => t.push(state.clone()) }
+    state
+}
+
+// ---------- the public API of r188 KTX2Loader ----------
+
+pub fn KTX2Loader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_KTX2, manager) }
+pub fn Loader.isKTX2Loader(l: Loader) -> bool { l.index != 0 && loaderKind(l) == LOADER_KTX2 }
+pub fn Loader.transcoderPath(l: Loader) -> str { ktx2State(l).edit { s => s.transcoderPath.clone() } }
+pub fn Loader.setTranscoderPath(l: Loader, path: str) -> Loader {
+    ktx2State(l).edit { s => s.transcoderPath = path.clone() }
+    l
+}
+pub fn Loader.workerConfig(l: Loader) -> Option<KTX2LoaderWorkerConfig> { ktx2State(l).edit { s => s.workerConfig } }
+pub fn Loader.setWorkerConfig(l: Loader, value: Option<KTX2LoaderWorkerConfig>) {
+    ktx2State(l).edit { s => s.workerConfig = value }
+}
+
+// r188 asks the renderer for the compressed formats of the device. Blood v1 is WebGPU only, so the
+// WebGL branch of r188 does not exist here.
+pub fn Loader.detectSupport(l: Loader, renderer: WebGPURenderer) -> Loader {
+    let config = KTX2LoaderWorkerConfig {
+        astcSupported: renderer.hasFeature("texture-compression-astc"),
+        astcHDRSupported: false,
+        etc1Supported: renderer.hasFeature("texture-compression-etc1"),
+        etc2Supported: renderer.hasFeature("texture-compression-etc2"),
+        dxtSupported: renderer.hasFeature("texture-compression-s3tc"),
+        bptcSupported: renderer.hasFeature("texture-compression-bc"),
+        pvrtcSupported: renderer.hasFeature("texture-compression-pvrtc"),
+    }
+    ktx2State(l).edit { s => s.workerConfig = .Some(config) }
+    l
+}
+
+pub fn Loader.detectSupportAsync(l: Loader, renderer: WebGPURenderer) -> Loader {
+    // The renderer of Blood waits for its device before the app starts, so init() has nothing to await.
+    l.detectSupport(renderer)
+}
+
+// r188 fetches basis_transcoder.js and .wasm here. Blood decodes in process and has nothing to load.
+pub fn Loader.init(l: Loader) { let _ = l }
+
+pub fn Loader.transcoderBinary(l: Loader) -> u64 { ktx2State(l).edit { s => s.transcoderBinary } }
+pub fn Loader.setTranscoderBinary(l: Loader, value: u64) -> Loader {
+    ktx2State(l).edit { s => s.transcoderBinary = value }
+    l
+}
+pub fn Loader.transcoderPending(l: Loader) -> bool { ktx2State(l).edit { s => s.transcoderPending } }
+pub fn Loader.setTranscoderPending(l: Loader, value: bool) -> Loader {
+    ktx2State(l).edit { s => s.transcoderPending = value }
+    l
+}
+pub fn Loader.workerPool(l: Loader) -> u32 { ktx2State(l).edit { s => s.workerPool } }
+pub fn Loader.setWorkerPool(l: Loader, value: u32) -> Loader {
+    ktx2State(l).edit { s => s.workerPool = value }
+    l
+}
+pub fn Loader.workerSourceURL(l: Loader) -> str { ktx2State(l).edit { s => s.workerSourceURL.clone() } }
+pub fn Loader.setWorkerSourceURL(l: Loader, value: str) -> Loader {
+    ktx2State(l).edit { s => s.workerSourceURL = value.clone() }
+    l
+}
+
+priv fn ktx2Error(message: str) -> LoadError { LoadError.Failed { message: "THREE.KTX2Loader: ".concat(message) } }
+
+// r188 throws before it starts a task. In Blood a missing detectSupport() is a failure of the call.
+priv fn requireSupport(l: Loader) fails { LoadError } {
+    if (ktx2State(l).edit { s => s.workerConfig }) is .None {
+        fail .Failed { message: "THREE.KTX2Loader: Missing initialization with `.detectSupport( renderer )`." }
+    }
+}
+
+// Decodes one KTX2 file. r188 calls onLoad with the texture and onError with the text of a failure;
+// without onError the failure of the call is the error, as r188 leaves its promise unhandled.
+pub fn KTX2Loader.parse(l: Loader, buffer: [u8], onLoad: Option<fn(Texture) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) fails { LoadError } {
+    requireSupport(l)?
+    match try l.decode(buffer) {
+        .Ok(texture) => { if onLoad is .Some(done) { done(texture) } }
+        .Err(error) => {
+            let message = match error { .Failed { message } => message }
+            if onError is .Some(report) { report(message) } else { fail .Failed { message } }
+        }
+    }
+}
+
+// The file of a url comes through FileLoader's request, then decode() makes the texture.
+pub fn KTX2Loader.load(l: Loader, url: str, onLoad: Option<fn(Texture) -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) fails { LoadError } {
+    requireSupport(l)?
+    requestFile(l, url, LoadRequest { onLoad, onProgress, onError, bytesLoad: .Some(ktx2Arrived) })
+}
+
+priv fn ktx2Arrived(req: LoadRequest, buffer: [u8]) {
+    match try req.loader.decode(buffer) {
+        .Ok(texture) => { if req.onLoad is .Some(done) { done(texture) } }
+        .Err(error) => {
+            let message = match error { .Failed { message } => message }
+            if req.onError is .Some(report) { report(message) }
+        }
+    }
+}
+
+// ---------- the container ----------
+
+priv const KTX2_ID: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+
+priv const KHR_SUPERCOMPRESSION_NONE: u32 = 0
+priv const KHR_DF_PRIMARIES_BT709: u32 = 1
+priv const KHR_DF_PRIMARIES_DISPLAYP3: u32 = 10
+priv const KHR_DF_PRIMARIES_UNSPECIFIED: u32 = 0
+priv const KHR_DF_TRANSFER_SRGB: u32 = 2
+
+priv const VK_FORMAT_UNDEFINED: u32 = 0
+priv const VK_FORMAT_R8_UNORM: u32 = 9
+priv const VK_FORMAT_R8_SRGB: u32 = 15
+priv const VK_FORMAT_R8G8_UNORM: u32 = 16
+priv const VK_FORMAT_R8G8_SRGB: u32 = 22
+priv const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37
+priv const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43
+priv const VK_FORMAT_R16_SFLOAT: u32 = 76
+priv const VK_FORMAT_R16G16_SFLOAT: u32 = 83
+priv const VK_FORMAT_R16G16B16A16_UNORM: u32 = 91
+priv const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97
+priv const VK_FORMAT_R32_SFLOAT: u32 = 100
+priv const VK_FORMAT_R32G32_SFLOAT: u32 = 103
+priv const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109
+priv const VK_FORMAT_B10G11R11_UFLOAT_PACK32: u32 = 122
+priv const VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: u32 = 123
+priv const VK_FORMAT_BC1_RGB_UNORM_BLOCK: u32 = 131
+priv const VK_FORMAT_BC1_RGB_SRGB_BLOCK: u32 = 132
+priv const VK_FORMAT_BC1_RGBA_UNORM_BLOCK: u32 = 133
+priv const VK_FORMAT_BC1_RGBA_SRGB_BLOCK: u32 = 134
+priv const VK_FORMAT_BC3_UNORM_BLOCK: u32 = 137
+priv const VK_FORMAT_BC3_SRGB_BLOCK: u32 = 138
+priv const VK_FORMAT_BC4_UNORM_BLOCK: u32 = 139
+priv const VK_FORMAT_BC4_SNORM_BLOCK: u32 = 140
+priv const VK_FORMAT_BC5_UNORM_BLOCK: u32 = 141
+priv const VK_FORMAT_BC5_SNORM_BLOCK: u32 = 142
+priv const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145
+priv const VK_FORMAT_BC7_SRGB_BLOCK: u32 = 146
+priv const VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK: u32 = 148
+priv const VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK: u32 = 152
+priv const VK_FORMAT_EAC_R11_UNORM_BLOCK: u32 = 153
+priv const VK_FORMAT_EAC_R11_SNORM_BLOCK: u32 = 154
+priv const VK_FORMAT_EAC_R11G11_UNORM_BLOCK: u32 = 155
+priv const VK_FORMAT_EAC_R11G11_SNORM_BLOCK: u32 = 156
+priv const VK_FORMAT_ASTC_4x4_UNORM_BLOCK: u32 = 157
+priv const VK_FORMAT_ASTC_4x4_SRGB_BLOCK: u32 = 158
+priv const VK_FORMAT_ASTC_6x6_UNORM_BLOCK: u32 = 165
+priv const VK_FORMAT_ASTC_6x6_SRGB_BLOCK: u32 = 166
+priv const VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT: u32 = 1000066000
+priv const VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK_EXT: u32 = 1000066004
+priv const VK_FORMAT_PVRTC1_2BPP_UNORM_BLOCK_IMG: u32 = 1000054000
+priv const VK_FORMAT_PVRTC1_2BPP_SRGB_BLOCK_IMG: u32 = 1000054004
+priv const VK_FORMAT_PVRTC1_4BPP_UNORM_BLOCK_IMG: u32 = 1000054001
+priv const VK_FORMAT_PVRTC1_4BPP_SRGB_BLOCK_IMG: u32 = 1000054005
+
+// What the decoder reads of a KTX 2.0 file, with every span already checked against the bytes.
+priv struct KTX2Container {
+    vkFormat: u32 = 0
+    typeSize: u32 = 0
+    pixelWidth: u32 = 0
+    pixelHeight: u32 = 0
+    pixelDepth: u32 = 0
+    layerCount: u32 = 0
+    faceCount: u32 = 0
+    levelCount: u32 = 0
+    supercompression: u32 = 0
+    dfdLength: u64 = 0
+    dfdFlags: u32 = 0
+    dfdChan0: u32 = 0
+    sgdOffset: u64 = 0
+    sgdLength: u64 = 0
+    colorModel: u32 = 0
+    colorPrimaries: u32 = 0
+    transferFunction: u32 = 0
+    levelOffset: Vec<u64> = Vec.new()
+    levelLength: Vec<u64> = Vec.new()
+    levelUncompressed: Vec<u64> = Vec.new()
+}
+
+priv fn inRange(offset: u64, length: u64, total: u64) -> bool {
+    offset <= total && length <= total - offset
+}
+
+priv fn readKTX2(data: [u8]) -> KTX2Container fails { LoadError } {
+    if data.len < 12 { fail ktx2Error("Missing KTX 2.0 identifier.") }
+    for i: u64 in 0..12 { if data[i] != KTX2_ID[i] { fail ktx2Error("Missing KTX 2.0 identifier.") } }
+    if data.len < 80 { fail ktx2Error("The header is too short.") }
+    let c = KTX2Container {}
+    c.vkFormat = std.bytes.load_u32_le(data, 12)
+    c.typeSize = std.bytes.load_u32_le(data, 16)
+    c.pixelWidth = std.bytes.load_u32_le(data, 20)
+    c.pixelHeight = std.bytes.load_u32_le(data, 24)
+    c.pixelDepth = std.bytes.load_u32_le(data, 28)
+    c.layerCount = std.bytes.load_u32_le(data, 32)
+    c.faceCount = std.bytes.load_u32_le(data, 36)
+    c.levelCount = std.bytes.load_u32_le(data, 40)
+    c.supercompression = std.bytes.load_u32_le(data, 44)
+    let dfdOffset = std.bytes.load_u32_le(data, 48).to_u64()
+    let dfdLength = std.bytes.load_u32_le(data, 52).to_u64()
+    let kvdOffset = std.bytes.load_u32_le(data, 56).to_u64()
+    let kvdLength = std.bytes.load_u32_le(data, 60).to_u64()
+    let sgdOffset = std.bytes.load_u64_le(data, 64)
+    let sgdLength = std.bytes.load_u64_le(data, 72)
+
+    // The level index has one entry for each level, and one when levelCount is 0 (runtime mipmaps).
+    let levels = std.num.max(c.levelCount.to_u64(), 1u64)
+    if levels > 64 && c.levelCount != 0 { fail ktx2Error("Too many mip levels.") }
+    if !inRange(80u64, levels * 24u64, data.len) { fail ktx2Error("The level index is past the end of the file.") }
+    for i: u64 in 0..levels {
+        let at = 80u64 + i * 24u64
+        let offset = std.bytes.load_u64_le(data, at)
+        let length = std.bytes.load_u64_le(data, at + 8u64)
+        let uncompressed = std.bytes.load_u64_le(data, at + 16u64)
+        if !inRange(offset, length, data.len) { fail ktx2Error("A mip level is past the end of the file.") }
+        c.levelOffset.push(offset)
+        c.levelLength.push(length)
+        c.levelUncompressed.push(uncompressed)
+    }
+
+    // Data format descriptor: the basic block of 24 bytes and its samples.
+    if dfdLength < 28u64 || !inRange(dfdOffset, dfdLength, data.len) { fail ktx2Error("The data format descriptor is past the end of the file.") }
+    let blockSize = std.bytes.load_u16_le(data, dfdOffset + 10u64).to_u64()
+    if blockSize < 24u64 || (blockSize - 24u64) % 16u64 != 0u64 || blockSize > dfdLength - 4u64 {
+        fail ktx2Error("The data format descriptor is malformed.")
+    }
+    c.dfdLength = dfdLength
+    c.colorModel = data[dfdOffset + 12u64].to_u32()
+    c.colorPrimaries = data[dfdOffset + 13u64].to_u32()
+    c.transferFunction = data[dfdOffset + 14u64].to_u32()
+    c.dfdFlags = data[dfdOffset + 15u64].to_u32()
+    if dfdLength >= 32u64 { c.dfdChan0 = (data[dfdOffset + 31u64] & 15u8).to_u32() }
+
+    if kvdLength != 0 && !inRange(kvdOffset, kvdLength, data.len) { fail ktx2Error("The key and value data is past the end of the file.") }
+    if sgdLength != 0 && !inRange(sgdOffset, sgdLength, data.len) { fail ktx2Error("The supercompression global data is past the end of the file.") }
+    c.sgdOffset = sgdOffset
+    c.sgdLength = sgdLength
+    if c.faceCount > 6u32 { fail ktx2Error("Too many faces.") }
+    c
+}
+
+// ---------- the formats of r188 KTX2Loader ----------
+
+// r188 FORMAT_MAP: the three texture format of a vkFormat.
+priv fn ktx2Format(vk: u32) -> Option<u32> {
+    if vk == VK_FORMAT_R32G32B32A32_SFLOAT || vk == VK_FORMAT_R16G16B16A16_SFLOAT || vk == VK_FORMAT_R16G16B16A16_UNORM ||
+        vk == VK_FORMAT_R8G8B8A8_SRGB || vk == VK_FORMAT_R8G8B8A8_UNORM { return .Some(RGBAFormat) }
+    if vk == VK_FORMAT_R32G32_SFLOAT || vk == VK_FORMAT_R16G16_SFLOAT || vk == VK_FORMAT_R8G8_SRGB || vk == VK_FORMAT_R8G8_UNORM { return .Some(RGFormat) }
+    if vk == VK_FORMAT_R32_SFLOAT || vk == VK_FORMAT_R16_SFLOAT || vk == VK_FORMAT_R8_SRGB || vk == VK_FORMAT_R8_UNORM { return .Some(RedFormat) }
+    if vk == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 || vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 { return .Some(RGBFormat) }
+    if vk == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK { return .Some(RGBA_ETC2_EAC_Format) }
+    if vk == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK { return .Some(RGB_ETC2_Format) }
+    if vk == VK_FORMAT_EAC_R11_UNORM_BLOCK { return .Some(R11_EAC_Format) }
+    if vk == VK_FORMAT_EAC_R11_SNORM_BLOCK { return .Some(SIGNED_R11_EAC_Format) }
+    if vk == VK_FORMAT_EAC_R11G11_UNORM_BLOCK { return .Some(RG11_EAC_Format) }
+    if vk == VK_FORMAT_EAC_R11G11_SNORM_BLOCK { return .Some(SIGNED_RG11_EAC_Format) }
+    if vk == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT || vk == VK_FORMAT_ASTC_4x4_SRGB_BLOCK || vk == VK_FORMAT_ASTC_4x4_UNORM_BLOCK { return .Some(RGBA_ASTC_4x4_Format) }
+    if vk == VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK_EXT || vk == VK_FORMAT_ASTC_6x6_SRGB_BLOCK || vk == VK_FORMAT_ASTC_6x6_UNORM_BLOCK { return .Some(RGBA_ASTC_6x6_Format) }
+    if vk == VK_FORMAT_BC1_RGBA_SRGB_BLOCK || vk == VK_FORMAT_BC1_RGBA_UNORM_BLOCK { return .Some(RGBA_S3TC_DXT1_Format) }
+    if vk == VK_FORMAT_BC1_RGB_SRGB_BLOCK || vk == VK_FORMAT_BC1_RGB_UNORM_BLOCK { return .Some(RGB_S3TC_DXT1_Format) }
+    if vk == VK_FORMAT_BC3_SRGB_BLOCK || vk == VK_FORMAT_BC3_UNORM_BLOCK { return .Some(RGBA_S3TC_DXT5_Format) }
+    if vk == VK_FORMAT_BC4_SNORM_BLOCK { return .Some(SIGNED_RED_RGTC1_Format) }
+    if vk == VK_FORMAT_BC4_UNORM_BLOCK { return .Some(RED_RGTC1_Format) }
+    if vk == VK_FORMAT_BC5_SNORM_BLOCK { return .Some(SIGNED_RED_GREEN_RGTC2_Format) }
+    if vk == VK_FORMAT_BC5_UNORM_BLOCK { return .Some(RED_GREEN_RGTC2_Format) }
+    if vk == VK_FORMAT_BC7_SRGB_BLOCK || vk == VK_FORMAT_BC7_UNORM_BLOCK { return .Some(RGBA_BPTC_Format) }
+    if vk == VK_FORMAT_PVRTC1_4BPP_SRGB_BLOCK_IMG || vk == VK_FORMAT_PVRTC1_4BPP_UNORM_BLOCK_IMG { return .Some(RGBA_PVRTC_4BPPV1_Format) }
+    if vk == VK_FORMAT_PVRTC1_2BPP_SRGB_BLOCK_IMG || vk == VK_FORMAT_PVRTC1_2BPP_UNORM_BLOCK_IMG { return .Some(RGBA_PVRTC_2BPPV1_Format) }
+    .None
+}
+
+// r188 TYPE_MAP: the three texel type of a vkFormat.
+priv fn ktx2Type(vk: u32) -> Option<u32> {
+    if vk == VK_FORMAT_R32G32B32A32_SFLOAT || vk == VK_FORMAT_R32G32_SFLOAT || vk == VK_FORMAT_R32_SFLOAT { return .Some(FloatType) }
+    if vk == VK_FORMAT_R16G16B16A16_SFLOAT || vk == VK_FORMAT_R16G16_SFLOAT || vk == VK_FORMAT_R16_SFLOAT { return .Some(HalfFloatType) }
+    if vk == VK_FORMAT_R16G16B16A16_UNORM { return .Some(UnsignedShortType) }
+    if vk == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 { return .Some(UnsignedInt5999Type) }
+    if vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 { return .Some(UnsignedInt101111Type) }
+    if vk == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT || vk == VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK_EXT { return .Some(HalfFloatType) }
+    if ktx2Format(vk) is .Some(_) {
+        if vk == VK_FORMAT_UNDEFINED { return .None }
+        return .Some(UnsignedByteType)
+    }
+    .None
+}
+
+priv fn ktx2ColorSpace(c: KTX2Container) -> str {
+    if c.colorPrimaries == KHR_DF_PRIMARIES_BT709 {
+        if c.transferFunction == KHR_DF_TRANSFER_SRGB { return SRGBColorSpace }
+        return LinearSRGBColorSpace
+    }
+    if c.colorPrimaries == KHR_DF_PRIMARIES_DISPLAYP3 {
+        if c.transferFunction == KHR_DF_TRANSFER_SRGB { return "display-p3" }
+        return "display-p3-linear"
+    }
+    NoColorSpace
+}
+
+// max(1, value >> level). The shift of a value by 32 or more bits is not a shift of the dimension.
+priv fn levelSize(value: u32, level: u64) -> u32 {
+    if level >= 32u64 { return 1u32 }
+    std.num.max(value >> level.to_u32(), 1u32)
+}
+
+priv fn isUncompressedFormat(format: u32) -> bool {
+    format == RGBAFormat || format == RGBFormat || format == RGFormat || format == RedFormat
+}
+
+priv fn rawLevelBytes(c: KTX2Container, data: [u8], i: u64) -> Vec<u8> fails { LoadError } {
+    let off = c.levelOffset[i]
+    let len = c.levelLength[i]
+    if c.supercompression == 2u32 {
+        let expected = c.levelUncompressed[i]
+        if expected == 0u64 || expected > 536870912u64 { fail ktx2Error("Invalid uncompressed level length.") }
+        if len == 0u64 { fail ktx2Error("Empty Zstandard level.") }
+        let res: Result<Vec<u8>, std.compress.zstd.Error> = try { .Ok(std.compress.zstd.decompress(data[off..off + len], expected)?) } catch { e => .Err(e) }
+        match res {
+            .Ok(out) => {
+                if out.len() != expected { fail ktx2Error("Zstandard level length mismatch.") }
+                return out
+            }
+            .Err(e) => { let _ = e; fail ktx2Error("Zstandard decompression failed.") }
+        }
+    }
+    let out = Vec.with_capacity<u8>(len)
+    if len > 0u64 { out.push_bytes(data[off..off + len]) }
+    out
+}
+
+// The whole decode of r188 KTX2Loader._createTexture for the files that need no Basis transcoder.
+pub fn Loader.decode(l: Loader, data: [u8]) -> Texture fails { LoadError } {
+    let config = ktx2State(l).edit { s => s.workerConfig }
+    let c = readKTX2(data)?
+    // r188 Basis UASTC HDR is a subset of ASTC; it needs the transcoder unless the device supports ASTC HDR.
+    let basisHDR = c.vkFormat == VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK_EXT && c.colorModel == 0xA7u32
+    let hdrSupported = if config is .Some(v) { v.astcHDRSupported } else { false }
+    if c.vkFormat == VK_FORMAT_UNDEFINED || (basisHDR && !hdrSupported) {
+        return basisDecodeKTX2(c, data, config)?
+    }
+    if c.supercompression != KHR_SUPERCOMPRESSION_NONE && c.supercompression != 2u32 {
+        fail ktx2Error("Unsupported supercompressionScheme.")
+    }
+    let format = ktx2Format(c.vkFormat) ?? fail ktx2Error("Unsupported vkFormat: ".concat(std.text.show(c.vkFormat)))
+    let texelType = ktx2Type(c.vkFormat) ?? fail ktx2Error("Unsupported vkFormat: ".concat(std.text.show(c.vkFormat)))
+    let levels = c.levelOffset.len()
+    let useMipmaps = c.levelCount == 0 || levels > 1u64
+    let colorSpace = ktx2ColorSpace(c)
+    let texture = if isUncompressedFormat(format) {
+        let mips: Vec<Mipmap> = Vec.with_capacity<Mipmap>(levels)
+        for i: u64 in 0..levels {
+            let w = levelSize(c.pixelWidth, i)
+            let h = levelSize(c.pixelHeight, i)
+            let lvl = rawLevelBytes(c, data, i)?
+            mips.push(Mipmap { data: loaderImage(lvl.view_of(), w, h), width: w, height: h })
+        }
+        let first = rawLevelBytes(c, data, 0u64)?
+        let t = if c.pixelDepth == 0u32 {
+            DataTexture.new(.Some(first.view_of()), c.pixelWidth, c.pixelHeight, format, texelType)
+        } else {
+            Data3DTexture.new(.Some(first.view_of()), c.pixelWidth, c.pixelHeight, c.pixelDepth)
+        }
+        t.setMipmaps(mips)
+        t.setMinFilter(if useMipmaps { NearestMipmapNearestFilter } else { NearestFilter })
+        t.setMagFilter(NearestFilter)
+        t.setGenerateMipmaps(c.levelCount == 0)
+        t.setNormalized(c.vkFormat == VK_FORMAT_R16G16B16A16_UNORM)
+        t
+    } else {
+        if c.pixelDepth > 0u32 { fail ktx2Error("Unsupported pixelDepth.") }
+        let t = if c.faceCount == 6u32 {
+            // The six faces of one level sit next to each other in its bytes.
+            let first = rawLevelBytes(c, data, 0u64)?
+            let faceLength = first.len() / 6u64
+            let faces = loaderImage(first.view_of()[0u64..faceLength * 6u64], c.pixelWidth, c.pixelHeight, 6u32)
+            let cube = CompressedCubeTexture.new(faces, format, texelType)
+            if levels > 1u64 {
+                let mips: Vec<Mipmap> = Vec.with_capacity<Mipmap>(levels - 1u64)
+                for i: u64 in 1u64..levels {
+                    let w = levelSize(c.pixelWidth, i)
+                    let h = levelSize(c.pixelHeight, i)
+                    let lvl = rawLevelBytes(c, data, i)?
+                    mips.push(Mipmap { data: loaderImage(lvl.view_of(), w, h, 6u32), width: w, height: h })
+                }
+                cube.setMipmaps(mips)
+            }
+            cube
+        } else {
+            let mips: Vec<Mipmap> = Vec.with_capacity<Mipmap>(levels)
+            for i: u64 in 0..levels {
+                let w = levelSize(c.pixelWidth, i)
+                let h = levelSize(c.pixelHeight, i)
+                let lvl = rawLevelBytes(c, data, i)?
+                mips.push(Mipmap { data: loaderImage(lvl.view_of(), w, h), width: w, height: h })
+            }
+            CompressedTexture.new(mips, c.pixelWidth, c.pixelHeight, format, texelType)
+        }
+        t.setMinFilter(if useMipmaps { LinearMipmapLinearFilter } else { LinearFilter })
+        t.setMagFilter(LinearFilter)
+        t
+    }
+    texture.setType(texelType)
+    texture.setFormat(format)
+    texture.setColorSpace(colorSpace)
+    texture.setNeedsUpdate(true)
+    texture
+}

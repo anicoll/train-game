@@ -1,0 +1,915 @@
+// Port of the three r188 helpers on lines and meshes. See LICENSE-three. PRD-023 part b.
+namespace three
+
+// Helpers keep the few object handles and values they need in a raw record of words, so a
+// property returns a live ColorRef and the record goes away with the node.
+// A grid or axes: only dispose() needs its record.
+priv const HK_LINES: u32 = 1
+priv const HK_ARROW: u32 = 4
+priv const HK_BOX3: u32 = 5
+priv const HK_BOX: u32 = 6
+priv const HK_CAMERA: u32 = 7
+priv const HK_DIRECTIONAL: u32 = 8
+priv const HK_PLANE: u32 = 10
+priv const HK_POINT: u32 = 11
+priv const HK_HEMISPHERE: u32 = 12
+priv const HK_SPOT: u32 = 13
+priv const HK_SKELETON: u32 = 14
+// PRD-017 part b: the TransformControls root, gizmo and plane.
+priv const HK_TC_ROOT: u32 = 15
+priv const HK_TC_GIZMO: u32 = 16
+priv const HK_TC_PLANE: u32 = 17
+priv const HK_RECT: u32 = 18
+
+priv const H_KIND: u64 = 0
+priv const H_LIGHT: u64 = 16
+priv const H_COLOR: u64 = 32
+priv const H_HAS_COLOR: u64 = 56
+priv const H_LINE: u64 = 64
+priv const H_CONE: u64 = 80
+priv const H_LINE_PLANE: u64 = 96
+priv const H_TARGET_LINE: u64 = 112
+priv const H_OBJECT: u64 = 128
+priv const H_CAMERA: u64 = 144
+priv const H_BOX: u64 = 160
+priv const H_PLANE: u64 = 208
+priv const H_SIZE: u64 = 240
+priv const H_ROOT: u64 = 256
+priv const H_HAS_OBJECT: u64 = 272
+// The bones of a SkeletonHelper: a Vec in a Ref, or 0.
+priv const H_BONES: u64 = 280
+// The cell of a TransformControls node: its controls cell for the root, its data cell for the gizmo and plane.
+priv const H_TC: u64 = 288
+priv const H_WORDS: u64 = 37
+
+// An omitted optional color in r188. Tools/lower turns the color forms into ColorInput.
+priv const COLOR_OMITTED: ColorInput = .Hex { value: 0x1000000 }
+priv fn colorGiven(input: ColorInput) -> bool {
+    match input { .Hex { value } => value != 0x1000000, _ => true }
+}
+fn colorValue(input: ColorInput) -> Color {
+    match input {
+        .Hex { value } => { let c = Color {}; let _ = c.setHex(value); c }
+        .Style { value } => { let c = Color {}; let _ = c.setStyle(value); c }
+        .Value { color } => color
+    }
+}
+
+priv fn helperAttach(o: Object3D, kind: u32) -> u64 {
+    let at = std.web.cells<u64>(H_WORDS)
+    for i: u64 in 0..H_WORDS { put64(at+i*8, 0) }
+    put64(at+H_KIND, kind.to_u64())
+    std.web.store<f64>(at+H_SIZE, 1.0)
+    extra(o).edit { e => e.helper = at }
+    setState(o, HELPER, true)
+    put64(nodeStore()+HELPERS, get64(nodeStore()+HELPERS)+1)
+    at
+}
+priv fn helperOpen(kind: u32) -> Object3D {
+    let o = openNode(HELPER)
+    let _ = helperAttach(o, kind)
+    o
+}
+priv fn hdata(o: Object3D) -> u64 {
+    if !hasState(o, HELPER) { std.web.stale() }
+    extra(o).edit { e => e.helper }
+}
+priv fn hkind(o: Object3D) -> u32 {
+    if !hasState(o, HELPER) { return 0 }
+    let h = extra(o).edit { e => e.helper }
+    if h == 0 { return 0 }
+    get64(h+H_KIND).to_u32()
+}
+priv fn hget(h: u64, offset: u64) -> Object3D { std.web.load<Object3D>(h+offset) }
+priv fn hput(h: u64, offset: u64, value: Object3D) { std.web.store<Object3D>(h+offset, value) }
+priv fn hcolor(h: u64) -> ColorRef { ColorRef { at: h+H_COLOR, node: .None } }
+priv fn hsetColor(h: u64, input: ColorInput) {
+    hcolor(h).put(colorValue(input))
+    put64(h+H_HAS_COLOR, 1)
+}
+priv fn helperDrop(at: u64) {
+    if get64(at+H_BONES) != 0 { std.web.Ref.from_id<Vec<Object3D>>(get64(at+H_BONES)).free() }
+    if get64(at+H_KIND) == HK_CAMERA.to_u64() && get64(at+H_LINE) != 0 { std.web.Ref.from_id<Map<str, Vec<u32>>>(get64(at+H_LINE)).free() }
+    if get64(at+H_KIND).to_u32() == HK_PROBE_GRID { releaseProbeGridHelper(get64(at+H_OBJECT)) }
+    if get64(at+H_KIND).to_u32() != HK_TC_ROOT {
+        if get64(at+H_TC) != 0 { std.web.drop(get64(at+H_TC)) }
+    }
+    std.web.drop(at)
+    put64(nodeStore()+HELPERS, get64(nodeStore()+HELPERS)-1)
+}
+// r188 disposes the geometries and the materials that a helper made. The helper also ends the nodes that it made for them.
+priv fn helperEnd(o: Object3D) {
+    if hkind(o) == HK_TC_ROOT { tcRootDispose(o); return }
+    if hasState(o, MESH | LINE) { drawableEnd(o) }
+    let i = childCount(o)
+    while i > 0 {
+        i -= 1
+        let part = childAt(o, i)
+        if hasState(part, MESH | LINE) { drawableEnd(part); part.dispose() }
+    }
+}
+priv fn drawableEnd(o: Object3D) {
+    if geometryLive(o.geometry()) { o.geometry().dispose() }
+    o.material().dispose()
+}
+
+priv fn attr3(move values: Vec<f32>, itemSize: f64) -> BufferAttribute {
+    Float32BufferAttribute.new(values, itemSize, false)
+}
+priv fn push3(mut out: Vec<f32>, x: f64, y: f64, z: f64) {
+    out.push(x.to_f32()); out.push(y.to_f32()); out.push(z.to_f32())
+}
+priv fn pushColor(mut out: Vec<f32>, c: Color) {
+    out.push(c.r.to_f32()); out.push(c.g.to_f32()); out.push(c.b.to_f32())
+}
+
+// ---------- GridHelper, PolarGridHelper and AxesHelper ----------
+pub fn GridHelper.new(size: f64 = 10.0, divisions: f64 = 10.0, color1: ColorInput = .Hex { value: 0x444444 }, color2: ColorInput = .Hex { value: 0x888888 }) -> Object3D {
+    let c1 = colorValue(color1)
+    let c2 = colorValue(color2)
+    let center = divisions / 2.0
+    let step = size / divisions
+    let halfSize = size / 2.0
+    let vertices: Vec<f32> = Vec.new()
+    let colors: Vec<f32> = Vec.new()
+    let i: u64 = 0
+    let k = -halfSize
+    while i.to_f64() <= divisions {
+        push3(mut vertices, -halfSize, 0.0, k)
+        push3(mut vertices, halfSize, 0.0, k)
+        push3(mut vertices, k, 0.0, -halfSize)
+        push3(mut vertices, k, 0.0, halfSize)
+        let color = if i.to_f64() == center { c1 } else { c2 }
+        for _j: u64 in 0..4 { pushColor(mut colors, color) }
+        i += 1
+        k += step
+    }
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(vertices, 3.0))
+    let _ = geometry.setAttribute("color", attr3(colors, 3.0))
+    let material = LineBasicMaterial.new(.{ vertexColors: .Some(true), toneMapped: .Some(false) })
+    let grid = LineSegments.new(geometry, .Some(material))
+    grid.setType("GridHelper")
+    let _ = helperAttach(grid, HK_LINES)
+    grid
+}
+pub fn PolarGridHelper.new(radius: f64 = 10.0, sectors: f64 = 16.0, rings: f64 = 8.0, divisions: f64 = 64.0, color1: ColorInput = .Hex { value: 0x444444 }, color2: ColorInput = .Hex { value: 0x888888 }) -> Object3D {
+    let c1 = colorValue(color1)
+    let c2 = colorValue(color2)
+    let vertices: Vec<f32> = Vec.new()
+    let colors: Vec<f32> = Vec.new()
+    if sectors > 1.0 {
+        let i: u64 = 0
+        while i.to_f64() < sectors {
+            let v = i.to_f64() / sectors * 6.283185307179586
+            let x = std.f64.sin(v) * radius
+            let z = std.f64.cos(v) * radius
+            push3(mut vertices, 0.0, 0.0, 0.0)
+            push3(mut vertices, x, 0.0, z)
+            let color = if i & 1 != 0 { c1 } else { c2 }
+            pushColor(mut colors, color)
+            pushColor(mut colors, color)
+            i += 1
+        }
+    }
+    let i: u64 = 0
+    while i.to_f64() < rings {
+        let color = if i & 1 != 0 { c1 } else { c2 }
+        let r = radius - (radius / rings * i.to_f64())
+        let j: u64 = 0
+        while j.to_f64() < divisions {
+            let v = j.to_f64() / divisions * 6.283185307179586
+            let x = std.f64.sin(v) * r
+            let z = std.f64.cos(v) * r
+            push3(mut vertices, x, 0.0, z)
+            pushColor(mut colors, color)
+            let v2 = (j+1).to_f64() / divisions * 6.283185307179586
+            let x2 = std.f64.sin(v2) * r
+            let z2 = std.f64.cos(v2) * r
+            push3(mut vertices, x2, 0.0, z2)
+            pushColor(mut colors, color)
+            j += 1
+        }
+        i += 1
+    }
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(vertices, 3.0))
+    let _ = geometry.setAttribute("color", attr3(colors, 3.0))
+    let material = LineBasicMaterial.new(.{ vertexColors: .Some(true), toneMapped: .Some(false) })
+    let grid = LineSegments.new(geometry, .Some(material))
+    grid.setType("PolarGridHelper")
+    let _ = helperAttach(grid, HK_LINES)
+    grid
+}
+pub fn AxesHelper.new(size: f64 = 1.0) -> Object3D {
+    let positions: Vec<f32> = Vec.new()
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, size, 0.0, 0.0)
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, 0.0, size, 0.0)
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, 0.0, 0.0, size)
+    let colors: Vec<f32> = [1.0f32, 0.0, 0.0, 1.0, 0.6000000238418579, 0.0,
+        0.0, 1.0, 0.0, 0.6000000238418579, 1.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.6000000238418579, 1.0]
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    let _ = geometry.setAttribute("color", attr3(colors, 3.0))
+    let material = LineBasicMaterial.new(.{ vertexColors: .Some(true), toneMapped: .Some(false) })
+    let axes = LineSegments.new(geometry, .Some(material))
+    axes.setType("AxesHelper")
+    let _ = helperAttach(axes, HK_LINES)
+    axes
+}
+priv fn axesSetColors(helper: Object3D, xAxisColor: ColorInput, yAxisColor: ColorInput, zAxisColor: ColorInput) -> Object3D {
+    let geometry = helper.geometry()
+    let color = geometry.getAttribute("color") ?? return helper
+    let c = colorValue(xAxisColor)
+    let _ = color.setXYZ(0.0, c.r, c.g, c.b); let _ = color.setXYZ(1.0, c.r, c.g, c.b)
+    let c = colorValue(yAxisColor)
+    let _ = color.setXYZ(2.0, c.r, c.g, c.b); let _ = color.setXYZ(3.0, c.r, c.g, c.b)
+    let c = colorValue(zAxisColor)
+    let _ = color.setXYZ(4.0, c.r, c.g, c.b); let _ = color.setXYZ(5.0, c.r, c.g, c.b)
+    let _ = color.setNeedsUpdate(true)
+    helper
+}
+
+// ---------- ArrowHelper ----------
+pub fn ArrowHelper.new(dir: Vector3 = Vector3.new(0.0, 0.0, 1.0), origin: Vector3 = Vector3.new(0.0, 0.0, 0.0), length: f64 = 1.0, color: ColorInput = .Hex { value: 0xffff00 }, headLength: f64 = std.f64.NAN, headWidth: f64 = std.f64.NAN) -> Object3D {
+    let helper = helperOpen(HK_ARROW)
+    helper.setType("ArrowHelper")
+    helper.position().put(origin)
+    let lineGeometry = BufferGeometry.new()
+    let positions: Vec<f32> = [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let _ = lineGeometry.setAttribute("position", attr3(positions, 3.0))
+    let line = Line.new(lineGeometry, .Some(LineBasicMaterial.new(.{ color: .Some(color.clone()), toneMapped: .Some(false) })))
+    line.setMatrixAutoUpdate(false)
+    helper.add(line)
+    let coneGeometry = ConeGeometry.new(0.5, 1.0, 5.0, 1.0)
+    let _ = coneGeometry.translate(0.0, -0.5, 0.0)
+    let cone = Mesh.new(coneGeometry, .Some(MeshBasicMaterial.new(.{ color: .Some(color.clone()), toneMapped: .Some(false) })))
+    cone.setMatrixAutoUpdate(false)
+    helper.add(cone)
+    let h = hdata(helper)
+    hput(h, H_LINE, line)
+    hput(h, H_CONE, cone)
+    arrowDirection(helper, dir)
+    let hl = if headLength.is_nan() { length * 0.2 } else { headLength }
+    let hw = if headWidth.is_nan() { hl * 0.2 } else { headWidth }
+    ArrowHelper.setLength(helper, length, hl, hw)
+    helper
+}
+priv fn arrowDirection(helper: Object3D, dir: Vector3) {
+    let q = Quaternion {}
+    if dir.y > 0.99999 { let _ = q.set(0.0, 0.0, 0.0, 1.0) }
+    else if dir.y < -0.99999 { let _ = q.set(1.0, 0.0, 0.0, 0.0) }
+    else {
+        let axis = Vector3.new(dir.z, 0.0, -dir.x)
+        let _ = axis.normalize()
+        let radians = std.f64.acos(dir.y)
+        let _ = q.setFromAxisAngle(axis, radians)
+    }
+    helper.quaternion().put(q)
+}
+pub fn ArrowHelper.setDirection(helper: Object3D, dir: Vector3) { arrowDirection(helper, dir) }
+pub fn ArrowHelper.setLength(helper: Object3D, length: f64, headLength: f64 = std.f64.NAN, headWidth: f64 = std.f64.NAN) {
+    let hl = if headLength.is_nan() { length * 0.2 } else { headLength }
+    let hw = if headWidth.is_nan() { hl * 0.2 } else { headWidth }
+    let h = hdata(helper)
+    let line = hget(h, H_LINE)
+    let cone = hget(h, H_CONE)
+    let _ = line.scale().set(1.0, std.f64.max(0.0001, length - hl), 1.0)
+    line.updateMatrix()
+    let _ = cone.scale().set(hw, hl, hw)
+    cone.position().setY(length)
+    cone.updateMatrix()
+}
+pub fn ArrowHelper.setColor(helper: Object3D, color: ColorInput) {
+    let h = hdata(helper)
+    let line = hget(h, H_LINE)
+    let cone = hget(h, H_CONE)
+    line.material().color().setInput(color)
+    cone.material().color().setInput(color)
+}
+pub fn Object3D.setDirection(helper: Object3D, dir: Vector3) { ArrowHelper.setDirection(helper, dir) }
+pub fn Object3D.setLength(helper: Object3D, length: f64, headLength: f64 = std.f64.NAN, headWidth: f64 = std.f64.NAN) { ArrowHelper.setLength(helper, length, headLength, headWidth) }
+pub fn Object3D.line(helper: Object3D) -> Object3D { hget(hdata(helper), H_LINE) }
+pub fn Object3D.setLine(helper: Object3D, value: Object3D) { hput(hdata(helper), H_LINE, value) }
+pub fn Object3D.cone(helper: Object3D) -> Object3D { hget(hdata(helper), H_CONE) }
+pub fn Object3D.setCone(helper: Object3D, value: Object3D) { hput(hdata(helper), H_CONE, value) }
+
+// ---------- Box3Helper ----------
+pub fn Box3Helper.new(box: Box3, color: ColorInput = .Hex { value: 0xffff00 }) -> Object3D {
+    let indices: Vec<u32> = [0u32, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7]
+    let positions: Vec<f32> = [1.0f32, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+        1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0]
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setIndex(move indices)
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    let helper = LineSegments.new(geometry, .Some(LineBasicMaterial.new(.{ color: .Some(color.clone()), toneMapped: .Some(false) })))
+    helper.setType("Box3Helper")
+    let h = helperAttach(helper, HK_BOX3)
+    std.web.store<Box3>(h+H_BOX, box)
+    geometry.computeBoundingSphere()
+    helper
+}
+pub fn Box3Helper.box(helper: Object3D) -> Box3 { std.web.load<Box3>(hdata(helper)+H_BOX) }
+pub fn Object3D.box(helper: Object3D) -> Box3 { Box3Helper.box(helper) }
+pub fn Object3D.setBox(helper: Object3D, box: Box3) { std.web.store<Box3>(hdata(helper)+H_BOX, box) }
+
+// ---------- BoxHelper ----------
+pub fn BoxHelper.new(object: Option<Object3D> = .None, color: ColorInput = .Hex { value: 0xffff00 }) -> Object3D {
+    let indices: Vec<u32> = [0u32, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7]
+    let positions: Vec<f32> = Vec.with_capacity<f32>(24)
+    for _i: u64 in 0..8 { push3(mut positions, 0.0, 0.0, 0.0) }
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setIndex(move indices)
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    let helper = LineSegments.new(geometry, .Some(LineBasicMaterial.new(.{ color: .Some(color.clone()), toneMapped: .Some(false) })))
+    helper.setType("BoxHelper")
+    let h = helperAttach(helper, HK_BOX)
+    if object is .Some(target) { hput(h, H_OBJECT, target); put64(h+H_HAS_OBJECT, 1) }
+    helper.setMatrixAutoUpdate(false)
+    boxHelperUpdate(helper)
+    helper
+}
+pub fn BoxHelper.object(helper: Object3D) -> Option<Object3D> {
+    let h = hdata(helper)
+    if get64(h+H_HAS_OBJECT) == 0 { .None } else { .Some(hget(h, H_OBJECT)) }
+}
+pub fn Object3D.object(helper: Object3D) -> Option<Object3D> { BoxHelper.object(helper) }
+pub fn Object3D.setObject(helper: Object3D, object: Option<Object3D>) {
+    let h = hdata(helper)
+    if object is .Some(target) { hput(h, H_OBJECT, target); put64(h+H_HAS_OBJECT, 1) }
+    else { put64(h+H_HAS_OBJECT, 0) }
+}
+priv fn boxHelperUpdate(helper: Object3D) {
+    let h = hdata(helper)
+    let box = Box3.new()
+    if get64(h+H_HAS_OBJECT) != 0 {
+        let object = hget(h, H_OBJECT)
+        let _ = box.setFromObject(object)
+    }
+    if box.isEmpty() { return }
+    let geometry = helper.geometry()
+    let position = geometry.getAttribute("position") ?? return
+    let min = box.min
+    let max = box.max
+    let coords: [f64; 24] = [max.x, max.y, max.z, min.x, max.y, max.z, min.x, min.y, max.z, max.x, min.y, max.z,
+        max.x, max.y, min.z, min.x, max.y, min.z, min.x, min.y, min.z, max.x, min.y, min.z]
+    for i: u64 in 0..8 {
+        let _ = position.setXYZ(i.to_f64(), coords[i*3], coords[i*3+1], coords[i*3+2])
+    }
+    let _ = position.setNeedsUpdate(true)
+    geometry.computeBoundingSphere()
+}
+pub fn BoxHelper.setFromObject(helper: Object3D, object: Object3D) -> Object3D {
+    let h = hdata(helper)
+    hput(h, H_OBJECT, object)
+    put64(h+H_HAS_OBJECT, 1)
+    boxHelperUpdate(helper)
+    helper
+}
+pub fn Object3D.setFromObject(helper: Object3D, object: Object3D) -> Object3D { BoxHelper.setFromObject(helper, object) }
+
+// ---------- CameraHelper ----------
+pub fn CameraHelper.new(camera: Object3D) -> Object3D {
+    let positions: Vec<f32> = Vec.with_capacity<f32>(150)
+    let colors: Vec<f32> = Vec.with_capacity<f32>(150)
+    for _i: u64 in 0..150 { positions.push(0.0f32); colors.push(0.0f32) }
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    let _ = geometry.setAttribute("color", attr3(colors, 3.0))
+    let material = LineBasicMaterial.new(.{ color: .Some(.Hex { value: 0xffffff }), vertexColors: .Some(true), toneMapped: .Some(false) })
+    let helper = LineSegments.new(geometry, .Some(material))
+    helper.setType("CameraHelper")
+    let h = helperAttach(helper, HK_CAMERA)
+    hput(h, H_CAMERA, camera)
+    if camera.isCamera() { camera.updateProjectionMatrix() }
+    helper.setMatrixAutoUpdate(false)
+    cameraHelperUpdate(helper)
+    let frustum = Color.fromSource(0xffaa00u32)
+    let cone = Color.fromSource(0xff0000u32)
+    let up = Color.fromSource(0x00aaffu32)
+    let target = Color.fromSource(0xffffffffu32)
+    let cross = Color.fromSource(0x333333u32)
+    cameraHelperSetColors(helper, .Value { color: frustum }, .Value { color: cone }, .Value { color: up }, .Value { color: target }, .Value { color: cross })
+    helper
+}
+pub fn Object3D.camera(object: Object3D) -> Object3D { if object.isQuadMesh() { quadMeshCamera() } else { hget(hdata(object), H_CAMERA) } }
+pub fn Object3D.setCamera(object: Object3D, value: Object3D) {
+    if object.isQuadMesh() { setQuadMeshCamera(value) } else { hput(hdata(object), H_CAMERA, value) }
+}
+priv fn cameraPointMapOf(helper: Object3D) -> Map<str, Vec<u32>> {
+    let h = hdata(helper)
+    if get64(h+H_LINE) != 0 { return std.web.Ref.from_id<Map<str, Vec<u32>>>(get64(h+H_LINE)).edit { m => m.clone() } }
+    cameraPointMap()
+}
+pub fn Object3D.pointMap(helper: Object3D) -> Map<str, Vec<u32>> { cameraPointMapOf(helper) }
+pub fn Object3D.setPointMap(helper: Object3D, value: Map<str, Vec<u32>>) {
+    let h = hdata(helper)
+    if get64(h+H_LINE) != 0 { std.web.Ref.from_id<Map<str, Vec<u32>>>(get64(h+H_LINE)).free() }
+    put64(h+H_LINE, std.web.Ref.new(value.clone()).id())
+}
+priv fn mapAdd(mut map: Map<str, Vec<u32>>, key: str, index: u32) {
+    let list = map.get_cloned(key) ?? Vec.new<u32>()
+    list.push(index)
+    map.insert(key.clone(), move list)
+}
+priv fn cameraPointMap() -> Map<str, Vec<u32>> {
+    let pairs: [[str; 2]; 25] = [["n1", "n2"], ["n2", "n4"], ["n4", "n3"], ["n3", "n1"],
+        ["f1", "f2"], ["f2", "f4"], ["f4", "f3"], ["f3", "f1"],
+        ["n1", "f1"], ["n2", "f2"], ["n3", "f3"], ["n4", "f4"],
+        ["p", "n1"], ["p", "n2"], ["p", "n3"], ["p", "n4"],
+        ["u1", "u2"], ["u2", "u3"], ["u3", "u1"],
+        ["c", "t"], ["p", "c"],
+        ["cn1", "cn2"], ["cn3", "cn4"], ["cf1", "cf2"], ["cf3", "cf4"]]
+    let map = Map.new<str, Vec<u32>>()
+    let index: u32 = 0
+    for pair in pairs {
+        mapAdd(mut map, pair[0], index); index += 1
+        mapAdd(mut map, pair[1], index); index += 1
+    }
+    map
+}
+priv fn cameraHelperSetColors(helper: Object3D, frustum: ColorInput, cone: ColorInput, up: ColorInput, target: ColorInput, cross: ColorInput) -> Object3D {
+    let geometry = helper.geometry()
+    let color = geometry.getAttribute("color") ?? return helper
+    let f = colorValue(frustum)
+    let c = colorValue(cone)
+    let u = colorValue(up)
+    let t = colorValue(target)
+    let x = colorValue(cross)
+    for i: u64 in 0..24 { let _ = color.setXYZ(i.to_f64(), f.r, f.g, f.b) }
+    for i: u64 in 24..32 { let _ = color.setXYZ(i.to_f64(), c.r, c.g, c.b) }
+    for i: u64 in 32..38 { let _ = color.setXYZ(i.to_f64(), u.r, u.g, u.b) }
+    for i: u64 in 38..40 { let _ = color.setXYZ(i.to_f64(), t.r, t.g, t.b) }
+    for i: u64 in 40..50 { let _ = color.setXYZ(i.to_f64(), x.r, x.g, x.b) }
+    let _ = color.setNeedsUpdate(true)
+    helper
+}
+pub fn Object3D.setColors(helper: Object3D, a: ColorInput = .Hex { value: 0 }, b: ColorInput = .Hex { value: 0 }, c: ColorInput = .Hex { value: 0 }, d: ColorInput = .Hex { value: 0 }, e: ColorInput = .Hex { value: 0 }) -> Object3D {
+    if helper.type() == "AxesHelper" { return axesSetColors(helper, a, b, c) }
+    if hkind(helper) == HK_SKELETON { return skeletonHelperSetColors(helper, a, b) }
+    if helper.type() == "CameraHelper" { return cameraHelperSetColors(helper, a, b, c, d, e) }
+    helper
+}
+priv fn cameraSetPoint(key: str, map: Map<str, Vec<u32>>, position: BufferAttribute, tmp: Object3D, x: f64, y: f64, z: f64) {
+    let v = Vector3.new(x, y, z)
+    let _ = v.unproject(tmp)
+    let indices = map.get_cloned(key) ?? return
+    for i: u64 in 0..indices.len() {
+        let _ = position.setXYZ(indices[i].to_f64(), v.x, v.y, v.z)
+    }
+}
+priv fn cameraHelperUpdate(helper: Object3D) {
+    let h = hdata(helper)
+    let camera = hget(h, H_CAMERA)
+    let tmp = Camera.new()
+    tmp.projectionMatrixInverse().put(camera.projectionMatrixInverse().get())
+    let w = 1.0
+    let hz = 1.0
+    let nearZ: f64 = if camera.reversedDepth() { 1.0 }
+        else if camera.coordinateSystem() == .Some(WebGLCoordinateSystem) { -1.0 }
+        else if camera.coordinateSystem() == .Some(WebGPUCoordinateSystem) { 0.0 } else { -1.0 }
+    let farZ: f64 = if camera.reversedDepth() { 0.0 } else { 1.0 }
+    let geometry = helper.geometry()
+    let position = geometry.getAttribute("position") ?? return
+    let map = cameraPointMap()
+    cameraSetPoint("c", map, position, tmp, 0.0, 0.0, nearZ)
+    cameraSetPoint("t", map, position, tmp, 0.0, 0.0, farZ)
+    cameraSetPoint("n1", map, position, tmp, -w, -hz, nearZ)
+    cameraSetPoint("n2", map, position, tmp, w, -hz, nearZ)
+    cameraSetPoint("n3", map, position, tmp, -w, hz, nearZ)
+    cameraSetPoint("n4", map, position, tmp, w, hz, nearZ)
+    cameraSetPoint("f1", map, position, tmp, -w, -hz, farZ)
+    cameraSetPoint("f2", map, position, tmp, w, -hz, farZ)
+    cameraSetPoint("f3", map, position, tmp, -w, hz, farZ)
+    cameraSetPoint("f4", map, position, tmp, w, hz, farZ)
+    cameraSetPoint("u1", map, position, tmp, w * 0.7, hz * 1.1, nearZ)
+    cameraSetPoint("u2", map, position, tmp, -w * 0.7, hz * 1.1, nearZ)
+    cameraSetPoint("u3", map, position, tmp, 0.0, hz * 2.0, nearZ)
+    cameraSetPoint("cf1", map, position, tmp, -w, 0.0, farZ)
+    cameraSetPoint("cf2", map, position, tmp, w, 0.0, farZ)
+    cameraSetPoint("cf3", map, position, tmp, 0.0, -hz, farZ)
+    cameraSetPoint("cf4", map, position, tmp, 0.0, hz, farZ)
+    cameraSetPoint("cn1", map, position, tmp, -w, 0.0, nearZ)
+    cameraSetPoint("cn2", map, position, tmp, w, 0.0, nearZ)
+    cameraSetPoint("cn3", map, position, tmp, 0.0, -hz, nearZ)
+    cameraSetPoint("cn4", map, position, tmp, 0.0, hz, nearZ)
+    let _ = position.setNeedsUpdate(true)
+}
+
+// ---------- DirectionalLightHelper ----------
+pub fn DirectionalLightHelper.new(light: Object3D, size: f64 = 1.0, color: ColorInput = COLOR_OMITTED) -> Object3D {
+    let helper = helperOpen(HK_DIRECTIONAL)
+    helper.setType("DirectionalLightHelper")
+    let h = hdata(helper)
+    hput(h, H_LIGHT, light)
+    if colorGiven(color) { hsetColor(h, color) }
+    helper.setMatrixAutoUpdate(false)
+    let positions: Vec<f32> = [-size.to_f32(), size.to_f32(), 0.0, size.to_f32(), size.to_f32(), 0.0,
+        size.to_f32(), -size.to_f32(), 0.0, -size.to_f32(), -size.to_f32(), 0.0, -size.to_f32(), size.to_f32(), 0.0]
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    let material = LineBasicMaterial.new(.{ fog: .Some(false), toneMapped: .Some(false) })
+    let lightPlane = Line.new(geometry, .Some(material))
+    helper.add(lightPlane)
+    let linePositions: Vec<f32> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let lineGeometry = BufferGeometry.new()
+    let _ = lineGeometry.setAttribute("position", attr3(linePositions, 3.0))
+    let targetLine = Line.new(lineGeometry, .Some(material))
+    helper.add(targetLine)
+    hput(h, H_LINE_PLANE, lightPlane)
+    hput(h, H_TARGET_LINE, targetLine)
+    directionalLightHelperUpdate(helper)
+    helper
+}
+pub fn Object3D.lightPlane(helper: Object3D) -> Object3D { hget(hdata(helper), H_LINE_PLANE) }
+pub fn Object3D.setLightPlane(helper: Object3D, value: Object3D) { hput(hdata(helper), H_LINE_PLANE, value) }
+pub fn Object3D.targetLine(helper: Object3D) -> Object3D { hget(hdata(helper), H_TARGET_LINE) }
+pub fn Object3D.setTargetLine(helper: Object3D, value: Object3D) { hput(hdata(helper), H_TARGET_LINE, value) }
+pub fn Object3D.light(helper: Object3D) -> Object3D { hget(hdata(helper), H_LIGHT) }
+pub fn Object3D.setLight(helper: Object3D, value: Object3D) { hput(hdata(helper), H_LIGHT, value) }
+priv fn directionalLightHelperUpdate(helper: Object3D) {
+    let h = hdata(helper)
+    let light = hget(h, H_LIGHT)
+    let target = light.target()
+    helper.setMatrixWorldNeedsUpdate(true)
+    let _ = light.updateWorldMatrix(true, false)
+    let _ = target.updateWorldMatrix(true, false)
+    let _ = helper.matrix().put(light.matrixWorld().get())
+    helper.setMatrixWorldNeedsUpdate(true)
+    let v1 = Vector3 {}
+    let _ = v1.setFromMatrixPosition(light.matrixWorld().get())
+    let v2 = Vector3 {}
+    let _ = v2.setFromMatrixPosition(target.matrixWorld().get())
+    let v3 = Vector3 {}
+    let _ = v3.subVectors(v2, v1)
+    let lightPlane = hget(h, H_LINE_PLANE)
+    let targetLine = hget(h, H_TARGET_LINE)
+    lightPlane.lookAt(v2)
+    let material = lightPlane.material()
+    if get64(h+H_HAS_COLOR) != 0 { material.color().put(hcolor(h).get()) }
+    else { material.color().put(light.color().get()) }
+    targetLine.lookAt(v2)
+    targetLine.scale().setZ(v3.length())
+}
+
+// ---------- PlaneHelper ----------
+pub fn PlaneHelper.new(plane: Plane, size: f64 = 1.0, hex: ColorInput = .Hex { value: 0xffff00 }) -> Object3D {
+    let positions: Vec<f32> = [1.0f32, -1.0, 0.0, -1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 0.0,
+        -1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0]
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    geometry.computeBoundingSphere()
+    let helper = Line.new(geometry, .Some(LineBasicMaterial.new(.{ color: .Some(hex.clone()), toneMapped: .Some(false) })))
+    helper.setType("PlaneHelper")
+    let h = helperAttach(helper, HK_PLANE)
+    std.web.store<Plane>(h+H_PLANE, plane)
+    std.web.store<f64>(h+H_SIZE, size)
+    let positions2: Vec<f32> = [1.0f32, 1.0, 0.0, -1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0]
+    let geometry2 = BufferGeometry.new()
+    let _ = geometry2.setAttribute("position", attr3(positions2, 3.0))
+    geometry2.computeBoundingSphere()
+    let material2 = MeshBasicMaterial.new(.{ color: .Some(hex.clone()), opacity: .Some(0.2), transparent: .Some(true), depthWrite: .Some(false), toneMapped: .Some(false) })
+    let mesh = Mesh.new(geometry2, .Some(material2))
+    helper.add(mesh)
+    helper
+}
+pub fn PlaneHelper.plane(helper: Object3D) -> Plane { std.web.load<Plane>(hdata(helper)+H_PLANE) }
+pub fn PlaneHelper.setPlane(helper: Object3D, plane: Plane) { std.web.store<Plane>(hdata(helper)+H_PLANE, plane) }
+pub fn Object3D.setPlane(helper: Object3D, plane: Plane) { std.web.store<Plane>(hdata(helper)+H_PLANE, plane) }
+pub fn Object3D.plane(helper: Object3D) -> Plane { PlaneHelper.plane(helper) }
+pub fn PlaneHelper.size(helper: Object3D) -> f64 { std.web.load<f64>(hdata(helper)+H_SIZE) }
+pub fn Object3D.size(helper: Object3D) -> f64 { PlaneHelper.size(helper) }
+pub fn Object3D.setSize(helper: Object3D, size: f64) { std.web.store<f64>(hdata(helper)+H_SIZE, size) }
+
+// ---------- PointLightHelper ----------
+pub fn PointLightHelper.new(light: Object3D, sphereSize: f64 = 1.0, color: ColorInput = COLOR_OMITTED) -> Object3D {
+    let geometry = SphereGeometry.new(sphereSize, 4.0, 2.0)
+    let material = MeshBasicMaterial.new(.{ wireframe: .Some(true), fog: .Some(false), toneMapped: .Some(false) })
+    let helper = Mesh.new(geometry, .Some(material))
+    helper.setType("PointLightHelper")
+    let h = helperAttach(helper, HK_POINT)
+    hput(h, H_LIGHT, light)
+    if colorGiven(color) { hsetColor(h, color) }
+    helper.setMatrixAutoUpdate(false)
+    pointHelperUpdate(helper)
+    helper
+}
+priv fn pointHelperUpdate(helper: Object3D) {
+    let h = hdata(helper)
+    let light = hget(h, H_LIGHT)
+    helper.setMatrixWorldNeedsUpdate(true)
+    let _ = light.updateWorldMatrix(true, false)
+    let material = helper.material()
+    if get64(h+H_HAS_COLOR) != 0 { material.color().put(hcolor(h).get()) }
+    else { material.color().put(light.color().get()) }
+}
+
+// ---------- HemisphereLightHelper ----------
+pub fn HemisphereLightHelper.new(light: Object3D, size: f64 = 1.0, color: ColorInput = COLOR_OMITTED) -> Object3D {
+    let helper = helperOpen(HK_HEMISPHERE)
+    helper.setType("HemisphereLightHelper")
+    let h = hdata(helper)
+    hput(h, H_LIGHT, light)
+    helper.setMatrixAutoUpdate(false)
+    let given = colorGiven(color)
+    if given { hsetColor(h, color) }
+    let geometry = OctahedronGeometry.new(size)
+    let _ = geometry.rotateY(std.f64.PI * 0.5)
+    let material = MeshBasicMaterial.new(.{ wireframe: .Some(true), fog: .Some(false), toneMapped: .Some(false) })
+    if !given { material.setVertexColors(true) }
+    let count = (geometry.getAttribute("position") ?? BufferAttribute {}).count().to_u64()
+    let _ = geometry.setAttribute("color", attr3(Vec.filled(count*3, 0.0f32), 3.0))
+    helper.add(Mesh.new(geometry, .Some(material)))
+    hemisphereLightHelperUpdate(helper)
+    helper
+}
+priv fn hemisphereLightHelperUpdate(helper: Object3D) {
+    let h = hdata(helper)
+    let light = hget(h, H_LIGHT)
+    let mesh = childAt(helper, 0)
+    if get64(h+H_HAS_COLOR) != 0 { mesh.material().color().put(hcolor(h).get()) }
+    else if mesh.geometry().getAttribute("color") is .Some(colors) {
+        let sky = light.color().get()
+        let ground = light.groundColor().get()
+        let count = colors.count()
+        for i: u64 in 0..count.to_u64() {
+            let c = if i.to_f64() < count/2.0 { sky } else { ground }
+            let _ = colors.setXYZ(i.to_f64(), c.r, c.g, c.b)
+        }
+        let _ = colors.setNeedsUpdate(true)
+    }
+    let _ = light.updateWorldMatrix(true, false)
+    follow(helper, light)
+    let to = Vector3 {}
+    let _ = to.setFromMatrixPosition(light.matrixWorld().get())
+    let _ = to.negate()
+    mesh.lookAt(to)
+}
+
+// ---------- SpotLightHelper ----------
+pub fn SpotLightHelper.new(light: Object3D, color: ColorInput = COLOR_OMITTED) -> Object3D {
+    let helper = helperOpen(HK_SPOT)
+    helper.setType("SpotLightHelper")
+    let h = hdata(helper)
+    hput(h, H_LIGHT, light)
+    helper.setMatrixAutoUpdate(false)
+    if colorGiven(color) { hsetColor(h, color) }
+    let positions: Vec<f32> = Vec.new()
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, 0.0, 0.0, 1.0)
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, 1.0, 0.0, 1.0)
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, -1.0, 0.0, 1.0)
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, 0.0, 1.0, 1.0)
+    push3(mut positions, 0.0, 0.0, 0.0); push3(mut positions, 0.0, -1.0, 1.0)
+    for i: u64 in 0..32 {
+        let p1 = i.to_f64()/32.0*std.f64.PI*2.0
+        let p2 = (i+1).to_f64()/32.0*std.f64.PI*2.0
+        push3(mut positions, std.f64.cos(p1), std.f64.sin(p1), 1.0)
+        push3(mut positions, std.f64.cos(p2), std.f64.sin(p2), 1.0)
+    }
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    let cone = LineSegments.new(geometry, .Some(LineBasicMaterial.new(.{ fog: .Some(false), toneMapped: .Some(false) })))
+    hput(h, H_CONE, cone)
+    helper.add(cone)
+    spotHelperUpdate(helper)
+    helper
+}
+priv fn spotHelperUpdate(helper: Object3D) {
+    let h = hdata(helper)
+    let light = hget(h, H_LIGHT)
+    let target = light.target()
+    let _ = light.updateWorldMatrix(true, false)
+    let _ = target.updateWorldMatrix(true, false)
+    let local = light.matrixWorld().get()
+    if helper.parent() is .Some(parent) {
+        let _ = parent.updateWorldMatrix(true, false)
+        local = parent.matrixWorld().get()
+        let _ = local.invert()
+        let _ = local.multiply(light.matrixWorld().get())
+    }
+    let _ = helper.matrix().put(local)
+    helper.setMatrixWorldNeedsUpdate(true)
+    let coneLength = if light.distance() != 0.0 { light.distance() } else { 1000.0 }
+    let coneWidth = coneLength*std.f64.tan(light.angle())
+    let cone = hget(h, H_CONE)
+    let _ = cone.scale().set(coneWidth, coneWidth, coneLength)
+    let to = Vector3 {}
+    let _ = to.setFromMatrixPosition(target.matrixWorld().get())
+    cone.lookAt(to)
+    cone.material().color().put(if get64(h+H_HAS_COLOR) != 0 { hcolor(h).get() } else { light.color().get() })
+}
+
+// ---------- RectAreaLightHelper ----------
+// r188 examples/jsm/helpers/RectAreaLightHelper.js: a line loop and a back face quad, both in the frame of the light.
+pub fn RectAreaLightHelper.new(light: Object3D, color: ColorInput = COLOR_OMITTED) -> Object3D {
+    let positions: Vec<f32> = [1.0f32, 1.0, 0.0, -1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0]
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(positions, 3.0))
+    geometry.computeBoundingSphere()
+    let helper = Line.new(geometry, .Some(LineBasicMaterial.new(.{ fog: .Some(false) })))
+    helper.setType("RectAreaLightHelper")
+    let h = helperAttach(helper, HK_RECT)
+    hput(h, H_LIGHT, light)
+    if colorGiven(color) { hsetColor(h, color) }
+    let positions2: Vec<f32> = [1.0f32, 1.0, 0.0, -1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0]
+    let geometry2 = BufferGeometry.new()
+    let _ = geometry2.setAttribute("position", attr3(positions2, 3.0))
+    geometry2.computeBoundingSphere()
+    helper.add(Mesh.new(geometry2, .Some(MeshBasicMaterial.new(.{ side: .Some(BackSide), fog: .Some(false) }))))
+    RectAreaLightHelper.update(helper)
+    helper
+}
+// r188 updateMatrixWorld(): scale from the light size, color from the light, and the frame of the light whatever the parent is.
+pub fn RectAreaLightHelper.update(helper: Object3D) {
+    let h = hdata(helper)
+    let light = hget(h, H_LIGHT)
+    if !targetLives(light) { return }
+    let mesh = childAt(helper, 0)
+    let color = if get64(h+H_HAS_COLOR) != 0 { hcolor(h).get() } else {
+        let c = light.color().get()
+        let _ = c.multiplyScalar(light.intensity())
+        let top = std.f64.max(c.r, std.f64.max(c.g, c.b))
+        if top > 1.0 { let _ = c.multiplyScalar(1.0/top) }
+        c
+    }
+    helper.material().color().put(color)
+    mesh.material().color().put(color)
+    let _ = light.updateWorldMatrix(true, false)
+    let frame = Matrix4.new()
+    let _ = frame.extractRotation(light.matrixWorld().get())
+    let _ = frame.scale(Vector3.new(0.5*light.width(), 0.5*light.height(), 1.0))
+    let _ = frame.copyPosition(light.matrixWorld().get())
+    let local = frame
+    if helper.parent() is .Some(parent) {
+        let _ = parent.updateWorldMatrix(true, false)
+        let above = parent.matrixWorld().get()
+        let _ = above.invert()
+        let _ = above.multiply(frame)
+        local = above
+    }
+    let place = Vector3 {}
+    let turn = Quaternion {}
+    let size = Vector3 {}
+    local.decompose(mut place, mut turn, mut size)
+    helper.position().put(place)
+    helper.quaternion().put(turn)
+    helper.scale().put(size)
+}
+
+// ---------- SkeletonHelper ----------
+priv fn boneList(object: Object3D, mut out: Vec<Object3D>) {
+    if object.isBone() { out.push(object) }
+    for i: u32 in 0..childCount(object) { boneList(childAt(object, i), mut out) }
+}
+priv fn boneParent(bone: Object3D) -> Option<Object3D> {
+    let parent = bone.parent() ?? return .None
+    if parent.isBone() { .Some(parent) } else { .None }
+}
+pub fn SkeletonHelper.new(object: Object3D) -> Object3D {
+    let bones = Vec.new<Object3D>()
+    boneList(object, mut bones)
+    let count = 0u64
+    for bone in bones { if boneParent(bone) is .Some(_) { count += 6 } }
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setAttribute("position", attr3(Vec.filled(count, 0.0f32), 3.0))
+    let _ = geometry.setAttribute("color", attr3(Vec.filled(count, 0.0f32), 3.0))
+    let material = LineBasicMaterial.new(.{ vertexColors: .Some(true), depthTest: .Some(false), depthWrite: .Some(false), toneMapped: .Some(false), transparent: .Some(true) })
+    let helper = LineSegments.new(geometry, .Some(material))
+    helper.setType("SkeletonHelper")
+    let h = helperAttach(helper, HK_SKELETON)
+    hput(h, H_ROOT, object)
+    put64(h+H_BONES, std.web.Ref.new(bones).id())
+    helper.setMatrixAutoUpdate(false)
+    let _ = helper.matrix().put(object.matrixWorld().get())
+    skeletonHelperSetColors(helper, .Hex { value: 0x0000ff }, .Hex { value: 0x00ff00 })
+}
+priv fn skeletonHelperSetColors(helper: Object3D, color1: ColorInput, color2: ColorInput) -> Object3D {
+    let color = helper.geometry().getAttribute("color") ?? return helper
+    let a = colorValue(color1)
+    let b = colorValue(color2)
+    for i: u64 in 0..color.count().to_u64()/2 {
+        let _ = color.setXYZ((i*2).to_f64(), a.r, a.g, a.b)
+        let _ = color.setXYZ((i*2+1).to_f64(), b.r, b.g, b.b)
+    }
+    let _ = color.setNeedsUpdate(true)
+    helper
+}
+pub fn Object3D.isSkeletonHelper(object: Object3D) -> bool { hkind(object) == HK_SKELETON }
+pub fn Object3D.root(helper: Object3D) -> Object3D { hget(hdata(helper), H_ROOT) }
+pub fn Object3D.setRoot(helper: Object3D, value: Object3D) { hput(hdata(helper), H_ROOT, value) }
+pub fn Object3D.bones(helper: Object3D) -> Vec<Object3D> { std.web.Ref.from_id<Vec<Object3D>>(get64(hdata(helper)+H_BONES)).edit { b => b.clone() } }
+pub fn Object3D.setBones(helper: Object3D, value: Vec<Object3D>) {
+    let h = hdata(helper)
+    if get64(h+H_BONES) != 0 { std.web.Ref.from_id<Vec<Object3D>>(get64(h+H_BONES)).free() }
+    put64(h+H_BONES, std.web.Ref.new(value.clone()).id())
+}
+priv fn followBones(helper: Object3D, h: u64) {
+    let root = hget(h, H_ROOT)
+    if !targetLives(root) { return }
+    let position = helper.geometry().getAttribute("position") ?? return
+    let inverse = root.matrixWorld().get()
+    let _ = inverse.invert()
+    let j = 0.0f64
+    let bones = helper.bones()
+    for bone in bones {
+        if !targetLives(bone) { return }
+        let parent = boneParent(bone) ?? continue
+        for node in [bone, parent] {
+            let place = Vector3 {}
+            let m = Matrix4.new()
+            let _ = m.multiplyMatrices(inverse, node.matrixWorld().get())
+            let _ = place.setFromMatrixPosition(m)
+            let _ = position.setXYZ(j, place.x, place.y, place.z)
+            j += 1.0
+        }
+    }
+    let _ = position.setNeedsUpdate(true)
+    follow(helper, root)
+}
+
+// ---------- shared dispatch ----------
+// Runs in the matrix pass, just before a helper. As in r188 the lights, the camera and the skeleton give their world matrix as it is now,
+// and Box3Helper and PlaneHelper take their place from the box and the plane. It changes no other node: the pass goes on after it.
+priv fn helperBeforeMatrixWorld(o: Object3D) {
+    let kind = hkind(o)
+    if kind == HK_BOX3 {
+        let box = std.web.load<Box3>(hdata(o)+H_BOX)
+        if box.isEmpty() { return }
+        let center = Vector3 {}
+        let size = Vector3 {}
+        let _ = box.getCenter(mut center)
+        let _ = box.getSize(mut size)
+        let _ = size.multiplyScalar(0.5)
+        o.position().put(center)
+        o.scale().put(size)
+    } else if kind == HK_PLANE {
+        let plane = std.web.load<Plane>(hdata(o)+H_PLANE)
+        let size = std.web.load<f64>(hdata(o)+H_SIZE)
+        // Object3D.lookAt() from the origin of the parent, which has its world matrix already.
+        let from = Vector3 {}
+        let above = Quaternion {}
+        if parentOf(o) is .Some(parent) {
+            let world = parent.matrixWorld().get()
+            let _ = from.setFromMatrixPosition(world)
+            let turn = Matrix4.new()
+            let _ = turn.extractRotation(world)
+            let _ = above.setFromRotationMatrix(turn)
+            let _ = above.invert()
+        }
+        let look = Matrix4.new()
+        let _ = look.lookAt(plane.normal, from, o.up().get())
+        let q = Quaternion {}
+        let _ = q.setFromRotationMatrix(look)
+        let _ = q.premultiply(above)
+        o.position().put(Vector3 {})
+        o.scale().put(Vector3.new(0.5*size, 0.5*size, 1.0))
+        o.quaternion().put(q)
+        let _ = o.translateZ(-plane.constant)
+    } else if kind == HK_SKELETON { followBones(o, hdata(o))
+    } else if kind == HK_CAMERA { follow(o, hget(hdata(o), H_CAMERA))
+    } else if kind == HK_DIRECTIONAL || kind == HK_POINT || kind == HK_HEMISPHERE { follow(o, hget(hdata(o), H_LIGHT))
+    } else if kind == HK_TC_ROOT { tcRootBeforeMatrixWorld(o)
+    } else if kind == HK_TC_GIZMO { tcGizmoUpdate(o)
+    } else if kind == HK_TC_PLANE { tcPlaneBeforeMatrixWorld(o)
+    } else if kind == HK_RECT { RectAreaLightHelper.update(o)
+    }
+}
+// A helper stays where it is when the app disposed its target.
+priv fn targetLives(o: Object3D) -> bool { o.page != 0 && get32(o.page+GENERATION+o.slot.to_u64()*4) == o.generation }
+priv fn follow(o: Object3D, target: Object3D) {
+    if !targetLives(target) { return }
+    let _ = o.matrix().put(target.matrixWorld().get())
+    o.setMatrixWorldNeedsUpdate(true)
+}
+
+// Box3.expandByObject needs the bounds of an Object3D. As in r188 a skinned and an instanced mesh have their own box,
+// and the precise form reads the vertices of all other kinds.
+impl BoundedObject for Object3D {
+    fn updateWorld(o: Self) -> () { let _ = o.updateWorldMatrix(false, false) }
+    fn localBounds(o: Self) -> Option<Box3> {
+        if hasState(o, SKINNED | INSTANCED) {
+            if o.boundingBox() is .None { o.computeBoundingBox() }
+            return o.boundingBox()
+        }
+        if hasState(o, MESH | LINE | POINTS | SPRITE) {
+            let geometry = o.geometry()
+            if geometry.boundingBox() is .Some(box) { return .Some(box) }
+            geometry.computeBoundingBox()
+            return geometry.boundingBox()
+        }
+        .None
+    }
+    fn preciseCount(o: Self) -> Option<u64> {
+        if !hasState(o, MESH | LINE | POINTS | SPRITE) || hasState(o, INSTANCED) { return .None }
+        if o.geometry().getAttribute("position") is .Some(list) { .Some(list.count().to_u64()) } else { .None }
+    }
+    fn precisePoint(o: Self, index: u64) -> Vector3 {
+        if hasState(o, MESH) { return o.getVertexPosition(index.to_f64(), Vector3 {}) }
+        let position = o.geometry().getAttribute("position") ?? return Vector3 {}
+        rayPositionAt(position, index)
+    }
+    fn worldMatrixOf(o: Self) -> Matrix4 { o.matrixWorld().get() }
+    fn childCount(o: Self) -> u64 { o.children().length() }
+    fn childAt(o: Self, index: u64) -> Self { o.children().at(index) }
+}

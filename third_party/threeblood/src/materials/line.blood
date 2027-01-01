@@ -1,0 +1,119 @@
+// The r188 line material classes: LineBasicMaterial, LineDashedMaterial, their node pendants and
+// Line2NodeMaterial. They share the Material handle and store of material.blood.
+namespace three
+
+pub fn LineBasicMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_LINE_BASIC_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn LineDashedMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_LINE_DASHED_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn LineBasicNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_LINE_BASIC_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn LineDashedNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_LINE_DASHED_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+// r188 Line2NodeMaterial seeds _useDash from parameters.dashed before setValues, so a constructor
+// value is defined without a version bump, while setValues later can bump.
+pub fn Line2NodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_LINE2_NODE_MATERIAL)
+    if parameters.dashed is .Some(value) { seedLine2Dashed(material, value) }
+    material.setValues(parameters)
+    material
+}
+priv fn seedLine2Dashed(material: Material, dashed: bool) {
+    matSetFlag(material, FLAG_DASHED, dashed)
+    matSetFlag(material, FLAG_DASHED_DEFINED, true)
+}
+
+pub fn Material.linewidth(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_LINEWIDTH, 8)) }
+pub fn Material.setLinewidth(material: Material, linewidth: f64) { std.web.store<f64>(matCell(material, C_LINEWIDTH, 8), linewidth) }
+pub fn Material.scale(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_SCALE, 8)) }
+pub fn Material.setScale(material: Material, scale: f64) { std.web.store<f64>(matCell(material, C_SCALE, 8), scale) }
+pub fn Material.dashSize(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_DASH_SIZE, 8)) }
+pub fn Material.setDashSize(material: Material, dashSize: f64) { std.web.store<f64>(matCell(material, C_DASH_SIZE, 8), dashSize) }
+pub fn Material.gapSize(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_GAP_SIZE, 8)) }
+pub fn Material.setGapSize(material: Material, gapSize: f64) { std.web.store<f64>(matCell(material, C_GAP_SIZE, 8), gapSize) }
+pub fn Material.dashOffset(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_DASH_OFFSET, 8)) }
+pub fn Material.setDashOffset(material: Material, dashOffset: f64) { std.web.store<f64>(matCell(material, C_DASH_OFFSET, 8), dashOffset) }
+priv fn matLineKind(kind: u32) -> bool {
+    kind == K_LINE_BASIC_MATERIAL || kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_BASIC_NODE_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL
+}
+// r188 line materials own linecap/linejoin; mesh materials only have wireframeLinecap/Join, which
+// stay in the same extra record, so the line setters apply only to line kinds.
+pub fn Material.linecap(material: Material) -> str { if matLineKind(matKindOf(material)) { material.wireframeLinecap() } else { "" } }
+pub fn Material.setLinecap(material: Material, linecap: str) { if matLineKind(matKindOf(material)) { material.setWireframeLinecap(linecap) } }
+pub fn Material.linejoin(material: Material) -> str { if matLineKind(matKindOf(material)) { material.wireframeLinejoin() } else { "" } }
+pub fn Material.setLinejoin(material: Material, linejoin: str) { if matLineKind(matKindOf(material)) { material.setWireframeLinejoin(linejoin) } }
+
+pub fn Material.dashed(material: Material) -> bool { matHasFlag(material, FLAG_DASHED) }
+pub fn Material.setDashed(material: Material, dashed: bool) {
+    let kind = matKindOf(material)
+    if kind == K_LINE2_NODE_MATERIAL {
+        let old = matHasFlag(material, FLAG_DASHED)
+        if !matHasFlag(material, FLAG_DASHED_DEFINED) || old != dashed {
+            matSetFlag(material, FLAG_DASHED_DEFINED, true)
+            matSetFlag(material, FLAG_DASHED, dashed)
+            matBumpVersion(material)
+        }
+    } else { matSetFlag(material, FLAG_DASHED, dashed) }
+}
+pub fn Material.worldUnits(material: Material) -> bool { matHasFlag(material, FLAG_WORLD_UNITS) }
+pub fn Material.setWorldUnits(material: Material, worldUnits: bool) {
+    let kind = matKindOf(material)
+    let old = matHasFlag(material, FLAG_WORLD_UNITS)
+    if kind == K_LINE2_NODE_MATERIAL && old != worldUnits { matBumpVersion(material) }
+    matSetFlag(material, FLAG_WORLD_UNITS, worldUnits)
+}
+
+pub fn Material.isLineBasicMaterial(material: Material) -> bool {
+    let kind = matKindOf(material)
+    kind == K_LINE_BASIC_MATERIAL || kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_BASIC_NODE_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL
+}
+pub fn Material.isLineBasicNodeMaterial(material: Material) -> bool { matKindOf(material) == K_LINE_BASIC_NODE_MATERIAL }
+pub fn Material.isLineDashedMaterial(material: Material) -> bool {
+    let kind = matKindOf(material)
+    kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL
+}
+pub fn Material.isLineDashedNodeMaterial(material: Material) -> bool { matKindOf(material) == K_LINE_DASHED_NODE_MATERIAL }
+pub fn Material.isLine2NodeMaterial(material: Material) -> bool { matKindOf(material) == K_LINE2_NODE_MATERIAL }
+
+// r188 LineBasicMaterial.copy / LineDashedMaterial.copy and the node fields the target chain has.
+priv fn copyLineExtras(material: Material, source: Material, targetKind: u32, sourceKind: u32) {
+    let lineTarget = targetKind == K_LINE_BASIC_MATERIAL || targetKind == K_LINE_DASHED_MATERIAL || targetKind == K_LINE_BASIC_NODE_MATERIAL || targetKind == K_LINE_DASHED_NODE_MATERIAL || targetKind == K_LINE2_NODE_MATERIAL
+    if !lineTarget { return }
+    let lineSource = sourceKind == K_LINE_BASIC_MATERIAL || sourceKind == K_LINE_DASHED_MATERIAL || sourceKind == K_LINE_BASIC_NODE_MATERIAL || sourceKind == K_LINE_DASHED_NODE_MATERIAL || sourceKind == K_LINE2_NODE_MATERIAL
+    if lineSource {
+        material.setLinewidth(source.linewidth())
+        material.setLinecap(source.linecap())
+        material.setLinejoin(source.linejoin())
+    }
+    let dashedTarget = targetKind == K_LINE_DASHED_MATERIAL || targetKind == K_LINE_DASHED_NODE_MATERIAL || targetKind == K_LINE2_NODE_MATERIAL
+    let dashedSource = sourceKind == K_LINE_DASHED_MATERIAL || sourceKind == K_LINE_DASHED_NODE_MATERIAL || sourceKind == K_LINE2_NODE_MATERIAL
+    if dashedTarget && dashedSource {
+        material.setScale(source.scale())
+        material.setDashSize(source.dashSize())
+        material.setGapSize(source.gapSize())
+    }
+    let nodeDashedTarget = targetKind == K_LINE_DASHED_NODE_MATERIAL || targetKind == K_LINE2_NODE_MATERIAL
+    let nodeDashedSource = sourceKind == K_LINE_DASHED_NODE_MATERIAL || sourceKind == K_LINE2_NODE_MATERIAL
+    if nodeDashedTarget && nodeDashedSource { material.setDashOffset(source.dashOffset()) }
+    if targetKind == K_LINE2_NODE_MATERIAL && sourceKind == K_LINE2_NODE_MATERIAL {
+        // r188 NodeMaterial.copy skips a source property whose getter returns undefined.
+        if matHasFlag(source, FLAG_DASHED_DEFINED) { material.setDashed(source.dashed()) }
+        material.setWorldUnits(source.worldUnits())
+    }
+}

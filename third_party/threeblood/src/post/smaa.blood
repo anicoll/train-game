@@ -1,0 +1,344 @@
+// Port of three r188 examples/jsm/tsl/display/SMAANode.js: subpixel morphological anti-aliasing in three passes (edges,
+// weights and blend) over the picture of the frame. The two lookup tables of r188 are PNG data URLs; this decodes them
+// here, so that the pixels and the strings are the same. See ../core/LICENSE-three.
+namespace three
+
+priv const SMAA_URL_PREFIX: str = "data:image/png;base64,"
+priv const SMAA_THRESHOLD: f64 = 0.1
+priv const SMAA_MAX_SEARCH_STEPS: f64 = 8.0
+priv const SMAA_AREATEX_MAX_DISTANCE: f64 = 16.0
+priv const SMAA_AREATEX_PIXEL_X: f64 = 1.0/160.0
+priv const SMAA_AREATEX_PIXEL_Y: f64 = 1.0/560.0
+priv const SMAA_AREATEX_SUBTEX_SIZE: f64 = 1.0/7.0
+
+// ---------- the lookup textures ----------
+priv fn smaaUrl(text: str) -> str {
+    let s = ""
+    s.push(SMAA_URL_PREFIX)
+    s.push(text)
+    s
+}
+priv fn be32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at+1].to_u32() << 16) | (bytes[at+2].to_u32() << 8) | bytes[at+3].to_u32()
+}
+priv fn absDiff(a: i64, b: i64) -> i64 { let d = a - b; if d < 0 { -d } else { d } }
+// The texels of an 8-bit gray or RGB PNG without interlacing, as RGBA.
+priv fn pngTexels(text: str) -> (Vec<u8>, u32, u32) {
+    let png = try { std.enc.base64_decode_vec(text, std.enc.Base64.Standard)? } catch { _ => Vec.new<u8>() }
+    let p = png.view_of()
+    let width = be32(p, 16)
+    let height = be32(p, 20)
+    let channels: u64 = if p[25] == 0u8 { 1 } else { 3 }
+    let idat = Vec.new<u8>()
+    let at: u64 = 8
+    while at + 12 <= p.len() {
+        let size = be32(p, at).to_u64()
+        if p[at+4] == 73u8 && p[at+5] == 68u8 && p[at+6] == 65u8 && p[at+7] == 84u8 { idat.push_bytes(p[at+8..at+8+size]) }
+        at += 12 + size
+    }
+    let raw = try { std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())? } catch { _ => Vec.new<u8>() }
+    let stride = width.to_u64()*channels
+    let rows = height.to_u64()
+    let plane = Vec.new<u8>()
+    for _k: u64 in 0..stride*rows { plane.push(0u8) }
+    for y: u64 in 0..rows {
+        let kind = raw[y*(stride+1)]
+        for x: u64 in 0..stride {
+            let i = y*stride + x
+            let a: u32 = if x >= channels { plane[i-channels].to_u32() } else { 0u32 }
+            let b: u32 = if y > 0 { plane[i-stride].to_u32() } else { 0u32 }
+            let c: u32 = if x >= channels && y > 0 { plane[i-stride-channels].to_u32() } else { 0u32 }
+            let add: u32 = match kind {
+                0u8 => 0u32
+                1u8 => a
+                2u8 => b
+                3u8 => (a + b) >> 1
+                _ => {
+                    let pp: i64 = a.to_i64() + b.to_i64() - c.to_i64()
+                    let pa = absDiff(pp, a.to_i64())
+                    let pb = absDiff(pp, b.to_i64())
+                    let pc = absDiff(pp, c.to_i64())
+                    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                }
+            }
+            plane[i] = (raw[y*(stride+1)+1+x].to_u32() + add).to_u8()
+        }
+    }
+    let out = Vec.with_capacity<u8>(width.to_u64()*height.to_u64()*4)
+    for i: u64 in 0..width.to_u64()*height.to_u64() {
+        if channels == 3 { out.push(plane[i*3]); out.push(plane[i*3+1]); out.push(plane[i*3+2]) }
+        else { let g = plane[i]; out.push(g); out.push(g); out.push(g) }
+        out.push(255u8)
+    }
+    (out, width, height)
+}
+priv fn smaaLookup(text: str, name: str, linear: bool) -> Texture {
+    let (pixels, width, height) = pngTexels(text)
+    let map = DataTexture.new(.Some(pixels.view_of()), width, height)
+    map.setName(name)
+    map.setMagFilter(if linear { LinearFilter } else { NearestFilter })
+    map.setMinFilter(if linear { LinearFilter } else { NearestFilter })
+    map.setGenerateMipmaps(false)
+    map.setFlipY(false)
+    map.setNeedsUpdate(true)
+    map
+}
+
+// ---------- the shaders ----------
+// SMAAEdgeDetection: the left, top, right and bottom edges of every texel in the red and green channels.
+priv fn smaaEdges(source: tsl.Node, uv: tsl.Node, invSize: tsl.Node) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let joint = tsl.vec4(uv.xy(), uv.xy())
+        let step = tsl.vec4(invSize.xy(), invSize.xy())
+        let vOffset0 = joint.add(step.mul(tsl.vec4(-1.0f64, tsl.float(0.0f64), tsl.float(0.0f64), tsl.float(-1.0f64))))
+        let vOffset1 = joint.add(step.mul(tsl.vec4(1.0f64, tsl.float(0.0f64), tsl.float(0.0f64), tsl.float(1.0f64))))
+        let vOffset2 = joint.add(step.mul(tsl.vec4(-2.0f64, tsl.float(0.0f64), tsl.float(0.0f64), tsl.float(-2.0f64))))
+        let threshold = tsl.vec2(SMAA_THRESHOLD, tsl.float(SMAA_THRESHOLD))
+        let delta = tsl.vec4(0f64).toVar()
+        let c = source.sample(uv).rgb().toVar()
+        let cleft = source.sample(vOffset0.xy()).rgb().toVar()
+        let t = tsl.abs(c.sub(cleft))
+        delta.x().assign(tsl.max(t.x(), t.y(), t.z()))
+        let ctop = source.sample(vOffset0.zw()).rgb().toVar()
+        t = tsl.abs(c.sub(ctop))
+        delta.y().assign(tsl.max(t.x(), t.y(), t.z()))
+        let edges = tsl.step(threshold, delta.xy()).toVar()
+        tsl.dot(edges, tsl.vec2(1.0f64, tsl.float(1.0f64))).equal(0f64).discard()
+        let cright = source.sample(vOffset1.xy()).rgb().toVar()
+        t = tsl.abs(c.sub(cright))
+        delta.z().assign(tsl.max(t.x(), t.y(), t.z()))
+        let cbottom = source.sample(vOffset1.zw()).rgb().toVar()
+        t = tsl.abs(c.sub(cbottom))
+        delta.w().assign(tsl.max(t.x(), t.y(), t.z()))
+        let maxDelta = tsl.max(delta.x(), delta.y(), delta.z(), delta.w()).toVar()
+        let cleftleft = source.sample(vOffset2.xy()).rgb().toVar()
+        t = tsl.abs(c.sub(cleftleft))
+        delta.z().assign(tsl.max(t.x(), t.y(), t.z()))
+        let ctoptop = source.sample(vOffset2.zw()).rgb().toVar()
+        t = tsl.abs(c.sub(ctoptop))
+        delta.w().assign(tsl.max(t.x(), t.y(), t.z()))
+        maxDelta.assign(tsl.max(maxDelta, delta.z(), delta.w()))
+        edges.mulAssign(tsl.vec2(tsl.step(tsl.float(0.5f64).mul(maxDelta), delta.xy())))
+        tsl.vec4(edges, tsl.float(0.0f64), tsl.float(0.0f64))
+    }).call()
+}
+// r188 textureSampling with NearestFilter on both filters reads a texel with textureLoad: floor of the clamped
+// coordinate times the size, clamped to the last texel. A sampler of a nearest filter can round a half to either side.
+priv fn smaaSearchLength(searchTex: tsl.Node, e: tsl.Node, bias: f64, scale: f64) -> tsl.Node {
+    let coord = tsl.vec2(e).toVar()
+    coord.x().assign(tsl.float(bias).add(coord.x().mul(scale)))
+    let size = tsl.vec2(tsl.textureSize(searchTex))
+    let scaled = tsl.clamp(coord, tsl.vec2(0.0f64), tsl.vec2(1.0f64)).mul(size).floor()
+    let texel = tsl.ivec2(tsl.min(tsl.max(scaled, tsl.vec2(0.0f64)), size.sub(1.0f64)))
+    tsl.float(255.0f64).mul(searchTex.load(texel)).x()
+}
+// SMAAArea: the area of a crossing, from the area texture.
+priv fn smaaArea(areaTex: tsl.Node, dist: tsl.Node, e1: tsl.Node, e2: tsl.Node, offset: tsl.Node) -> tsl.Node {
+    let texcoord = tsl.float(SMAA_AREATEX_MAX_DISTANCE).mul(tsl.float(4.0f64).mul(tsl.vec2(e1, e2)).round()).add(dist).toVar()
+    let size = tsl.vec2(SMAA_AREATEX_PIXEL_X, tsl.float(SMAA_AREATEX_PIXEL_Y))
+    texcoord.assign(size.mul(texcoord).add(tsl.float(0.5f64).mul(size)))
+    texcoord.y().addAssign(tsl.float(SMAA_AREATEX_SUBTEX_SIZE).mul(offset))
+    areaTex.sample(texcoord).level(0f64).rg()
+}
+priv fn smaaSearchX(edgesTex: tsl.Node, searchTex: tsl.Node, invSize: tsl.Node, texcoord: tsl.Node, end: tsl.Node, right: bool) -> tsl.Node {
+    let e = tsl.vec2(0.0f64, tsl.float(1.0f64)).toVar()
+    let coord = tsl.vec2(texcoord).toVar()
+    let ox = tsl.vec2(if right { 2.0f64 } else { -2.0f64 }, tsl.float(0.0f64))
+    tsl.Loop(tsl.LoopRange { start: tsl.int(0f64), end: tsl.int(SMAA_MAX_SEARCH_STEPS), type: "int", condition: "<" }) { _ =>
+        e.assign(edgesTex.sample(coord).level(0f64).rg())
+        coord.addAssign(ox.mul(invSize))
+        let stop = if right { coord.x().greaterThanEqual(end) } else { coord.x().lessThanEqual(end) }
+        tsl.If(stop.or(e.y().lessThanEqual(0.8281f64).or(e.x().notEqual(0f64)))) { => tsl.Break() }
+    }
+    let sign = if right { -1.0f64 } else { 1.0f64 }
+    coord.x().addAssign(tsl.float(sign*0.25).mul(invSize.x()))
+    coord.x().addAssign(tsl.float(sign).mul(invSize.x()))
+    coord.x().addAssign(tsl.float(sign*2.0).mul(invSize.x()))
+    coord.x().addAssign(tsl.float(-sign).mul(invSize.x()).mul(smaaSearchLength(searchTex, e, if right { 0.5 } else { 0.0 }, 0.5)))
+    coord.x()
+}
+priv fn smaaSearchY(edgesTex: tsl.Node, searchTex: tsl.Node, invSize: tsl.Node, texcoord: tsl.Node, end: tsl.Node, up: bool) -> tsl.Node {
+    let e = tsl.vec2(1.0f64, tsl.float(0.0f64)).toVar()
+    let coord = tsl.vec2(texcoord).toVar()
+    let oy = tsl.vec2(0.0f64, tsl.float(if up { -2.0f64 } else { 2.0f64 }))
+    tsl.Loop(tsl.LoopRange { start: tsl.int(0f64), end: tsl.int(SMAA_MAX_SEARCH_STEPS), type: "int", condition: "<" }) { _ =>
+        e.assign(edgesTex.sample(coord).level(0f64).rg())
+        coord.addAssign(oy.mul(invSize))
+        let stop = if up { coord.y().lessThanEqual(end) } else { coord.y().greaterThanEqual(end) }
+        tsl.If(stop.or(e.x().lessThanEqual(0.8281f64).or(e.y().notEqual(0f64)))) { => tsl.Break() }
+    }
+    let sign = if up { 1.0f64 } else { -1.0f64 }
+    coord.y().addAssign(tsl.float(sign*0.25).mul(invSize.y()))
+    coord.y().addAssign(tsl.float(sign).mul(invSize.y()))
+    coord.y().addAssign(tsl.float(sign*2.0).mul(invSize.y()))
+    coord.y().addAssign(tsl.float(-sign).mul(invSize.y()).mul(smaaSearchLength(searchTex, e.yx(), if up { 0.0 } else { 0.5 }, 0.5)))
+    coord.y()
+}
+// SMAAWeights.
+priv fn smaaWeights(edgesTex: tsl.Node, areaTex: tsl.Node, searchTex: tsl.Node, uv: tsl.Node, invSize: tsl.Node) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let vPixcoord = uv.xy().div(invSize)
+        let joint = tsl.vec4(uv.xy(), uv.xy())
+        let step = tsl.vec4(invSize.xy(), invSize.xy())
+        let vOffset0 = joint.add(step.mul(tsl.vec4(-0.25f64, tsl.float(-0.125f64), tsl.float(1.25f64), tsl.float(-0.125f64))))
+        let vOffset1 = joint.add(step.mul(tsl.vec4(-0.125f64, tsl.float(-0.25f64), tsl.float(-0.125f64), tsl.float(1.25f64))))
+        let vOffset2 = tsl.vec4(vOffset0.x(), vOffset0.z(), vOffset1.y(), vOffset1.w()).add(
+            tsl.vec4(-2.0f64, tsl.float(2.0f64), tsl.float(-2.0f64), tsl.float(2.0f64)).mul(tsl.vec4(invSize.x(), invSize.x(), invSize.y(), invSize.y())).mul(SMAA_MAX_SEARCH_STEPS))
+        let weights = tsl.vec4(0f64).toVar()
+        let subsampleIndices = tsl.vec4(0f64).toVar()
+        let e = edgesTex.sample(uv).rg().toVar()
+        tsl.If(e.y().greaterThan(0f64)) { =>
+            let coordsLeft = tsl.vec2(0f64).toVar()
+            coordsLeft.x().assign(smaaSearchX(edgesTex, searchTex, invSize, vOffset0.xy(), vOffset2.x(), false))
+            coordsLeft.y().assign(vOffset1.y())
+            let dist = tsl.vec2(coordsLeft.x(), tsl.float(0.0f64)).toVar()
+            let e1 = edgesTex.sample(coordsLeft).level(0f64).x().toVar()
+            let coordsRight = tsl.vec2(0f64).toVar()
+            coordsRight.x().assign(smaaSearchX(edgesTex, searchTex, invSize, vOffset0.zw(), vOffset2.y(), true))
+            coordsRight.y().assign(vOffset1.y())
+            dist.y().assign(coordsRight.x())
+            dist.assign(dist.div(invSize.x()).sub(vPixcoord.x()))
+            let sqrtD = tsl.sqrt(tsl.abs(dist))
+            let e2 = edgesTex.sample(coordsRight.add(tsl.vec2(1.0f64, tsl.float(0.0f64)).mul(invSize))).level(0f64).x().toVar()
+            weights.x().assign(e2)
+            weights.rg().assign(smaaArea(areaTex, sqrtD, e1, e2, tsl.float(subsampleIndices.y())))
+        }
+        tsl.If(e.x().greaterThan(0f64)) { =>
+            let coordsUp = tsl.vec2(0f64).toVar()
+            coordsUp.y().assign(smaaSearchY(edgesTex, searchTex, invSize, vOffset1.xy(), vOffset2.z(), true))
+            coordsUp.x().assign(vOffset0.x())
+            let dist = tsl.vec2(coordsUp.y(), tsl.float(0.0f64)).toVar()
+            let e1 = edgesTex.sample(coordsUp).level(0f64).y().toVar()
+            let coordsDown = tsl.vec2(0f64).toVar()
+            coordsDown.y().assign(smaaSearchY(edgesTex, searchTex, invSize, vOffset1.zw(), vOffset2.w(), false))
+            coordsDown.x().assign(vOffset0.x())
+            dist.y().assign(coordsDown.y())
+            dist.assign(dist.div(invSize.y()).sub(vPixcoord.y()))
+            let sqrtD = tsl.sqrt(tsl.abs(dist))
+            let e2 = edgesTex.sample(coordsDown.add(tsl.vec2(0.0f64, tsl.float(1.0f64)).mul(invSize))).level(0f64).y().toVar()
+            weights.ba().assign(smaaArea(areaTex, sqrtD, e1, e2, tsl.float(subsampleIndices.x())))
+        }
+        weights
+    }).call()
+}
+// SMAABlend.
+priv fn smaaBlend(source: tsl.Node, weightsTex: tsl.Node, uv: tsl.Node, invSize: tsl.Node) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let joint = tsl.vec4(uv.xy(), uv.xy())
+        let step = tsl.vec4(invSize.xy(), invSize.xy())
+        let vOffset1 = joint.add(step.mul(tsl.vec4(1.0f64, tsl.float(0.0f64), tsl.float(0.0f64), tsl.float(1.0f64))))
+        let result = tsl.vec4(0f64).toVar()
+        let a = tsl.vec4(0f64).toVar()
+        a.xz().assign(weightsTex.sample(uv).xz())
+        a.y().assign(weightsTex.sample(vOffset1.zw()).y())
+        a.w().assign(weightsTex.sample(vOffset1.xy()).w())
+        tsl.If(tsl.dot(a, tsl.vec4(1.0f64)).lessThan(0.00001f64)) { =>
+            result.assign(source.sample(uv).level(0f64))
+        }.Else { =>
+            let offset = tsl.vec2(0f64).toVar()
+            offset.x().assign(tsl.select(a.w().greaterThan(a.z()), a.w(), a.z().negate()))
+            offset.y().assign(tsl.select(a.y().greaterThan(a.x()), a.y(), a.x().negate()))
+            tsl.If(tsl.abs(offset.x()).greaterThan(tsl.abs(offset.y()))) { =>
+                offset.y().assign(0f64)
+            }.Else { =>
+                offset.x().assign(0f64)
+            }
+            let c = source.sample(uv).level(0f64).toVar()
+            let texcoord = tsl.vec2(uv).toVar()
+            texcoord.addAssign(tsl.sign(offset).mul(invSize))
+            let cop = source.sample(texcoord).level(0f64).toVar()
+            let s = tsl.select(tsl.abs(offset.x()).greaterThan(tsl.abs(offset.y())), tsl.abs(offset.x()), tsl.abs(offset.y())).toVar()
+            let mixed = tsl.mix(c, cop, s)
+            result.assign(mixed)
+        }
+        result
+    }).call()
+}
+
+// ---------- SMAANode ----------
+priv struct SmaaData {
+    textureNode: tsl.Node, uv: tsl.Node, invSize: tsl.Node
+    edges: RenderTarget, weights: RenderTarget, blend: RenderTarget
+    area: Texture, search: Texture
+    edgesNode: tsl.Node, weightsNode: tsl.Node, areaNode: tsl.Node, searchNode: tsl.Node
+    quads: Vec<Object3D> = [], feed: u32 = 0, output: tsl.Node = tsl.NONE
+}
+@derive(Copy, Eq) pub struct SMAANode { priv id: u64 }
+priv fn smaaData(s: SMAANode) -> std.web.Ref<SmaaData> { std.web.Ref.from_id<SmaaData>(s.id) }
+pub fn SMAANode.new(textureNode: tsl.Node) -> SMAANode {
+    let area = smaaLookup(SMAA_AREA_PNG, "SMAA / Area", true)
+    let search = smaaLookup(SMAA_SEARCH_PNG, "SMAA / Search", false)
+    let edges = effectTarget("SMAA / Edges")
+    let weights = effectTarget("SMAA / Weights")
+    let blend = effectTarget("SMAA / Blend")
+    let id = std.web.Ref.new(SmaaData {
+        textureNode, uv: tsl.uvOf(textureNode), invSize: tsl.uniform(Vector2.new(0.0, 0.0))
+        edges, weights, blend, area, search
+        edgesNode: tsl.texture(edges.texture()), weightsNode: tsl.texture(weights.texture())
+        areaNode: tsl.texture(area), searchNode: tsl.texture(search)
+    }).id()
+    let n = SMAANode { id }
+    let feed = openFeed(id, updateSmaa)
+    let output = feedSlot(feed, blend.texture()).0
+    smaaData(n).edit { d => { d.feed = feed; d.output = output } }
+    n
+}
+pub fn SMAANode.textureNode(s: SMAANode) -> tsl.Node { smaaData(s).edit { d => d.textureNode } }
+pub fn SMAANode.getTextureNode(s: SMAANode) -> tsl.Node { smaaData(s).edit { d => d.output } }
+pub fn SMAANode.getAreaTexture(s: SMAANode) -> str { let _ = s; smaaUrl(SMAA_AREA_PNG) }
+pub fn SMAANode.getSearchTexture(s: SMAANode) -> str { let _ = s; smaaUrl(SMAA_SEARCH_PNG) }
+pub fn SMAANode.setSize(s: SMAANode, width: u32, height: u32) {
+    smaaData(s).edit { d => d.invSize }.setValue(Vector2.new(1.0/width.to_f64(), 1.0/height.to_f64()))
+    smaaData(s).edit { d =>
+        if d.edges.width() != width || d.edges.height() != height { d.edges.setSize(width, height) }
+        if d.weights.width() != width || d.weights.height() != height { d.weights.setSize(width, height) }
+        if d.blend.width() != width || d.blend.height() != height { d.blend.setSize(width, height) }
+    }
+}
+priv fn updateSmaa(mut r: WebGPURenderer, id: u64, setup: bool) {
+    if setup { return }
+    let s = SMAANode { id }
+    let source = smaaData(s).edit { d => d.textureNode }
+    let size = Vector2.new(0.0, 0.0)
+    let _ = r.getDrawingBufferSize(mut size)
+    s.setSize(size.x.to_u32(), size.y.to_u32())
+    if (smaaData(s).edit { d => d.quads.len() }) == 0 {
+        let (uv, invSize, edgesNode, weightsNode, areaNode, searchNode) = smaaData(s).edit { d =>
+            (d.uv, d.invSize, d.edgesNode, d.weightsNode, d.areaNode, d.searchNode) }
+        let made = [
+            quadOf("SMAA / Edges", smaaEdges(source, uv, invSize)),
+            quadOf("SMAA / Weights", smaaWeights(edgesNode, areaNode, searchNode, uv, invSize)),
+            quadOf("SMAA / Blend", smaaBlend(source, weightsNode, uv, invSize)),
+        ]
+        smaaData(s).edit { d => for q in made { d.quads.push(q) } }
+    }
+    let state = r.takeState()
+    // r188 resetRendererState clears the renderer to transparent black for the passes of an effect, and the edge pass
+    // leaves the pixels without an edge untouched (discarded).
+    r.setClearColor(0u32, 1.0)
+    // The edge pass of r188 is the first draw that reads the source, so the source starts with this clear color too.
+    let _ = drawSource(mut r, source)
+    let (edges, weights, blend) = smaaData(s).edit { d => (d.edges, d.weights, d.blend) }
+    let (q0, q1, q2) = smaaData(s).edit { d => (d.quads[0], d.quads[1], d.quads[2]) }
+    drawQuad(mut r, q0, edges)
+    drawQuad(mut r, q1, weights)
+    drawQuad(mut r, q2, blend)
+    r.putState(state)
+}
+pub fn SMAANode.dispose(s: SMAANode) {
+    closeFeed(smaaData(s).edit { d => d.feed })
+    smaaData(s).edit { d => d.edges }.dispose()
+    smaaData(s).edit { d => d.weights }.dispose()
+    smaaData(s).edit { d => d.blend }.dispose()
+    smaaData(s).edit { d => d.area }.dispose()
+    smaaData(s).edit { d => d.search }.dispose()
+    for quad in (smaaData(s).edit { d => std.mem.take(mut d.quads) }) { dropQuad(quad) }
+}
+
+namespace tsl
+
+pub fn smaa<N: IntoNode>(node: N) -> three.SMAANode { three.SMAANode.new(convertToTexture(node)) }
+impl IntoNode for three.SMAANode {
+    fn node(v: three.SMAANode) -> Node { v.getTextureNode() }
+    fn value(v: three.SMAANode) -> Value { let _ = v; Value {} }
+}

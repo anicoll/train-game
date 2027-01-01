@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.threeblood.app" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <application android:label="ThreeBlood" android:hasCode="true" android:extractNativeLibs="false" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+        <!-- Android starts an activity again after a change that is not in this list, and SDL then ends the app. A new wallpaper color is assetsPaths. -->
+        <activity android:name="org.threeblood.app.GameActivity" android:exported="true" android:launchMode="singleInstance" android:alwaysRetainTaskState="true"
+            android:configChanges="assetsPaths|colorMode|density|layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

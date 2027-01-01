@@ -1,0 +1,139 @@
+// The picture behind an object as a texture. Port of three r188 ViewportTextureNode.js, ViewportSharedTextureNode.js,
+// ViewportDepthTextureNode.js and Renderer.copyFramebufferToTexture. See ../core/LICENSE-three.
+//
+// A pass stops at the first draw that reads the texture, copies its attachment, and goes on with the attachments it has.
+// As in r188, the picture is then in the half float target, so an app with such a texture always draws to that target.
+namespace three
+
+// One texture node of the graph. `flags`: 1 makes mipmaps, 2 copies the depth, 4 is the shared texture.
+// ponytail: one texture for all targets, so a node that draws into two sizes in one frame makes its texture again. r188 has one
+// texture for each target.
+priv struct Screen { place: u32, texture: Texture, flags: u32 = 0, chain: MipChain = MipChain {} }
+@derive(Copy) priv struct ScreenCopy { run: u64, screen: u64, pipe: u64 }
+priv const SCREEN_MIPS: u32 = 1
+priv const SCREEN_DEPTH: u32 = 2
+priv const SCREEN_SHARED: u32 = 4
+
+fn openScreen(place: u32, texture: Texture, flags: u32) { cacheRef().edit { c => { c.screens.push(Screen { place, texture, flags }); c.keeps = true } } }
+// From now on the picture goes to the half float target, because the app copies it.
+fn keepPictures() { cacheRef().edit { c => c.keeps = true } }
+// The textures of the transmission. The cache is in use while a shader is built, so they are there before it.
+fn openGlass() {
+    keepPictures()
+    tsl.viewportOpaqueMipTexture()
+    let _ = tsl.viewportBackSide()
+}
+fn keepsPictures() -> bool { cacheRef().edit { c => c.keeps } }
+
+// Before the first shader, a depth texture gets the samples of the target.
+fn sizeScreens(target: RenderTarget) {
+    cacheRef().edit { c =>
+        for i: u64 in 0..c.screens.len() {
+            let t = c.screens[i].texture
+            if c.screens[i].flags & SCREEN_DEPTH == 0 || t.renderTarget() is .Some(_) { continue }
+            t.setRenderTarget(.Some(target))
+        }
+    }
+}
+// Gives the texture the size and the format of the attachment that a copy comes from.
+priv fn fitCopy(t: Texture, target: RenderTarget, size: [u32; 2], depth: bool) {
+    let image = t.image()
+    let fits = image.width() == size[0] && image.height() == size[1]
+    if depth {
+        let format = target.depthName()
+        let wanted = if target.depthTexture() is .Some(own) { [own.format(), own.type()] } else if format == "depth24plus-stencil8" { [DepthStencilFormat, UnsignedInt248Type] } else { [DepthFormat, UnsignedIntType] }
+        if t.format() != wanted[0] || t.type() != wanted[1] { t.setFormat(wanted[0]); t.setType(wanted[1]); fits = false }
+    } else if t.type() != target.texture().type() || t.format() != target.texture().format() {
+        t.setType(target.texture().type())
+        t.setFormat(target.texture().format())
+        fits = false
+    }
+    if fits { return }
+    resizeImage(image, size[0], size[1], 1)
+    dropTextureGpu(t)
+    t.setNeedsUpdate(true)
+}
+priv fn attachmentOf(target: RenderTarget, level: u32, depth: bool) -> gpu.Texture {
+    if !depth { return gpu.Texture { id: getSlot(target.texture()).gpuTexture } }
+    if target.depthTexture() is .Some(own) { return gpu.Texture { id: getSlot(own).gpuTexture } }
+    targetData(target).edit { d => { for k in d.gpu.depths { if k.level == level { return gpu.Texture { id: k.texture } } }; gpu.Texture {} } }
+}
+// The draws of the picture that read a screen for the first time in this call.
+fn GpuCache.findCopies(mut c: GpuCache, f: Frame, from: u64, end: u64, state: u64, target: RenderTarget, level: u32) -> Vec<ScreenCopy> {
+    let copies: Vec<ScreenCopy> = []
+    if c.screens.len() == 0 { return copies }
+    let size = target.pixels(level)
+    let resampled = tsl.edit { g => g.resampled.clone() }
+    for i: u64 in from..end {
+        if f.runs[i].look == 0 { continue }
+        let pipe = c.pipeOf(f, i, state).0.to_u64()
+        for t in c.pipes[pipe].textures {
+            if t[1] < tsl.APP_TEXTURE || t[1] >= tsl.BUILTIN_TEXTURE_SOURCE { continue }
+            for k: u64 in 0..c.screens.len() {
+                let known = c.screens[k].place != t[1]-tsl.APP_TEXTURE
+                // A shared texture with a sample() in a Fn has a node, and so a copy, for each shader: the front side of a
+                // material with two sides shows the back side.
+                let each = c.screens[k].flags & SCREEN_SHARED != 0 && resampled.contains(t[1])
+                for x in copies { if x.screen == k && (!each || x.pipe == pipe) { known = true } }
+                if known { continue }
+                fitCopy(c.screens[k].texture, target, size, c.screens[k].flags & SCREEN_DEPTH != 0)
+                copies.push(ScreenCopy { run: i, screen: k, pipe })
+            }
+        }
+    }
+    copies
+}
+fn GpuCache.copyScreen(mut c: GpuCache, at: u64, target: RenderTarget, level: u32) {
+    let texture = c.screens[at].texture
+    let to = texture.upload()
+    let size = target.pixels(level)
+    gpu.copyTextureToTexture(gpu.TexelCopyTextureInfo { texture: attachmentOf(target, level, c.screens[at].flags & SCREEN_DEPTH != 0), mipLevel: if c.screens[at].flags & SCREEN_DEPTH != 0 { 0 } else { level } },
+        gpu.TexelCopyTextureInfo { texture: to }, gpu.Extent3D { width: size[0], height: size[1] })
+    if c.screens[at].flags & SCREEN_MIPS == 0 { return }
+    let s = getSlot(texture)
+    if c.screens[at].chain.texture != to.id {
+        dropChain(c.screens[at].chain)
+        c.screens[at].chain = openChain(to, 1, s.gpuLevels, ownFormat(texture), [])
+    }
+    runChain(c.screens[at].chain)
+}
+fn GpuCache.dropScreens(mut c: GpuCache) {
+    for i: u64 in 0..c.screens.len() {
+        dropChain(c.screens[i].chain)
+        c.screens[i].chain = MipChain {}
+        dropTextureGpu(c.screens[i].texture)
+    }
+}
+
+// r188 takes a Vector2 (the place) or a Vector4 (the place and the size). The build step picks the variant.
+pub enum CopyRectangle { Place { point: Vector2 }, Region { box: Vector4 } }
+// Outside a render() call: the picture that the last one left.
+pub fn WebGPURenderer.copyFramebufferToTexture(mut r: WebGPURenderer, framebufferTexture: Texture, rectangle: Option<CopyRectangle> = .None) {
+    keepPictures()
+    let source = if r.into is .Some(_) { r.into } else { r.staging }
+    if source is .Some(target) {
+        let depth = getSlot(framebufferTexture).flags & F_DEPTH != 0
+        let from = attachmentOf(target, r.level, depth)
+        if from.id == 0 { return }
+        let image = framebufferTexture.image()
+        let box = [0.0f64, 0.0, image.width().to_f64(), image.height().to_f64()]
+        if rectangle is .Some(part) {
+            match part {
+                .Place { point } => { box[0] = point.x; box[1] = point.y }
+                .Region { box: b } => { box = [b.x, b.y, b.z, b.w] }
+            }
+        }
+        fitCopy(framebufferTexture, target, [image.width(), image.height()], depth)
+        let to = framebufferTexture.upload()
+        let size = target.pixels(r.level)
+        // The GPU refuses a copy that starts or ends outside.
+        let x = std.num.min(std.f64.max(std.f64.floor(box[0]), 0.0).to_u32(), size[0])
+        let y = std.num.min(std.f64.max(std.f64.floor(box[1]), 0.0).to_u32(), size[1])
+        let w = std.num.min(std.num.min(std.f64.floor(box[2]).to_u32(), size[0]-x), image.width())
+        let h = std.num.min(std.num.min(std.f64.floor(box[3]).to_u32(), size[1]-y), image.height())
+        if w == 0 || h == 0 { return }
+        gpu.copyTextureToTexture(gpu.TexelCopyTextureInfo { texture: from, x, y }, gpu.TexelCopyTextureInfo { texture: to }, gpu.Extent3D { width: w, height: h })
+        let s = getSlot(framebufferTexture)
+        if s.flags & F_GENERATE_MIPMAPS != 0 && s.flags & F_MIPMAPS_AUTO != 0 && s.gpuLevels > 1 { generateMipmaps(to, s.gpuWidth, s.gpuHeight, 1, s.gpuLevels, ownFormat(framebufferTexture), false, []) }
+    }
+}

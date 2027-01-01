@@ -1,0 +1,21 @@
+namespace host
+
+// iOS: SDL makes the app object and then calls SDL_main.
+
+extern service Ios {
+    fn runApp(count: i32, args: u64, main: u64, reserved: u64) -> i32 = "SDL_RunApp"
+}
+extern service IosSymbols { @c_symbol("SDL_main") fn sdlMain() -> std.ffi.CFn<fn(i32, u64) -> i32> }
+
+// Blood keeps the name main for itself, so the link in tools/native/build gives this one the name.
+@export("threeblood_main") pub fn start(count: i32, args: u64) -> i32 {
+    provide { std.Unsafe } { provide { Ios, IosSymbols } { Ios.runApp(count, args, addressOf(IosSymbols.sdlMain()), 0) } }
+}
+
+@c_fn("SDL_main") pub fn sdlMain(_count: i32, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.tasks.PoolTasks, std.sys.SystemStdio, std.sys.Random.Live } {
+        let code = run("${textAt(Sdl.getBasePath())}assets")
+        log("exit $code")
+        code
+    } }
+}

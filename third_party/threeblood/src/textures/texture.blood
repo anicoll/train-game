@@ -1,0 +1,1073 @@
+// Textures, images and texture sources: Copy handles over packed slots on std.web.root(3).
+// Port of three r188 textures/Texture.js, TextureSource.js and the texture subclasses. See LICENSE-three.
+namespace three
+
+priv const PAGE_SLOTS: u32 = 256
+// Bytes before the first slot of a page: one generation u32 for each slot.
+priv const PAGE_HEAD: u64 = 1024
+
+// Store header fields, in a block of u64 cells.
+priv const ST_TABLE: u64 = 0
+priv const ST_USED: u64 = 8
+priv const ST_NEXT_ID: u64 = 16
+priv const ST_IMAGES: u64 = 24
+priv const ST_NEXT_SOURCE: u64 = 32
+priv const ST_SOURCES: u64 = 40
+priv const ST_EXTRAS: u64 = 48
+priv const ST_HEADER: u64 = 56
+priv const ST_SOURCE_FREE: u64 = 80
+
+// Slot flags: the kind, then the booleans.
+priv const F_TEXTURE: u32 = 1
+priv const F_IS_TEXTURE: u32 = 2
+priv const F_DATA: u32 = 4
+priv const F_DATA3D: u32 = 8
+priv const F_DATA_ARRAY: u32 = 16
+priv const F_CUBE: u32 = 32
+priv const F_CANVAS: u32 = 64
+priv const F_DEPTH: u32 = 128
+priv const F_COMPRESSED: u32 = 256
+priv const F_COMPRESSED_ARRAY: u32 = 512
+priv const F_COMPRESSED_CUBE: u32 = 1024
+priv const F_CUBE_DEPTH: u32 = 2048
+priv const F_EXTERNAL: u32 = 4096
+priv const F_FRAMEBUFFER: u32 = 8192
+priv const F_HTML: u32 = 16384
+priv const F_VIDEO: u32 = 32768
+priv const F_VIDEO_FRAME: u32 = 65536
+priv const F_VIEW_ARRAY: u32 = 131072
+priv const F_RENDER_TARGET: u32 = 262144
+priv const F_PMREM: u32 = 524288
+priv const F_GENERATE_MIPMAPS: u32 = 1 << 20
+priv const F_MIPMAPS_AUTO: u32 = 1 << 21
+priv const F_PREMULTIPLY: u32 = 1 << 22
+priv const F_FLIP_Y: u32 = 1 << 23
+priv const F_MATRIX_AUTO: u32 = 1 << 24
+priv const F_NORMALIZED: u32 = 1 << 25
+priv const F_ARRAY_TEXTURE: u32 = 1 << 27
+// A compute shader writes it. STALE: the levels after the first one are older than the first one.
+priv const F_STORAGE: u32 = 1 << 28
+priv const F_STALE: u32 = 1 << 29
+priv const F_IS_3D: u32 = 1 << 30
+// The class bits of a slot. The other kind bits (array, render target, PMREM) are copied by copyFrom.
+priv const CLASS_MASK: u32 = 1 | 2 | 4 | 8 | 32 | 64 | 128 | 256 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536
+priv const KIND_MASK: u32 = 131071
+
+// What a texture's slot holds. All fields are plain values so a slot is one load and one store.
+@derive(Copy) @repr(C) priv struct Slot {
+    id: u32 = 0
+    flags: u32 = 0
+    mapping: u32 = 300
+    channel: u32 = 0
+    wrapS: u32 = 1001
+    wrapT: u32 = 1001
+    wrapR: u32 = 1001
+    magFilter: u32 = 1006
+    minFilter: u32 = 1008
+    anisotropy: u32 = 1
+    format: u32 = 1023
+    texType: u32 = 1009
+    unpackAlignment: u32 = 4
+    version: u32 = 0
+    pmremVersion: u32 = 0
+    compareFunction: u32 = 0xffffffff
+    externalTexture: u32 = 0
+    gpuTexture: u32 = 0
+    gpuView: u32 = 0
+    // The view of the first level, for a storage binding.
+    gpuStore: u32 = 0
+    gpuVersion: u32 = 0
+    gpuWidth: u32 = 0
+    gpuHeight: u32 = 0
+    gpuDepth: u32 = 0
+    gpuFormat: u32 = 0
+    gpuLevels: u32 = 0
+    rotation: f64 = 0.0
+    // Six f64: offset x, y, repeat x, y, center x, y.
+    vec: u64 = 0
+    matrix: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    // Places in the source and extra tables of the store.
+    source: u32 = 0
+    extra: u32 = 0
+}
+
+// The picture of a texture: r188's image object, { data, width, height, depth }.
+@derive(Copy, Eq) pub struct Image { pub id: u32 = 0, pub generation: u32 = 0 }
+
+priv struct ImageTable {
+    widths: Vec<u32>
+    heights: Vec<u32>
+    depths: Vec<u32>
+    bytes: Vec<std.web.Ref<Vec<u8>>>
+    // The place is in use. One more for each image that had it before, so an old handle does not reach a new image.
+    live: Vec<bool>
+    generations: Vec<u32>
+    // The app holds the image until Image.dispose().
+    held: Vec<bool>
+    // Sources and mipmap lists that hold the image, and uploads of its bytes that the host has not read yet.
+    owners: Vec<u32>
+    pins: Vec<u32>
+    free: Vec<u32>
+}
+
+// One mip level of a texture: r188's { data, width, height } object.
+@derive(Copy) pub struct Mipmap { pub data: Image = Image {}, pub width: u32 = 0, pub height: u32 = 0 }
+
+priv struct SourceSlot {
+    id: u32 = 0
+    version: u32 = 0
+    image: Image = Image {}
+    uuid: str = ""
+    source: bool = false
+    ready: bool = true
+    // The data is a list of images (a cube texture), like an Array in r188.
+    list: bool = false
+    // Live textures that point at this source, and one for the app until TextureSource.dispose().
+    owners: u32 = 0
+    held: bool = false
+    generation: u32 = 1
+}
+
+// Values that a texture uses less often than its slot.
+priv struct TextureExtra {
+    name: str = ""
+    uuid: str = ""
+    colorSpace: str = ""
+    internalFormat: Option<str> = .None
+    userData: std.json.Value = std.json.Value.Null
+    onUpdate: Option<fn(Texture) -> ()> = .None
+    mipmaps: Vec<Mipmap> = Vec.new()
+    updateRanges: Vec<UpdateRange> = Vec.new()
+    layerUpdates: Vec<u32> = Vec.new()
+    renderTarget: Option<RenderTarget> = .None
+    // The generation of the last load for this texture. dispose() starts another one.
+    loadTicket: u32 = 0
+}
+
+// The data definition of a texture. Two textures can share one source.
+@derive(Copy, Eq) pub struct TextureSource { pub index: u32 = 0, pub generation: u32 = 0 }
+
+// A texture. Two variables that hold one texture see the same change.
+@derive(Copy, Eq) pub struct Texture { pub page: u64 = 0, pub slot: u32 = 0, pub generation: u32 = 0 }
+
+// A live Vector2 property of a texture: offset, repeat or center.
+
+@inline(always) priv fn slotSize() -> u64 { std.mem.size_of<Slot>() }
+@inline(always) @overflow(wrap) priv fn slotAt(t: Texture) -> u64 {
+    t.page + PAGE_HEAD + t.slot.to_u64() * slotSize()
+}
+
+// Store memory comes from a heap and may hold old bytes, so every header cell is cleared first.
+@cold priv fn zero(address: u64, bytes: u64) {
+    let i: u64 = 0
+    while i < bytes { std.web.store<u8>(address + i, 0u8); i += 1u64 }
+}
+@cold priv fn openTextureStore() -> u64 {
+    let s = std.web.cells<u64>(ST_HEADER)
+    zero(s, ST_HEADER * 8u64)
+    let table = std.web.cells<u64>(1024)
+    zero(table, 1024u64 * 8u64)
+    std.web.store<u64>(s + ST_TABLE, table)
+    std.web.store<Vec<u32>>(s + ST_SOURCE_FREE, Vec.new<u32>())
+    std.web.setRoot(3, s)
+    s
+}
+@inline priv fn store() -> u64 {
+    let s = std.web.root(3)
+    if s == 0 { openTextureStore() } else { s }
+}
+
+priv fn emptyJson() -> std.json.Value {
+    let o = std.json.object()
+    o.finish()
+}
+
+// ---------- image table ----------
+
+priv fn imageTable() -> std.web.Ref<ImageTable> {
+    let s = store()
+    if std.web.load<u64>(s + ST_IMAGES) == 0 {
+        let table = std.web.Ref.new(ImageTable { widths: Vec.new(), heights: Vec.new(), depths: Vec.new(), bytes: Vec.new(),
+            live: Vec.new(), generations: Vec.new(), held: Vec.new(), owners: Vec.new(), pins: Vec.new(), free: Vec.new() })
+        std.web.store<std.web.Ref<ImageTable>>(s + ST_IMAGES, table)
+    }
+    std.web.load<std.web.Ref<ImageTable>>(s + ST_IMAGES)
+}
+
+priv fn newImageSlot(pixels: std.web.Ref<Vec<u8>>, width: u32, height: u32, depth: u32, held: bool) -> Image {
+    imageTable().edit { t => {
+        if t.free.len() > 0u64 {
+            let index = t.free.pop() ?? 0u32
+            let i = index.to_u64()
+            std.web.Ref.free(t.bytes[i])
+            t.widths[i] = width
+            t.heights[i] = height
+            t.depths[i] = depth
+            t.bytes[i] = pixels
+            t.live[i] = true
+            t.held[i] = held
+            return Image { id: index + 1u32, generation: t.generations[i] }
+        }
+        t.widths.push(width)
+        t.heights.push(height)
+        t.depths.push(depth)
+        t.bytes.push(pixels)
+        t.live.push(true)
+        t.generations.push(1u32)
+        t.held.push(held)
+        t.owners.push(0u32)
+        t.pins.push(0u32)
+        Image { id: t.widths.len().to_u32(), generation: 1u32 }
+    } }
+}
+
+priv fn imageLive(img: Image) -> bool {
+    img.id != 0u32 && imageTable().edit { t => t.live[img.id.to_u64() - 1u64] && t.generations[img.id.to_u64() - 1u64] == img.generation }
+}
+// The place of an image. A disposed image stops the app.
+priv fn imageIndex(img: Image) -> u64 {
+    if !imageLive(img) { std.web.stale() }
+    img.id.to_u64() - 1u64
+}
+// Frees the pixels when the app, the sources and the uploads all let go of the image.
+@overflow(wrap) priv fn settleImage(i: u64) {
+    imageTable().edit { t => {
+        if t.held[i] || t.owners[i] != 0u32 || t.pins[i] != 0u32 { return }
+        t.bytes[i].edit { b => { b = Vec.new<u8>() } }
+        t.live[i] = false
+        t.generations[i] += 1u32
+        t.free.push(i.to_u32())
+    } }
+}
+
+// An image made by a loader. A managed one (TextureLoader and cube faces) frees its pixels when its
+// last source is disposed; a direct image (ImageLoader, ImageBitmapLoader) lives until Image.dispose().
+priv fn loaderImage(data: [u8], width: u32, height: u32, depth: u32 = 0, managed: bool = true) -> Image {
+    let bytes = Vec.with_capacity<u8>(data.len())
+    bytes.push_bytes(data)
+    newImageSlot(std.web.Ref.new(bytes), width, height, depth, !managed)
+}
+
+priv fn imageAcquire(img: Image) {
+    if img.id == 0u32 { return }
+    let i = imageIndex(img)
+    imageTable().edit { t => t.owners[i] += 1u32 }
+}
+priv fn imageRelease(img: Image) {
+    if img.id == 0u32 { return }
+    let i = imageIndex(img)
+    imageTable().edit { t => t.owners[i] -= 1u32 }
+    settleImage(i)
+}
+// Keeps the bytes for an upload that the host reads after this frame.
+priv fn pinImage(img: Image) {
+    let i = imageIndex(img)
+    imageTable().edit { t => t.pins[i] += 1u32 }
+}
+priv fn unpinImage(img: Image) {
+    let i = imageIndex(img)
+    imageTable().edit { t => t.pins[i] -= 1u32 }
+    settleImage(i)
+}
+// Blood extra: the app lets go of an image that it made. A source that holds the image keeps it.
+pub fn Image.dispose(img: Image) {
+    if !imageLive(img) { return }
+    let i = imageIndex(img)
+    imageTable().edit { t => t.held[i] = false }
+    settleImage(i)
+}
+
+priv fn imageLength(img: Image) -> u64 {
+    let i = imageIndex(img)
+    imageTable().edit { t => t.bytes[i].edit { b => b.len() } }
+}
+priv fn resizeImage(img: Image, width: u32, height: u32, depth: u32) {
+    let i = imageIndex(img)
+    imageTable().edit { t => { t.widths[i] = width; t.heights[i] = height; t.depths[i] = depth } }
+}
+priv fn imageWidth(img: Image) -> u32 { let i = imageIndex(img); imageTable().edit { t => t.widths[i] } }
+priv fn imageHeight(img: Image) -> u32 { let i = imageIndex(img); imageTable().edit { t => t.heights[i] } }
+priv fn imageDepth(img: Image) -> u32 { let i = imageIndex(img); imageTable().edit { t => t.depths[i] } }
+// The owned bytes of an image, for uploads and copies. The address stays until the image is freed.
+priv fn imageBytes(img: Image) -> std.web.Ref<Vec<u8>> { let i = imageIndex(img); imageTable().edit { t => t.bytes[i].clone() } }
+
+pub fn Image.new(data: [u8], width: u32 = 1, height: u32 = 1, depth: u32 = 0) -> Image {
+    let bytes = Vec.with_capacity<u8>(data.len())
+    bytes.push_bytes(data)
+    newImageSlot(std.web.Ref.new(bytes), width, height, depth, true)
+}
+// An image with a size and no bytes yet, such as the one a load fills later.
+pub fn Image.empty(width: u32 = 0, height: u32 = 0, depth: u32 = 0) -> Image {
+    newImageSlot(std.web.Ref.new(Vec.new<u8>()), width, height, depth, true)
+}
+
+pub fn Image.width(img: Image) -> u32 { if img.id == 0 { 0 } else { imageWidth(img) } }
+pub fn Image.height(img: Image) -> u32 { if img.id == 0 { 0 } else { imageHeight(img) } }
+pub fn Image.depth(img: Image) -> u32 { if img.id == 0 { 0 } else { imageDepth(img) } }
+pub fn Image.byteLength(img: Image) -> u64 { if img.id == 0 { 0 } else { imageLength(img) } }
+// A copy of the bytes. The image keeps its own buffer.
+pub fn Image.data(img: Image) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if img.id == 0 { return out }
+    imageBytes(img).edit { b => { out.push_bytes(b.view_of()); out.len() } }
+    out
+}
+
+// ---------- sources ----------
+
+priv fn sourceTable() -> std.web.Ref<Vec<std.web.Ref<SourceSlot>>> {
+    let s = store()
+    if std.web.load<u64>(s + ST_SOURCES) == 0 {
+        let table = std.web.Ref.new(Vec.new<std.web.Ref<SourceSlot>>())
+        std.web.store<std.web.Ref<Vec<std.web.Ref<SourceSlot>>>>(s + ST_SOURCES, table)
+    }
+    std.web.load<std.web.Ref<Vec<std.web.Ref<SourceSlot>>>>(s + ST_SOURCES)
+}
+
+priv fn sourceAt(index: u32) -> std.web.Ref<SourceSlot> { sourceTable().edit { t => t[index.to_u64() - 1u64].clone() } }
+// A disposed source stops the app.
+priv fn sourceSlot(s: TextureSource) -> std.web.Ref<SourceSlot> {
+    assert s.index != 0
+    let slot = sourceAt(s.index)
+    let generation = slot.edit { v => v.generation }
+    if generation != s.generation { std.web.stale() }
+    slot
+}
+
+priv fn pushFreeSource(index: u32) {
+    let s = store()
+    let free = std.web.load<Vec<u32>>(s + ST_SOURCE_FREE)
+    free.push(index)
+    std.web.store<Vec<u32>>(s + ST_SOURCE_FREE, move free)
+}
+
+// The textures hold their source by its index.
+priv fn retainSource(index: u32) {
+    if index != 0u32 { sourceAt(index).edit { v => v.owners += 1u32 } }
+}
+@overflow(wrap) priv fn releaseSource(index: u32) {
+    if index == 0u32 { return }
+    let slot = sourceAt(index)
+    let owners = slot.edit { v => { v.owners -= 1u32; v.owners } }
+    if owners != 0u32 { return }
+    let image = slot.edit { v => {
+        let image = v.image
+        v = SourceSlot { generation: v.generation + 1u32 }
+        image
+    } }
+    imageRelease(image)
+    pushFreeSource(index - 1u32)
+}
+
+priv fn newSource(data: Image, held: bool) -> TextureSource {
+    let s = store()
+    let id = std.web.load<u64>(s + ST_NEXT_SOURCE)
+    std.web.store<u64>(s + ST_NEXT_SOURCE, id + 1u64)
+    let free = std.web.load<Vec<u32>>(s + ST_SOURCE_FREE)
+    let reused = if free.len() > 0u64 { (free.pop() ?? 0u32) + 1u32 } else { 0u32 }
+    std.web.store<Vec<u32>>(s + ST_SOURCE_FREE, move free)
+    let index = if reused != 0u32 { reused } else {
+        sourceTable().edit { t => { t.push(std.web.Ref.new(SourceSlot {})); t.len().to_u32() } }
+    }
+    imageAcquire(data)
+    let generation = sourceAt(index).edit { v => {
+        v.id = id.to_u32()
+        v.image = data
+        v.held = held
+        v.owners = if held { 1u32 } else { 0u32 }
+        v.generation
+    } }
+    TextureSource { index, generation }
+}
+pub fn TextureSource.new(data: Image = Image {}) -> TextureSource { newSource(data, true) }
+
+// Blood extra: a source that the app made or read from a texture lives until dispose() and its last texture.
+pub fn TextureSource.dispose(s: TextureSource) {
+    if s.index == 0u32 { return }
+    let held = sourceSlot(s).edit { v => { let held = v.held; v.held = false; held } }
+    if held { releaseSource(s.index) }
+}
+pub fn TextureSource.data(s: TextureSource) -> Image { if s.index == 0 { Image {} } else { sourceSlot(s).edit { v => v.image } } }
+pub fn TextureSource.setData(s: TextureSource, data: Image) {
+    if s.index == 0u32 { return }
+    let old = sourceSlot(s).edit { v => v.image }
+    imageAcquire(data)
+    sourceSlot(s).edit { v => v.image = data }
+    imageRelease(old)
+}
+pub fn TextureSource.id(s: TextureSource) -> u32 { if s.index == 0 { 0 } else { sourceSlot(s).edit { v => v.id } } }
+pub fn TextureSource.version(s: TextureSource) -> u32 { if s.index == 0 { 0 } else { sourceSlot(s).edit { v => v.version } } }
+pub fn TextureSource.isTextureSource(s: TextureSource) -> bool { s.index != 0 }
+pub fn TextureSource.dataReady(s: TextureSource) -> bool { if s.index == 0 { true } else { sourceSlot(s).edit { v => v.ready } } }
+pub fn TextureSource.setDataReady(s: TextureSource, value: bool) { if s.index != 0u32 { sourceSlot(s).edit { v => v.ready = value } } }
+pub fn TextureSource.uuid(s: TextureSource) -> str {
+    if s.index == 0 { return uuidOf(0, 0x2545f491) }
+    let own = sourceSlot(s).edit { v => v.uuid.clone() }
+    if own.len != 0 { return own }
+    uuidOf(s.id().to_u64(), 0x2545f491)
+}
+pub fn TextureSource.setUuid(s: TextureSource, uuid: str) { if s.index != 0u32 { sourceSlot(s).edit { v => v.uuid = uuid.clone() } } }
+// r188 counts how often the renderer must upload the data again.
+pub fn TextureSource.needsUpdate(s: TextureSource) -> bool { s.version() != 0 }
+pub fn TextureSource.setNeedsUpdate(s: TextureSource, value: bool) {
+    if value && s.index != 0u32 { sourceSlot(s).edit { v => v.version += 1u32 } }
+}
+priv fn isList(s: TextureSource) -> bool { sourceSlot(s).edit { v => v.list } }
+priv fn sourceSize(s: TextureSource) -> [u32; 3] {
+    if s.index == 0 { return [0u32, 0u32, 0u32] }
+    if isList(s) { return [0u32, 0u32, 0u32] }
+    let img = s.data()
+    [img.width(), img.height(), img.depth()]
+}
+pub fn TextureSource.getSize(s: TextureSource, mut target: Vector3) -> Vector3 {
+    let size = sourceSize(s)
+    target.x = size[0].to_f64()
+    target.y = size[1].to_f64()
+    target.z = size[2].to_f64()
+    target
+}
+pub fn TextureSource.toJSON(s: TextureSource, meta: Option<std.json.Value> = .None) -> std.json.Value {
+    let out = std.json.object()
+    out.push("uuid", std.json.Value.Str { value: s.uuid() })
+    if s.index == 0 {
+        out.push("url", std.json.Value.Str { value: "" })
+    } else if isList(s) {
+        let items = std.buf.new<std.json.Value>()
+        let layers = s.data().depth()
+        for _i in 0..layers { items.push(emptyJson()) }
+        out.push("url", std.json.Value.List { items })
+    } else {
+        let img = s.data()
+        if img.id == 0 {
+            out.push("url", std.json.Value.Str { value: "" })
+        } else if img.byteLength() > 0 {
+            let url = std.json.object()
+            let items = std.buf.new<std.json.Value>()
+            imageBytes(img).edit { b => { for i: u64 in 0..b.len() { items.push(jsonNumber(b[i].to_f64())) } } }
+            url.push("data", std.json.Value.List { items })
+            url.push("width", std.json.Value.from_u64(img.width().to_u64()))
+            url.push("height", std.json.Value.from_u64(img.height().to_u64()))
+            url.push("type", std.json.Value.Str { value: "Uint8Array" })
+            out.push("url", url.finish())
+        } else {
+            out.push("url", emptyJson())
+        }
+    }
+    out.finish()
+}
+
+pub fn Source.new(data: Image = Image {}) -> TextureSource {
+    let s = TextureSource.new(data)
+    sourceSlot(s).edit { mut v => v.source = true }
+    s
+}
+pub fn Source.isSource(s: TextureSource) -> bool { s.index != 0 && sourceSlot(s).edit { v => v.source } }
+
+// ---------- the texture store ----------
+
+@inline priv fn getSlot(t: Texture) -> Slot {
+    assert t.page != 0 && std.web.load<u32>(t.page + t.slot.to_u64() * 4) == t.generation
+    std.web.load<Slot>(slotAt(t))
+}
+@inline priv fn putSlot(t: Texture, s: Slot) { std.web.store<Slot>(slotAt(t), s) }
+
+priv fn openTexture(flags: u32) -> Texture {
+    let s = store()
+    let index = std.web.load<u64>(s + ST_USED).to_u32()
+    std.web.store<u64>(s + ST_USED, index.to_u64() + 1u64)
+    let pageIndex = (index >> 8).to_u64()
+    let slot = index & 255u32
+    let table = std.web.load<u64>(s + ST_TABLE)
+    if slot == 0 {
+        // ponytail: the table holds 1,024 pages, 262,144 textures. Grow it when an app needs more.
+        assert pageIndex < 1024
+        let page = std.web.cells<u8>(PAGE_HEAD + PAGE_SLOTS.to_u64() * slotSize())
+        for i: u64 in 0..PAGE_SLOTS.to_u64() { std.web.store<u32>(page + i * 4, 1u32) }
+        std.web.store<u64>(table + pageIndex * 8u64, page)
+    }
+    let page = std.web.load<u64>(table + pageIndex * 8u64)
+    let id = std.web.load<u64>(s + ST_NEXT_ID)
+    std.web.store<u64>(s + ST_NEXT_ID, id + 1u64)
+    let t = Texture { page, slot, generation: 1 }
+    let source = newSource(Image {}, false)
+    retainSource(source.index)
+    let born = flags | F_IS_TEXTURE
+    let vec = std.web.cells<f64>(6)
+    std.web.store<f64>(vec, 0.0)
+    std.web.store<f64>(vec + 8u64, 0.0)
+    std.web.store<f64>(vec + 16u64, 1.0)
+    std.web.store<f64>(vec + 24u64, 1.0)
+    std.web.store<f64>(vec + 32u64, 0.0)
+    std.web.store<f64>(vec + 40u64, 0.0)
+    std.web.store<Slot>(slotAt(t), Slot { id: id.to_u32(), flags: born, source: source.index, extra: newExtra(), vec })
+    t
+}
+
+priv fn extraTable() -> std.web.Ref<Vec<std.web.Ref<TextureExtra>>> {
+    let s = store()
+    if std.web.load<u64>(s + ST_EXTRAS) == 0 {
+        let table = std.web.Ref.new(Vec.new<std.web.Ref<TextureExtra>>())
+        std.web.store<std.web.Ref<Vec<std.web.Ref<TextureExtra>>>>(s + ST_EXTRAS, table)
+    }
+    std.web.load<std.web.Ref<Vec<std.web.Ref<TextureExtra>>>>(s + ST_EXTRAS)
+}
+priv fn newExtra() -> u32 {
+    extraTable().edit { t => { t.push(std.web.Ref.new(TextureExtra { userData: emptyJson() })); t.len().to_u32() } }
+}
+priv fn extraOf(t: Texture) -> std.web.Ref<TextureExtra> {
+    let index = getSlot(t).extra.to_u64() - 1u64
+    extraTable().edit { t => t[index].clone() }
+}
+priv fn sourceOf(t: Texture) -> TextureSource {
+    let index = getSlot(t).source
+    if index == 0u32 { TextureSource {} } else { TextureSource { index, generation: sourceAt(index).edit { v => v.generation } } }
+}
+
+// ---------- properties ----------
+
+pub fn Texture.DEFAULT_IMAGE() -> Image { Image {} }
+pub fn Texture.DEFAULT_MAPPING() -> u32 { UVMapping }
+pub fn Texture.DEFAULT_ANISOTROPY() -> u32 { 1 }
+
+pub fn Texture.id(t: Texture) -> u32 { getSlot(t).id }
+
+// A version 4 UUID, seeded from the id so two reads agree.
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    let z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    let z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+@overflow(wrap)
+priv fn uuidOf(seed: u64, salt: u64) -> str {
+    let words = [mix64(seed ^ salt), mix64(seed ^ salt ^ 0x9e3779b97f4a7c15)]
+    let digits: [u8] = "0123456789abcdef"
+    let out = ""
+    for i: u64 in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let digit = (words[i / 16u64] >> (i % 16u64 * 4u64)) & 15u64
+        if i == 12 { digit = 4u64 }
+        if i == 16 { digit = 8u64 + digit % 4u64 }
+        out.push_byte(digits[digit])
+    }
+    out
+}
+pub fn Texture.uuid(t: Texture) -> str {
+    let own = extraOf(t).edit { e => e.uuid.clone() }
+    if own.len != 0 { return own }
+    uuidOf(t.id().to_u64(), 0x51ed270b)
+}
+pub fn Texture.setUuid(t: Texture, uuid: str) { extraOf(t).edit { e => e.uuid = uuid.clone() } }
+
+pub fn Texture.name(t: Texture) -> str { extraOf(t).edit { e => e.name.clone() } }
+pub fn Texture.setName(t: Texture, name: str) { extraOf(t).edit { e => e.name = name.clone() } }
+
+// The app can keep the source longer than the texture, so the app holds it from the first read. The engine uses sourceOf.
+pub fn Texture.source(t: Texture) -> TextureSource {
+    let s = sourceOf(t)
+    if s.index == 0u32 { return s }
+    let first = sourceSlot(s).edit { v => { let first = !v.held; v.held = true; first } }
+    if first { retainSource(s.index) }
+    s
+}
+pub fn Texture.setSource(t: Texture, source: TextureSource) {
+    let s = getSlot(t)
+    let old = s.source
+    if source.index != 0u32 { let _ = sourceSlot(source) }
+    if old == source.index { return }
+    s.source = source.index
+    putSlot(t, s)
+    retainSource(source.index)
+    releaseSource(old)
+}
+// Marks the source data as a list of images, like the array of an r188 cube texture.
+priv fn markSourceList(t: Texture) { sourceSlot(sourceOf(t)).edit { mut v => v.list = true } }
+
+pub fn Texture.mipmaps(t: Texture) -> Vec<Mipmap> { extraOf(t).edit { e => e.mipmaps.clone() } }
+pub fn Texture.setMipmaps(t: Texture, mipmaps: Vec<Mipmap>) {
+    for m in mipmaps { imageAcquire(m.data) }
+    let old = extraOf(t).edit { e => {
+        let old = e.mipmaps.clone()
+        e.mipmaps.clear()
+        for m in mipmaps { e.mipmaps.push(m) }
+        old
+    } }
+    for m in old { imageRelease(m.data) }
+}
+
+pub fn Texture.mapping(t: Texture) -> u32 { getSlot(t).mapping }
+pub fn Texture.setMapping(t: Texture, mapping: u32) { let s = getSlot(t); s.mapping = mapping; putSlot(t, s) }
+pub fn Texture.channel(t: Texture) -> u32 { getSlot(t).channel }
+pub fn Texture.setChannel(t: Texture, channel: u32) { let s = getSlot(t); s.channel = channel; putSlot(t, s) }
+pub fn Texture.wrapS(t: Texture) -> u32 { getSlot(t).wrapS }
+pub fn Texture.setWrapS(t: Texture, wrapS: u32) { let s = getSlot(t); s.wrapS = wrapS; putSlot(t, s) }
+pub fn Texture.wrapT(t: Texture) -> u32 { getSlot(t).wrapT }
+pub fn Texture.setWrapT(t: Texture, wrapT: u32) { let s = getSlot(t); s.wrapT = wrapT; putSlot(t, s) }
+pub fn Texture.wrapR(t: Texture) -> u32 { getSlot(t).wrapR }
+pub fn Texture.setWrapR(t: Texture, wrapR: u32) { let s = getSlot(t); s.wrapR = wrapR; putSlot(t, s) }
+pub fn Texture.magFilter(t: Texture) -> u32 { getSlot(t).magFilter }
+pub fn Texture.setMagFilter(t: Texture, magFilter: u32) { let s = getSlot(t); s.magFilter = magFilter; putSlot(t, s) }
+pub fn Texture.minFilter(t: Texture) -> u32 { getSlot(t).minFilter }
+pub fn Texture.setMinFilter(t: Texture, minFilter: u32) { let s = getSlot(t); s.minFilter = minFilter; putSlot(t, s) }
+pub fn Texture.anisotropy(t: Texture) -> u32 { getSlot(t).anisotropy }
+pub fn Texture.setAnisotropy(t: Texture, anisotropy: u32) { let s = getSlot(t); s.anisotropy = anisotropy; putSlot(t, s) }
+pub fn Texture.format(t: Texture) -> u32 { getSlot(t).format }
+pub fn Texture.setFormat(t: Texture, format: u32) { let s = getSlot(t); s.format = format; putSlot(t, s) }
+pub fn Texture.internalFormat(t: Texture) -> Option<str> { extraOf(t).edit { e => e.internalFormat.clone() } }
+pub fn Texture.setInternalFormat(t: Texture, internalFormat: Option<str>) { extraOf(t).edit { e => e.internalFormat = internalFormat.clone() } }
+pub fn Texture.type(t: Texture) -> u32 { getSlot(t).texType }
+pub fn Texture.setType(t: Texture, value: u32) { let s = getSlot(t); s.texType = value; putSlot(t, s) }
+pub fn Texture.rotation(t: Texture) -> f64 { getSlot(t).rotation }
+pub fn Texture.setRotation(t: Texture, rotation: f64) { let s = getSlot(t); s.rotation = rotation; putSlot(t, s) }
+pub fn Texture.matrixAutoUpdate(t: Texture) -> bool { getSlot(t).flags & F_MATRIX_AUTO != 0 }
+pub fn Texture.setMatrixAutoUpdate(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_MATRIX_AUTO } else { s.flags & ~F_MATRIX_AUTO }
+    putSlot(t, s)
+}
+pub fn Texture.matrix(t: Texture) -> [f64; 9] { getSlot(t).matrix }
+pub fn Texture.setMatrix(t: Texture, value: [f64; 9]) { let s = getSlot(t); s.matrix = value; putSlot(t, s) }
+pub fn Texture.generateMipmaps(t: Texture) -> bool { getSlot(t).flags & F_GENERATE_MIPMAPS != 0 }
+pub fn Texture.setGenerateMipmaps(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_GENERATE_MIPMAPS } else { s.flags & ~F_GENERATE_MIPMAPS }
+    putSlot(t, s)
+}
+pub fn Texture.mipmapsAutoUpdate(t: Texture) -> bool { getSlot(t).flags & F_MIPMAPS_AUTO != 0 }
+pub fn Texture.setMipmapsAutoUpdate(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_MIPMAPS_AUTO } else { s.flags & ~F_MIPMAPS_AUTO }
+    putSlot(t, s)
+}
+pub fn Texture.premultiplyAlpha(t: Texture) -> bool { getSlot(t).flags & F_PREMULTIPLY != 0 }
+pub fn Texture.setPremultiplyAlpha(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_PREMULTIPLY } else { s.flags & ~F_PREMULTIPLY }
+    putSlot(t, s)
+}
+pub fn Texture.flipY(t: Texture) -> bool { getSlot(t).flags & F_FLIP_Y != 0 }
+pub fn Texture.setFlipY(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_FLIP_Y } else { s.flags & ~F_FLIP_Y }
+    putSlot(t, s)
+}
+pub fn Texture.unpackAlignment(t: Texture) -> u32 { getSlot(t).unpackAlignment }
+pub fn Texture.setUnpackAlignment(t: Texture, value: u32) { let s = getSlot(t); s.unpackAlignment = value; putSlot(t, s) }
+pub fn Texture.colorSpace(t: Texture) -> str { extraOf(t).edit { e => e.colorSpace.clone() } }
+pub fn Texture.setColorSpace(t: Texture, colorSpace: str) { extraOf(t).edit { e => e.colorSpace = colorSpace.clone() } }
+pub fn Texture.normalized(t: Texture) -> bool { getSlot(t).flags & F_NORMALIZED != 0 }
+pub fn Texture.setNormalized(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_NORMALIZED } else { s.flags & ~F_NORMALIZED }
+    putSlot(t, s)
+}
+pub fn Texture.userData(t: Texture) -> std.json.Value { extraOf(t).edit { e => e.userData.clone() } }
+pub fn Texture.setUserData(t: Texture, value: std.json.Value) { extraOf(t).edit { e => e.userData = value.clone() } }
+pub fn Texture.updateRanges(t: Texture) -> Vec<UpdateRange> { extraOf(t).edit { e => e.updateRanges.clone() } }
+pub fn Texture.setUpdateRanges(t: Texture, ranges: Vec<UpdateRange>) {
+    extraOf(t).edit { e => { e.updateRanges.clear(); for r in ranges { e.updateRanges.push(r) } } }
+}
+pub fn Texture.version(t: Texture) -> u32 { getSlot(t).version }
+pub fn Texture.onUpdate(t: Texture) -> Option<fn(Texture) -> ()> { extraOf(t).edit { e => e.onUpdate } }
+pub fn Texture.setOnUpdate(t: Texture, callback: Option<fn(Texture) -> ()>) { extraOf(t).edit { e => e.onUpdate = callback } }
+pub fn Texture.renderTarget(t: Texture) -> Option<RenderTarget> { extraOf(t).edit { e => e.renderTarget } }
+pub fn Texture.setRenderTarget(t: Texture, value: Option<RenderTarget>) { extraOf(t).edit { e => e.renderTarget = value } }
+pub fn Texture.setIsRenderTargetTexture(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_RENDER_TARGET } else { s.flags & ~F_RENDER_TARGET }
+    putSlot(t, s)
+}
+pub fn Texture.setIsPMREMTexture(t: Texture, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | F_PMREM } else { s.flags & ~F_PMREM }
+    putSlot(t, s)
+}
+pub fn Texture.pmremVersion(t: Texture) -> u32 { getSlot(t).pmremVersion }
+priv fn compareOf(value: u32) -> Option<u32> { if value == 0xffffffff { .None } else { .Some(value) } }
+pub fn Texture.compareFunction(t: Texture) -> Option<u32> { compareOf(getSlot(t).compareFunction) }
+pub fn Texture.setCompareFunction(t: Texture, value: Option<u32>) {
+    let s = getSlot(t)
+    s.compareFunction = match value { .Some(v) => v, .None => 0xffffffff }
+    putSlot(t, s)
+}
+pub fn Texture.sourceTexture(t: Texture) -> three.gpu.Texture { three.gpu.Texture { id: getSlot(t).externalTexture } }
+pub fn Texture.setSourceTexture(t: Texture, value: three.gpu.Texture) {
+    // The view of the old source goes, also when the new one got the same ID.
+    if getSlot(t).flags & F_EXTERNAL != 0 { dropTextureGpu(t) }
+    let s = getSlot(t)
+    s.externalTexture = value.id
+    putSlot(t, s)
+}
+priv fn textureEmpty(t: Texture) -> bool { t.page == 0 }
+priv fn subclass(flags: u32, image: Image) -> Texture {
+    let t = openTexture(flags)
+    sourceOf(t).setData(image)
+    t
+}
+// The same for an image that the constructor made: the pixels go with the last source.
+priv fn subclassOwning(flags: u32, image: Image) -> Texture {
+    let t = subclass(flags, image)
+    image.dispose()
+    t
+}
+priv fn setTextureFlag(t: Texture, flag: u32, value: bool) {
+    let s = getSlot(t)
+    s.flags = if value { s.flags | flag } else { s.flags & ~flag }
+    putSlot(t, s)
+}
+priv fn textureDisposed(t: Texture) -> bool { t.page == 0 }
+// The class of a texture, for the renderer.
+priv fn textureKind(t: Texture) -> u32 { getSlot(t).flags }
+pub fn Texture.addLayerUpdate(t: Texture, layerIndex: u32) {
+    extraOf(t).edit { e => {
+        for existing in e.layerUpdates { if existing == layerIndex { return } }
+        e.layerUpdates.push(layerIndex)
+    } }
+}
+pub fn Texture.clearLayerUpdates(t: Texture) { extraOf(t).edit { e => e.layerUpdates.clear() } }
+pub fn Texture.layerUpdates(t: Texture) -> Vec<u32> { extraOf(t).edit { e => e.layerUpdates.clone() } }
+pub fn Texture.setLayerUpdates(t: Texture, layers: Vec<u32>) { extraOf(t).edit { e => { e.layerUpdates.clear(); for l in layers { e.layerUpdates.push(l) } } } }
+
+pub fn Texture.width(t: Texture) -> u32 { sourceSize(sourceOf(t))[0] }
+pub fn Texture.height(t: Texture) -> u32 { sourceSize(sourceOf(t))[1] }
+pub fn Texture.depth(t: Texture) -> u32 { sourceSize(sourceOf(t))[2] }
+pub fn Texture.image(t: Texture) -> Image { sourceOf(t).data() }
+pub fn Texture.setImage(t: Texture, image: Image) {
+    if sourceOf(t).index == 0u32 { t.setSource(newSource(Image {}, false)) }
+    sourceOf(t).setData(image)
+}
+
+// ---------- offset, repeat and center ----------
+
+priv fn vecAddress(s: Slot, which: u32) -> u64 { s.vec + which.to_u64() * 16u64 }
+priv fn vec2Of(s: Slot, which: u32) -> [f64; 2] {
+    let at = vecAddress(s, which)
+    [std.web.load<f64>(at), std.web.load<f64>(at + 8u64)]
+}
+priv fn putVec2(t: Texture, which: u32, x: f64, y: f64) {
+    let s = getSlot(t)
+    let at = vecAddress(s, which)
+    std.web.store<f64>(at, x)
+    std.web.store<f64>(at + 8u64, y)
+}
+
+pub fn Texture.offset(t: Texture) -> Vector2Ref { Vector2Ref { at: vecAddress(getSlot(t), 0u32) } }
+pub fn Texture.repeat(t: Texture) -> Vector2Ref { Vector2Ref { at: vecAddress(getSlot(t), 1u32) } }
+pub fn Texture.center(t: Texture) -> Vector2Ref { Vector2Ref { at: vecAddress(getSlot(t), 2u32) } }
+pub fn Texture.setOffset(t: Texture, value: Vector2) { putVec2(t, 0u32, value.x, value.y) }
+pub fn Texture.setRepeat(t: Texture, value: Vector2) { putVec2(t, 1u32, value.x, value.y) }
+pub fn Texture.setCenter(t: Texture, value: Vector2) { putVec2(t, 2u32, value.x, value.y) }
+
+// ---------- construction ----------
+
+pub fn Texture.new(image: Image = Image {}, mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1006, minFilter: u32 = 1008, format: u32 = 1023, type: u32 = 1009, anisotropy: u32 = 1, colorSpace: str = "") -> Texture {
+    let t = openTexture(F_TEXTURE | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO)
+    let s = getSlot(t)
+    s.mapping = mapping
+    s.wrapS = wrapS
+    s.wrapT = wrapT
+    s.magFilter = magFilter
+    s.minFilter = minFilter
+    s.format = format
+    s.texType = type
+    s.anisotropy = anisotropy
+    if image.depth() > 1u32 { s.flags = s.flags | F_VIEW_ARRAY | F_ARRAY_TEXTURE }
+    putSlot(t, s)
+    sourceOf(t).setData(image)
+    extraOf(t).edit { e => e.colorSpace = colorSpace.clone() }
+    t
+}
+
+// ---------- methods ----------
+
+pub fn Texture.updateMatrix(t: Texture) { 
+    let s = getSlot(t)
+    let c = std.f64.cos(s.rotation)
+    let sn = std.f64.sin(s.rotation)
+    let offset = vec2Of(s, 0u32)
+    let repeat = vec2Of(s, 1u32)
+    let center = vec2Of(s, 2u32)
+    let tx = offset[0]
+    let ty = offset[1]
+    let sx = repeat[0]
+    let sy = repeat[1]
+    let cx = center[0]
+    let cy = center[1]
+    let n11 = sx * c
+    let n12 = sx * sn
+    let n13 = -sx * (c * cx + sn * cy) + cx + tx
+    let n21 = -sy * sn
+    let n22 = sy * c
+    let n23 = -sy * (-sn * cx + c * cy) + cy + ty
+    s.matrix = [n11, n21, 0.0, n12, n22, 0.0, n13, n23, 1.0]
+    putSlot(t, s)
+}
+
+pub fn Texture.addUpdateRange(t: Texture, start: f64, count: f64) {
+    extraOf(t).edit { e => e.updateRanges.push(UpdateRange { start, count }) }
+}
+pub fn Texture.clearUpdateRanges(t: Texture) { extraOf(t).edit { e => e.updateRanges.clear() } }
+
+pub fn Texture.setNeedsUpdate(t: Texture, value: bool) {
+    if value {
+        let s = getSlot(t)
+        s.version += 1u32
+        putSlot(t, s)
+        sourceOf(t).setNeedsUpdate(true)
+    }
+}
+pub fn Texture.needsUpdate(t: Texture) -> bool {
+    let s = getSlot(t)
+    s.version != s.gpuVersion
+}
+pub fn Texture.setNeedsPMREMUpdate(t: Texture, value: bool) {
+    if value { let s = getSlot(t); s.pmremVersion += 1u32; putSlot(t, s) }
+}
+pub fn Texture.needsPMREMUpdate(t: Texture) -> bool { getSlot(t).pmremVersion != 0 }
+
+// Frees the GPU resources, as in r188: the image and the mipmaps stay, and the next use uploads them again. It also cancels
+// the loads that are on the way for this texture.
+pub fn Texture.dispose(t: Texture) {
+    dropTextureGpu(t)
+    dropSky(t)
+    // A response that arrives later has an older generation and changes nothing.
+    let _ = nextGeneration(t)
+}
+// Blood extra: r188 leaves the pixels to the garbage collector. This disposes the texture and lets go of its image and its
+// mipmaps. The memory goes with the last texture that has the image. The texture is blank until it gets another image.
+pub fn Texture.disposeSource(t: Texture) {
+    t.dispose()
+    let s = getSlot(t)
+    let old = s.source
+    s.source = 0u32
+    s.version = 0u32
+    putSlot(t, s)
+    extraOf(t).edit { e => {
+        for m in e.mipmaps { imageRelease(m.data) }
+        e.mipmaps.clear()
+    } }
+    releaseSource(old)
+}
+priv fn nextGeneration(t: Texture) -> u32 { extraOf(t).edit { e => { e.loadTicket += 1u32; e.loadTicket } } }
+priv fn generationOf(t: Texture) -> u32 { extraOf(t).edit { e => e.loadTicket } }
+
+pub fn Texture.copyFrom(t: Texture, source: Texture) -> Texture {
+    if t == source { return t }
+    if getSlot(t).flags & F_EXTERNAL != 0 { dropTextureGpu(t) }
+    let a = getSlot(t)
+    let b = getSlot(source)
+    let oldSource = a.source
+    a.mapping = b.mapping
+    a.channel = b.channel
+    a.wrapS = b.wrapS
+    a.wrapT = b.wrapT
+    // r188 copies wrapR only in the 3D and array classes.
+    if a.flags & (F_DATA3D | F_DATA_ARRAY | F_COMPRESSED_ARRAY) != 0 { a.wrapR = b.wrapR }
+    a.magFilter = b.magFilter
+    a.minFilter = b.minFilter
+    a.anisotropy = b.anisotropy
+    a.format = b.format
+    a.texType = b.texType
+    a.unpackAlignment = b.unpackAlignment
+    if a.flags & F_DEPTH != 0 { a.compareFunction = b.compareFunction }
+    if a.flags & F_EXTERNAL != 0 { a.externalTexture = b.externalTexture }
+    a.rotation = b.rotation
+    for i: u32 in 0u32..3u32 {
+        let pair = vec2Of(b, i)
+        std.web.store<f64>(vecAddress(a, i), pair[0])
+        std.web.store<f64>(vecAddress(a, i) + 8u64, pair[1])
+    }
+    a.matrix = b.matrix
+    // The switches and the derived flags come from the source; the class stays that of this texture.
+    a.flags = (b.flags & ~CLASS_MASK) | (a.flags & CLASS_MASK)
+    a.source = b.source
+    putSlot(t, a)
+    if oldSource != b.source {
+        retainSource(b.source)
+        releaseSource(oldSource)
+    }
+    let from = extraOf(source)
+    let to = extraOf(t)
+    let name = from.edit { e => e.name.clone() }
+    let colorSpace = from.edit { e => e.colorSpace.clone() }
+    let internalFormat = from.edit { e => e.internalFormat.clone() }
+    let userData = from.edit { e => e.userData.clone() }
+    let mipmaps = from.edit { e => e.mipmaps.clone() }
+    let renderTarget = from.edit { e => e.renderTarget }
+    for m in mipmaps { imageAcquire(m.data) }
+    let oldMips = to.edit { e => {
+        let old = e.mipmaps.clone()
+        e.name = name.clone()
+        e.colorSpace = colorSpace.clone()
+        e.internalFormat = internalFormat.clone()
+        e.userData = userData.clone()
+        e.mipmaps.clear()
+        for m in mipmaps { e.mipmaps.push(m) }
+        e.renderTarget = renderTarget
+        old
+    } }
+    for m in oldMips { imageRelease(m.data) }
+    // r188 DepthTexture.copy starts a source of its own, see #30540.
+    if a.flags & F_DEPTH != 0 {
+        let old = sourceOf(t).data()
+        let own = Image.empty(old.width(), old.height(), old.depth())
+        t.setSource(newSource(own, false))
+        own.dispose()
+    }
+    t.setNeedsUpdate(true)
+    t
+}
+
+pub fn Texture.cloneOf(t: Texture) -> Texture {
+    let s = getSlot(t)
+    let c = openTexture(s.flags & KIND_MASK)
+    c.copyFrom(t)
+    c
+}
+// texture.clone() of an app, as for the other handles. Without it, both names had the same texture.
+pub fn Texture.duplicate(t: Texture) -> Texture { t.cloneOf() }
+
+// Copies each value that is set. r188 takes a plain object; Blood takes one struct.
+pub struct TextureParameters {
+    pub name: Option<str> = .None
+    pub mapping: Option<u32> = .None
+    pub channel: Option<u32> = .None
+    pub wrapS: Option<u32> = .None
+    pub wrapT: Option<u32> = .None
+    pub magFilter: Option<u32> = .None
+    pub minFilter: Option<u32> = .None
+    pub anisotropy: Option<u32> = .None
+    pub format: Option<u32> = .None
+    pub internalFormat: Option<str> = .None
+    pub type: Option<u32> = .None
+    pub rotation: Option<f64> = .None
+    pub generateMipmaps: Option<bool> = .None
+    pub mipmapsAutoUpdate: Option<bool> = .None
+    pub premultiplyAlpha: Option<bool> = .None
+    pub flipY: Option<bool> = .None
+    pub unpackAlignment: Option<u32> = .None
+    pub colorSpace: Option<str> = .None
+    pub normalized: Option<bool> = .None
+    pub matrixAutoUpdate: Option<bool> = .None
+    pub offset: Option<Vector2> = .None
+    pub repeat: Option<Vector2> = .None
+    pub center: Option<Vector2> = .None
+    pub image: Option<Image> = .None
+}
+
+pub fn Texture.setValues(t: Texture, values: TextureParameters) {
+    if values.name is .Some(v) { t.setName(v) }
+    if values.mapping is .Some(v) { t.setMapping(v) }
+    if values.channel is .Some(v) { t.setChannel(v) }
+    if values.wrapS is .Some(v) { t.setWrapS(v) }
+    if values.wrapT is .Some(v) { t.setWrapT(v) }
+    if values.magFilter is .Some(v) { t.setMagFilter(v) }
+    if values.minFilter is .Some(v) { t.setMinFilter(v) }
+    if values.anisotropy is .Some(v) { t.setAnisotropy(v) }
+    if values.format is .Some(v) { t.setFormat(v) }
+    if values.internalFormat is .Some(v) { t.setInternalFormat(.Some(v.clone())) }
+    if values.type is .Some(v) { t.setType(v) }
+    if values.rotation is .Some(v) { t.setRotation(v) }
+    if values.generateMipmaps is .Some(v) { t.setGenerateMipmaps(v) }
+    if values.mipmapsAutoUpdate is .Some(v) { t.setMipmapsAutoUpdate(v) }
+    if values.premultiplyAlpha is .Some(v) { t.setPremultiplyAlpha(v) }
+    if values.flipY is .Some(v) { t.setFlipY(v) }
+    if values.unpackAlignment is .Some(v) { t.setUnpackAlignment(v) }
+    if values.colorSpace is .Some(v) { t.setColorSpace(v) }
+    if values.normalized is .Some(v) { t.setNormalized(v) }
+    if values.matrixAutoUpdate is .Some(v) { t.setMatrixAutoUpdate(v) }
+    if values.offset is .Some(v) { t.setOffset(v) }
+    if values.repeat is .Some(v) { t.setRepeat(v) }
+    if values.center is .Some(v) { t.setCenter(v) }
+    if values.image is .Some(v) { t.setImage(v) }
+}
+
+pub fn Texture.toJSON(t: Texture, meta: Option<std.json.Value> = .None) -> std.json.Value {
+    let s = getSlot(t)
+    let metadata = std.json.object()
+    metadata.push("version", jsonNumber(4.7))
+    metadata.push("type", std.json.Value.Str { value: "Texture" })
+    metadata.push("generator", std.json.Value.Str { value: "Texture.toJSON" })
+    let out = std.json.object()
+    out.push("metadata", metadata.finish())
+    out.push("uuid", std.json.Value.Str { value: t.uuid() })
+    out.push("name", std.json.Value.Str { value: t.name() })
+    out.push("image", std.json.Value.Str { value: sourceOf(t).uuid() })
+    out.push("mapping", std.json.Value.from_u64(s.mapping.to_u64()))
+    out.push("channel", std.json.Value.from_u64(s.channel.to_u64()))
+    let repeat = vec2Of(s, 1u32)
+    let offset = vec2Of(s, 0u32)
+    let center = vec2Of(s, 2u32)
+    out.push("repeat", numberPair(repeat[0], repeat[1]))
+    out.push("offset", numberPair(offset[0], offset[1]))
+    out.push("center", numberPair(center[0], center[1]))
+    out.push("rotation", jsonNumber(s.rotation))
+    out.push("wrap", numberPair(s.wrapS.to_f64(), s.wrapT.to_f64()))
+    out.push("format", std.json.Value.from_u64(s.format.to_u64()))
+    out.push("internalFormat", match t.internalFormat() { .Some(v) => std.json.Value.Str { value: v }, .None => std.json.Value.Null })
+    out.push("type", std.json.Value.from_u64(s.texType.to_u64()))
+    out.push("normalized", std.json.Value.Bool { value: s.flags & F_NORMALIZED != 0 })
+    out.push("colorSpace", std.json.Value.Str { value: t.colorSpace() })
+    out.push("minFilter", std.json.Value.from_u64(s.minFilter.to_u64()))
+    out.push("magFilter", std.json.Value.from_u64(s.magFilter.to_u64()))
+    out.push("anisotropy", std.json.Value.from_u64(s.anisotropy.to_u64()))
+    out.push("flipY", std.json.Value.Bool { value: s.flags & F_FLIP_Y != 0 })
+    out.push("generateMipmaps", std.json.Value.Bool { value: s.flags & F_GENERATE_MIPMAPS != 0 })
+    out.push("mipmapsAutoUpdate", std.json.Value.Bool { value: s.flags & F_MIPMAPS_AUTO != 0 })
+    out.push("premultiplyAlpha", std.json.Value.Bool { value: s.flags & F_PREMULTIPLY != 0 })
+    out.push("unpackAlignment", std.json.Value.from_u64(s.unpackAlignment.to_u64()))
+    let userData = t.userData()
+    let hasUserData = match userData { .Object { keys, values } => keys.len() > 0 || values.len() > 0, _ => true }
+    if hasUserData { out.push("userData", userData) }
+    if s.flags & F_DEPTH != 0 {
+        out.push("compareFunction", match compareOf(s.compareFunction) { .Some(v) => jsonNumber(v.to_f64()), .None => std.json.Value.Null })
+    }
+    out.finish()
+}
+
+// JavaScript writes 1 and not 1.0, and 0 for -0.
+priv fn jsonNumber(x: f64) -> std.json.Value {
+    let text = if x == 0.0 { "0" } else { std.json.encode(x) }
+    if text.ends_with(".0") { text = subText(text, 0, text.len()-2) }
+    .Number { value: std.json.Number { text } }
+}
+priv fn numberPair(a: f64, b: f64) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    list.push(jsonNumber(a))
+    list.push(jsonNumber(b))
+    .List { items: list }
+}
+
+// Transforms the uv with this texture's uv matrix and wrap modes, as r188 does.
+pub fn Texture.transformUv(t: Texture, mut uv: Vector2) -> Vector2 {
+    let s = getSlot(t)
+    if s.mapping != UVMapping { return uv }
+    let m = s.matrix
+    let x = m[0] * uv.x + m[3] * uv.y + m[6]
+    let y = m[1] * uv.x + m[4] * uv.y + m[7]
+    uv.x = x
+    uv.y = y
+    if uv.x < 0.0 || uv.x > 1.0 {
+        if s.wrapS == RepeatWrapping { uv.x = uv.x - std.f64.floor(uv.x) }
+        else if s.wrapS == ClampToEdgeWrapping { uv.x = if uv.x < 0.0 { 0.0 } else { 1.0 } }
+        else if s.wrapS == MirroredRepeatWrapping {
+            if std.f64.abs(std.f64.floor(uv.x) % 2.0) == 1.0 { uv.x = std.f64.ceil(uv.x) - uv.x }
+            else { uv.x = uv.x - std.f64.floor(uv.x) }
+        }
+    }
+    if uv.y < 0.0 || uv.y > 1.0 {
+        if s.wrapT == RepeatWrapping { uv.y = uv.y - std.f64.floor(uv.y) }
+        else if s.wrapT == ClampToEdgeWrapping { uv.y = if uv.y < 0.0 { 0.0 } else { 1.0 } }
+        else if s.wrapT == MirroredRepeatWrapping {
+            // r188 applies the mirror step twice on y.
+            if std.f64.abs(std.f64.floor(uv.y) % 2.0) == 1.0 {
+                uv.y = std.f64.ceil(uv.y) - uv.y
+                uv.y = std.f64.ceil(uv.y) - uv.y
+            }
+            else { uv.y = uv.y - std.f64.floor(uv.y) }
+        }
+    }
+    if s.flags & F_FLIP_Y != 0 { uv.y = 1.0 - uv.y }
+    uv
+}

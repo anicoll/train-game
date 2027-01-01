@@ -1,0 +1,9 @@
+namespace host
+
+// Linux, Windows and macOS: threeblood-host [assets folder]. The default folder is beside the program.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if run(if args.len() > 0 { args[0].clone() } else { "${textAt(Sdl.getBasePath())}assets" }) != 0 { Sdl.exit(1) }
+    } }
+}

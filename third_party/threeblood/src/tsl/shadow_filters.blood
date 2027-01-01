@@ -1,0 +1,13 @@
+// r188 src/nodes/lighting/ShadowFilterNode.js, for a LightShadow.filterNode that starts from a filter of the renderer.
+namespace tsl
+
+pub fn BasicShadowFilter<D: IntoNode>(depthTexture: D, shadowCoord: Node) -> Node { texture(depthTexture.node(), shadowCoord.xy()).compare(shadowCoord.z()) }
+pub fn PCFShadowFilter<D: IntoNode>(depthTexture: D, shadowCoord: Node, shadow: three.LightShadow) -> Node {
+    let map = depthTexture.node()
+    let size = shadow.mapSize()
+    let radius = vec2(shadow.radius()/size.x(), float(shadow.radius()/size.y()))
+    let phi = interleavedGradientNoise(screenCoordinate().xy()).mul(6.28318530718f64).toVar()
+    let sum = float(0f64)
+    for k: u32 in 0..5 { sum = sum.add(texture(map, shadowCoord.xy().add(vogelDiskSample(k.to_f64(), 5f64, phi).mul(radius))).compare(shadowCoord.z())) }
+    sum.mul(0.2f64)
+}

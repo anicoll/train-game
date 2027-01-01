@@ -1,0 +1,267 @@
+// The texture subclasses of three r188 (src/textures). Each constructor returns a Texture whose flags name its class.
+namespace three
+
+// ---------- predicates ----------
+
+pub fn Texture.isTexture(t: Texture) -> bool { getSlot(t).flags & F_IS_TEXTURE != 0 }
+pub fn Texture.isArrayTexture(t: Texture) -> bool { getSlot(t).flags & F_ARRAY_TEXTURE != 0 }
+pub fn Texture.isRenderTargetTexture(t: Texture) -> bool { getSlot(t).flags & F_RENDER_TARGET != 0 }
+pub fn Texture.isPMREMTexture(t: Texture) -> bool { getSlot(t).flags & F_PMREM != 0 }
+pub fn Texture.isCubeTexture(t: Texture) -> bool { getSlot(t).flags & F_CUBE != 0 }
+pub fn Texture.isDataTexture(t: Texture) -> bool { getSlot(t).flags & F_DATA != 0 }
+pub fn Texture.isData3DTexture(t: Texture) -> bool { getSlot(t).flags & (F_DATA3D | F_STORAGE) == F_DATA3D }
+pub fn Texture.isStorageTexture(t: Texture) -> bool { getSlot(t).flags & F_STORAGE != 0 }
+pub fn Texture.is3DTexture(t: Texture) -> bool { getSlot(t).flags & F_IS_3D != 0 }
+// r188 declares is3DTexture writable; changing it does not change the storage kind.
+pub fn Texture.setIs3DTexture(t: Texture, value: bool) { setTextureFlag(t, F_IS_3D, value) }
+fn Texture.isVolume(t: Texture) -> bool { getSlot(t).flags & F_DATA3D != 0 }
+pub fn Texture.isDataArrayTexture(t: Texture) -> bool { getSlot(t).flags & F_DATA_ARRAY != 0 }
+pub fn Texture.isCanvasTexture(t: Texture) -> bool { getSlot(t).flags & F_CANVAS != 0 }
+pub fn Texture.isDepthTexture(t: Texture) -> bool { getSlot(t).flags & F_DEPTH != 0 }
+pub fn Texture.isCompressedTexture(t: Texture) -> bool { getSlot(t).flags & F_COMPRESSED != 0 }
+pub fn Texture.isCompressedArrayTexture(t: Texture) -> bool { getSlot(t).flags & F_COMPRESSED_ARRAY != 0 }
+pub fn Texture.isCompressedCubeTexture(t: Texture) -> bool { getSlot(t).flags & F_COMPRESSED_CUBE != 0 }
+pub fn Texture.isCubeDepthTexture(t: Texture) -> bool { getSlot(t).flags & F_CUBE_DEPTH != 0 }
+pub fn Texture.isExternalTexture(t: Texture) -> bool { getSlot(t).flags & F_EXTERNAL != 0 }
+pub fn Texture.isFramebufferTexture(t: Texture) -> bool { getSlot(t).flags & F_FRAMEBUFFER != 0 }
+pub fn Texture.isVideoTexture(t: Texture) -> bool { getSlot(t).flags & F_VIDEO != 0 }
+pub fn Texture.isVideoFrameTexture(t: Texture) -> bool { getSlot(t).flags & F_VIDEO_FRAME != 0 }
+pub fn Texture.isHTMLTexture(t: Texture) -> bool { getSlot(t).flags & F_HTML != 0 }
+
+// ---------- constructors ----------
+
+// Texture.new lives in texture.blood.
+
+pub fn DataTexture.new(data: Option<[u8]> = .None, width: u32 = 1, height: u32 = 1, format: u32 = 1023, type: u32 = 1009, mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1003, minFilter: u32 = 1003, anisotropy: u32 = 1, colorSpace: str = "") -> Texture {
+    let image = match data { .Some(bytes) => Image.new(bytes, width, height), .None => Image.empty(width, height) }
+    let t = subclassOwning(F_DATA | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, image)
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setColorSpace(colorSpace)
+    t.setGenerateMipmaps(false)
+    t.setFlipY(false)
+    t.setUnpackAlignment(1)
+    t
+}
+
+pub fn Data3DTexture.new(data: Option<[u8]> = .None, width: u32 = 1, height: u32 = 1, depth: u32 = 1) -> Texture {
+    let image = match data { .Some(bytes) => Image.new(bytes, width, height, depth), .None => Image.empty(width, height, depth) }
+    let t = subclassOwning(F_DATA3D | F_VIEW_ARRAY | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, image)
+    t.setMagFilter(1003u32)
+    t.setMinFilter(1003u32)
+    t.setWrapR(1001u32)
+    t.setGenerateMipmaps(false)
+    t.setFlipY(false)
+    t.setUnpackAlignment(1)
+    t
+}
+
+pub fn DataArrayTexture.new(data: Option<[u8]> = .None, width: u32 = 1, height: u32 = 1, depth: u32 = 1) -> Texture {
+    let image = match data { .Some(bytes) => Image.new(bytes, width, height, depth), .None => Image.empty(width, height, depth) }
+    let t = subclassOwning(F_DATA_ARRAY | F_VIEW_ARRAY | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, image)
+    t.setMagFilter(1003u32)
+    t.setMinFilter(1003u32)
+    t.setWrapR(1001u32)
+    t.setGenerateMipmaps(false)
+    t.setFlipY(false)
+    t.setUnpackAlignment(1)
+    t
+}
+priv fn openStorageTexture(flags: u32, width: u32, height: u32, depth: u32) -> Texture {
+    let t = subclassOwning(F_STORAGE | F_GENERATE_MIPMAPS | F_FLIP_Y | F_MATRIX_AUTO | flags, Image.empty(width, height, depth))
+    t.setMagFilter(1006u32)
+    t.setMinFilter(1006u32)
+    t
+}
+pub fn StorageTexture.new(width: u32 = 1, height: u32 = 1) -> Texture { openStorageTexture(F_MIPMAPS_AUTO, width, height, 1) }
+pub fn Storage3DTexture.new(width: u32 = 1, height: u32 = 1, depth: u32 = 1) -> Texture { openStorageTexture(F_DATA3D | F_IS_3D, width, height, depth) }
+pub fn StorageArrayTexture.new(width: u32 = 1, height: u32 = 1, depth: u32 = 1) -> Texture { openStorageTexture(F_VIEW_ARRAY | F_ARRAY_TEXTURE, width, height, depth) }
+pub fn Texture.setSize(t: Texture, width: u32, height: u32, depth: u32 = 1) {
+    assert t.isStorageTexture()
+    let image = t.image()
+    if image.width() == width && image.height() == height && image.depth() == depth { return }
+    let empty = Image.empty(width, height, depth)
+    t.setImage(empty)
+    empty.dispose()
+    t.dispose()
+}
+
+
+pub fn CubeTexture.new(images: Image = Image {}, mapping: u32 = 301, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1006, minFilter: u32 = 1008, format: u32 = 1023, type: u32 = 1009, anisotropy: u32 = 1, colorSpace: str = "") -> Texture {
+    let t = subclass(F_CUBE | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, images)
+    markSourceList(t)
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setColorSpace(colorSpace)
+    t.setFlipY(false)
+    t
+}
+pub fn Texture.images(t: Texture) -> Image { t.image() }
+pub fn Texture.setImages(t: Texture, images: Image) { t.setImage(images) }
+
+pub fn CanvasTexture.new(canvas: Image = Image {}, mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1006, minFilter: u32 = 1008, format: u32 = 1023, type: u32 = 1009, anisotropy: u32 = 1) -> Texture {
+    let t = subclass(F_CANVAS | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, canvas)
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setNeedsUpdate(true)
+    t
+}
+
+// r188 throws when the format is not one of the two depth formats.
+pub fn DepthTexture.new(width: u32 = 1, height: u32 = 1, type: u32 = 1014, mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1003, minFilter: u32 = 1003, anisotropy: u32 = 1, format: u32 = 1026, depth: u32 = 1) -> Texture {
+    assert format == DepthFormat || format == DepthStencilFormat
+    let image = Image.empty(width, height, depth)
+    let t = subclassOwning(F_DEPTH | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, image)
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setFlipY(false)
+    t.setGenerateMipmaps(false)
+    if depth > 1u32 { setTextureFlag(t, F_VIEW_ARRAY | F_ARRAY_TEXTURE, true) }
+    t
+}
+
+pub fn CubeDepthTexture.new(size: u32, type: u32 = 1014, mapping: u32 = 301, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1003, minFilter: u32 = 1003, anisotropy: u32 = 1, format: u32 = 1026) -> Texture {
+    let t = DepthTexture.new(size, size, type, mapping, wrapS, wrapT, magFilter, minFilter, anisotropy, format)
+    // Six faces that share one descriptor.
+    let faces = Image.empty(size, size, 6)
+    t.setImage(faces)
+    faces.dispose()
+    markSourceList(t)
+    setTextureFlag(t, F_CUBE_DEPTH | F_CUBE, true)
+    t
+}
+
+
+pub fn CompressedTexture.new(mipmaps: Vec<Mipmap> = [], width: u32 = 1, height: u32 = 1, format: u32 = 1023, type: u32 = 1009, mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1006, minFilter: u32 = 1008, anisotropy: u32 = 1, colorSpace: str = "") -> Texture {
+    let t = subclassOwning(F_COMPRESSED | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, Image.empty(width, height))
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setColorSpace(colorSpace)
+    t.setMipmaps(mipmaps)
+    t.setFlipY(false)
+    t.setGenerateMipmaps(false)
+    t
+}
+
+pub fn CompressedArrayTexture.new(mipmaps: Vec<Mipmap> = [], width: u32 = 1, height: u32 = 1, depth: u32 = 1, format: u32 = 1023, type: u32 = 1009) -> Texture {
+    let t = subclassOwning(F_COMPRESSED_ARRAY | F_COMPRESSED | F_VIEW_ARRAY | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO,
+        Image.empty(width, height, depth))
+    t.setFormat(format)
+    t.setType(type)
+    t.setMipmaps(mipmaps)
+    t.setWrapR(1001u32)
+    t.setFlipY(false)
+    t.setGenerateMipmaps(false)
+    t
+}
+
+
+pub fn CompressedCubeTexture.new(images: Image, format: u32 = 1023, type: u32 = 1009) -> Texture {
+    let t = subclass(F_COMPRESSED_CUBE | F_COMPRESSED | F_CUBE | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, images)
+    markSourceList(t)
+    t.setMapping(301u32)
+    t.setFormat(format)
+    t.setType(type)
+    t.setFlipY(false)
+    t.setGenerateMipmaps(false)
+    t
+}
+
+pub fn ExternalTexture.new(sourceTexture: three.gpu.Texture = three.gpu.Texture {}) -> Texture {
+    let t = subclass(F_EXTERNAL | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, Image {})
+    t.setSourceTexture(sourceTexture)
+    t
+}
+
+
+
+pub fn FramebufferTexture.new(width: u32 = 1, height: u32 = 1) -> Texture {
+    let t = subclassOwning(F_FRAMEBUFFER | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, Image.empty(width, height))
+    t.setMagFilter(1003u32)
+    t.setMinFilter(1003u32)
+    t.setGenerateMipmaps(false)
+    t.setNeedsUpdate(true)
+    t
+}
+
+// r188 VideoTexture, VideoFrameTexture and HTMLTexture wrap an HTML media element. Blood has no DOM
+// elements: the element is an Image and update() marks the texture when it holds data.
+pub fn VideoTexture.new(video: Image = Image {}, mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1006, minFilter: u32 = 1006, format: u32 = 1023, type: u32 = 1009, anisotropy: u32 = 1) -> Texture {
+    let t = subclass(F_VIDEO | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, video)
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setGenerateMipmaps(false)
+    t
+}
+pub fn Texture.update(t: Texture) {
+    if t.image().id != 0u32 { t.setNeedsUpdate(true) }
+}
+
+pub fn VideoFrameTexture.new(mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1006, minFilter: u32 = 1006, format: u32 = 1023, type: u32 = 1009, anisotropy: u32 = 1) -> Texture {
+    let t = subclassOwning(F_VIDEO_FRAME | F_VIDEO | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, Image.empty(0u32, 0u32))
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setGenerateMipmaps(false)
+    t
+}
+pub fn Texture.setFrame(t: Texture, frame: Image) {
+    t.setImage(frame)
+    t.setNeedsUpdate(true)
+}
+
+pub fn HTMLTexture.new(element: Image = Image {}, mapping: u32 = 300, wrapS: u32 = 1001, wrapT: u32 = 1001, magFilter: u32 = 1006, minFilter: u32 = 1008, format: u32 = 1023, type: u32 = 1009, anisotropy: u32 = 1) -> Texture {
+    let t = subclass(F_HTML | F_GENERATE_MIPMAPS | F_MIPMAPS_AUTO | F_FLIP_Y | F_MATRIX_AUTO, element)
+    t.setMapping(mapping)
+    t.setWrapS(wrapS)
+    t.setWrapT(wrapT)
+    t.setMagFilter(magFilter)
+    t.setMinFilter(minFilter)
+    t.setFormat(format)
+    t.setType(type)
+    t.setAnisotropy(anisotropy)
+    t.setGenerateMipmaps(false)
+    t.setNeedsUpdate(true)
+    t
+}

@@ -1,0 +1,230 @@
+namespace host
+
+test "pad axis and trigger mapping" {
+    assert padAxisValue(-32768i16) == -1.0
+    assert padAxisValue(32767i16) == 1.0
+    assert padAxisValue(0i16) == 0.0
+    assert padTriggerValue(-1i16) == 0.0
+    assert padTriggerValue(0i16) == 0.0
+    assert padTriggerValue(32767i16) == 1.0
+    assert padTriggerPressed(32767i16, false)
+    assert !padTriggerPressed(0i16, true)
+    assert padTriggerPressed(22000i16, true)
+    assert !padTriggerPressed(22000i16, false)
+    assert !padTriggerPressed(21000i16, true)
+}
+
+test "pad buttons follow the standard layout" {
+    let expected: [i32; 17] = [0, 1, 2, 3, 9, 10, -1, -1, 4, 6, 7, 8, 11, 12, 13, 14, 5]
+    for i: u64 in 0..17 { assert padButtonSdl(i) == expected[i] }
+    assert padPressedBits((1u32 << 15u32) - 1u32, 3u32) == 0x1ffffu32
+    assert padPressedBits(1u32 << 9u32, 0u32) == 1u32 << 4u32
+}
+
+priv fn drainEvents(mut pads: Gamepads, mut inbox: Inbox) needs { Sdl } {
+    let event = Event.new()
+    while Sdl.pollEvent(mut event.data[..]) { pads.event(event, mut inbox) }
+}
+
+priv fn recordReal(words: [u32], at: u64) -> f64 {
+    let bits = words[at].to_u64() | (words[at + 1].to_u64() << 32)
+    std.f64.from_bits(bits)
+}
+
+priv fn wordsText(words: [u32], at: u64) -> str {
+    let count = words[at].to_u64()
+    let bytes = Vec.with_capacity<u8>(count)
+    for i: u64 in 0..count {
+        let word = words[at + 1 + i / 4]
+        bytes.push(((word >> ((i % 4) * 8).to_u32()) & 0xffu32).to_u8())
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+test "a virtual gamepad gives records" {
+    provide { Sdl } {
+        assert Sdl.init(INIT_GAMEPAD)
+        let pads = Gamepads.new()
+        let inbox = Inbox.new()
+        let name = cText("ThreeBlood test pad")
+        let desc = VirtualJoystickDesc {
+            version: 136u32,
+            kind: 1u16,
+            padding: 0u16,
+            vendorId: 0x1209u16,
+            productId: 1u16,
+            axes: 6u16,
+            buttons: 11u16,
+            balls: 0u16,
+            hats: 0u16,
+            touchpads: 0u16,
+            sensors: 0u16,
+            padA: 0u16,
+            padB: 0u16,
+            buttonMask: 0u32,
+            axisMask: 0u32,
+            name: std.web.address(name.view_of()),
+            touchpadList: 0u64,
+            sensorList: 0u64,
+            userdata: 0u64,
+            update: 0u64,
+            setPlayerIndex: 0u64,
+            rumble: 0u64,
+            rumbleTriggers: 0u64,
+            setLed: 0u64,
+            sendEffect: 0u64,
+            setSensorsEnabled: 0u64,
+            cleanup: 0u64,
+        }
+        assert std.mem.size_of<VirtualJoystickDesc>() == 136
+        let instance = Sdl.attachVirtualJoystick(desc)
+        assert instance != 0
+        assert name[0] == 84u8
+        drainEvents(mut pads, mut inbox)
+        pads.poll(mut inbox)
+        let stick = Sdl.openJoystick(instance)
+        assert stick != 0
+        assert Sdl.setJoystickVirtualButton(stick, 0, true)
+        assert Sdl.setJoystickVirtualButton(stick, 2, true)
+        assert Sdl.setJoystickVirtualButton(stick, 4, true)
+        assert Sdl.setJoystickVirtualButton(stick, 5, true)
+        assert Sdl.setJoystickVirtualButton(stick, 6, true)
+        assert Sdl.setJoystickVirtualAxis(stick, 0, 32767i16)
+        assert Sdl.setJoystickVirtualAxis(stick, 1, -32768i16)
+        assert Sdl.setJoystickVirtualAxis(stick, 5, 32767i16)
+        drainEvents(mut pads, mut inbox)
+        pads.poll(mut inbox)
+        let last = inbox.records.len() - 1
+        let words = inbox.records[last].words.view_of()
+        assert words[0] == 28
+        assert words[2] == 0 && words[3] == 1 && words[4] == 1 && words[5] == 4 && words[6] == 17
+        assert words[7] == (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 7u32) | (1u32 << 8u32) | (1u32 << 9u32) | (1u32 << 16u32)
+        assert recordReal(words, 8) == 1.0 && recordReal(words, 10) == -1.0
+        assert recordReal(words, 12) == 0.0 && recordReal(words, 14) == 0.0
+        assert recordReal(words, 16) == 1.0 && recordReal(words, 18) == 0.0 && recordReal(words, 20) == 1.0
+        assert recordReal(words, 28) == 0.0 && recordReal(words, 30) == 1.0
+        assert recordReal(words, 32) == 1.0 && recordReal(words, 34) == 1.0 && recordReal(words, 48) == 1.0
+        assert words[50] == 19
+        assert wordsText(words, 50) == "ThreeBlood test pad"
+        let count = inbox.records.len()
+        pads.poll(mut inbox)
+        assert inbox.records.len() == count
+        assert Sdl.detachVirtualJoystick(instance)
+        drainEvents(mut pads, mut inbox)
+        let left = inbox.records.len() - 1
+        assert inbox.records[left].words[0] == 28
+        assert inbox.records[left].words[2] == 0 && inbox.records[left].words[3] == 0
+        Sdl.closeJoystick(stick)
+    }
+}
+
+priv fn runCapture(mut microphones: Microphones, code: u32, words: [u32], mut inbox: Inbox) needs { Sdl } {
+    let result = microphones.run(code, words, mut inbox)
+    assert result is .Ok(_)
+}
+
+test "microphone list start blocks and stop with the dummy driver" {
+    provide { Sdl } {
+        let _ = Sdl.setHint(c"SDL_AUDIO_DRIVER", c"dummy")
+        let microphones = Microphones.new()
+        let inbox = Inbox.new()
+        runCapture(mut microphones, 85, [], mut inbox)
+        let listed = inbox.records.len()
+        assert listed > 0
+        assert inbox.records[listed - 1].words[0] == 8
+        assert inbox.records[listed - 1].words.len() == 2
+        let named: u64 = 0
+        for i: u64 in 0..listed - 1 {
+            if inbox.records[i].words[0] == 8 {
+                assert inbox.records[i].words.len() >= 5
+                named += 1
+            }
+        }
+        assert named > 0
+        runCapture(mut microphones, 86, [42, 48000, 0], mut inbox)
+        let started = inbox.records.len() - 1
+        assert inbox.records[started].words[0] == 9
+        assert inbox.records[started].words[2] == 42
+        assert inbox.records[started].words[3] == 1
+        assert inbox.records[started].words[4] == 48000
+        let deadline = Sdl.getTicksNS() + 1_000_000_000u64
+        let blocks: u64 = 0
+        while Sdl.getTicksNS() < deadline && blocks < 2 {
+            Sdl.delayNS(20_000_000)
+            microphones.poll(mut inbox)
+            blocks = 0
+            for record in inbox.records {
+                if record.words[0] == 10 { blocks += 1 }
+            }
+        }
+        assert blocks >= 2
+        let expectedOffset = 0u64
+        let seen = 0u64
+        for record in inbox.records {
+            if record.words[0] == 10 {
+                assert record.words[2] == 42
+                let low = record.words[3].to_u64()
+                let high = record.words[4].to_u64()
+                let offset = low | (high << 32)
+                assert offset == expectedOffset
+                let samples = record.words.len() - 5
+                assert samples > 0 && samples <= 512
+                expectedOffset += samples
+                seen += 1
+            }
+        }
+        assert seen >= 2 && expectedOffset > 0
+        runCapture(mut microphones, 87, [42], mut inbox)
+        let stopped = inbox.records.len() - 1
+        assert inbox.records[stopped].words[0] == 9
+        assert inbox.records[stopped].words[2] == 42
+        assert inbox.records[stopped].words[3] == 2
+        assert inbox.records[stopped].words[4] == 48000
+        let after = inbox.records.len()
+        microphones.poll(mut inbox)
+        assert inbox.records.len() == after
+        let words: Vec<u32> = [43, 48000]
+        pushText(mut words, "no such microphone")
+        runCapture(mut microphones, 86, words.view_of(), mut inbox)
+        let denied = inbox.records.len() - 1
+        assert inbox.records[denied].words[0] == 9
+        assert inbox.records[denied].words[2] == 43
+        assert inbox.records[denied].words[3] == 3
+        assert inbox.records[denied].words[4] == 48000
+    }
+}
+
+// test/capture.mjs gives a 440 Hz tone with the disk driver of SDL, which reads a file at the speed of a device.
+test "a tone from the default microphone" {
+    provide { Sdl } {
+        if environment(c"CAPTURE_TONE") is .None { return }
+        let _ = Sdl.setHint(c"SDL_AUDIO_DRIVER", c"disk")
+        let microphones = Microphones.new()
+        let inbox = Inbox.new()
+        runCapture(mut microphones, 85, [], mut inbox)
+        assert inbox.records[inbox.records.len() - 1].words == [8, 2]
+        inbox.records.clear()
+        runCapture(mut microphones, 86, [42, 48000, 0], mut inbox)
+        assert inbox.records[0].words == [9, 5, 42, 1, 48000]
+        inbox.records.clear()
+        let samples: Vec<f64> = []
+        let deadline = Sdl.getTicksNS() + 5_000_000_000u64
+        while samples.len() < 12000 {
+            assert Sdl.getTicksNS() < deadline
+            Sdl.delayNS(10_000_000)
+            microphones.poll(mut inbox)
+            for record in move std.mem.take(mut inbox.records) {
+                assert record.words[0] == 10 && record.words[2] == 42 && record.words[3].to_u64() == samples.len() && record.words[4] == 0
+                for i: u64 in 5..record.words.len() { samples.push(std.f32.from_bits(record.words[i]).to_f64()) }
+            }
+        }
+        let cycles: u64 = 0
+        for i: u64 in 1..12000 { if samples[i - 1] <= 0.0 && samples[i] > 0.0 { cycles += 1 } }
+        assert cycles >= 109 && cycles <= 111
+        runCapture(mut microphones, 87, [42], mut inbox)
+        assert inbox.records[inbox.records.len() - 1].words == [9, 5, 42, 2, 48000]
+        // No device has the name "x".
+        runCapture(mut microphones, 86, [43, 48000, 1, 120], mut inbox)
+        assert inbox.records[inbox.records.len() - 1].words == [9, 5, 43, 3, 48000]
+    }
+}

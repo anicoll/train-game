@@ -1,0 +1,1310 @@
+// Port of three r188 AnimationClip, KeyframeTrack and AnimationUtils. See LICENSE-three.
+namespace three
+
+priv const TRACK_BASE: u32 = 0
+priv const TRACK_NUMBER: u32 = 1
+priv const TRACK_VECTOR: u32 = 2
+priv const TRACK_COLOR: u32 = 3
+priv const TRACK_QUATERNION: u32 = 4
+priv const TRACK_BOOLEAN: u32 = 5
+priv const TRACK_STRING: u32 = 6
+
+priv fn plainVec(values: Vec<f64>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(values.len())
+    let i = 0
+    while i < values.len() { out.push(values[i].to_f32()); i += 1 }
+    out
+}
+priv fn plainValues(values: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(values.len)
+    for i: u64 in 0..values.len { out.push(values[i].to_f32()) }
+    out
+}
+priv fn markValues(values: Vec<f32>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(values.len())
+    for i: u64 in 0..values.len() { out.push(values[i].to_f64()) }
+    out
+}
+priv fn copyF32(source: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(source.len())
+    for i: u64 in 0..source.len() { out.push(source[i]) }
+    out
+}
+priv fn f64Copy(source: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(source.len())
+    for i: u64 in 0..source.len() { out.push(source[i]) }
+    out
+}
+priv fn copyStrings(source: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(source.len())
+    for s in source { out.push(s.clone()) }
+    out
+}
+priv fn copyTracks(source: Vec<KeyframeTrack>) -> Vec<KeyframeTrack> {
+    let out: Vec<KeyframeTrack> = Vec.with_capacity<KeyframeTrack>(source.len())
+    for i: u64 in 0..source.len() { out.push(source[i]) }
+    out
+}
+
+// std.web.root(6): the uuid count, the first free track, the first free clip, the first free skeleton and the pose revision.
+priv fn animRoot() -> u64 {
+    if std.web.root(6) == 0 {
+        let p = std.web.cells<u64>(5)
+        for i: u64 in 0..5 { std.web.store<u64>(p + i * 8, 0) }
+        std.web.setRoot(6, p)
+    }
+    std.web.root(6)
+}
+// The life of a clip, a track or a skeleton. A loader releases what it made, and its last user frees it. The next
+// one takes the cell with a new generation, so an old handle stops with use_after_free.
+@derive(Copy, std.Default) priv struct Life { generation: u32 = 1, users: u32 = 0, released: bool = false, next: u64 = 0 }
+
+// Deterministic RFC 4122 v4 text, one per call in this module instance.
+priv fn animUuid() -> str {
+    let slot = animRoot()
+    let seq = std.web.load<u64>(slot)
+    std.web.store<u64>(slot, seq + 1)
+    let random = std.rand.seeded(seq + 0x9e3779b97f4a7c15)
+    let w0 = random.next()
+    let w1 = random.next()
+    let digits: [u8] = "0123456789abcdef"
+    let out = ""
+    for i: u64 in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let word = if i < 16 { w0 } else { w1 }
+        let digit = (word >> ((i % 16) * 4)) & 15
+        if i == 12 { digit = 4 }
+        if i == 16 { digit = 8 + digit % 4 }
+        out.push_byte(digits[digit])
+    }
+    out
+}
+
+priv struct StrBox { value: str = "" }
+priv fn stringBox(value: str) -> u64 { std.web.Ref.new(StrBox { value: value.clone() }).id() }
+priv fn dropStringBox(id: u64) { if id != 0 { std.web.Ref.from_id<StrBox>(id).free() } }
+priv fn stringBoxValue(id: u64) -> str { std.web.Ref.from_id<StrBox>(id).edit { b => b.value.clone() } }
+
+// A Float64Array view over raw cells. typed is false for a plain Array result.
+@derive(Copy, Eq) pub struct NumberArray { priv at: u64 = 0, priv length: u64 = 0, priv typed: bool = true }
+
+pub fn NumberArray.new(values: Vec<f64>) -> NumberArray {
+    let count = if values.len() == 0 { 1 } else { values.len() }
+    let at = std.web.cells<f64>(count)
+    for i: u64 in 0..count {
+        std.web.store<f64>(at + i * 8, if i < values.len() { values[i] } else { 0.0 })
+    }
+    NumberArray { at, length: values.len(), typed: true }
+}
+pub fn NumberArray.length(array: NumberArray) -> u64 { array.length }
+pub fn NumberArray.at(array: NumberArray, index: u64) -> f64 {
+    assert index < array.length
+    std.web.load<f64>(array.at + index * 8)
+}
+pub fn NumberArray.setAt(array: NumberArray, index: u64, value: f64) {
+    assert index < array.length
+    std.web.store<f64>(array.at + index * 8, value)
+}
+pub fn NumberArray.toVec(array: NumberArray) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(array.length)
+    for i: u64 in 0..array.length { out.push(std.web.load<f64>(array.at + i * 8)) }
+    out
+}
+impl std.Iter<f64> for NumberArray {
+    fn next(mut s: Self) -> Option<f64> {
+        if s.length == 0 { return .None }
+        let v = std.web.load<f64>(s.at)
+        s.at += 8
+        s.length -= 1
+        .Some(v)
+    }
+}
+
+pub struct KeyframeTrackSettings {
+    pub inTangents: Vec<f64> = Vec.new()
+    pub outTangents: Vec<f64> = Vec.new()
+}
+pub fn KeyframeTrackSettings.new(inTangents: Vec<f64>, outTangents: Vec<f64>) -> KeyframeTrackSettings {
+    KeyframeTrackSettings { inTangents: inTangents.clone(), outTangents: outTangents.clone() }
+}
+
+@derive(Copy, Eq) pub struct KeyframeTrack { priv id: u64 = 0, priv generation: u32 = 0 }
+
+priv struct TrackData {
+    life: Life = Life {}
+    name: str
+    kind: u32
+    interpolation: u32
+    times: Vec<f32>
+    values: Vec<f32>
+    strings: Vec<str>
+    stringIds: Vec<u64>
+    // Every string cell of this track, also after trim() and optimize() left some out.
+    cells: Vec<u64> = Vec.new()
+    tangentIn: Vec<f32>
+    tangentOut: Vec<f32>
+    hasTangents: bool
+    // ponytail: old arrays stay alive for actions holding raw sample pointers; they go with the track.
+    retiredTimes: Vec<Vec<f32>>
+    retiredValues: Vec<Vec<f32>>
+    retiredStringIds: Vec<Vec<u64>>
+    retiredTangentIn: Vec<Vec<f32>>
+    retiredTangentOut: Vec<Vec<f32>>
+}
+
+priv fn trackRef(track: KeyframeTrack) -> std.web.Ref<TrackData> {
+    if track.id == 0 { std.web.stale() }
+    let ref = std.web.Ref.from_id<TrackData>(track.id)
+    let now = ref.edit { t => t.life.generation }
+    if now != track.generation { std.web.stale() }
+    ref
+}
+priv fn newTrackHandle(data: TrackData) -> KeyframeTrack {
+    let free = animRoot() + 8
+    let id = std.web.load<u64>(free)
+    if id == 0 { return KeyframeTrack { id: std.web.Ref.new(data.clone()).id(), generation: 1 } }
+    let ref = std.web.Ref.from_id<TrackData>(id)
+    let old = ref.edit { t => t.life }
+    std.web.store<u64>(free, old.next)
+    ref.edit { t =>
+        t = data.clone()
+        t.life = Life { generation: old.generation }
+    }
+    KeyframeTrack { id, generation: old.generation }
+}
+priv fn holdTrack(track: KeyframeTrack) { trackRef(track).edit { t => t.life.users += 1 } }
+priv fn dropTrack(track: KeyframeTrack) {
+    let last = trackRef(track).edit { t => t.life.users -= 1; t.life.released && t.life.users == 0 }
+    if last { freeTrack(track) }
+}
+priv fn releaseTrack(track: KeyframeTrack) {
+    let last = trackRef(track).edit { t => t.life.released = true; t.life.users == 0 }
+    if last { freeTrack(track) }
+}
+// Ends the use of the track by the app that made it. The memory goes when no clip and no action uses it any more. r188
+// has no such method, because its garbage collector does this.
+pub fn KeyframeTrack.dispose(track: KeyframeTrack) { releaseTrack(track) }
+priv fn freeTrack(track: KeyframeTrack) {
+    let cells = trackRef(track).edit { t => std.mem.take(mut t.cells) }
+    for cell in cells { dropStringBox(cell) }
+    let free = animRoot() + 8
+    let next = std.web.load<u64>(free)
+    trackRef(track).edit { t =>
+        t = emptyTrackData()
+        t.life = Life { generation: track.generation + 1, next }
+    }
+    std.web.store<u64>(free, track.id)
+}
+priv fn trackKindName(kind: u32) -> str {
+    if kind == TRACK_NUMBER { "number" }
+    else if kind == TRACK_VECTOR { "vector" }
+    else if kind == TRACK_COLOR { "color" }
+    else if kind == TRACK_QUATERNION { "quaternion" }
+    else if kind == TRACK_BOOLEAN { "bool" }
+    else if kind == TRACK_STRING { "string" }
+    else { "" }
+}
+priv fn trackDefaultInterpolation(kind: u32) -> u32 {
+    if kind == TRACK_BOOLEAN || kind == TRACK_STRING { InterpolateDiscrete } else { InterpolateLinear }
+}
+priv fn interpolationAllowed(kind: u32, interpolation: u32) -> bool {
+    if interpolation == InterpolateDiscrete || interpolation == InterpolateBezier { true }
+    else if interpolation == InterpolateLinear { kind != TRACK_BOOLEAN && kind != TRACK_STRING }
+    else if interpolation == InterpolateSmooth { kind != TRACK_QUATERNION && kind != TRACK_BOOLEAN && kind != TRACK_STRING }
+    else { false }
+}
+priv fn emptyTrackData() -> TrackData {
+    TrackData { name: "", kind: TRACK_BASE, interpolation: InterpolateLinear, times: Vec.new(), values: Vec.new(), strings: Vec.new(), stringIds: Vec.new(), tangentIn: Vec.new(), tangentOut: Vec.new(), hasTangents: false, retiredTimes: Vec.new(), retiredValues: Vec.new(), retiredStringIds: Vec.new(), retiredTangentIn: Vec.new(), retiredTangentOut: Vec.new() }
+}
+priv fn newTrackData(name: str, kind: u32, times: Vec<f64>, values: Vec<f32>, interpolation: u32) -> TrackData {
+    assert times.len() > 0
+    let chosen = if interpolation == 0 { trackDefaultInterpolation(kind) } else { interpolation }
+    let valid = if interpolationAllowed(kind, chosen) { chosen } else { trackDefaultInterpolation(kind) }
+    TrackData {
+        name: name.clone()
+        kind
+        interpolation: valid
+        times: plainVec(times)
+        values: values.clone()
+        strings: Vec.new()
+        stringIds: Vec.new()
+        tangentIn: Vec.new()
+        tangentOut: Vec.new()
+        hasTangents: false
+        retiredTimes: Vec.new()
+        retiredValues: Vec.new()
+        retiredStringIds: Vec.new()
+        retiredTangentIn: Vec.new()
+        retiredTangentOut: Vec.new()
+    }
+}
+
+pub fn KeyframeTrack.new(name: str, times: Vec<f64>, values: Vec<f64>, interpolation: u32 = 0) -> KeyframeTrack {
+    newTrackHandle(newTrackData(name, TRACK_BASE, times, plainVec(values), interpolation))
+}
+pub fn NumberKeyframeTrack.new(name: str, times: Vec<f64>, values: Vec<f64>, interpolation: u32 = 0) -> KeyframeTrack {
+    newTrackHandle(newTrackData(name, TRACK_NUMBER, times, plainVec(values), interpolation))
+}
+pub fn VectorKeyframeTrack.new(name: str, times: Vec<f64>, values: Vec<f64>, interpolation: u32 = 0) -> KeyframeTrack {
+    newTrackHandle(newTrackData(name, TRACK_VECTOR, times, plainVec(values), interpolation))
+}
+pub fn ColorKeyframeTrack.new(name: str, times: Vec<f64>, values: Vec<f64>, interpolation: u32 = 0) -> KeyframeTrack {
+    newTrackHandle(newTrackData(name, TRACK_COLOR, times, plainVec(values), interpolation))
+}
+pub fn QuaternionKeyframeTrack.new(name: str, times: Vec<f64>, values: Vec<f64>, interpolation: u32 = 0) -> KeyframeTrack {
+    newTrackHandle(newTrackData(name, TRACK_QUATERNION, times, plainVec(values), interpolation))
+}
+pub fn BooleanKeyframeTrack.new(name: str, times: Vec<f64>, values: Vec<f64>) -> KeyframeTrack {
+    newTrackHandle(newTrackData(name, TRACK_BOOLEAN, times, plainVec(values), 0))
+}
+pub fn StringKeyframeTrack.new(name: str, times: Vec<f64>, values: Vec<str>) -> KeyframeTrack {
+    assert times.len() > 0
+    // One string for each time.
+    assert values.len() == times.len()
+    let strings: Vec<str> = Vec.with_capacity<str>(values.len())
+    let stringIds: Vec<u64> = Vec.with_capacity<u64>(values.len())
+    for i: u64 in 0..values.len() {
+        let s = values[i].clone()
+        strings.push(s.clone())
+        stringIds.push(stringBox(s))
+    }
+    newTrackHandle(TrackData {
+        name: name.clone()
+        kind: TRACK_STRING
+        interpolation: InterpolateDiscrete
+        times: plainVec(times)
+        values: Vec.new()
+        strings
+        cells: stringIds.clone()
+        stringIds
+        tangentIn: Vec.new()
+        tangentOut: Vec.new()
+        hasTangents: false
+        retiredTimes: Vec.new()
+        retiredValues: Vec.new()
+        retiredStringIds: Vec.new()
+        retiredTangentIn: Vec.new()
+        retiredTangentOut: Vec.new()
+    })
+}
+
+pub fn KeyframeTrack.ValueTypeName(track: KeyframeTrack) -> str { trackRef(track).edit { t => trackKindName(t.kind) } }
+pub fn KeyframeTrack.TimeBufferType(track: KeyframeTrack) -> str { let _ = track; "Float32Array" }
+pub fn KeyframeTrack.ValueBufferType(track: KeyframeTrack) -> str {
+    let kind = trackRef(track).edit { t => t.kind }
+    if kind == TRACK_BOOLEAN || kind == TRACK_STRING { "Array" } else { "Float32Array" }
+}
+pub fn KeyframeTrack.DefaultInterpolation(track: KeyframeTrack) -> u32 {
+    let kind = trackRef(track).edit { t => t.kind }
+    trackDefaultInterpolation(kind)
+}
+pub fn KeyframeTrack.name(track: KeyframeTrack) -> str { trackRef(track).edit { t => t.name.clone() } }
+pub fn KeyframeTrack.setName(track: KeyframeTrack, name: str) { trackRef(track).edit { t => t.name = name.clone() } }
+// A Float32Array view over track storage, read lazily by address.
+@derive(Copy, Eq) pub struct TrackArray { priv from: u64 = 0, priv length: u64 = 0 }
+pub fn TrackArray.length(a: TrackArray) -> u64 { a.length }
+pub fn TrackArray.at(a: TrackArray, index: u64) -> f64 {
+    assert index < a.length
+    std.web.load<f32>(a.from + index * 4).to_f64()
+}
+
+pub fn KeyframeTrack.times(track: KeyframeTrack) -> TrackArray {
+    trackRef(track).edit { t =>
+        let length = t.times.len()
+        let from = if length == 0 { 0 } else { std.web.address(t.times.view_of()) }
+        TrackArray { from, length }
+    }
+}
+pub fn KeyframeTrack.setTimes(track: KeyframeTrack, times: Vec<f64>) {
+    invalidatePose()
+    trackRef(track).edit { t =>
+        let next = plainVec(times.clone())
+        let old = std.mem.replace(mut t.times, move next)
+        t.retiredTimes.push(old)
+    }
+}
+pub fn KeyframeTrack.values(track: KeyframeTrack) -> TrackArray {
+    trackRef(track).edit { t =>
+        let length = t.values.len()
+        let from = if length == 0 { 0 } else { std.web.address(t.values.view_of()) }
+        TrackArray { from, length }
+    }
+}
+pub fn KeyframeTrack.setValues(track: KeyframeTrack, values: Vec<f64>) {
+    invalidatePose()
+    trackRef(track).edit { t =>
+        let next = plainVec(values.clone())
+        let old = std.mem.replace(mut t.values, move next)
+        t.retiredValues.push(old)
+    }
+}
+pub fn KeyframeTrack.getValueSize(track: KeyframeTrack) -> u64 {
+    trackRef(track).edit { t =>
+        if t.kind == TRACK_STRING || t.times.len() == 0 { 1 } else { t.values.len() / t.times.len() }
+    }
+}
+pub fn KeyframeTrack.getInterpolation(track: KeyframeTrack) -> u32 { trackRef(track).edit { t => t.interpolation } }
+pub fn KeyframeTrack.setInterpolation(track: KeyframeTrack, interpolation: u32) -> KeyframeTrack {
+    invalidatePose()
+    trackRef(track).edit { t =>
+        if interpolationAllowed(t.kind, interpolation) { t.interpolation = interpolation }
+    }
+    track
+}
+pub fn KeyframeTrack.settings(track: KeyframeTrack) -> Option<KeyframeTrackSettings> {
+    trackRef(track).edit { t =>
+        if t.hasTangents {
+            .Some(KeyframeTrackSettings { inTangents: markValues(t.tangentIn), outTangents: markValues(t.tangentOut) })
+        } else { .None }
+    }
+}
+pub fn KeyframeTrack.setSettings(track: KeyframeTrack, settings: Option<KeyframeTrackSettings>) {
+    trackRef(track).edit { t =>
+        if settings is .Some(s) {
+            let nextIn = plainVec(s.inTangents.clone())
+            let nextOut = plainVec(s.outTangents.clone())
+            let oldIn = std.mem.replace(mut t.tangentIn, move nextIn)
+            t.retiredTangentIn.push(oldIn)
+            let oldOut = std.mem.replace(mut t.tangentOut, move nextOut)
+            t.retiredTangentOut.push(oldOut)
+            t.hasTangents = true
+        } else {
+            let emptyIn: Vec<f32> = Vec.new()
+            let emptyOut: Vec<f32> = Vec.new()
+            let oldIn = std.mem.replace(mut t.tangentIn, move emptyIn)
+            t.retiredTangentIn.push(oldIn)
+            let oldOut = std.mem.replace(mut t.tangentOut, move emptyOut)
+            t.retiredTangentOut.push(oldOut)
+            t.hasTangents = false
+        }
+    }
+}
+
+priv fn trackInterpolant(track: KeyframeTrack, kind: u32, move result: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>>) -> Interpolant {
+    let times = trackRef(track).edit { t => markValues(t.times) }
+    let values = trackRef(track).edit { t => markValues(t.values) }
+    let size = if times.len() == 0 { 1 } else { values.len() / times.len() }
+    let quaternion = trackRef(track).edit { t => t.kind == TRACK_QUATERNION }
+    let hasTangents = trackRef(track).edit { t => t.hasTangents }
+    let tangentIn = trackRef(track).edit { t => markValues(t.tangentIn) }
+    let tangentOut = trackRef(track).edit { t => markValues(t.tangentOut) }
+    if kind == 1 { DiscreteInterpolant.new(times.view_of(), values.view_of(), size, move result) }
+    else if kind == 2 {
+        if quaternion {
+            QuaternionLinearInterpolant.new(times.view_of(), values.view_of(), size, move result)
+        } else {
+            LinearInterpolant.new(times.view_of(), values.view_of(), size, move result)
+        }
+    } else if kind == 3 { CubicInterpolant.new(times.view_of(), values.view_of(), size, move result) }
+    else {
+        let interp = BezierInterpolant.new(times.view_of(), values.view_of(), size, move result)
+        if hasTangents {
+            interp.inTangents = tangentIn
+            interp.outTangents = tangentOut
+        }
+        interp
+    }
+}
+priv fn trackCreateInterpolant(track: KeyframeTrack) -> Interpolant {
+    let interpolation = trackRef(track).edit { t => t.interpolation }
+    let kind = if interpolation == InterpolateDiscrete { 1 }
+        else if interpolation == InterpolateLinear { 2 }
+        else if interpolation == InterpolateSmooth { 3 } else { 4 }
+    trackInterpolant(track, kind, .None)
+}
+
+pub fn KeyframeTrack.InterpolantFactoryMethodDiscrete(track: KeyframeTrack, move result: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    trackInterpolant(track, 1, move result)
+}
+pub fn KeyframeTrack.InterpolantFactoryMethodLinear(track: KeyframeTrack, move result: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    trackInterpolant(track, 2, move result)
+}
+pub fn KeyframeTrack.InterpolantFactoryMethodSmooth(track: KeyframeTrack, move result: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    trackInterpolant(track, 3, move result)
+}
+pub fn KeyframeTrack.InterpolantFactoryMethodBezier(track: KeyframeTrack, move result: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    trackInterpolant(track, 4, move result)
+}
+pub fn KeyframeTrack.createInterpolant(track: KeyframeTrack) -> Interpolant {
+    trackCreateInterpolant(track)
+}
+
+pub fn KeyframeTrack.shift(track: KeyframeTrack, timeOffset: f64) -> KeyframeTrack {
+    invalidatePose()
+    if timeOffset != 0.0 {
+        trackRef(track).edit { t =>
+            for i: u64 in 0..t.times.len() {
+                t.times[i] = (t.times[i].to_f64() + timeOffset).to_f32()
+            }
+            if t.hasTangents {
+                let i: u64 = 0
+                while i < t.tangentIn.len() {
+                    t.tangentIn[i] = (t.tangentIn[i].to_f64() + timeOffset).to_f32()
+                    i += 2
+                }
+                let j: u64 = 0
+                while j < t.tangentOut.len() {
+                    t.tangentOut[j] = (t.tangentOut[j].to_f64() + timeOffset).to_f32()
+                    j += 2
+                }
+            }
+        }
+    }
+    track
+}
+pub fn KeyframeTrack.scale(track: KeyframeTrack, timeScale: f64) -> KeyframeTrack {
+    invalidatePose()
+    if timeScale != 1.0 {
+        trackRef(track).edit { t =>
+            for i: u64 in 0..t.times.len() {
+                t.times[i] = (t.times[i].to_f64() * timeScale).to_f32()
+            }
+            if t.hasTangents {
+                let i: u64 = 0
+                while i < t.tangentIn.len() {
+                    t.tangentIn[i] = (t.tangentIn[i].to_f64() * timeScale).to_f32()
+                    i += 2
+                }
+                let j: u64 = 0
+                while j < t.tangentOut.len() {
+                    t.tangentOut[j] = (t.tangentOut[j].to_f64() * timeScale).to_f32()
+                    j += 2
+                }
+            }
+        }
+    }
+    track
+}
+pub fn KeyframeTrack.trim(track: KeyframeTrack, startTime: f64, endTime: f64) -> KeyframeTrack {
+    invalidatePose()
+    trackRef(track).edit { t =>
+        let nKeys = t.times.len()
+        let from: u64 = 0
+        let to: i64 = nKeys.to_i64() - 1
+        while from != nKeys && t.times[from].to_f64() < startTime { from += 1 }
+        while to != -1 && t.times[to.to_u64()].to_f64() > endTime { to -= 1 }
+        to += 1
+        if from != 0 || to != nKeys.to_i64() {
+            if from.to_i64() >= to {
+                if to < 1 { to = 1 }
+                from = (to - 1).to_u64()
+            }
+            let toU = to.to_u64()
+            let newTimes: Vec<f32> = Vec.with_capacity<f32>(toU - from)
+            for i: u64 in from..toU { newTimes.push(t.times[i]) }
+            if t.kind == TRACK_STRING {
+                let newStrings: Vec<str> = Vec.with_capacity<str>(toU - from)
+                for i: u64 in from..toU { newStrings.push(t.strings[i].clone()) }
+                let newIds: Vec<u64> = Vec.with_capacity<u64>(toU - from)
+                for i: u64 in from..toU { newIds.push(t.stringIds[i]) }
+                let oldIds = std.mem.replace(mut t.stringIds, move newIds)
+                t.retiredStringIds.push(oldIds)
+                let _ = std.mem.replace(mut t.strings, move newStrings)
+                let oldTimes = std.mem.replace(mut t.times, move newTimes)
+                t.retiredTimes.push(oldTimes)
+            } else {
+                let stride = if t.times.len() == 0 { 1 } else { t.values.len() / t.times.len() }
+                let newValues: Vec<f32> = Vec.with_capacity<f32>((toU - from) * stride)
+                for i: u64 in from * stride..toU * stride { newValues.push(t.values[i]) }
+                let oldTimes = std.mem.replace(mut t.times, move newTimes)
+                t.retiredTimes.push(oldTimes)
+                let oldValues = std.mem.replace(mut t.values, move newValues)
+                t.retiredValues.push(oldValues)
+            }
+        }
+    }
+    track
+}
+pub fn KeyframeTrack.validate(track: KeyframeTrack) -> bool {
+    trackRef(track).edit { t =>
+        let valid = true
+        if t.times.len() == 0 { valid = false }
+        if t.kind != TRACK_STRING && t.times.len() != 0 {
+            if t.values.len() % t.times.len() != 0 { valid = false }
+        }
+        let nKeys = t.times.len()
+        let prev: f64 = 0.0
+        let hasPrev = false
+        for i: u64 in 0..nKeys {
+            let cur = t.times[i].to_f64()
+            if cur != cur { valid = false }
+            if hasPrev && prev > cur { valid = false }
+            prev = cur
+            hasPrev = true
+        }
+        for i: u64 in 0..t.values.len() {
+            if t.values[i] != t.values[i] { valid = false }
+        }
+        valid
+    }
+}
+pub fn KeyframeTrack.optimize(track: KeyframeTrack) -> KeyframeTrack {
+    invalidatePose()
+    trackRef(track).edit { t =>
+        if t.kind == TRACK_STRING {
+            let times: Vec<f32> = copyF32(t.times)
+            let strings: Vec<str> = copyStrings(t.strings)
+            let ids: Vec<u64> = t.stringIds.clone()
+            let n = times.len()
+            if n > 1 {
+                let lastIndex = n - 1
+                let writeIndex: u64 = 1
+                let i: u64 = 1
+                while i < lastIndex {
+                    let keep = false
+                    let time = times[i]
+                    let timeNext = times[i + 1]
+                    if time != timeNext && (i != 1 || time != times[0]) {
+                        if strings[i] != strings[i - 1] || strings[i] != strings[i + 1] { keep = true }
+                    }
+                    if keep {
+                        if i != writeIndex {
+                            times[writeIndex] = times[i]
+                            strings[writeIndex] = strings[i].clone()
+                            ids[writeIndex] = ids[i]
+                        }
+                        writeIndex += 1
+                    }
+                    i += 1
+                }
+                times[writeIndex] = times[lastIndex]
+                strings[writeIndex] = strings[lastIndex].clone()
+                ids[writeIndex] = ids[lastIndex]
+                writeIndex += 1
+                if writeIndex != n {
+                    let newTimes: Vec<f32> = Vec.with_capacity<f32>(writeIndex)
+                    for k: u64 in 0..writeIndex { newTimes.push(times[k]) }
+                    let newStrings: Vec<str> = Vec.with_capacity<str>(writeIndex)
+                    for k: u64 in 0..writeIndex { newStrings.push(strings[k].clone()) }
+                    let newIds: Vec<u64> = Vec.with_capacity<u64>(writeIndex)
+                    for k: u64 in 0..writeIndex { newIds.push(ids[k]) }
+                    let oldTimes = std.mem.replace(mut t.times, move newTimes)
+                    t.retiredTimes.push(oldTimes)
+                    let _ = std.mem.replace(mut t.strings, move newStrings)
+                    let oldIds = std.mem.replace(mut t.stringIds, move newIds)
+                    t.retiredStringIds.push(oldIds)
+                } else {
+                    let oldTimes = std.mem.replace(mut t.times, move times)
+                    t.retiredTimes.push(oldTimes)
+                    let _ = std.mem.replace(mut t.strings, move strings)
+                    let oldIds = std.mem.replace(mut t.stringIds, move ids)
+                    t.retiredStringIds.push(oldIds)
+                }
+            }
+        } else {
+            let stride = if t.times.len() == 0 { 1 } else { t.values.len() / t.times.len() }
+            let smooth = t.interpolation == InterpolateSmooth
+            let times: Vec<f32> = copyF32(t.times)
+            let values: Vec<f32> = copyF32(t.values)
+            let n = times.len()
+            if n > 1 {
+                let lastIndex = n - 1
+                let writeIndex: u64 = 1
+                let i: u64 = 1
+                while i < lastIndex {
+                    let keep = false
+                    let time = times[i]
+                    let timeNext = times[i + 1]
+                    if time != timeNext && (i != 1 || time != times[0]) {
+                        if !smooth {
+                            let offset = i * stride
+                            let offsetP = offset - stride
+                            let offsetN = offset + stride
+                            let j: u64 = 0
+                            while j < stride {
+                                let value = values[offset + j]
+                                if value != values[offsetP + j] || value != values[offsetN + j] {
+                                    keep = true
+                                    break
+                                }
+                                j += 1
+                            }
+                        } else { keep = true }
+                    }
+                    if keep {
+                        if i != writeIndex {
+                            times[writeIndex] = times[i]
+                            let readOffset = i * stride
+                            let writeOffset = writeIndex * stride
+                            for j: u64 in 0..stride { values[writeOffset + j] = values[readOffset + j] }
+                        }
+                        writeIndex += 1
+                    }
+                    i += 1
+                }
+                times[writeIndex] = times[lastIndex]
+                let readOffset = lastIndex * stride
+                let writeOffset = writeIndex * stride
+                for j: u64 in 0..stride { values[writeOffset + j] = values[readOffset + j] }
+                writeIndex += 1
+                if writeIndex != n {
+                    let newTimes: Vec<f32> = Vec.with_capacity<f32>(writeIndex)
+                    for k: u64 in 0..writeIndex { newTimes.push(times[k]) }
+                    let newValues: Vec<f32> = Vec.with_capacity<f32>(writeIndex * stride)
+                    for k: u64 in 0..writeIndex * stride { newValues.push(values[k]) }
+                    let oldTimes = std.mem.replace(mut t.times, move newTimes)
+                    t.retiredTimes.push(oldTimes)
+                    let oldValues = std.mem.replace(mut t.values, move newValues)
+                    t.retiredValues.push(oldValues)
+                } else {
+                    let oldTimes = std.mem.replace(mut t.times, move times)
+                    t.retiredTimes.push(oldTimes)
+                    let oldValues = std.mem.replace(mut t.values, move values)
+                    t.retiredValues.push(oldValues)
+                }
+            }
+        }
+    }
+    track
+}
+pub fn KeyframeTrack.duplicate(track: KeyframeTrack) -> KeyframeTrack {
+    trackRef(track).edit { t =>
+        let cells: Vec<u64> = Vec.with_capacity<u64>(t.strings.len())
+        for i: u64 in 0..t.strings.len() { cells.push(stringBox(t.strings[i])) }
+        newTrackHandle(TrackData {
+            name: t.name.clone()
+            kind: t.kind
+            interpolation: t.interpolation
+            times: copyF32(t.times)
+            values: copyF32(t.values)
+            strings: copyStrings(t.strings)
+            stringIds: cells.clone()
+            cells
+            tangentIn: copyF32(t.tangentIn)
+            tangentOut: copyF32(t.tangentOut)
+            hasTangents: t.hasTangents
+            retiredTimes: Vec.new()
+            retiredValues: Vec.new()
+            retiredStringIds: Vec.new()
+            retiredTangentIn: Vec.new()
+            retiredTangentOut: Vec.new()
+        })
+    }
+}
+
+pub struct KeyframeTrackJSON {
+    pub name: str = ""
+    pub times: Vec<f64> = []
+    pub values: Vec<f64> = []
+    // The values of a string track. r188 has them in `values`, which holds one type here.
+    pub strings: Vec<str> = []
+    pub type: str = ""
+    pub interpolation: Option<u32> = .None
+    pub settings: Option<KeyframeTrackSettings> = .None
+    pub keys: Vec<JSONKey> = []
+}
+pub struct ClipJSON {
+    pub name: str = ""
+    pub duration: f64 = 0.0
+    pub tracks: Vec<KeyframeTrackJSON> = []
+    pub uuid: str = ""
+    pub blendMode: u32 = NormalAnimationBlendMode
+    pub userData: str = "{}"
+    pub fps: Option<f64> = .None
+}
+pub fn KeyframeTrack.toJSON(track: KeyframeTrack) -> KeyframeTrackJSON {
+    trackRef(track).edit { t =>
+        let json = KeyframeTrackJSON {
+            name: t.name.clone()
+            times: markValues(t.times)
+            values: markValues(t.values)
+            strings: copyStrings(t.strings)
+            type: trackKindName(t.kind).clone()
+        }
+        if t.interpolation != trackDefaultInterpolation(t.kind) {
+            json.interpolation = .Some(t.interpolation)
+        }
+        if t.hasTangents {
+            json.settings = .Some(KeyframeTrackSettings { inTangents: markValues(t.tangentIn), outTangents: markValues(t.tangentOut) })
+        }
+        json
+    }
+}
+
+// ---------- AnimationClip ----------
+priv struct ClipData {
+    pose: Vec<PoseKey> = Vec.new()
+    poseRevision: u64 = 0
+    // The packed form from the file, and its address while the tracks still match it.
+    packed: Vec<simd<f32,4>> = Vec.new()
+    packedAt: u64 = 0
+    life: Life = Life {}
+    name: str
+    duration: f64
+    blendMode: u32
+    // The clip holds each of these.
+    tracks: Vec<KeyframeTrack>
+    // The tracks that the engine made for this clip. They end with it, and the clip holds each of these too.
+    made: Vec<KeyframeTrack> = Vec.new()
+    uuid: str
+    userData: std.json.Value
+}
+@derive(Copy, Eq) pub struct AnimationClip { priv id: u64 = 0, priv generation: u32 = 0 }
+priv fn clipRef(clip: AnimationClip) -> std.web.Ref<ClipData> {
+    if clip.id == 0 { std.web.stale() }
+    let ref = std.web.Ref.from_id<ClipData>(clip.id)
+    let now = ref.edit { c => c.life.generation }
+    if now != clip.generation { std.web.stale() }
+    ref
+}
+priv fn holdClip(clip: AnimationClip) { clipRef(clip).edit { c => c.life.users += 1 } }
+priv fn dropClip(clip: AnimationClip) {
+    let last = clipRef(clip).edit { c => c.life.users -= 1; c.life.released && c.life.users == 0 }
+    if last { freeClip(clip) }
+}
+// Ends the use of the clip by the app that made it. The memory goes when no action has the clip any more, so dispose the
+// mixers that played it too. A track that the app made has its own dispose().
+pub fn AnimationClip.dispose(clip: AnimationClip) { releaseClip(clip) }
+priv fn adoptTracks(clip: AnimationClip, tracks: Vec<KeyframeTrack>) {
+    clipRef(clip).edit { c => for i: u64 in 0..tracks.len() { holdTrack(tracks[i]); c.made.push(tracks[i]) } }
+}
+priv fn releaseClip(clip: AnimationClip) {
+    clipRef(clip).edit { c => c.life.released = true }
+    let last = clipRef(clip).edit { c => c.life.users == 0 }
+    if last { freeClip(clip) }
+}
+priv fn freeClip(clip: AnimationClip) {
+    let tracks = clipRef(clip).edit { c => std.mem.take(mut c.tracks) }
+    let made = clipRef(clip).edit { c => std.mem.take(mut c.made) }
+    for track in tracks { dropTrack(track) }
+    for track in made { releaseTrack(track); dropTrack(track) }
+    let free = animRoot() + 16
+    let next = std.web.load<u64>(free)
+    clipRef(clip).edit { c =>
+        c = ClipData { name: "", duration: 0.0, blendMode: NormalAnimationBlendMode, tracks: Vec.new(), uuid: "", userData: std.json.Value.Null, life: Life { generation: clip.generation + 1, next } }
+    }
+    std.web.store<u64>(free, clip.id)
+}
+priv fn emptyJsonObject() -> std.json.Value {
+    try { std.json.Value.parse("{}")? } catch { _ => std.json.Value.Null }
+}
+priv fn newClipHandle(data: ClipData) -> AnimationClip {
+    for i: u64 in 0..data.tracks.len() { holdTrack(data.tracks[i]) }
+    for i: u64 in 0..data.made.len() { holdTrack(data.made[i]) }
+    let free = animRoot() + 16
+    let id = std.web.load<u64>(free)
+    if id == 0 { return AnimationClip { id: std.web.Ref.new(data.clone()).id(), generation: 1 } }
+    let ref = std.web.Ref.from_id<ClipData>(id)
+    let old = ref.edit { c => c.life }
+    std.web.store<u64>(free, old.next)
+    ref.edit { c =>
+        c = data.clone()
+        c.life = Life { generation: old.generation }
+    }
+    AnimationClip { id, generation: old.generation }
+}
+
+pub fn AnimationClip.new(name: str = "", duration: f64 = -1.0, tracks: Vec<KeyframeTrack> = Vec.new(), blendMode: u32 = NormalAnimationBlendMode) -> AnimationClip {
+    let clip = newClipHandle(ClipData {
+        name: name.clone()
+        duration
+        blendMode
+        tracks: copyTracks(tracks)
+        uuid: animUuid()
+        userData: emptyJsonObject()
+    })
+    if duration < 0.0 { let _ = clip.resetDuration() }
+    clip
+}
+
+pub struct TrackList { priv clip: AnimationClip = AnimationClip {}, priv next: u64 = 0 }
+pub fn AnimationClip.tracks(clip: AnimationClip) -> TrackList { TrackList { clip, next: 0 } }
+pub fn TrackList.length(list: TrackList) -> u64 { clipRef(list.clip).edit { c => c.tracks.len() } }
+pub fn TrackList.at(list: TrackList, index: u64) -> KeyframeTrack {
+    clipRef(list.clip).edit { c =>
+        assert index < c.tracks.len()
+        c.tracks[index]
+    }
+}
+pub fn TrackList.setAt(list: TrackList, index: u64, track: KeyframeTrack) {
+    invalidatePose()
+    holdTrack(track)
+    let old = clipRef(list.clip).edit { c => assert index < c.tracks.len(); let was = c.tracks[index]; c.tracks[index] = track; was }
+    dropTrack(old)
+}
+pub fn TrackList.push(list: TrackList, track: KeyframeTrack) {
+    invalidatePose()
+    holdTrack(track)
+    clipRef(list.clip).edit { c => c.tracks.push(track) }
+}
+impl std.Iter<KeyframeTrack> for TrackList {
+    fn next(mut s: Self) -> Option<KeyframeTrack> {
+        let length = s.clip.tracks().length()
+        if s.next >= length { return .None }
+        let index = s.next
+        s.next += 1
+        .Some(s.clip.tracks().at(index))
+    }
+}
+pub fn AnimationClip.setTracks(clip: AnimationClip, tracks: Vec<KeyframeTrack>) {
+    invalidatePose()
+    for i: u64 in 0..tracks.len() { holdTrack(tracks[i]) }
+    let old = clipRef(clip).edit { c => std.mem.take(mut c.tracks) }
+    clipRef(clip).edit { c => c.tracks = copyTracks(tracks) }
+    for track in old { dropTrack(track) }
+}
+pub fn AnimationClip.name(clip: AnimationClip) -> str { clipRef(clip).edit { c => c.name.clone() } }
+pub fn AnimationClip.setName(clip: AnimationClip, name: str) { clipRef(clip).edit { c => c.name = name.clone() } }
+pub fn AnimationClip.duration(clip: AnimationClip) -> f64 { clipRef(clip).edit { c => c.duration } }
+pub fn AnimationClip.setDuration(clip: AnimationClip, duration: f64) { clipRef(clip).edit { c => c.duration = duration } }
+pub fn AnimationClip.blendMode(clip: AnimationClip) -> u32 { clipRef(clip).edit { c => c.blendMode } }
+pub fn AnimationClip.setBlendMode(clip: AnimationClip, blendMode: u32) { clipRef(clip).edit { c => c.blendMode = blendMode } }
+pub fn AnimationClip.uuid(clip: AnimationClip) -> str { clipRef(clip).edit { c => c.uuid.clone() } }
+pub fn AnimationClip.setUuid(clip: AnimationClip, uuid: str) { clipRef(clip).edit { c => c.uuid = uuid.clone() } }
+pub fn AnimationClip.userData(clip: AnimationClip) -> std.json.Value { clipRef(clip).edit { c => c.userData.clone() } }
+pub fn AnimationClip.setUserData(clip: AnimationClip, userData: std.json.Value) { clipRef(clip).edit { c => c.userData = userData.clone() } }
+
+pub fn AnimationClip.resetDuration(clip: AnimationClip) -> AnimationClip {
+    clipRef(clip).edit { c =>
+        let duration: f64 = 0.0
+        for i: u64 in 0..c.tracks.len() {
+            let track = c.tracks[i]
+            let last = trackRef(track).edit { t =>
+                if t.times.len() == 0 { 0.0 } else { t.times[t.times.len() - 1].to_f64() }
+            }
+            duration = std.f64.max(duration, last)
+        }
+        c.duration = duration
+    }
+    clip
+}
+pub fn AnimationClip.trim(clip: AnimationClip) -> AnimationClip {
+    let duration = clip.duration()
+    clipRef(clip).edit { c =>
+        for i: u64 in 0..c.tracks.len() { let _ = c.tracks[i].trim(0.0, duration) }
+    }
+    clip
+}
+pub fn AnimationClip.validate(clip: AnimationClip) -> bool {
+    clipRef(clip).edit { c =>
+        let valid = true
+        for i: u64 in 0..c.tracks.len() {
+            if !c.tracks[i].validate() { valid = false }
+        }
+        valid
+    }
+}
+pub fn AnimationClip.optimize(clip: AnimationClip) -> AnimationClip {
+    clipRef(clip).edit { c =>
+        for i: u64 in 0..c.tracks.len() { let _ = c.tracks[i].optimize() }
+    }
+    clip
+}
+pub fn AnimationClip.duplicate(clip: AnimationClip) -> AnimationClip {
+    clipRef(clip).edit { c =>
+        let tracks: Vec<KeyframeTrack> = Vec.with_capacity<KeyframeTrack>(c.tracks.len())
+        for i: u64 in 0..c.tracks.len() { tracks.push(c.tracks[i].duplicate()) }
+        newClipHandle(ClipData {
+            name: c.name.clone()
+            duration: c.duration
+            blendMode: c.blendMode
+            made: copyTracks(tracks)
+            tracks
+            uuid: animUuid()
+            userData: c.userData.clone()
+        })
+    }
+}
+pub fn AnimationClip.toJSON(clip: AnimationClip) -> ClipJSON {
+    clipRef(clip).edit { c =>
+        let tracks: Vec<KeyframeTrackJSON> = Vec.with_capacity<KeyframeTrackJSON>(c.tracks.len())
+        for i: u64 in 0..c.tracks.len() { tracks.push(c.tracks[i].toJSON()) }
+        let text = if c.userData is std.json.Value.Null { "{}" } else { std.json.encode(c.userData) }
+        ClipJSON {
+            name: c.name.clone()
+            duration: c.duration
+            tracks
+            uuid: c.uuid.clone()
+            blendMode: c.blendMode
+            userData: text
+        }
+    }
+}
+pub fn AnimationClip.parse(json: ClipJSON) -> AnimationClip {
+    let tracks: Vec<KeyframeTrack> = Vec.with_capacity<KeyframeTrack>(json.tracks.len())
+    let fps = if json.fps is .Some(f) && f != 0.0 { f } else { 1.0 }
+    let frameTime = 1.0 / fps
+    for i: u64 in 0..json.tracks.len() {
+        let track = parseKeyframeTrack(json.tracks[i])
+        let _ = track.scale(frameTime)
+        tracks.push(track)
+    }
+    let clip = AnimationClip.new(json.name.clone(), json.duration, tracks, json.blendMode)
+    adoptTracks(clip, tracks)
+    clip.setUuid(json.uuid.clone())
+    let parsed = try { std.json.decode<std.json.Value>(json.userData)? } catch { _ => emptyJsonObject() }
+    clip.setUserData(parsed)
+    clip
+}
+priv fn lowerText(text: str) -> str {
+    let out = ""
+    for i: u64 in 0..text.len {
+        let b = std.text.byte(text, i)
+        // No type name has a character above 127, so the mark makes the name unknown.
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else if b < 128 { b } else { 63 })
+    }
+    out
+}
+priv fn subText(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    if to > s.len { return out }
+    if from < to { out.push(s[from..to]) }
+    out
+}
+priv fn parseKeyframeTrack(json: KeyframeTrackJSON) -> KeyframeTrack {
+    let kindName = lowerText(json.type)
+    let times = f64Copy(json.times)
+    let values = f64Copy(json.values)
+    if times.len() == 0 && json.keys.len() > 0 {
+        AnimationUtils.flattenJSON(json.keys, mut times, mut values, "value")
+    }
+    let interpolation = json.interpolation ?? 0
+    let track = if kindName == "scalar" || kindName == "double" || kindName == "float" || kindName == "number" || kindName == "integer" {
+        NumberKeyframeTrack.new(json.name.clone(), times, values, interpolation)
+    } else if kindName == "vector" || kindName == "vector2" || kindName == "vector3" || kindName == "vector4" {
+        VectorKeyframeTrack.new(json.name.clone(), times, values, interpolation)
+    } else if kindName == "color" {
+        ColorKeyframeTrack.new(json.name.clone(), times, values, interpolation)
+    } else if kindName == "quaternion" {
+        QuaternionKeyframeTrack.new(json.name.clone(), times, values, interpolation)
+    } else if kindName == "bool" || kindName == "boolean" {
+        BooleanKeyframeTrack.new(json.name.clone(), times, values)
+    } else if kindName == "string" {
+        StringKeyframeTrack.new(json.name.clone(), times, json.strings.clone())
+    } else {
+        KeyframeTrack.new(json.name.clone(), times, values, interpolation)
+    }
+    if json.settings is .Some(s) { track.setSettings(.Some(KeyframeTrackSettings { inTangents: s.inTangents.clone(), outTangents: s.outTangents.clone() })) }
+    track
+}
+
+pub trait ClipSource {
+    fn sourceClip(v: Self, name: str) -> Option<AnimationClip>
+}
+impl ClipSource for Vec<AnimationClip> {
+    fn sourceClip(v: Vec<AnimationClip>, name: str) -> Option<AnimationClip> {
+        for i: u64 in 0..v.len() { if v[i].name() == name { return .Some(v[i]) } }
+        .None
+    }
+}
+impl ClipSource for Object3D {
+    fn sourceClip(v: Object3D, name: str) -> Option<AnimationClip> {
+        let clips = v.animations()
+        for i: u64 in 0..clips.len() { if clips[i].name() == name { return .Some(clips[i]) } }
+        .None
+    }
+}
+impl ClipSource for GLTF {
+    fn sourceClip(v: GLTF, name: str) -> Option<AnimationClip> {
+        for i: u64 in 0..v.animations.len() { if v.animations[i].name() == name { return .Some(v.animations[i]) } }
+        .None
+    }
+}
+pub fn AnimationClip.findByName<Source: ClipSource>(objectOrClipArray: Source, name: str) -> Option<AnimationClip> {
+    objectOrClipArray.sourceClip(name)
+}
+
+pub fn AnimationClip.CreateFromMorphTargetSequence(name: str, morphTargetSequence: Vec<str>, fps: f64, noLoop: bool) -> AnimationClip {
+    let count = morphTargetSequence.len()
+    let tracks: Vec<KeyframeTrack> = Vec.with_capacity<KeyframeTrack>(count)
+    for i: u64 in 0..count {
+        let times: Vec<f64> = Vec.new()
+        let values: Vec<f64> = Vec.new()
+        times.push(((i + count - 1) % count).to_f64())
+        times.push(i.to_f64())
+        times.push(((i + 1) % count).to_f64())
+        values.push(0.0)
+        values.push(1.0)
+        values.push(0.0)
+        let order = AnimationUtils.getKeyframeOrder(times)
+        let sortedTimes = AnimationUtils.sortedArray(times, 1, order)
+        let sortedValues = AnimationUtils.sortedArray(values, 1, order)
+        if !noLoop && sortedTimes.len() > 0 && sortedTimes[0] == 0.0 {
+            sortedTimes.push(count.to_f64())
+            sortedValues.push(sortedValues[0])
+        }
+        let track = NumberKeyframeTrack.new(".morphTargetInfluences[${morphTargetSequence[i]}]", sortedTimes, sortedValues)
+        let _ = track.scale(1.0 / fps)
+        tracks.push(track)
+    }
+    let clip = AnimationClip.new(name.clone(), -1.0, tracks)
+    adoptTracks(clip, tracks)
+    clip
+}
+pub fn AnimationClip.CreateClipsFromMorphTargetSequences(morphTargets: Vec<str>, fps: f64, noLoop: bool) -> Vec<AnimationClip> {
+    let names: Vec<str> = Vec.new()
+    let groups: Vec<Vec<str>> = Vec.new()
+    for i: u64 in 0..morphTargets.len() {
+        let target = morphTargets[i]
+        let end = target.len
+        let cut: u64 = end
+        while cut > 0 {
+            let b = std.text.byte(target, cut - 1)
+            if b >= 48 && b <= 57 { cut -= 1 } else { break }
+        }
+        if cut == end || cut == 0 { continue }
+        let groupName = subText(target, 0, cut)
+        let found: i64 = -1
+        for j: u64 in 0..names.len() { if names[j] == groupName { found = j.to_i64() } }
+        if found < 0 {
+            names.push(groupName)
+            let group: Vec<str> = Vec.new()
+            group.push(target.clone())
+            groups.push(move group)
+        } else {
+            let group = groups[found.to_u64()].clone()
+            group.push(target.clone())
+            groups[found.to_u64()] = group
+        }
+    }
+    let clips: Vec<AnimationClip> = Vec.with_capacity<AnimationClip>(groups.len())
+    for i: u64 in 0..groups.len() {
+        clips.push(AnimationClip.CreateFromMorphTargetSequence(names[i].clone(), groups[i], fps, noLoop))
+    }
+    clips
+}
+
+// ---------- AnimationUtils ----------
+pub struct AnimationUtils {}
+pub fn AnimationUtils.new() -> AnimationUtils { AnimationUtils {} }
+
+pub fn AnimationUtils.convertArray(array: Vec<f64>, type: str) -> NumberArray {
+    let n = array.len()
+    let at = std.web.cells<f64>(if n == 0 { 1 } else { n })
+    let f32Mode = type == "Float32Array"
+    for i: u64 in 0..n {
+        let v = if f32Mode { array[i].to_f32().to_f64() } else { array[i] }
+        std.web.store<f64>(at + i * 8, v)
+    }
+    NumberArray { at, length: n, typed: f32Mode }
+}
+pub trait TypedArrayLike {
+    fn typedValue(v: Self) -> bool
+}
+impl TypedArrayLike for NumberArray { fn typedValue(v: NumberArray) -> bool { v.typed } }
+impl TypedArrayLike for FloatArray { fn typedValue(v: FloatArray) -> bool { let _ = v; true } }
+impl TypedArrayLike for TrackArray { fn typedValue(v: TrackArray) -> bool { let _ = v; true } }
+impl TypedArrayLike for Vec<f64> { fn typedValue(v: Vec<f64>) -> bool { let _ = v; false } }
+pub fn AnimationUtils.isTypedArray<T: TypedArrayLike>(object: T) -> bool { object.typedValue() }
+
+pub fn AnimationUtils.hasTangents(settings: Option<KeyframeTrackSettings> = .None) -> bool {
+    if settings is .Some(_) { true } else { false }
+}
+
+pub fn AnimationUtils.getKeyframeOrder(times: Vec<f64>) -> Vec<u64> {
+    let n = times.len()
+    let result: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i: u64 in 0..n { result.push(i) }
+    let i: u64 = 1
+    while i < n {
+        let key = result[i]
+        let keyTime = times[key]
+        let j = i
+        while j > 0 && times[result[j - 1]] > keyTime {
+            result[j] = result[j - 1]
+            j -= 1
+        }
+        result[j] = key
+        i += 1
+    }
+    result
+}
+
+pub fn AnimationUtils.sortedArray(values: Vec<f64>, stride: u64, order: Vec<u64>) -> Vec<f64> {
+    let nValues = values.len()
+    let result: Vec<f64> = Vec.with_capacity<f64>(nValues)
+    for _i: u64 in 0..nValues { result.push(0.0) }
+    let dstOffset: u64 = 0
+    let i: u64 = 0
+    while dstOffset < nValues {
+        let srcOffset = order[i] * stride
+        let j: u64 = 0
+        while j < stride && dstOffset + j < nValues && srcOffset + j < nValues {
+            result[dstOffset + j] = values[srcOffset + j]
+            j += 1
+        }
+        dstOffset += stride
+        i += 1
+    }
+    result
+}
+
+pub struct JSONKey {
+    pub time: f64 = 0.0
+    pub value: f64 = 0.0
+    pub values: Vec<f64> = []
+    pub hasValue: bool = true
+    pub isArray: bool = false
+}
+pub fn JSONKey.new(time: f64, value: f64) -> JSONKey { JSONKey { time, value } }
+pub fn JSONKey.array(time: f64, values: Vec<f64>) -> JSONKey { JSONKey { time, values: values.clone(), isArray: true } }
+
+pub fn AnimationUtils.flattenJSON(jsonKeys: Vec<JSONKey>, mut times: Vec<f64>, mut values: Vec<f64>, valuePropertyName: str) -> () {
+    let _ = valuePropertyName
+    if jsonKeys.len() == 0 { return }
+    let i: u64 = 0
+    while i < jsonKeys.len() && !jsonKeys[i].hasValue { i += 1 }
+    if i >= jsonKeys.len() { return }
+    let arrayMode = jsonKeys[i].isArray
+    while i < jsonKeys.len() {
+        let key = jsonKeys[i]
+        if key.hasValue {
+            times.push(key.time)
+            if arrayMode {
+                for k: u64 in 0..key.values.len() { values.push(key.values[k]) }
+            } else {
+                values.push(key.value)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn keepStrings(track: KeyframeTrack, kept: Vec<u64>) {
+    trackRef(track).edit { t =>
+        let strings: Vec<str> = Vec.with_capacity<str>(kept.len())
+        let ids: Vec<u64> = Vec.with_capacity<u64>(kept.len())
+        for i in kept { strings.push(t.strings[i].clone()); ids.push(t.stringIds[i]) }
+        let _ = std.mem.replace(mut t.strings, move strings)
+        let old = std.mem.replace(mut t.stringIds, move ids)
+        t.retiredStringIds.push(old)
+    }
+}
+pub fn AnimationUtils.subclip(sourceClip: AnimationClip, name: str, startFrame: f64, endFrame: f64, fps: f64 = 30.0) -> AnimationClip {
+    let clip = sourceClip.duplicate()
+    clip.setName(name.clone())
+    let tracks: Vec<KeyframeTrack> = Vec.new()
+    let sourceTracks = clip.tracks()
+    for ti: u64 in 0..sourceTracks.length() {
+        let track = sourceTracks.at(ti)
+        let text = track.ValueTypeName() == "string"
+        let kept: Vec<u64> = Vec.new()
+        let valueSize = track.getValueSize()
+        let times: Vec<f64> = Vec.new()
+        let values: Vec<f64> = Vec.new()
+        let ns = track.times()
+        let nv = track.values()
+        for j: u64 in 0..ns.length() {
+            let frame = ns.at(j) * fps
+            if frame < startFrame || frame >= endFrame { continue }
+            times.push(ns.at(j))
+            kept.push(j)
+            if text { continue }
+            for k: u64 in 0..valueSize { values.push(nv.at(j * valueSize + k)) }
+        }
+        if times.len() == 0 { continue }
+        track.setTimes(times)
+        if text { keepStrings(track, kept) } else { track.setValues(values) }
+        tracks.push(track)
+    }
+    clip.setTracks(tracks)
+    let minStartTime: f64 = std.f64.INFINITY
+    let trimmed = clip.tracks()
+    for i: u64 in 0..trimmed.length() {
+        let t = trimmed.at(i).times()
+        if t.length() > 0 && minStartTime > t.at(0) { minStartTime = t.at(0) }
+    }
+    if minStartTime != std.f64.INFINITY {
+        for i: u64 in 0..trimmed.length() { let _ = trimmed.at(i).shift(-1.0 * minStartTime) }
+    }
+    let _ = clip.resetDuration()
+    clip
+}
+
+priv fn sampleTrackAt(track: KeyframeTrack, time: f64) -> Vec<f64> {
+    let it = trackCreateInterpolant(track)
+    let view = Interpolant.evaluate(mut it, time)
+    let size = ResultBufferView.len(view)
+    let out: Vec<f64> = Vec.with_capacity<f64>(size)
+    for i: u64 in 0..size { out.push(ResultBufferView.get(view, i)) }
+    ResultBufferView.release(move view)
+    Interpolant.release(move it)
+    out
+}
+
+pub fn AnimationUtils.makeClipAdditive(targetClip: AnimationClip, referenceFrame: f64 = 0.0, referenceClip: Option<AnimationClip> = .None, fps: f64 = 30.0) -> AnimationClip {
+    let refClip = if referenceClip is .Some(c) { c } else { targetClip }
+    let rate = if fps <= 0.0 { 30.0 } else { fps }
+    let referenceTime = referenceFrame / rate
+    let refTracks = refClip.tracks()
+    let targetTracks = targetClip.tracks()
+    for i: u64 in 0..refTracks.length() {
+        let referenceTrack = refTracks.at(i)
+        let typeName = referenceTrack.ValueTypeName()
+        if typeName == "bool" || typeName == "string" { continue }
+        let found: Option<KeyframeTrack> = .None
+        for j: u64 in 0..targetTracks.length() {
+            let candidate = targetTracks.at(j)
+            if candidate.name() == referenceTrack.name() && candidate.ValueTypeName() == typeName {
+                found = .Some(candidate)
+                break
+            }
+        }
+        let targetTrack = found ?? continue
+        let referenceValueSize = referenceTrack.getValueSize()
+        let targetValueSize = targetTrack.getValueSize()
+        let refTimes = referenceTrack.times()
+        let refValues = referenceTrack.values()
+        let lastIndex = refTimes.length() - 1
+        let referenceValue: Vec<f64> = Vec.new()
+        if referenceTime <= refTimes.at(0) {
+            for k: u64 in 0..referenceValueSize { referenceValue.push(refValues.at(k)) }
+        } else if referenceTime >= refTimes.at(lastIndex) {
+            for k: u64 in 0..referenceValueSize { referenceValue.push(refValues.at(lastIndex * referenceValueSize + k)) }
+        } else {
+            let sampled = sampleTrackAt(referenceTrack, referenceTime)
+            for k: u64 in 0..referenceValueSize { referenceValue.push(sampled[k].to_f32().to_f64()) }
+        }
+        if typeName == "quaternion" {
+            let length = std.f64.sqrt(referenceValue[0]*referenceValue[0] + referenceValue[1]*referenceValue[1] + referenceValue[2]*referenceValue[2] + referenceValue[3]*referenceValue[3])
+            if length == 0.0 {
+                referenceValue[0] = 0.0
+                referenceValue[1] = 0.0
+                referenceValue[2] = 0.0
+                referenceValue[3] = 1.0
+            } else {
+                for k: u64 in 0..4 { referenceValue[k] = referenceValue[k] / length }
+            }
+            for k: u64 in 0..3 { referenceValue[k] = -referenceValue[k] }
+            for k: u64 in 0..4 { referenceValue[k] = referenceValue[k].to_f32().to_f64() }
+        }
+        patchTrackAdditive(targetTrack, referenceValue, targetValueSize, typeName == "quaternion")
+    }
+    targetClip.setBlendMode(AdditiveAnimationBlendMode)
+    targetClip
+}
+
+priv fn patchTrackAdditive(track: KeyframeTrack, referenceValue: Vec<f64>, stride: u64, quaternion: bool) {
+    invalidatePose()
+    trackRef(track).edit { t =>
+        let numTimes = t.times.len()
+        if quaternion {
+            for j: u64 in 0..numTimes {
+                let off = j * stride
+                let k: u64 = 0
+                while k + 4 <= stride {
+                    let x0 = referenceValue[0]
+                    let y0 = referenceValue[1]
+                    let z0 = referenceValue[2]
+                    let w0 = referenceValue[3]
+                    let x1 = t.values[off + k].to_f64()
+                    let y1 = t.values[off + k + 1].to_f64()
+                    let z1 = t.values[off + k + 2].to_f64()
+                    let w1 = t.values[off + k + 3].to_f64()
+                    t.values[off + k] = (x0 * w1 + w0 * x1 + y0 * z1 - z0 * y1).to_f32()
+                    t.values[off + k + 1] = (y0 * w1 + w0 * y1 + z0 * x1 - x0 * z1).to_f32()
+                    t.values[off + k + 2] = (z0 * w1 + w0 * z1 + x0 * y1 - y0 * x1).to_f32()
+                    t.values[off + k + 3] = (w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1).to_f32()
+                    k += 4
+                }
+            }
+        } else {
+            for j: u64 in 0..numTimes {
+                let valueStart = j * stride
+                for k: u64 in 0..stride {
+                    t.values[valueStart + k] = (t.values[valueStart + k].to_f64() - referenceValue[k]).to_f32()
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,622 @@
+// GPU side of the textures: formats, uploads, samplers, mipmaps and the default texture.
+// The rules are those of r188 renderers/webgpu/utils/WebGPUTextureUtils.js and common/Textures.js.
+namespace three
+
+// The fullscreen triangle of the mip pass: it filters one level into the next with linear sampling.
+priv const MIPMAP_SHADER: str = r#"
+struct Out { @builtin(position) position: vec4f, @location(0) uv: vec2f }
+@group(0) @binding(0) var mipSampler: sampler;
+@group(0) @binding(1) var mipTexture: texture_2d<f32>;
+@vertex fn vertex(@builtin(vertex_index) index: u32) -> Out {
+  let corner = vec2f(f32(index & 1u), f32(index >> 1u)) * 2.0;
+  return Out(vec4f(corner * 2.0 - 1.0, 0.0, 1.0), vec2f(corner.x, 1.0 - corner.y));
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  return textureSampleLevel(mipTexture, mipSampler, in.uv, 0.0);
+}"#
+
+// Store header cells that only the GPU side uses. They follow ST_HEADER of texture.blood.
+priv const ST_DEFAULT: u64 = 56
+priv const ST_SAMPLERS: u64 = 64
+priv const ST_MIP: u64 = 72
+// Frame-owned upload storage, cleared when the next frame starts: staged byte blocks and pinned images.
+priv const ST_STAGED: u64 = 104
+priv const ST_RETAINED: u64 = 128
+
+priv struct GpuSlot { format: u32 = 0, texture: u32 = 0, view: u32 = 0 }
+// The GPU texture and its cached view, either the texture's own or a default 1x1 one.
+@derive(Copy) priv struct Resolved { texture: u32 = 0, view: u32 = 0 }
+priv struct SamplerSlot {
+    minFilter: u32 = 0, magFilter: u32 = 0, wrapS: u32 = 0, wrapT: u32 = 0, wrapR: u32 = 0
+    anisotropy: u32 = 0, depth: bool = false, compare: u32 = 0, sampler: u32 = 0
+}
+// The pipeline of one mip level pass, one for each render format.
+priv struct MipPass { format: u32 = 0, layout: u32 = 0, pipeline: u32 = 0, sampler: u32 = 0, module: u32 = 0 }
+
+@overflow(wrap)
+priv fn hashText(text: str) -> u32 {
+    let hash: u32 = 2166136261
+    for i: u64 in 0..text.len {
+        hash = (hash ^ std.text.byte(text, i).to_u32()) * 16777619u32
+    }
+    hash
+}
+
+@cold priv fn openGpuStore() -> u64 {
+    let s = store()
+    if std.web.load<u64>(s + ST_DEFAULT) == 0 {
+        std.web.store<std.web.Ref<Vec<GpuSlot>>>(s + ST_DEFAULT, std.web.Ref.new(Vec.new<GpuSlot>()))
+        std.web.store<std.web.Ref<Vec<SamplerSlot>>>(s + ST_SAMPLERS, std.web.Ref.new(Vec.new<SamplerSlot>()))
+        std.web.store<std.web.Ref<Vec<MipPass>>>(s + ST_MIP, std.web.Ref.new(Vec.new<MipPass>()))
+        std.web.store<Vec<Vec<u8>>>(s + ST_STAGED, Vec.new<Vec<u8>>())
+        std.web.store<Vec<Image>>(s + ST_RETAINED, Vec.new<Image>())
+    }
+    s
+}
+
+// Stores upload bytes in the frame-owned list and returns their address. The host reads them before the next frame.
+priv fn stageBlock(move bytes: Vec<u8>) -> u64 {
+    let s = openGpuStore()
+    let address = std.web.address(bytes.view_of())
+    let list = std.web.load<Vec<Vec<u8>>>(s + ST_STAGED)
+    list.push(move bytes)
+    std.web.store<Vec<Vec<u8>>>(s + ST_STAGED, move list)
+    address
+}
+
+// Keeps an image's bytes alive while a queued direct upload of them is still unread by the host.
+priv fn holdUploadImage(img: Image) {
+    if img.id == 0u32 { return }
+    pinImage(img)
+    let s = openGpuStore()
+    let held = std.web.load<Vec<Image>>(s + ST_RETAINED)
+    held.push(img)
+    std.web.store<Vec<Image>>(s + ST_RETAINED, move held)
+}
+
+// Releases the upload storage of the previous frame. Called at the start of each frame, after the host ran that frame.
+pub fn clearFrameUploads() {
+    if std.web.root(3) == 0 { return }
+    let s = openGpuStore()
+    let blocks = std.web.load<Vec<Vec<u8>>>(s + ST_STAGED)
+    blocks.clear()
+    std.web.store<Vec<Vec<u8>>>(s + ST_STAGED, Vec.new<Vec<u8>>())
+    let held = std.web.load<Vec<Image>>(s + ST_RETAINED)
+    std.web.store<Vec<Image>>(s + ST_RETAINED, Vec.new<Image>())
+    for image in held { unpinImage(image) }
+}
+
+// A 1x1 texture of the given format with no data, as r188 makes for a texture with version 0.
+// A cube gets six layers and a cube view so it binds against a cube layout.
+@overflow(wrap)
+// The 1x1 texture in place of one without pixels. It has the format and the view of that one, so it fits its binding.
+// r188 always takes a 2D or a cube texture of rgba8unorm, which a binding for integers, layers or volumes refuses.
+priv fn defaultSlot(t: Texture) -> Resolved {
+    let slot = getSlot(t)
+    let cube = slot.flags & F_CUBE != 0
+    let volume = slot.flags & F_DATA3D != 0
+    let own = if slot.flags & F_COMPRESSED != 0 { "" } else { three.gpu.textureFormat(slot.format, slot.texType, t.colorSpace()) }
+    let format = if own == "" { "rgba8unorm" } else { own }
+    let s = openGpuStore()
+    let shape = if cube { 1u32 } else if volume { 2u32 } else if slot.flags & F_VIEW_ARRAY != 0 { 3u32 } else { 0u32 }
+    let id = hashText(format) ^ (shape << 30)
+    let table = std.web.load<std.web.Ref<Vec<GpuSlot>>>(s + ST_DEFAULT)
+    let found = table.edit { t => {
+        let hit: u32 = 0
+        for entry in t { if entry.format == id { hit = entry.texture } }
+        hit
+    } }
+    if found != 0 { return table.edit { t => { let r = Resolved {}; for e in t { if e.format == id { r = Resolved { texture: e.texture, view: e.view } } }; r } } }
+    let texture = three.gpu.createTexture(three.gpu.TextureDescriptor {
+        width: 1, height: 1, depthOrArrayLayers: if cube { 6u32 } else { 1u32 }, format: format.clone(),
+        dimension: if volume { "3d" } else { "2d" },
+        usage: three.gpu.TextureUsage.TEXTURE_BINDING | three.gpu.TextureUsage.COPY_DST | three.gpu.TextureUsage.COPY_SRC
+    })
+    let view = texture.createView(three.gpu.TextureViewDescriptor { dimension: viewDimension(slot) })
+    table.edit { t => t.push(GpuSlot { format: id, texture: texture.id, view: view.id }) }
+    Resolved { texture: texture.id, view: view.id }
+}
+
+priv fn viewDimension(s: Slot) -> str {
+    if s.flags & F_CUBE != 0 { "cube" }
+    else if s.flags & F_DATA3D != 0 { "3d" }
+    else if s.flags & F_VIEW_ARRAY != 0 { "2d-array" }
+    else { "2d" }
+}
+
+// A texture that a render pass or a copy fills. As in r188, it has its size on the GPU without an update by the app.
+priv fn isAttachment(s: Slot) -> bool { s.flags & (F_DEPTH | F_FRAMEBUFFER | F_RENDER_TARGET | F_STORAGE) != 0 }
+
+// The GPU format: internalFormat, or the one of format, type and colorSpace. Empty when WebGPU has none.
+// The components that a shader reads from a texture.
+fn formatWidth(t: Texture) -> u32 {
+    let format = t.format()
+    if format == RedFormat || format == RedIntegerFormat || format == AlphaFormat { 1 } else if format == RGFormat || format == RGIntegerFormat { 2 } else if format == RGBFormat || format == RGBIntegerFormat { 3 } else { 4 }
+}
+fn Texture.storageFormat(t: Texture) -> str { ownFormat(t) }
+// The view that a shader writes: a storage binding has one level.
+fn Texture.storageView(t: Texture) -> three.gpu.TextureView {
+    let r = resolve(t)
+    let s = getSlot(t)
+    if s.gpuLevels < 2 { return three.gpu.TextureView { id: r.view } }
+    if s.gpuStore == 0 {
+        s.gpuStore = three.gpu.Texture { id: r.texture }.createView(three.gpu.TextureViewDescriptor { dimension: viewDimension(s), mipLevelCount: 1 }).id
+        putSlot(t, s)
+    }
+    three.gpu.TextureView { id: s.gpuStore }
+}
+// A shader wrote the first level. The next one that samples the texture makes the others.
+fn Texture.stored(t: Texture) { if getSlot(t).flags & F_MIPMAPS_AUTO != 0 && getSlot(t).gpuLevels > 1 { setTextureFlag(t, F_STALE, true) } }
+priv fn ownFormat(t: Texture) -> str {
+    let s = getSlot(t)
+    t.internalFormat() ?? three.gpu.textureFormat(s.format, s.texType, t.colorSpace())
+}
+
+// The depth texture of a render target has the samples of the target. Its colors have one sample and resolve.
+priv fn depthSamples(t: Texture, s: Slot) -> u32 {
+    if s.flags & F_DEPTH == 0 { return 1 }
+    if t.renderTarget() is .Some(target) { if target.samples() >= 4 { 4 } else { 1 } } else { 1 }
+}
+
+priv fn texelBytes(s: Slot) -> u32 {
+    // RGB has only packed types, with one unit for a texel.
+    let channels = if s.format == RedFormat || s.format == RedIntegerFormat || s.format == RGBFormat || s.flags & F_DEPTH != 0 { 1u32 }
+        else if s.format == RGFormat || s.format == RGIntegerFormat { 2u32 } else { 4u32 }
+    let unit = if s.texType == UnsignedByteType || s.texType == ByteType { 1u32 }
+        else if s.texType == ShortType || s.texType == UnsignedShortType || s.texType == HalfFloatType { 2u32 }
+        else { 4u32 }
+    channels * unit
+}
+
+priv fn mipChain(w: u32, h: u32) -> u32 {
+    let n = std.num.max(w, h)
+    let levels: u32 = 1
+    while n > 1 { n = n / 2u32; levels += 1u32 }
+    levels
+}
+
+// Whether the format accepts render attachments, which the mip pass needs.
+priv fn renderable(s: Slot, format: str) -> bool {
+    if s.flags & F_COMPRESSED != 0 || s.flags & F_DEPTH != 0 { return false }
+    if s.texType != UnsignedByteType && s.texType != HalfFloatType && s.texType != FloatType { return false }
+    format != ""
+}
+
+// The objects that all textures share. The next mipmap pass makes its pipeline again, and a texture without pixels its blank one.
+fn dropSharedGpu() {
+    let s = openGpuStore()
+    std.web.load<std.web.Ref<Vec<MipPass>>>(s + ST_MIP).edit { t =>
+        for pass in t {
+            three.gpu.Pipeline { id: pass.pipeline }.destroy()
+            three.gpu.ShaderModule { id: pass.module }.destroy()
+            three.gpu.BindGroupLayout { id: pass.layout }.destroy()
+            three.gpu.Sampler { id: pass.sampler }.destroy()
+        }
+        t.clear()
+    }
+    // The next draw of a texture makes its sampler again.
+    std.web.load<std.web.Ref<Vec<SamplerSlot>>>(s + ST_SAMPLERS).edit { t =>
+        for entry in t { three.gpu.Sampler { id: entry.sampler }.destroy() }
+        t.clear()
+    }
+    std.web.load<std.web.Ref<Vec<GpuSlot>>>(s + ST_DEFAULT).edit { t =>
+        for blank in t {
+            three.gpu.TextureView { id: blank.view }.destroy()
+            three.gpu.Texture { id: blank.texture }.destroy()
+        }
+        t.clear()
+    }
+}
+priv fn mipPass(format: str) -> MipPass {
+    let s = openGpuStore()
+    let id = hashText(format)
+    let table = std.web.load<std.web.Ref<Vec<MipPass>>>(s + ST_MIP)
+    let found = table.edit { t => {
+        let hit = MipPass {}
+        for entry in t { if entry.format == id { hit = entry } }
+        hit
+    } }
+    if found.pipeline != 0 { return found }
+    let fragment = three.gpu.ShaderStage.FRAGMENT
+    let layout = three.gpu.createBindGroupLayout([
+        three.gpu.samplerEntry(0, fragment, "filtering"),
+        three.gpu.textureEntry(1, fragment, "float", "2d", false),
+    ])
+    let module = three.gpu.createShaderModule(MIPMAP_SHADER)
+    let sampler = three.gpu.createSampler(three.gpu.SamplerDescriptor {
+        addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", addressModeW: "clamp-to-edge",
+        magFilter: "linear", minFilter: "linear", mipmapFilter: "nearest"
+    })
+    let pipeline = three.gpu.createRenderPipeline([layout], [], [], [three.gpu.ColorTargetState { format: format.clone() }],
+        three.gpu.RenderPipelineDescriptor { vertex: module, fragment: module, topology: "triangle-list" })
+    let pass = MipPass { format: id, layout: layout.id, pipeline: pipeline.id, sampler: sampler.id, module: module.id }
+    table.edit { t => t.push(pass.clone()) }
+    pass
+}
+
+// The passes that fill the mip levels of a texture, one for each level and layer. `only` names the layers that changed. An
+// empty list means all of them.
+@derive(std.Default) priv struct MipChain { texture: u32 = 0, pipeline: u32 = 0, views: Vec<three.gpu.TextureView> = [], groups: Vec<three.gpu.BindGroup> = [] }
+priv fn openChain(texture: three.gpu.Texture, layers: u32, levels: u32, format: str, only: Vec<u32>) -> MipChain {
+    let pass = mipPass(format)
+    let layout = three.gpu.BindGroupLayout { id: pass.layout }
+    let sampler = three.gpu.Sampler { id: pass.sampler }
+    let chain = MipChain { texture: texture.id, pipeline: pass.pipeline }
+    for level: u32 in 1..levels {
+        for layer: u32 in 0..layers {
+            if only.len() > 0 && !only.contains(layer) { continue }
+            let source = texture.createView(three.gpu.TextureViewDescriptor {
+                baseMipLevel: level - 1u32, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1, dimension: "2d"
+            })
+            let destination = texture.createView(three.gpu.TextureViewDescriptor {
+                baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1, dimension: "2d"
+            })
+            chain.views.push(source)
+            chain.views.push(destination)
+            chain.groups.push(three.gpu.createBindGroup(layout, [
+                three.gpu.BindGroupEntry { binding: 0, resource: sampler.id },
+                three.gpu.BindGroupEntry { binding: 1, resource: source.id },
+            ]))
+        }
+    }
+    chain
+}
+priv fn runChain(chain: MipChain) {
+    for i: u64 in 0..chain.groups.len() {
+        three.gpu.beginRenderPass([three.gpu.ColorAttachment { view: chain.views[i*2+1], loadOp: "clear", storeOp: "store" }])
+        three.gpu.setPipeline(three.gpu.Pipeline { id: chain.pipeline })
+        three.gpu.setBindGroup(0, chain.groups[i])
+        three.gpu.draw(3)
+        three.gpu.endPass()
+    }
+}
+priv fn dropChain(chain: MipChain) {
+    for view in chain.views { view.destroy() }
+    for group in chain.groups { group.destroy() }
+}
+priv fn generateMipmaps(texture: three.gpu.Texture, w: u32, h: u32, depth: u32, levels: u32, format: str, cube: bool, only: Vec<u32>) {
+    let _ = w+h
+    let chain = openChain(texture, if cube { 6 } else { depth }, levels, format, only)
+    runChain(chain)
+    dropChain(chain)
+}
+
+// Copies the image into a fresh staged block with padded rows, ready for writeTexture. It flips the rows and multiplies
+// the color by the alpha when the texture asks for it. A flipped cube also changes its top and bottom faces, as in r188.
+// The block lives in the frame-owned storage until the next frame starts, so queued writes keep their bytes.
+@overflow(wrap)
+priv fn stagedBytes(img: Image, first: u32, h: u32, depth: u32, rowBytes: u32, paddedRow: u32, flip: bool, premultiply: bool, cube: bool) -> u64 {
+    let rows = h.to_u64()
+    let slices = depth.to_u64()
+    let row = rowBytes.to_u64()
+    let padded = paddedRow.to_u64()
+    let source = imageBytes(img)
+    let out = Vec.with_capacity<u8>(slices * rows * padded)
+    for slice in 0..slices {
+        for y in 0..rows {
+            let from = if flip { rows - 1u64 - y } else { y }
+            let face = if cube && flip && (slice == 2 || slice == 3) { 5u64 - slice } else { slice }
+            let start = ((first.to_u64() + face) * rows + from) * row
+            source.edit { b => {
+                if premultiply {
+                    for i in 0..row {
+                        let alpha = b[start + (i | 3u64)].to_u32()
+                        let value = b[start + i]
+                        out.push(if i & 3u64 == 3u64 { value } else { ((value.to_u32() * alpha + 127u32) / 255u32).to_u8() })
+                    }
+                } else { for i in 0..row { out.push(b[start + i]) } }
+                for _i in row..padded { out.push(0u8) }
+            } }
+        }
+    }
+    stageBlock(out)
+}
+
+// The bytes of the image when no row needs padding or flipping, at the address kept by the image.
+priv fn directBytes(img: Image) -> u64 { imageBytes(img).edit { b => std.web.address(b.view_of()) } }
+
+// r188 multiplies the color of an image, and leaves the numbers of a data texture alone.
+priv fn premultipliesTexels(s: Slot) -> bool {
+    s.flags & F_PREMULTIPLY != 0 && s.flags & (F_DATA | F_DATA3D | F_DATA_ARRAY) == 0 && s.format == RGBAFormat && s.texType == UnsignedByteType
+}
+
+// Copies a mipmaps array into the texture. The first one goes to the given level, which has the size w by h.
+@overflow(wrap)
+priv fn writeLevels(t: Texture, texture: three.gpu.Texture, first: u32, w: u32, h: u32, depth: u32, bpp: u32) {
+    let mips = t.mipmaps()
+    let s = getSlot(t)
+    let premultiply = premultipliesTexels(s)
+    let cube = s.flags & F_CUBE != 0
+    let level = first
+    let mw = w
+    let mh = h
+    for mip in mips {
+        if mip.data.id == 0 { break }
+        let rowBytes = mw * bpp
+        let multi = mh > 1 || depth > 1
+        let padded = (rowBytes + 255u32) / 256u32 * 256u32
+        let needsPad = multi && padded != rowBytes
+        // r188 flips level 0 of a data texture again after each level, and no other level.
+        let flip = s.flags & F_FLIP_Y != 0 && (s.flags & F_DATA == 0 || (level == 0u32 && mips.len() % 2u64 == 1u64))
+        let size = three.gpu.Extent3D { width: mw, height: mh, depthOrArrayLayers: depth }
+        let place = three.gpu.TexelCopyTextureInfo { texture, mipLevel: level }
+        if !needsPad && !flip && !premultiply {
+            let layout = three.gpu.TexelCopyBufferLayout { bytesPerRow: if multi { rowBytes } else { 0u32 },
+                rowsPerImage: if depth > 1 { mh } else { 0u32 } }
+            holdUploadImage(mip.data)
+            three.gpu.writeTextureAt(place, directBytes(mip.data), mip.data.byteLength().to_u32(), layout, size)
+        } else {
+            let row = if needsPad { padded } else { rowBytes }
+            let address = stagedBytes(mip.data, 0, mh, depth, rowBytes, row, flip, premultiply, cube)
+            let layout = three.gpu.TexelCopyBufferLayout { bytesPerRow: if multi { row } else { 0u32 }, rowsPerImage: if depth > 1 { mh } else { 0u32 } }
+            three.gpu.writeTextureAt(place, address, row * mh * depth, layout, size)
+        }
+        level += 1u32
+        mw = std.num.max(mw / 2u32, 1u32)
+        mh = std.num.max(mh / 2u32, 1u32)
+    }
+}
+
+// The width, the height and the bytes of one block of a format. r188 _getBlockData.
+priv fn blockOf(format: str, texel: u32) -> [u32; 3] {
+    if format.starts_with("bc1") || format.starts_with("bc4") || format.starts_with("etc2-rgb8") || format.starts_with("eac-r11") { return [4, 4, 8] }
+    if format.starts_with("bc") || format.starts_with("etc2") || format.starts_with("eac") { return [4, 4, 16] }
+    if format.starts_with("astc-") {
+        let sides = format.split("-")[1].split("x")
+        return [(std.text.parse_u64(sides[0]) catch { _ => 1u64 }).to_u32(), (std.text.parse_u64(sides[1]) catch { _ => 1u64 }).to_u32(), 16]
+    }
+    [1, 1, texel]
+}
+
+// One level of a compressed texture, with all its layers or faces. r188 _copyCompressedBufferToTexture.
+// ponytail: chosen layers (addLayerUpdate) upload the whole level. Send only these when a large array changes often.
+priv fn writeBlocks(texture: three.gpu.Texture, level: u32, data: Image, width: u32, height: u32, layers: u32, block: [u32; 3]) {
+    let columns = (width + block[0] - 1) / block[0]
+    let rows = (height + block[1] - 1) / block[1]
+    if columns * block[2] * rows * layers > data.byteLength().to_u32() { return }
+    holdUploadImage(data)
+    three.gpu.writeTextureAt(three.gpu.TexelCopyTextureInfo { texture, mipLevel: level }, directBytes(data), data.byteLength().to_u32(),
+        three.gpu.TexelCopyBufferLayout { bytesPerRow: columns * block[2], rowsPerImage: rows },
+        three.gpu.Extent3D { width: columns * block[0], height: rows * block[1], depthOrArrayLayers: layers })
+}
+
+@overflow(wrap)
+priv fn upload(t: Texture) -> Resolved {
+    let s = getSlot(t)
+    let img = t.image()
+    let w = img.width()
+    let h = img.height()
+    let depth = img.depth()
+    let format = ownFormat(t)
+    if w == 0 || h == 0 || format == "" { return defaultSlot(t) }
+    let isCube = s.flags & F_CUBE != 0
+    // As in r188, the image of a cube target has depth 1.
+    let layers = if isCube { 6u32 } else if depth == 0 { 1u32 } else { depth }
+    let attachment = isAttachment(s)
+    let mips = t.mipmaps()
+    let compress = s.flags & F_COMPRESSED != 0
+    let canMip = s.flags & F_GENERATE_MIPMAPS != 0 && mips.len() == 0 && renderable(s, format)
+    let levels = if compress && !isCube { std.num.max(mips.len().to_u32(), 1u32) }
+        else if isCube && mips.len() > 0 { mips.len().to_u32() + 1u32 }
+        else if mips.len() > 0 { mips.len().to_u32() }
+        else if canMip { mipChain(w, h) }
+        else { 1u32 }
+    // A compressed texture has its pixels in the mipmaps, and a compressed cube has its first level in the image.
+    let hasPixels = if compress && !isCube { mips.len() > 0 && mips[0u64].data.byteLength() > 0 } else { img.id != 0 && img.byteLength() > 0 }
+    if !hasPixels && !attachment { return defaultSlot(t) }
+    let formatId = hashText(format) ^ (levels << 24)
+    if s.gpuTexture != 0 && (attachment || s.gpuWidth != w || s.gpuHeight != h || s.gpuDepth != layers || s.gpuFormat != formatId) {
+        dropTextureGpu(t)
+    }
+    let usage = three.gpu.TextureUsage.TEXTURE_BINDING | three.gpu.TextureUsage.COPY_DST | three.gpu.TextureUsage.COPY_SRC |
+        (if s.flags & F_STORAGE != 0 { three.gpu.TextureUsage.STORAGE_BINDING } else { 0u32 }) |
+        (if (attachment && s.flags & F_STORAGE == 0) || (canMip && !compress) { three.gpu.TextureUsage.RENDER_ATTACHMENT } else { 0u32 })
+    let texture: three.gpu.Texture = three.gpu.Texture { id: getSlot(t).gpuTexture }
+    if texture.id == 0 {
+        texture = three.gpu.createTexture(three.gpu.TextureDescriptor {
+            width: w, height: h, depthOrArrayLayers: layers, mipLevelCount: levels, format: format.clone(),
+            dimension: if s.flags & F_DATA3D != 0 { "3d" } else { "2d" }, usage, sampleCount: depthSamples(t, s)
+        })
+        let view = texture.createView(three.gpu.TextureViewDescriptor { dimension: viewDimension(s), aspect: if s.flags & F_DEPTH != 0 { "depth-only" } else { "all" } })
+        let a = getSlot(t)
+        a.gpuTexture = texture.id
+        a.gpuView = view.id
+        a.gpuWidth = w
+        a.gpuHeight = h
+        a.gpuDepth = layers
+        a.gpuFormat = formatId
+        a.gpuLevels = levels
+        putSlot(t, a)
+    }
+    let bpp = texelBytes(s)
+    // As in r188, pixels that are not ready stay out, and an array texture with chosen layers uploads only these.
+    let ready = sourceOf(t).dataReady()
+    let changed: Vec<u32> = if s.flags & F_DATA_ARRAY != 0 && ready { t.layerUpdates() } else { Vec.new() }
+    if !ready {
+        // The texture keeps its pixels.
+    } else if compress {
+        let block = blockOf(format, bpp)
+        if isCube { writeBlocks(texture, 0, img, w, h, layers, block) }
+        let level: u32 = if isCube { 1 } else { 0 }
+        for mip in mips {
+            writeBlocks(texture, level, mip.data, mip.width, mip.height, layers, block)
+            level += 1
+        }
+        if s.flags & F_COMPRESSED_ARRAY != 0 { t.clearLayerUpdates() }
+    } else if !isCube && mips.len() > 0 && mips[0u64].data.id != 0 {
+        writeLevels(t, texture, 0, w, h, layers, bpp)
+    } else if hasPixels && changed.len() > 0 {
+        let rowBytes = w * bpp
+        let padded = (rowBytes + 255u32) / 256u32 * 256u32
+        for layer in changed {
+            if layer >= layers { continue }
+            let address = stagedBytes(img, layer, h, 1, rowBytes, padded, s.flags & F_FLIP_Y != 0, false, false)
+            let place = three.gpu.TexelCopyTextureInfo { texture, z: layer }
+            let layout = three.gpu.TexelCopyBufferLayout { bytesPerRow: padded, rowsPerImage: 0 }
+            three.gpu.writeTextureAt(place, address, padded * h, layout, three.gpu.Extent3D { width: w, height: h })
+        }
+        t.clearLayerUpdates()
+    } else if hasPixels {
+        let rowBytes = w * bpp
+        let multi = h > 1 || layers > 1
+        let padded = (rowBytes + 255u32) / 256u32 * 256u32
+        let needsPad = multi && padded != rowBytes
+        let flip = s.flags & F_FLIP_Y != 0
+        let premultiply = premultipliesTexels(s)
+        let size = three.gpu.Extent3D { width: w, height: h, depthOrArrayLayers: layers }
+        let place = three.gpu.TexelCopyTextureInfo { texture }
+        if !needsPad && !flip && !premultiply {
+            let layout = three.gpu.TexelCopyBufferLayout { bytesPerRow: if multi { rowBytes } else { 0u32 },
+                rowsPerImage: if layers > 1 { h } else { 0u32 } }
+            holdUploadImage(img)
+            three.gpu.writeTextureAt(place, directBytes(img), img.byteLength().to_u32(), layout, size)
+        } else {
+            let row = if needsPad { padded } else { rowBytes }
+            let address = stagedBytes(img, 0, h, layers, rowBytes, row, flip, premultiply, isCube)
+            let layout = three.gpu.TexelCopyBufferLayout { bytesPerRow: if multi { row } else { 0u32 },
+                rowsPerImage: if layers > 1 { h } else { 0u32 } }
+            three.gpu.writeTextureAt(place, address, row * h * layers, layout, size)
+        }
+        // The mipmaps of a cube hold no base level.
+        if isCube { writeLevels(t, texture, 1, std.num.max(w / 2u32, 1u32), std.num.max(h / 2u32, 1u32), layers, bpp) }
+    }
+    if canMip && s.flags & F_MIPMAPS_AUTO != 0 && s.flags & F_STORAGE == 0 && levels > 1 {
+        generateMipmaps(texture, w, h, layers, levels, format, isCube, changed)
+    }
+    if ready { t.clearUpdateRanges() }
+    let done = getSlot(t)
+    let updated = done
+    updated.gpuVersion = done.version
+    putSlot(t, updated)
+    let callback = extraOf(t).edit { e => e.onUpdate }
+    if callback is .Some(call) && !attachment { call(t) }
+    Resolved { texture: texture.id, view: getSlot(t).gpuView }
+}
+
+priv fn resolve(t: Texture) -> Resolved {
+    let s = getSlot(t)
+    if s.flags & F_EXTERNAL != 0 {
+        if s.externalTexture == 0 { return defaultSlot(t) }
+        if s.flags & F_MATRIX_AUTO != 0 { t.updateMatrix(); s = getSlot(t) }
+        if s.gpuView == 0 {
+            s.gpuView = three.gpu.Texture { id: s.externalTexture }.createView(three.gpu.TextureViewDescriptor { dimension: viewDimension(s) }).id
+            putSlot(t, s)
+        }
+        return Resolved { texture: s.externalTexture, view: s.gpuView }
+    }
+    if s.flags & F_MATRIX_AUTO != 0 { t.updateMatrix() }
+    if s.gpuTexture != 0 && s.gpuVersion == s.version { return Resolved { texture: s.gpuTexture, view: s.gpuView } }
+    if s.version == 0 && !isAttachment(s) { return defaultSlot(t) }
+    upload(t)
+}
+
+// The GPU texture of a texture, uploaded when its version changed. An unchanged texture costs one load.
+pub fn Texture.upload(t: Texture) -> three.gpu.Texture { three.gpu.Texture { id: resolve(t).texture } }
+
+// The view for texture_2d, texture_cube, texture_2d_array or texture_3d bindings.
+pub fn Texture.view(t: Texture) -> three.gpu.TextureView {
+    let r = resolve(t)
+    let s = getSlot(t)
+    if s.flags & F_STALE != 0 {
+        setTextureFlag(t, F_STALE, false)
+        generateMipmaps(three.gpu.Texture { id: r.texture }, s.gpuWidth, s.gpuHeight, s.gpuDepth, s.gpuLevels, ownFormat(t), false, Vec.new())
+    }
+    three.gpu.TextureView { id: r.view }
+}
+
+// r188 copyTextureToTexture takes a Box2 or a Box3, and a Vector2 or a Vector3. The build step picks the variant.
+pub enum CopyRegion { Flat { box: Box2 }, Deep { box: Box3 } }
+pub enum CopyPosition { Flat { point: Vector2 }, Deep { point: Vector3 } }
+
+// r188 gives each texture its size through the upload, so the copy reads the GPU sizes. A texture that has no pixels yet has the
+// shared default texture on the GPU, and a copy leaves that one out.
+priv fn copyTexture(src: Texture, dst: Texture, srcRegion: Option<CopyRegion>, dstPosition: Option<CopyPosition>, srcLevel: u32, dstLevel: u32) {
+    let source = resolve(src)
+    let target = resolve(dst)
+    let a = getSlot(src)
+    let b = getSlot(dst)
+    if source.texture != a.gpuTexture && source.texture != a.externalTexture { return }
+    if target.texture != b.gpuTexture && target.texture != b.externalTexture { return }
+    let from = three.gpu.TexelCopyTextureInfo { texture: three.gpu.Texture { id: source.texture }, mipLevel: srcLevel }
+    let size = three.gpu.Extent3D { width: src.image().width() >> srcLevel, height: src.image().height() >> srcLevel }
+    if srcRegion is .Some(part) {
+        let r = match part {
+            .Flat { box } => Box3.new(Vector3.new(box.min.x, box.min.y, 0.0), Vector3.new(box.max.x, box.max.y, 1.0))
+            .Deep { box } => box
+        }
+        from.x = r.min.x.to_u32(); from.y = r.min.y.to_u32(); from.z = r.min.z.to_u32()
+        size.width = (r.max.x - r.min.x).to_u32()
+        size.height = (r.max.y - r.min.y).to_u32()
+        size.depthOrArrayLayers = (r.max.z - r.min.z).to_u32()
+    }
+    let place = Vector3 {}
+    if dstPosition is .Some(position) {
+        place = match position {
+            .Flat { point } => Vector3.new(point.x, point.y, 0.0)
+            .Deep { point } => point
+        }
+    }
+    three.gpu.copyTextureToTexture(from, three.gpu.TexelCopyTextureInfo { texture: three.gpu.Texture { id: target.texture },
+        mipLevel: dstLevel, x: place.x.to_u32(), y: place.y.to_u32(), z: place.z.to_u32() }, size)
+    if dstLevel == 0 && b.gpuLevels > 1 && b.flags & F_GENERATE_MIPMAPS != 0 && b.flags & F_MIPMAPS_AUTO != 0 && dst.mipmaps().len() == 0 {
+        generateMipmaps(three.gpu.Texture { id: target.texture }, b.gpuWidth, b.gpuHeight, b.gpuDepth, b.gpuLevels,
+            ownFormat(dst), b.flags & F_CUBE != 0, Vec.new())
+    }
+}
+
+// The sampler of a texture, shared between textures of the same state as r188 shares it. A depth texture with a
+// compareFunction has a comparison sampler. sampleCompare false gives the plain one, for a shader that reads the depth.
+pub fn Texture.sampler(t: Texture, sampleCompare: bool = true) -> three.gpu.Sampler {
+    let s = getSlot(t)
+    let isDepth = s.flags & F_DEPTH != 0
+    let root = openGpuStore()
+    let table = std.web.load<std.web.Ref<Vec<SamplerSlot>>>(root + ST_SAMPLERS)
+    let compare = if isDepth && sampleCompare && s.compareFunction != 0xffffffff { s.compareFunction } else { 0u32 }
+    let minFilter = if isDepth && compare == 0 { 1003u32 } else { s.minFilter }
+    let magFilter = if isDepth && compare == 0 { 1003u32 } else { s.magFilter }
+    let minMode = three.gpu.filterMode(minFilter)
+    let magMode = three.gpu.filterMode(magFilter)
+    let mipMode = three.gpu.mipmapFilterMode(minFilter)
+    let anisotropy = if magMode == "linear" && minMode == "linear" && mipMode == "linear" { s.anisotropy } else { 1u32 }
+    let found = table.edit { list => {
+        let hit: u32 = 0
+        for entry in list {
+            if entry.minFilter == minFilter && entry.magFilter == magFilter && entry.wrapS == s.wrapS &&
+               entry.wrapT == s.wrapT && entry.wrapR == s.wrapR && entry.anisotropy == anisotropy &&
+               entry.depth == isDepth && entry.compare == compare { hit = entry.sampler }
+        }
+        hit
+    } }
+    if found != 0 { return three.gpu.Sampler { id: found } }
+    let sampler = three.gpu.createSampler(three.gpu.SamplerDescriptor {
+        addressModeU: three.gpu.addressMode(s.wrapS), addressModeV: three.gpu.addressMode(s.wrapT), addressModeW: three.gpu.addressMode(s.wrapR),
+        magFilter: magMode.clone(), minFilter: minMode.clone(), mipmapFilter: mipMode.clone(), maxAnisotropy: anisotropy, compare: three.gpu.compare(compare),
+        // r188 reads only level 0 when both filters are NearestFilter (WGSLNodeBuilder.isUnfilterable). An explicit
+        // level of such a texture needs textureLoad.
+        lodMaxClamp: if minFilter == 1003 && magFilter == 1003 { 0.0 } else { 32.0 }
+    })
+    table.edit { list => list.push(SamplerSlot { minFilter, magFilter, wrapS: s.wrapS, wrapT: s.wrapT, wrapR: s.wrapR,
+        anisotropy, depth: isDepth, compare, sampler: sampler.id }) }
+    sampler
+}
+
+// Frees the GPU objects of a disposed texture.
+priv fn dropTextureGpu(t: Texture) {
+    let s = getSlot(t)
+    // An external texture has only a view here. Its GPU texture belongs to the app.
+    if s.gpuView != 0 { three.gpu.TextureView { id: s.gpuView }.destroy() }
+    if s.gpuStore != 0 { three.gpu.TextureView { id: s.gpuStore }.destroy() }
+    if s.gpuTexture != 0 { three.gpu.Texture { id: s.gpuTexture }.destroy() }
+    let freed = s
+    freed.gpuStore = 0
+    freed.flags &= ~F_STALE
+    freed.gpuTexture = 0
+    freed.gpuView = 0
+    freed.gpuVersion = 0
+    freed.gpuWidth = 0
+    freed.gpuHeight = 0
+    freed.gpuDepth = 0
+    freed.gpuFormat = 0
+    freed.gpuLevels = 0
+    putSlot(t, freed)
+}

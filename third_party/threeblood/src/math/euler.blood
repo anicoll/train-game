@@ -1,0 +1,136 @@
+// Port of three r188 Euler. See LICENSE-three.
+namespace three
+
+pub struct Euler { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, order: str = "XYZ" }
+
+pub fn Euler.new(x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, order: str = "XYZ") -> Euler {
+    Euler { x, y, z, order: order.clone() }
+}
+
+pub fn Euler.DEFAULT_ORDER() -> str { "XYZ" }
+
+pub fn Euler.isEuler(e: Euler) -> bool { let _ = e; true }
+
+// An empty order stands for the omitted argument, which keeps the current order.
+pub fn Euler.set(mut e: Euler, x: f64, y: f64, z: f64, order: str = "") -> view Euler from { e } {
+    e.x = x
+    e.y = y
+    e.z = z
+    if order != "" { e.order = order.clone() }
+    e
+}
+
+pub fn Euler.setFromRotationMatrix(mut e: Euler, m: Matrix4, order: str = "", update: bool = true) -> view Euler from { e } {
+    let _ = update
+    let ord = if order == "" { e.order.clone() } else { order.clone() }
+    let te = m.elements
+    let m11 = te[0]
+    let m12 = te[4]
+    let m13 = te[8]
+    let m21 = te[1]
+    let m22 = te[5]
+    let m23 = te[9]
+    let m31 = te[2]
+    let m32 = te[6]
+    let m33 = te[10]
+    match ord {
+        "XYZ" => {
+            e.y = std.f64.asin(mathClamp(m13, -1.0, 1.0))
+            if std.f64.abs(m13) < 0.9999999 {
+                e.x = std.f64.atan2(-m23, m33)
+                e.z = std.f64.atan2(-m12, m11)
+            } else {
+                e.x = std.f64.atan2(m32, m22)
+                e.z = 0.0
+            }
+        }
+        "YXZ" => {
+            e.x = std.f64.asin(-mathClamp(m23, -1.0, 1.0))
+            if std.f64.abs(m23) < 0.9999999 {
+                e.y = std.f64.atan2(m13, m33)
+                e.z = std.f64.atan2(m21, m22)
+            } else {
+                e.y = std.f64.atan2(-m31, m11)
+                e.z = 0.0
+            }
+        }
+        "ZXY" => {
+            e.x = std.f64.asin(mathClamp(m32, -1.0, 1.0))
+            if std.f64.abs(m32) < 0.9999999 {
+                e.y = std.f64.atan2(-m31, m33)
+                e.z = std.f64.atan2(-m12, m22)
+            } else {
+                e.y = 0.0
+                e.z = std.f64.atan2(m21, m11)
+            }
+        }
+        "ZYX" => {
+            e.y = std.f64.asin(-mathClamp(m31, -1.0, 1.0))
+            if std.f64.abs(m31) < 0.9999999 {
+                e.x = std.f64.atan2(m32, m33)
+                e.z = std.f64.atan2(m21, m11)
+            } else {
+                e.x = 0.0
+                e.z = std.f64.atan2(-m12, m22)
+            }
+        }
+        "YZX" => {
+            e.z = std.f64.asin(mathClamp(m21, -1.0, 1.0))
+            if std.f64.abs(m21) < 0.9999999 {
+                e.x = std.f64.atan2(-m23, m22)
+                e.y = std.f64.atan2(-m31, m11)
+            } else {
+                e.x = 0.0
+                e.y = std.f64.atan2(m13, m33)
+            }
+        }
+        "XZY" => {
+            e.z = std.f64.asin(-mathClamp(m12, -1.0, 1.0))
+            if std.f64.abs(m12) < 0.9999999 {
+                e.x = std.f64.atan2(m32, m22)
+                e.y = std.f64.atan2(m13, m11)
+            } else {
+                e.x = std.f64.atan2(-m23, m33)
+                e.y = 0.0
+            }
+        }
+        _ => {}
+    }
+    e.order = ord.clone()
+    e
+}
+
+pub fn Euler.setFromQuaternion(mut e: Euler, q: Quaternion, order: str = "", update: bool = true) -> view Euler from { e } {
+    let m = Matrix4.new()
+    m.makeRotationFromQuaternion(q)
+    e.setFromRotationMatrix(m, order, update)
+}
+
+pub fn Euler.setFromVector3(mut e: Euler, v: Vector3, order: str = "") -> view Euler from { e } {
+    e.set(v.x, v.y, v.z, order)
+}
+
+pub fn Euler.reorder(mut e: Euler, newOrder: str = "") -> view Euler from { e } {
+    let q = Quaternion.new()
+    q.setFromEuler(e)
+    let ord = if newOrder == "" { e.order.clone() } else { newOrder.clone() }
+    e.setFromQuaternion(q, ord)
+}
+
+pub fn Euler.equals(e: Euler, euler: Euler) -> bool {
+    euler.x == e.x && euler.y == e.y && euler.z == e.z && euler.order == e.order
+}
+
+pub fn Euler.fromArray(mut e: Euler, array: [f64]) -> view Euler from { e } {
+    e.x = array[0]
+    e.y = array[1]
+    e.z = array[2]
+    e
+}
+
+pub fn Euler.toArray(e: Euler, mut array: [f64], offset: u64 = 0) -> [f64] {
+    array[offset] = e.x
+    array[offset + 1] = e.y
+    array[offset + 2] = e.z
+    array
+}

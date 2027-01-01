@@ -1,0 +1,214 @@
+namespace host
+
+// The calls of SDL 3 that the host uses. A window, a cursor, a gamepad and a stream are addresses, 0 is none.
+// shareable, because the app thread in turns.blood uses the clock, the environment, the files and the error text, which SDL allows on
+// each thread. The window, the events and the devices stay on the main thread.
+shareable extern service Sdl {
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    // C ends the program with this code.
+    fn exit(code: i32) = "exit"
+    fn setHint(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint"
+    fn getError() -> u64 = "SDL_GetError"
+    fn getenv(name: std.ffi.CStr) -> u64 = "SDL_getenv"
+    fn getPlatform() -> u64 = "SDL_GetPlatform"
+    fn getPrefPath(maker: std.ffi.CStr, app: std.ffi.CStr) -> u64 = "SDL_GetPrefPath"
+    fn getBasePath() -> u64 = "SDL_GetBasePath"
+    fn loadFile(@ptr file: [u8], mut size: u64) -> u64 = "SDL_LoadFile"
+    fn saveFile(@ptr file: [u8], data: [u8]) -> bool = "SDL_SaveFile"
+    fn getPathInfo(@ptr path: [u8], info: u64) -> bool = "SDL_GetPathInfo"
+    fn createDirectory(@ptr path: [u8]) -> bool = "SDL_CreateDirectory"
+    fn free(memory: u64) = "SDL_free"
+    fn loadObject(name: std.ffi.CStr) -> u64 = "SDL_LoadObject"
+    fn loadFunction(library: u64, name: std.ffi.CStr) -> u64 = "SDL_LoadFunction"
+    fn unloadObject(library: u64) = "SDL_UnloadObject"
+    fn getTicksNS() -> u64 = "SDL_GetTicksNS"
+    fn delayNS(ns: u64) = "SDL_DelayNS"
+    fn openURL(@ptr url: [u8]) -> bool = "SDL_OpenURL"
+
+    fn createWindow(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroyWindow(window: u64) = "SDL_DestroyWindow"
+    fn getWindowProperties(window: u64) -> u32 = "SDL_GetWindowProperties"
+    fn getPointerProperty(properties: u32, name: std.ffi.CStr, start: u64) -> u64 = "SDL_GetPointerProperty"
+    fn getNumberProperty(properties: u32, name: std.ffi.CStr, start: i64) -> i64 = "SDL_GetNumberProperty"
+    fn getWindowSafeArea(window: u64, @ptr mut rect: [i32]) -> bool = "SDL_GetWindowSafeArea"
+    fn getWindowSize(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize"
+    fn getWindowSizeInPixels(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSizeInPixels"
+    fn setWindowSize(window: u64, w: i32, h: i32) -> bool = "SDL_SetWindowSize"
+    fn getWindowPosition(window: u64, mut x: i32, mut y: i32) -> bool = "SDL_GetWindowPosition"
+    fn setWindowPosition(window: u64, x: i32, y: i32) -> bool = "SDL_SetWindowPosition"
+    fn setWindowFullscreen(window: u64, on: bool) -> bool = "SDL_SetWindowFullscreen"
+    fn getWindowFlags(window: u64) -> u64 = "SDL_GetWindowFlags"
+    fn getWindowDisplayScale(window: u64) -> f32 = "SDL_GetWindowDisplayScale"
+    fn getWindowPixelDensity(window: u64) -> f32 = "SDL_GetWindowPixelDensity"
+    fn metalCreateView(window: u64) -> u64 = "SDL_Metal_CreateView"
+    fn metalGetLayer(target: u64) -> u64 = "SDL_Metal_GetLayer"
+
+    fn getDisplayForWindow(window: u64) -> u32 = "SDL_GetDisplayForWindow"
+    fn getDesktopDisplayMode(display: u32) -> u64 = "SDL_GetDesktopDisplayMode"
+    fn getCurrentDisplayMode(display: u32) -> u64 = "SDL_GetCurrentDisplayMode"
+    fn getFullscreenDisplayModes(display: u32, mut count: i32) -> u64 = "SDL_GetFullscreenDisplayModes"
+    fn getDisplayName(display: u32) -> u64 = "SDL_GetDisplayName"
+
+    fn pollEvent(@ptr mut event: [u64]) -> bool = "SDL_PollEvent"
+    fn waitEventTimeout(@ptr mut event: [u64], ms: i32) -> bool = "SDL_WaitEventTimeout"
+    fn getModState() -> u16 = "SDL_GetModState"
+    fn getKeyFromScancode(scancode: u32, modifiers: u16, event: bool) -> u32 = "SDL_GetKeyFromScancode"
+    fn getKeyName(key: u32) -> u64 = "SDL_GetKeyName"
+    fn setWindowRelativeMouseMode(window: u64, on: bool) -> bool = "SDL_SetWindowRelativeMouseMode"
+    fn setWindowMouseGrab(window: u64, on: bool) -> bool = "SDL_SetWindowMouseGrab"
+    fn warpMouseInWindow(window: u64, x: f32, y: f32) = "SDL_WarpMouseInWindow"
+    fn showCursor() -> bool = "SDL_ShowCursor"
+    fn hideCursor() -> bool = "SDL_HideCursor"
+    fn createSurfaceFrom(w: i32, h: i32, format: u32, @ptr pixels: [u32], pitch: i32) -> u64 = "SDL_CreateSurfaceFrom"
+    fn destroySurface(surface: u64) = "SDL_DestroySurface"
+    fn createColorCursor(surface: u64, x: i32, y: i32) -> u64 = "SDL_CreateColorCursor"
+    fn getDefaultCursor() -> u64 = "SDL_GetDefaultCursor"
+    fn setCursor(cursor: u64) -> bool = "SDL_SetCursor"
+    fn destroyCursor(cursor: u64) = "SDL_DestroyCursor"
+
+    fn addGamepadMapping(@ptr mapping: [u8]) -> i32 = "SDL_AddGamepadMapping"
+    fn openGamepad(id: u32) -> u64 = "SDL_OpenGamepad"
+    fn closeGamepad(gamepad: u64) = "SDL_CloseGamepad"
+    fn getGamepadName(gamepad: u64) -> u64 = "SDL_GetGamepadName"
+    fn getGamepadType(gamepad: u64) -> i32 = "SDL_GetGamepadType"
+    fn getGamepadAxis(gamepad: u64, axis: i32) -> i16 = "SDL_GetGamepadAxis"
+    fn getGamepadButton(gamepad: u64, button: i32) -> bool = "SDL_GetGamepadButton"
+    fn attachVirtualJoystick(desc: VirtualJoystickDesc) -> u32 = "SDL_AttachVirtualJoystick"
+    fn detachVirtualJoystick(instance: u32) -> bool = "SDL_DetachVirtualJoystick"
+    fn openJoystick(instance: u32) -> u64 = "SDL_OpenJoystick"
+    fn closeJoystick(joystick: u64) = "SDL_CloseJoystick"
+    fn setJoystickVirtualButton(joystick: u64, button: i32, down: bool) -> bool = "SDL_SetJoystickVirtualButton"
+    fn setJoystickVirtualAxis(joystick: u64, axis: i32, value: i16) -> bool = "SDL_SetJoystickVirtualAxis"
+
+    fn getAudioRecordingDevices(mut count: i32) -> u64 = "SDL_GetAudioRecordingDevices"
+    fn getAudioDeviceName(device: u32) -> u64 = "SDL_GetAudioDeviceName"
+    fn openAudioDeviceStream(device: u32, spec: AudioSpec, callback: u64, user: u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn resumeAudioStreamDevice(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn getAudioStreamData(stream: u64, @ptr mut data: [u32], bytes: i32) -> i32 = "SDL_GetAudioStreamData"
+    fn getAudioStreamAvailable(stream: u64) -> i32 = "SDL_GetAudioStreamAvailable"
+    fn destroyAudioStream(stream: u64) = "SDL_DestroyAudioStream"
+}
+
+@repr(C) @derive(Copy) pub struct AudioSpec { format: u32, channels: i32, freq: i32 }
+
+// SDL_VirtualJoystickDesc, 136 bytes on a 64-bit target. The callbacks stay 0.
+@repr(C) @derive(Copy) struct VirtualJoystickDesc {
+    version: u32
+    kind: u16
+    padding: u16
+    vendorId: u16
+    productId: u16
+    axes: u16
+    buttons: u16
+    balls: u16
+    hats: u16
+    touchpads: u16
+    sensors: u16
+    padA: u16
+    padB: u16
+    buttonMask: u32
+    axisMask: u32
+    name: u64
+    touchpadList: u64
+    sensorList: u64
+    userdata: u64
+    update: u64
+    setPlayerIndex: u64
+    rumble: u64
+    rumbleTriggers: u64
+    setLed: u64
+    sendEffect: u64
+    setSensorsEnabled: u64
+    cleanup: u64
+}
+
+const INIT_AUDIO: u32 = 0x10
+const INIT_VIDEO: u32 = 0x20
+const INIT_GAMEPAD: u32 = 0x2000
+
+const WINDOW_FULLSCREEN: u64 = 0x1
+const WINDOW_RESIZABLE: u64 = 0x20
+const WINDOW_MINIMIZED: u64 = 0x40
+const WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x2000
+const WINDOW_VULKAN: u64 = 0x10000000
+const WINDOW_METAL: u64 = 0x20000000
+
+// Event types. An event is 128 bytes with its type at 0, and each reader names the byte offset of a field.
+const QUIT: u32 = 0x100
+const WILL_ENTER_BACKGROUND: u32 = 0x103
+const DID_ENTER_FOREGROUND: u32 = 0x106
+const WINDOW_MOVED: u32 = 0x205
+const WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207
+const WINDOW_FOCUS_GAINED: u32 = 0x20e
+const WINDOW_FOCUS_LOST: u32 = 0x20f
+const WINDOW_CLOSE_REQUESTED: u32 = 0x210
+const WINDOW_DISPLAY_CHANGED: u32 = 0x213
+const WINDOW_DISPLAY_SCALE_CHANGED: u32 = 0x214
+const WINDOW_SAFE_AREA_CHANGED: u32 = 0x215
+const WINDOW_ENTER_FULLSCREEN: u32 = 0x217
+const WINDOW_LEAVE_FULLSCREEN: u32 = 0x218
+const KEY_DOWN: u32 = 0x300
+const KEY_UP: u32 = 0x301
+const MOUSE_MOTION: u32 = 0x400
+const MOUSE_BUTTON_DOWN: u32 = 0x401
+const MOUSE_BUTTON_UP: u32 = 0x402
+const MOUSE_WHEEL: u32 = 0x403
+const GAMEPAD_AXIS_MOTION: u32 = 0x650
+const GAMEPAD_BUTTON_DOWN: u32 = 0x651
+const GAMEPAD_BUTTON_UP: u32 = 0x652
+const GAMEPAD_ADDED: u32 = 0x653
+const GAMEPAD_REMOVED: u32 = 0x654
+const FINGER_DOWN: u32 = 0x700
+const FINGER_UP: u32 = 0x701
+const FINGER_MOTION: u32 = 0x702
+const FINGER_CANCELED: u32 = 0x703
+
+struct Event { data: Vec<u64> }
+fn Event.new() -> Event { Event { data: Vec.filled(16, 0) } }
+fn Event.address(event: Event) -> u64 { std.web.address(event.data.view_of()) }
+fn Event.u(event: Event, at: u64) -> u32 { std.web.load<u32>(event.address() + at) }
+fn Event.i(event: Event, at: u64) -> i32 { std.web.load<i32>(event.address() + at) }
+fn Event.f(event: Event, at: u64) -> f64 { std.web.load<f32>(event.address() + at).to_f64() }
+fn Event.byte(event: Event, at: u64) -> u32 { std.web.load<u8>(event.address() + at).to_u32() }
+fn Event.kind(event: Event) -> u32 { event.u(0) }
+
+// Text for C, with its zero byte.
+fn cText(text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    out.push(0)
+    out
+}
+// Text from C. Nothing for the address 0.
+fn textAt(address: u64) -> str {
+    if address == 0 { return "" }
+    let end = address
+    while std.web.load<u8>(end) != 0 { end += 1 }
+    textOf(address, end - address)
+}
+fn textOf(address: u64, count: u64) -> str {
+    if address == 0 { return "" }
+    std.text.from_utf8_lossy(std.web.bytes(address, count).view_of())
+}
+fn environment(name: std.ffi.CStr) -> Option<str> needs { Sdl } {
+    let found = Sdl.getenv(name)
+    if found == 0 { .None } else { .Some(textAt(found)) }
+}
+
+// A line for the log of the program.
+fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+// A whole file. SDL reads the files of an Android package too.
+fn readFile(path: str) -> Option<Vec<u8>> needs { Sdl } {
+    let size: u64 = 0
+    let data = Sdl.loadFile(cText(path).view_of(), mut size)
+    if data == 0 { return .None }
+    let out = std.web.bytes(data, size)
+    Sdl.free(data)
+    .Some(move out)
+}
+fn writeFile(path: str, data: [u8]) -> Result<(), str> needs { Sdl } {
+    let folder = std.text.rfind(path, "/") ?? 0
+    if folder > 0 { let _ = Sdl.createDirectory(cText(path[..folder]).view_of()) }
+    if Sdl.saveFile(cText(path).view_of(), data) { .Ok(()) } else { .Err("$path: ${textAt(Sdl.getError())}") }
+}

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+rev=037eb2aa20363c98c916fedfe5dfd4d4d20b1e56
+mkdir -p .tools
+cd .tools
+if [ ! -f source.tgz ]; then
+    curl -fL "https://codeload.github.com/anomalyco/blood/tar.gz/$rev" -o source.tgz
+fi
+echo 'd2f15f4b0f00bc57862fa1a9b053a28721800b4e4ecaf7271cf42ccb1daefc13  source.tgz' | $(command -v sha256sum || echo shasum -a 256) -c -
+tar xf source.tgz

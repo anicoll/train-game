@@ -1,0 +1,69 @@
+// Port of three r188 extras/Controls.js: the abstract base class of the controls. See LICENSE-three.
+// r188's Controls is a plain object with a domElement and the input maps a subclass reads. In
+// Blood it is a Copy handle to one heap state, with the same accessor pairs as the controls of
+// PRD-017; an app writes it with the r188 property syntax.
+namespace three
+
+// r188 keys = {}: a free object whose fields belong to the subclass. The fields of the r188
+// controls (keys, OrbitControls) are the ones that fit.
+pub struct ControlsKeys {
+    pub LEFT: str = ""
+    pub UP: str = ""
+    pub RIGHT: str = ""
+    pub BOTTOM: str = ""
+}
+
+@derive(Copy) pub struct ControlsMouseButtons {
+    pub LEFT: Option<u32> = .None
+    pub MIDDLE: Option<u32> = .None
+    pub RIGHT: Option<u32> = .None
+}
+
+@derive(Copy) pub struct ControlsTouches {
+    pub ONE: Option<u32> = .None
+    pub TWO: Option<u32> = .None
+}
+
+priv struct ControlsState {
+    object: Object3D
+    domElement: Option<Element> = .None
+    enabled: bool = true
+    state: i32 = -1i32
+    keys: ControlsKeys = ControlsKeys {}
+    mouseButtons: ControlsMouseButtons = ControlsMouseButtons {}
+    touches: ControlsTouches = ControlsTouches {}
+}
+
+@derive(Copy, Eq) pub struct Controls { priv at: u64 }
+
+priv fn ctlStateRef(c: Controls) -> std.web.Ref<ControlsState> { std.web.Ref.from_id<ControlsState>(c.at) }
+priv fn ctlState(c: Controls) -> ControlsState { ctlStateRef(c).edit { s => s.clone() } }
+
+pub fn Controls.new(object: Object3D, domElement: Option<Element> = .None) -> Controls {
+    Controls { at: std.web.Ref.new(ControlsState { object, domElement }).id() }
+}
+
+// ---------- properties ----------
+pub fn Controls.object(c: Controls) -> Object3D { ctlState(c).object }
+pub fn Controls.setObject(c: Controls, value: Object3D) { ctlStateRef(c).edit { s => { s.object = value } } }
+pub fn Controls.domElement(c: Controls) -> Option<Element> { ctlState(c).domElement }
+pub fn Controls.setDomElement(c: Controls, value: Option<Element>) { ctlStateRef(c).edit { s => { s.domElement = value } } }
+pub fn Controls.enabled(c: Controls) -> bool { ctlState(c).enabled }
+pub fn Controls.setEnabled(c: Controls, value: bool) { ctlStateRef(c).edit { s => { s.enabled = value } } }
+pub fn Controls.state(c: Controls) -> i32 { ctlState(c).state }
+pub fn Controls.setState(c: Controls, value: i32) { ctlStateRef(c).edit { s => { s.state = value } } }
+pub fn Controls.keys(c: Controls) -> ControlsKeys { ctlState(c).keys.clone() }
+pub fn Controls.setKeys(c: Controls, value: ControlsKeys) { ctlStateRef(c).edit { s => { s.keys = value.clone() } } }
+pub fn Controls.mouseButtons(c: Controls) -> ControlsMouseButtons { ctlState(c).mouseButtons }
+pub fn Controls.setMouseButtons(c: Controls, value: ControlsMouseButtons) { ctlStateRef(c).edit { s => { s.mouseButtons = value } } }
+pub fn Controls.touches(c: Controls) -> ControlsTouches { ctlState(c).touches }
+pub fn Controls.setTouches(c: Controls, value: ControlsTouches) { ctlStateRef(c).edit { s => { s.touches = value } } }
+
+// ---------- methods ----------
+pub fn Controls.connect(c: Controls, element: Element) {
+    if c.domElement() is .Some(_) { c.disconnect() }
+    c.setDomElement(.Some(element))
+}
+pub fn Controls.disconnect(c: Controls) { let _ = c }
+pub fn Controls.dispose(c: Controls) { let _ = c }
+pub fn Controls.update(c: Controls, delta: f64 = 0.0) { let _ = c; let _ = delta }

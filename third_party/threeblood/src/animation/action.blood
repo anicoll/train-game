@@ -1,0 +1,288 @@
+namespace three
+
+// Port of three r188 AnimationAction. See LICENSE-three.
+
+@derive(Copy, Eq) pub struct AnimationAction { priv id: u64 = 0 }
+
+priv struct ActionData {
+    rig: Skeleton = Skeleton {}
+    rigTried: bool = false
+    targets: u64 = 0
+    poseRevision: u64 = 0
+    sampledBanks: u64 = 0
+    moving: u64 = 0
+    mixer: AnimationMixer = AnimationMixer {}
+    clip: AnimationClip = AnimationClip {}
+    // The tracks that it samples by address.
+    held: Vec<KeyframeTrack> = Vec.new()
+    localRoot: Option<MixerRoot> = .None
+    blendMode: u32 = 2500
+    loopMode: u32 = 2201
+    loopCount: i64 = -1
+    startTime: Option<f64> = .None
+    timeVal: f64 = 0.0
+    timeScaleVal: f64 = 1.0
+    effectiveTimeScale: f64 = 1.0
+    weightVal: f64 = 1.0
+    effectiveWeight: f64 = 1.0
+    repetitionsVal: f64 = 1.0
+    paused: bool = false
+    enabled: bool = true
+    clampWhenFinished: bool = false
+    zeroSlopeAtStart: bool = true
+    zeroSlopeAtEnd: bool = true
+    tracksAt: u64 = 0
+    trackCount: u64 = 0
+    arenaAt: u64 = 0
+    bindings: Vec<PropertyMixer> = Vec.new()
+    cacheIndex: i64 = -1
+    byClipCacheIndex: i64 = -1
+    weightActive: bool = false
+    weightTimes0: f64 = 0.0
+    weightTimes1: f64 = 0.0
+    weightValues0: f64 = 0.0
+    weightValues1: f64 = 0.0
+    timeScaleActive: bool = false
+    timeScaleTimes0: f64 = 0.0
+    timeScaleTimes1: f64 = 0.0
+    timeScaleValues0: f64 = 0.0
+    timeScaleValues1: f64 = 0.0
+    restoreTimeScale: Option<f64> = .None
+    endingStart: u32 = 2400
+    endingEnd: u32 = 2400
+    controlAt: u64 = 0
+    eventsId: u64 = 0
+}
+
+priv fn actionRef(a: AnimationAction) -> std.web.Ref<ActionData> { std.web.Ref.from_id<ActionData>(a.id) }
+
+priv fn mixerTime(mixer: AnimationMixer) -> f64 { mixerRef(mixer).edit { m => m.time } }
+
+pub fn AnimationAction.new(mixer: AnimationMixer, clip: AnimationClip, localRoot: Option<MixerRoot> = .None, blendMode: Option<u32> = .None) -> AnimationAction {
+    let controlAt = mixerRef(mixer).edit { m => m.poolAt }
+    let eventsId = mixerRef(mixer).edit { m => m.eventsId }
+    let clipMode = clipRef(clip).edit { c => c.blendMode }
+    let mode = if blendMode is .Some(b) { b } else { clipMode }
+    let clipTracks = clipRef(clip).edit { c => c.tracks.len() }
+    let tracksAt = actionTracksAlloc(clipTracks)
+    let coldAt = actionTracksCold(tracksAt, clipTracks)
+    let bindings: Vec<PropertyMixer> = Vec.with_capacity<PropertyMixer>(clipTracks)
+    let held: Vec<KeyframeTrack> = Vec.with_capacity<KeyframeTrack>(clipTracks)
+    holdClip(clip)
+    let ti: u64 = 0
+    while ti < clipTracks {
+        let track = clipRef(clip).edit { c => c.tracks[ti] }
+        actionTrackFill(tracksAt, coldAt, ti, track)
+        holdTrack(track)
+        held.push(track)
+        bindings.push(PropertyMixer {})
+        ti += 1
+    }
+    let arenaBytes = actionArenaBindingSection(clipTracks) + clipTracks * 64
+    ti = 0
+    while ti < clipTracks { arenaBytes += actionTrackBufferBytes(tracksAt, ti); ti += 1 }
+    let arenaAt = if clipTracks == 0 { 0 } else { std.web.cells<u64>(arenaBytes / 8) }
+    let bufferAt = actionArenaBuffersAt(arenaAt, clipTracks)
+    ti = 0
+    while ti < clipTracks {
+        actionTrackSetBuffer(tracksAt, ti, bufferAt)
+        bufferAt += actionTrackBufferBytes(tracksAt, ti)
+        ti += 1
+    }
+    let data = ActionData {
+        mixer,
+        clip,
+        held,
+        localRoot,
+        blendMode: mode,
+        loopMode: LoopRepeat,
+        loopCount: -1,
+        startTime: .None,
+        timeVal: 0.0,
+        timeScaleVal: 1.0,
+        effectiveTimeScale: 1.0,
+        weightVal: 1.0,
+        effectiveWeight: 1.0,
+        repetitionsVal: std.f64.INFINITY,
+        paused: false,
+        enabled: true,
+        clampWhenFinished: false,
+        zeroSlopeAtStart: true,
+        zeroSlopeAtEnd: true,
+        tracksAt,
+        trackCount: clipTracks,
+        arenaAt,
+        bindings,
+        controlAt,
+        eventsId,
+    }
+    let action = AnimationAction { id: std.web.Ref.new(data).id() }
+    mixerRef(mixer).edit { m => m.made.push(action) }
+    action
+}
+
+pub fn AnimationAction.blendMode(a: AnimationAction) -> u32 { actionRef(a).edit { d => d.blendMode } }
+pub fn AnimationAction.setBlendMode(a: AnimationAction, mode: u32) { actionRef(a).edit { d => d.blendMode = mode } }
+pub fn AnimationAction.loop(a: AnimationAction) -> u32 { actionRef(a).edit { d => d.loopMode } }
+pub fn AnimationAction.repetitions(a: AnimationAction) -> f64 { actionRef(a).edit { d => d.repetitionsVal } }
+pub fn AnimationAction.setRepetitions(a: AnimationAction, n: f64) { actionRef(a).edit { d => d.repetitionsVal = n } }
+pub fn AnimationAction.time(a: AnimationAction) -> f64 { actionRef(a).edit { d => d.timeVal } }
+pub fn AnimationAction.setTime(a: AnimationAction, v: f64) { actionRef(a).edit { d => d.timeVal = v } }
+pub fn AnimationAction.timeScale(a: AnimationAction) -> f64 { actionRef(a).edit { d => d.timeScaleVal } }
+pub fn AnimationAction.setTimeScale(a: AnimationAction, v: f64) { actionRef(a).edit { d => d.timeScaleVal = v } }
+pub fn AnimationAction.weight(a: AnimationAction) -> f64 { actionRef(a).edit { d => d.weightVal } }
+pub fn AnimationAction.setWeight(a: AnimationAction, v: f64) { actionRef(a).edit { d => d.weightVal = v } }
+pub fn AnimationAction.paused(a: AnimationAction) -> bool { actionRef(a).edit { d => d.paused } }
+pub fn AnimationAction.setPaused(a: AnimationAction, v: bool) { actionRef(a).edit { d => d.paused = v } }
+pub fn AnimationAction.enabled(a: AnimationAction) -> bool { actionRef(a).edit { d => d.enabled } }
+pub fn AnimationAction.setEnabled(a: AnimationAction, v: bool) { actionRef(a).edit { d => d.enabled = v } }
+pub fn AnimationAction.clampWhenFinished(a: AnimationAction) -> bool { actionRef(a).edit { d => d.clampWhenFinished } }
+pub fn AnimationAction.setClampWhenFinished(a: AnimationAction, v: bool) { actionRef(a).edit { d => d.clampWhenFinished = v } }
+pub fn AnimationAction.zeroSlopeAtStart(a: AnimationAction) -> bool { actionRef(a).edit { d => d.zeroSlopeAtStart } }
+pub fn AnimationAction.setZeroSlopeAtStart(a: AnimationAction, v: bool) { actionRef(a).edit { d => d.zeroSlopeAtStart = v } }
+pub fn AnimationAction.zeroSlopeAtEnd(a: AnimationAction) -> bool { actionRef(a).edit { d => d.zeroSlopeAtEnd } }
+pub fn AnimationAction.setZeroSlopeAtEnd(a: AnimationAction, v: bool) { actionRef(a).edit { d => d.zeroSlopeAtEnd = v } }
+pub fn AnimationAction.getEffectiveWeight(a: AnimationAction) -> f64 { actionRef(a).edit { d => d.effectiveWeight } }
+pub fn AnimationAction.getEffectiveTimeScale(a: AnimationAction) -> f64 { actionRef(a).edit { d => d.effectiveTimeScale } }
+pub fn AnimationAction.getMixer(a: AnimationAction) -> AnimationMixer { actionRef(a).edit { d => d.mixer } }
+pub fn AnimationAction.getClip(a: AnimationAction) -> AnimationClip { actionRef(a).edit { d => d.clip } }
+pub fn AnimationAction.getRoot(a: AnimationAction) -> MixerRoot {
+    let mixer = actionRef(a).edit { d => d.mixer }
+    let local = actionRef(a).edit { d => d.localRoot }
+    if local is .Some(r) { r } else { mixerRef(mixer).edit { m => m.root } }
+}
+
+pub fn AnimationAction.startAt(a: AnimationAction, time: f64) -> AnimationAction {
+    actionRef(a).edit { d => d.startTime = .Some(time) }
+    a
+}
+pub fn AnimationAction.setLoop(a: AnimationAction, mode: u32, repetitions: f64) -> AnimationAction {
+    actionRef(a).edit { d => d.loopMode = mode; d.repetitionsVal = repetitions }
+    a
+}
+pub fn AnimationAction.setEffectiveWeight(a: AnimationAction, weight: f64) -> AnimationAction {
+    actionRef(a).edit { d => d.weightVal = weight; d.effectiveWeight = if d.enabled { weight } else { 0.0 } }
+    stopFadeInternal(a)
+    a
+}
+pub fn AnimationAction.setEffectiveTimeScale(a: AnimationAction, timeScale: f64) -> AnimationAction {
+    actionRef(a).edit { d => d.timeScaleVal = timeScale; d.effectiveTimeScale = if d.paused { 0.0 } else { timeScale } }
+    stopWarpInternal(a)
+    a
+}
+pub fn AnimationAction.setDuration(a: AnimationAction, duration: f64) -> AnimationAction {
+    let dur = clipRef(actionRef(a).edit { d => d.clip }).edit { c => c.duration }
+    let d = dur / duration
+    actionRef(a).edit { data => data.timeScaleVal = d }
+    stopWarpInternal(a)
+    a
+}
+pub fn AnimationAction.syncWith(a: AnimationAction, action: AnimationAction) -> AnimationAction {
+    let t = actionRef(action).edit { d => d.timeVal }
+    let ts = actionRef(action).edit { d => d.timeScaleVal }
+    actionRef(a).edit { d => d.timeVal = t; d.timeScaleVal = ts }
+    stopWarpInternal(a)
+    a
+}
+pub fn AnimationAction.halt(a: AnimationAction, duration: f64) -> AnimationAction {
+    let ts = actionRef(a).edit { d => d.effectiveTimeScale }
+    let _ = a.warp(ts, 0.0, duration)
+    a
+}
+
+priv fn stopFadeInternal(a: AnimationAction) {
+    let was = actionRef(a).edit { d =>
+        if d.weightActive {
+            controlTake(d.controlAt)
+            d.weightActive = false
+            true
+        } else { false }
+    }
+    let _ = was
+}
+priv fn stopWarpInternal(a: AnimationAction) {
+    actionRef(a).edit { d =>
+        if d.timeScaleActive {
+            controlTake(d.controlAt)
+            d.timeScaleActive = false
+        }
+        d.restoreTimeScale = .None
+    }
+}
+pub fn AnimationAction.stopFading(a: AnimationAction) -> AnimationAction { stopFadeInternal(a); a }
+pub fn AnimationAction.stopWarping(a: AnimationAction) -> AnimationAction { stopWarpInternal(a); a }
+
+priv fn scheduleFade(a: AnimationAction, duration: f64, weightNow: f64, weightThen: f64) {
+    let now = actionRef(a).edit { d => mixerTime(d.mixer) }
+    actionRef(a).edit { d =>
+        if !d.weightActive {
+            d.weightActive = true
+            controlLend(d.controlAt)
+        }
+        d.weightTimes0 = f32Round(now)
+        d.weightTimes1 = f32Round(now + duration)
+        d.weightValues0 = f32Round(weightNow)
+        d.weightValues1 = f32Round(weightThen)
+    }
+}
+
+pub fn AnimationAction.fadeIn(a: AnimationAction, duration: f64) -> AnimationAction {
+    scheduleFade(a, duration, 0.0, 1.0)
+    a
+}
+pub fn AnimationAction.fadeOut(a: AnimationAction, duration: f64) -> AnimationAction {
+    scheduleFade(a, duration, 1.0, 0.0)
+    a
+}
+pub fn AnimationAction.crossFadeFrom(a: AnimationAction, fadeOutAction: AnimationAction, duration: f64, warp: bool = false) -> AnimationAction {
+    if warp {
+        let fadeInDuration = clipRef(actionRef(a).edit { d => d.clip }).edit { c => c.duration }
+        let fadeOutDuration = clipRef(actionRef(fadeOutAction).edit { d => d.clip }).edit { c => c.duration }
+        let startEndRatio = fadeOutDuration / fadeInDuration
+        let endStartRatio = fadeInDuration / fadeOutDuration
+        let outTs = actionRef(fadeOutAction).edit { d => d.timeScaleVal }
+        let inTs = actionRef(a).edit { d => d.timeScaleVal }
+        actionRef(fadeOutAction).edit { d => d.restoreTimeScale = .Some(outTs) }
+        actionRef(a).edit { d => d.restoreTimeScale = .Some(inTs) }
+        let _ = fadeOutAction.fadeOut(duration)
+        let _ = a.fadeIn(duration)
+        let _ = fadeOutAction.warp(1.0, startEndRatio, duration)
+        let _ = a.warp(endStartRatio, 1.0, duration)
+    } else {
+        let _ = fadeOutAction.fadeOut(duration)
+        let _ = a.fadeIn(duration)
+    }
+    a
+}
+pub fn AnimationAction.crossFadeTo(a: AnimationAction, fadeInAction: AnimationAction, duration: f64, warp: bool = false) -> AnimationAction {
+    fadeInAction.crossFadeFrom(a, duration, warp)
+}
+
+pub fn AnimationAction.warp(a: AnimationAction, startTimeScale: f64, endTimeScale: f64, duration: f64) -> AnimationAction {
+    let state = actionRef(a).edit { d => ActionWarpNow { now: mixerTime(d.mixer), ts: d.timeScaleVal } }
+    actionRef(a).edit { d =>
+        if !d.timeScaleActive {
+            d.timeScaleActive = true
+            controlLend(d.controlAt)
+        }
+        d.timeScaleTimes0 = f32Round(state.now)
+        d.timeScaleTimes1 = f32Round(state.now + duration)
+        d.timeScaleValues0 = f32Round(startTimeScale / state.ts)
+        d.timeScaleValues1 = f32Round(endTimeScale / state.ts)
+    }
+    a
+}
+priv struct ActionWarpNow { now: f64 = 0.0, ts: f64 = 1.0 }
+
+pub fn AnimationAction.reset(a: AnimationAction) -> AnimationAction {
+    actionRef(a).edit { d =>
+        d.paused = false
+        d.enabled = true
+        d.timeVal = 0.0
+        d.loopCount = -1
+        d.startTime = .None
+    }
+    stopFadeInternal(a)
+    stopWarpInternal(a)
+    a
+}

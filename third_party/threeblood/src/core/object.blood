@@ -1,0 +1,1307 @@
+// Port of three r188 Object3D. See LICENSE-three. An Object3D variable is a Copy handle: all copies are the same node.
+namespace three
+
+// Values that most nodes do not have.
+priv struct Extra {
+    name: str = ""
+    uuid: str = ""
+    type: str = ""
+    listeners: Vec<Registration>
+    animations: Vec<AnimationClip>
+    userData: std.json.Value = std.json.Value.Null
+    customDepthMaterial: Option<Material> = .None
+    customDistanceMaterial: Option<Material> = .None
+    beforeRender: Option<fn(mut WebGPURenderer, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()> = .None
+    afterRender: Option<fn(mut WebGPURenderer, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()> = .None
+    beforeShadow: Option<fn(mut WebGPURenderer, Object3D, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()> = .None
+    afterShadow: Option<fn(mut WebGPURenderer, Object3D, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()> = .None
+    morphTargetInfluences: Option<Vec<f64>> = .None
+    morphTargetDictionary: Option<Map<str, u32>> = .None
+    gltfNode: Option<u64> = .None
+    gltfMesh: Option<u64> = .None
+    gltfSkin: Option<u64> = .None
+    joint: u32 = 0
+    // The number plus one of the material copy that a mesh with render callbacks draws with.
+    own: u32 = 0
+    // The same copies for the groups of a material list, by group index.
+    ownGroups: Vec<u32> = []
+    // The last viewport of a Line2 or LineSegments2, for its raycast.
+    resX: f64 = 0.0
+    resY: f64 = 0.0
+    // The raw words of a helper record, 0 for every other node.
+    helper: u64 = 0
+}
+
+@inline priv fn hasExtra(o: Object3D) -> bool { get64(cell(o, EXTRA, 8)) != 0 }
+priv fn extra(o: Object3D) -> std.web.Ref<Extra> {
+    let at = cell(o, EXTRA, 8)
+    if get64(at) == 0 {
+        std.web.store<std.web.Ref<Extra>>(at, std.web.Ref.new(Extra { listeners: Vec.new(), animations: Vec.new() }))
+    }
+    std.web.load<std.web.Ref<Extra>>(at)
+}
+priv fn dropRecords(o: Object3D) {
+    if hasExtra(o) {
+        let own = extra(o).edit { e => e.own }
+        if own != 0 { release(OWN_GONE, (own-1).to_u64()) }
+        let groups = extra(o).edit { e => e.ownGroups.clone() }
+        for g in groups { if g != 0 { release(OWN_GONE, (g-1).to_u64()) } }
+        let helper = extra(o).edit { e => e.helper }
+        if helper != 0 { helperDrop(helper) }
+        extra(o).free()
+    }
+    let part = get64(cell(o, PART, 8))
+    // The part of a line is its kind, not an address.
+    if part == 0 || hasState(o, LINE) { return }
+    if hasState(o, INSTANCED) { dropInstances(part) }
+    else if batchPart(part) { batchDrop(o, part) }
+    else if hasState(o, SKINNED) { dropSkinned(part) }
+    else if hasState(o, AMBIENT | DIRECTIONAL) { dropLight(part) }
+    else if hasState(o, LEVELS) { dropLevels(part) }
+    else if hasState(o, SCENE) { dropScene(part) }
+    else if hasState(o, CAMERA) { dropCamera(part) }
+    else if hasState(o, CLIPPING | BUNDLE) { std.web.Ref.from_id<GroupData>(part).free() }
+    else if hasState(o, AUDIO_STATE) { dropAudio(o) }
+    else { std.web.drop(part) }
+}
+
+@inline(always) priv fn hasState(o: Object3D, bit: u32) -> bool { get32(cell(o, STATE, 4)) & bit != 0 }
+@inline(always) priv fn setState(o: Object3D, bit: u32, on: bool) {
+    let at = cell(o, STATE, 4)
+    if (get32(at) & bit != 0) != on { drawsChanged() }
+    put32(at, if on { get32(at) | bit } else { get32(at) & ~bit })
+}
+
+pub fn Object3D.new() -> Object3D { openNode(0) }
+pub fn Group.new() -> Object3D { openNode(GROUP) }
+
+// ---------- properties ----------
+pub fn Object3D.isObject3D(object: Object3D) -> bool { cell(object, STATE, 4) != 0 }
+pub fn Object3D.isGroup(object: Object3D) -> bool { hasState(object, GROUP) }
+pub fn Object3D.id(object: Object3D) -> u32 { get32(cell(object, ID, 4)) }
+
+pub fn Object3D.uuid(object: Object3D) -> str {
+    if hasExtra(object) {
+        let own = extra(object).edit { e => e.uuid.clone() }
+        if own.len != 0 { return own }
+    }
+    let random = std.rand.seeded(object.id().to_u64()+0x3b7e151628aed2a6)
+    let words = [random.next(), random.next()]
+    let digits: [u8] = "0123456789abcdef"
+    let out = ""
+    for i: u64 in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let digit = (words[i/16] >> (i%16*4)) & 15
+        // RFC 4122 version 4: the version digit is 4 and the variant digit is 8 to b.
+        if i == 12 { digit = 4 }
+        if i == 16 { digit = 8+digit%4 }
+        out.push_byte(digits[digit])
+    }
+    out
+}
+// The same as object.uuid() == text. A search compares each node, so it makes the text only when it can match.
+fn Object3D.hasUuid(object: Object3D, text: str) -> bool {
+    if hasExtra(object) {
+        let own = extra(object).edit { e => e.uuid.clone() }
+        if own.len != 0 { return own == text }
+    }
+    text.len == 36 && object.uuid() == text
+}
+pub fn Object3D.setUuid(object: Object3D, uuid: str) { extra(object).edit { e => e.uuid = uuid.clone() } }
+pub fn Object3D.name(object: Object3D) -> str { if hasExtra(object) { extra(object).edit { e => e.name.clone() } } else { "" } }
+pub fn Object3D.setName(object: Object3D, name: str) { extra(object).edit { e => e.name = name.clone() } }
+pub fn Object3D.type(object: Object3D) -> str {
+    if hasExtra(object) {
+        let own = extra(object).edit { e => e.type.clone() }
+        if own.len != 0 { return own }
+    }
+    let state = get32(cell(object, STATE, 4))
+    if state & SCENE != 0 { "Scene" } else if state & BUNDLE != 0 { "BundleGroup" } else if state & GROUP != 0 { "Group" } else if state & SKINNED != 0 { "SkinnedMesh" }
+    else if state & MESH != 0 { "Mesh" } else if state & BONE != 0 { "Bone" }
+    else if state & CUBE != 0 { "CubeCamera" }
+    else if state & CAMERA != 0 {
+        // r188 ArrayCamera extends PerspectiveCamera and leaves its type as PerspectiveCamera.
+        if state & ORTHO != 0 { "OrthographicCamera" }
+        else if state & PERSPECTIVE != 0 { "PerspectiveCamera" } else { "Camera" }
+    }
+    else if state & (AMBIENT | DIRECTIONAL) != 0 { lightType(object) }
+    else if state & LEVELS != 0 { "LOD" }
+    else if state & LINE != 0 {
+        let chain = get64(cell(object, PART, 8))
+        if chain == 1 { "LineSegments" } else if chain == 2 { "LineLoop" } else { "Line" }
+    }
+    else if state & POINTS != 0 { "Points" } else if state & SPRITE != 0 { "Sprite" }
+    else { "Object3D" }
+}
+pub fn Object3D.setType(object: Object3D, type: str) { extra(object).edit { e => e.type = type.clone() } }
+
+@inline(always) @overflow(wrap) priv fn vectorAt(o: Object3D, column: u64, bits: u32) -> Vector3Ref {
+    let at = cell(o, column, 24)
+    Vector3Ref { at, node: o, bits }
+}
+@inline(always) pub fn Object3D.position(object: Object3D) -> Vector3Ref { vectorAt(object, POSITION, SHIFTED) }
+@inline(always) pub fn Object3D.scale(object: Object3D) -> Vector3Ref { vectorAt(object, SCALE, MOVED) }
+pub fn Object3D.up(object: Object3D) -> Vector3Ref { vectorAt(object, UP, 0) }
+@inline pub fn Object3D.rotation(object: Object3D) -> EulerRef {
+    check(object)
+    EulerRef { node: object, part: 0 }
+}
+@inline pub fn Object3D.quaternion(object: Object3D) -> QuaternionRef {
+    check(object)
+    QuaternionRef { node: object }
+}
+pub fn Object3D.pivot(object: Object3D) -> Option<Vector3Ref> { if hasState(object, HAS_PIVOT) { .Some(vectorAt(object, PIVOT, MOVED)) } else { .None } }
+pub fn Object3D.setPivot(object: Object3D, pivot: Option<Vector3>) {
+    if pivot is .Some(value) {
+        setState(object, HAS_PIVOT, true)
+        setFlags(object, HOOK)
+        vectorAt(object, PIVOT, MOVED).put(value)
+    } else {
+        setState(object, HAS_PIVOT, false)
+        setFlags(object, MOVED)
+    }
+}
+
+@inline pub fn Object3D.matrix(object: Object3D) -> Matrix4Ref { Matrix4Ref { at: cell(object, LOCAL, 128), node: object, bits: MOVED | STALE } }
+pub fn Object3D.setMatrix(object: Object3D, matrix: Matrix4) { object.matrix().put(matrix) }
+@inline pub fn Object3D.matrixWorld(object: Object3D) -> Matrix4Ref { Matrix4Ref { at: cell(object, WORLD, 128), node: object, bits: STALE | WROTE | DRAW_MOVED } }
+pub fn Object3D.setMatrixWorld(object: Object3D, matrixWorld: Matrix4) { object.matrixWorld().put(matrixWorld) }
+pub fn Object3D.matrixAutoUpdate(object: Object3D) -> bool { hasFlag(object, AUTO) }
+pub fn Object3D.setMatrixAutoUpdate(object: Object3D, matrixAutoUpdate: bool) { setFlag(object, AUTO, matrixAutoUpdate) }
+pub fn Object3D.matrixWorldAutoUpdate(object: Object3D) -> bool { hasFlag(object, WORLD_AUTO) }
+pub fn Object3D.setMatrixWorldAutoUpdate(object: Object3D, matrixWorldAutoUpdate: bool) { setFlag(object, WORLD_AUTO, matrixWorldAutoUpdate) }
+pub fn Object3D.matrixWorldNeedsUpdate(object: Object3D) -> bool { hasFlag(object, NEEDS) }
+pub fn Object3D.setMatrixWorldNeedsUpdate(object: Object3D, matrixWorldNeedsUpdate: bool) { setFlag(object, NEEDS, matrixWorldNeedsUpdate) }
+
+// r188 writes these two only for high precision view matrices, so they stay identity. They exist after the first read.
+priv fn views(o: Object3D) -> u64 {
+    let at = cell(o, VIEWS, 8)
+    if get64(at) == 0 {
+        let block = std.web.cells<f64>(25)
+        for i: u64 in 0..25 { std.web.store<f64>(block+i*8, if i < 16 { if i%5 == 0 { 1.0 } else { 0.0 } } else if (i-16)%4 == 0 { 1.0 } else { 0.0 }) }
+        put64(at, block)
+    }
+    get64(at)
+}
+pub fn Object3D.modelViewMatrix(object: Object3D) -> Matrix4Ref { Matrix4Ref { at: views(object), node: object, bits: 0 } }
+pub fn Object3D.normalMatrix(object: Object3D) -> Matrix3Ref { Matrix3Ref { at: views(object)+128, node: object } }
+
+pub fn Object3D.layers(object: Object3D) -> LayersRef { check(object); LayersRef { node: object } }
+pub fn Object3D.visible(object: Object3D) -> bool { hasState(object, VISIBLE) }
+pub fn Object3D.setVisible(object: Object3D, visible: bool) { setState(object, VISIBLE, visible) }
+pub fn Object3D.castShadow(object: Object3D) -> bool { hasState(object, CAST_SHADOW) }
+pub fn Object3D.setCastShadow(object: Object3D, castShadow: bool) { setState(object, CAST_SHADOW, castShadow) }
+pub fn Object3D.receiveShadow(object: Object3D) -> bool { hasState(object, RECEIVE_SHADOW) }
+pub fn Object3D.setReceiveShadow(object: Object3D, receiveShadow: bool) { setState(object, RECEIVE_SHADOW, receiveShadow) }
+pub fn Object3D.frustumCulled(object: Object3D) -> bool { hasState(object, CULLED) }
+pub fn Object3D.setFrustumCulled(object: Object3D, frustumCulled: bool) { setState(object, CULLED, frustumCulled) }
+pub fn Object3D.static(object: Object3D) -> bool { hasState(object, STATIC) }
+pub fn Object3D.setStatic(object: Object3D, static: bool) { setState(object, STATIC, static) }
+pub fn Object3D.occlusionTest(object: Object3D) -> bool { hasState(object, OCCLUSION) }
+pub fn Object3D.setOcclusionTest(object: Object3D, occlusionTest: bool) { setState(object, OCCLUSION, occlusionTest) }
+pub fn Object3D.renderOrder(object: Object3D) -> f64 { std.web.load<f64>(cell(object, RENDER_ORDER, 8)) }
+pub fn Object3D.setRenderOrder(object: Object3D, renderOrder: f64) { drawsChanged(); std.web.store<f64>(cell(object, RENDER_ORDER, 8), renderOrder) }
+
+pub fn Object3D.animations(object: Object3D) -> Vec<AnimationClip> { if hasExtra(object) { extra(object).edit { e => e.animations.clone() } } else { Vec.new() } }
+pub fn Object3D.setAnimations(object: Object3D, animations: Vec<AnimationClip>) { extra(object).edit { e => e.animations = animations.clone() } }
+pub fn Object3D.userData(object: Object3D) -> std.json.Value { if hasExtra(object) { extra(object).edit { e => e.userData.clone() } } else { std.json.Value.Null } }
+pub fn Object3D.setUserData(object: Object3D, userData: std.json.Value) { extra(object).edit { e => e.userData = userData.clone() } }
+pub fn Object3D.customDepthMaterial(object: Object3D) -> Option<Material> { if hasExtra(object) { extra(object).edit { e => e.customDepthMaterial } } else { .None } }
+pub fn Object3D.setCustomDepthMaterial(object: Object3D, customDepthMaterial: Option<Material>) { extra(object).edit { e => e.customDepthMaterial = customDepthMaterial } }
+pub fn Object3D.customDistanceMaterial(object: Object3D) -> Option<Material> { if hasExtra(object) { extra(object).edit { e => e.customDistanceMaterial } } else { .None } }
+pub fn Object3D.setCustomDistanceMaterial(object: Object3D, customDistanceMaterial: Option<Material>) { extra(object).edit { e => e.customDistanceMaterial = customDistanceMaterial } }
+
+// object.onBeforeRender = callback stores the callback. A call of object.onBeforeRender(...) runs it, as in r188.
+pub fn Object3D.setOnBeforeRender(object: Object3D, callback: fn(mut WebGPURenderer, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()) {
+    setState(object, HOOKED, true)
+    extra(object).edit { e => e.beforeRender = .Some(callback) }
+}
+pub fn Object3D.setOnAfterRender(object: Object3D, callback: fn(mut WebGPURenderer, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()) {
+    setState(object, HOOKED, true)
+    extra(object).edit { e => e.afterRender = .Some(callback) }
+}
+pub fn Object3D.setOnBeforeShadow(object: Object3D, callback: fn(mut WebGPURenderer, Object3D, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()) {
+    setState(object, HOOKED, true)
+    extra(object).edit { e => e.beforeShadow = .Some(callback) }
+}
+pub fn Object3D.setOnAfterShadow(object: Object3D, callback: fn(mut WebGPURenderer, Object3D, Object3D, Object3D, BufferGeometry, Material, Option<GeometryGroup>) -> ()) {
+    setState(object, HOOKED, true)
+    extra(object).edit { e => e.afterShadow = .Some(callback) }
+}
+// True for a HOOKED object with a render callback. One with only shadow callbacks draws in the picture as all others.
+priv fn paints(object: Object3D) -> bool { hasExtra(object) && extra(object).edit { e => e.beforeRender is .Some(_) || e.afterRender is .Some(_) } }
+pub fn Object3D.onBeforeRender(object: Object3D, mut renderer: WebGPURenderer, scene: Object3D, camera: Object3D, geometry: BufferGeometry, material: Material, group: Option<GeometryGroup>) {
+    if !hasExtra(object) { return }
+    if (extra(object).edit { e => e.beforeRender }) is .Some(call) { call(mut renderer, scene, camera, geometry, material, group) }
+}
+pub fn Object3D.onAfterRender(object: Object3D, mut renderer: WebGPURenderer, scene: Object3D, camera: Object3D, geometry: BufferGeometry, material: Material, group: Option<GeometryGroup>) {
+    if !hasExtra(object) { return }
+    if (extra(object).edit { e => e.afterRender }) is .Some(call) { call(mut renderer, scene, camera, geometry, material, group) }
+}
+pub fn Object3D.onBeforeShadow(object: Object3D, mut renderer: WebGPURenderer, scene: Object3D, camera: Object3D, shadowCamera: Object3D, geometry: BufferGeometry, depthMaterial: Material, group: Option<GeometryGroup>) {
+    if !hasExtra(object) { return }
+    if (extra(object).edit { e => e.beforeShadow }) is .Some(call) { call(mut renderer, scene, camera, shadowCamera, geometry, depthMaterial, group) }
+}
+pub fn Object3D.onAfterShadow(object: Object3D, mut renderer: WebGPURenderer, scene: Object3D, camera: Object3D, shadowCamera: Object3D, geometry: BufferGeometry, depthMaterial: Material, group: Option<GeometryGroup>) {
+    if !hasExtra(object) { return }
+    if (extra(object).edit { e => e.afterShadow }) is .Some(call) { call(mut renderer, scene, camera, shadowCamera, geometry, depthMaterial, group) }
+}
+
+// ---------- tree ----------
+// The live child list. children().at(0) is children[0] of r188, and a for loop reads it in order.
+@derive(Copy) pub struct Children { priv node: Object3D, priv next: u32 }
+pub fn Object3D.children(object: Object3D) -> Children { Children { node: object, next: 0 } }
+pub fn Children.length(children: Children) -> u64 { childCount(children.node).to_u64() }
+pub fn Children.at(children: Children, index: u64) -> Object3D {
+    assert index < children.length()
+    childAt(children.node, index.to_u32())
+}
+pub fn Children.indexOf(children: Children, object: Object3D) -> i64 {
+    for i: u32 in 0..childCount(children.node) { if childAt(children.node, i) == object { return i.to_i64() } }
+    -1
+}
+impl std.Iter<Object3D> for Children {
+    @inline fn next(mut s: Self) -> Option<Object3D> {
+        if s.next >= childCount(s.node) { return .None }
+        s.next += 1
+        .Some(childAt(s.node, s.next-1))
+    }
+}
+pub fn Object3D.parent(object: Object3D) -> Option<Object3D> { parentOf(object) }
+
+priv fn link(object: Object3D, child: Object3D) {
+    // A listener of removed can add the child to another parent. The last parent wins.
+    if parentOf(child) is .Some(other) { take(other, child) }
+    // r188 accepts a cycle and overflows the stack in the next update.
+    let node = object
+    while parentOf(node) is .Some(above) { node = above }
+    assert node != child
+    // A deferred rig holds bones only. A child on one of them ends it, before the tree changes.
+    observeRig(object)
+    put32(node.page+VERSION+node.slot.to_u64()*4, 0)
+    put32(cell(child, PARENT, 4), indexOf(object))
+    drawsChanged()
+    pushChild(object, child)
+    setFlags(child, STALE)
+}
+priv fn take(object: Object3D, child: Object3D) -> bool {
+    let index = object.children().indexOf(child)
+    if index < 0 { return false }
+    forgetOrder(object)
+    put32(cell(child, PARENT, 4), NONE)
+    put32(cell(child, VERSION, 4), 0)
+    setFlags(child, STALE)
+    drawsChanged()
+    dropChild(object, index.to_u32())
+    true
+}
+priv fn unlink(object: Object3D, child: Object3D) -> bool {
+    if !take(object, child) { return false }
+    child.dispatchEvent(Event { type: "removed" })
+    object.dispatchEvent(Event { type: "childremoved", child: .Some(child) })
+    true
+}
+priv fn announce(object: Object3D, child: Object3D) {
+    child.dispatchEvent(Event { type: "added" })
+    object.dispatchEvent(Event { type: "childadded", child: .Some(child) })
+}
+
+pub fn Object3D.add(parent: Object3D, object: Object3D) -> Object3D {
+    if object == parent { return parent }
+    openWalk()
+    if parentOf(object) is .Some(before) { unlink(before, object) }
+    link(parent, object)
+    announce(parent, object)
+    closeWalk()
+    parent
+}
+pub fn Object3D.remove(parent: Object3D, object: Object3D) -> Object3D {
+    openWalk()
+    let left = unlink(parent, object)
+    closeWalk()
+    if left { endNode(object) }
+    parent
+}
+pub fn Object3D.removeFromParent(object: Object3D) -> Object3D {
+    if parentOf(object) is .Some(parent) { parent.remove(object) }
+    object
+}
+pub fn Object3D.clear(object: Object3D) -> Object3D {
+    let all: Vec<Object3D> = Vec.new()
+    for child in object.children() { all.push(child) }
+    openWalk()
+    for child in all { object.remove(child) }
+    closeWalk()
+    object
+}
+pub fn Object3D.attach(parent: Object3D, object: Object3D) -> Object3D {
+    parent.updateWorldMatrix(true, false)
+    let local = parent.matrixWorld().get()
+    local.invert()
+    let before = parentOf(object)
+    if before is .Some(old) {
+        old.updateWorldMatrix(true, false)
+        local.multiply(old.matrixWorld().get())
+    }
+    object.applyMatrix4(local)
+    openWalk()
+    if before is .Some(old) { unlink(old, object) }
+    link(parent, object)
+    object.updateWorldMatrix(false, true)
+    announce(parent, object)
+    closeWalk()
+    parent
+}
+
+// Ends the object. Its slot is free at once, or when it leaves its parent. In a listener, a tree walk or a render
+// callback, the slot is free when that ends. A later use of the handle is an error.
+pub fn Object3D.dispose(object: Object3D) {
+    openWalk()
+    object.dispatchEvent(Event { type: "dispose" })
+    if hasState(object, HELPER) { helperEnd(object) }
+    if hasState(object, INSTANCED) { release(INSTANCES_ENDED, get64(cell(object, PART, 8))) }
+    setState(object, DISPOSED, true)
+    closeWalk()
+    endNode(object)
+}
+
+pub fn Object3D.traverse(object: Object3D, callback: Object3D -> ()) {
+    openWalk()
+    callback(object)
+    let i: u32 = 0
+    let count = childCount(object)
+    while i < count && i < childCount(object) {
+        childAt(object, i).traverse(callback)
+        i += 1
+    }
+    closeWalk()
+}
+pub fn Object3D.traverseVisible(object: Object3D, callback: Object3D -> ()) {
+    if !object.visible() { return }
+    openWalk()
+    callback(object)
+    let i: u32 = 0
+    let count = childCount(object)
+    while i < count && i < childCount(object) {
+        childAt(object, i).traverseVisible(callback)
+        i += 1
+    }
+    closeWalk()
+}
+pub fn Object3D.traverseAncestors(object: Object3D, callback: Object3D -> ()) {
+    openWalk()
+    let node = parentOf(object)
+    while node is .Some(parent) {
+        callback(parent)
+        node = parentOf(parent)
+    }
+    closeWalk()
+}
+
+// ---------- search ----------
+priv enum Property { Absent, Text { value: str }, Number { value: f64 }, Switch { value: bool } }
+// The value argument of getObjectByProperty: text, a number or a bool.
+pub trait PropertyValue { fn equals(v: Self, found: Property) -> bool }
+impl PropertyValue for str { fn equals(v: Self, found: Property) -> bool { if found is .Text { value } { value == v } else { false } } }
+impl PropertyValue for f64 { fn equals(v: Self, found: Property) -> bool { if found is .Number { value } { value == v } else { false } } }
+impl PropertyValue for u32 { fn equals(v: Self, found: Property) -> bool { if found is .Number { value } { value == v.to_f64() } else { false } } }
+impl PropertyValue for bool { fn equals(v: Self, found: Property) -> bool { if found is .Switch { value } { value == v } else { false } } }
+
+priv fn property(o: Object3D, name: str) -> Property {
+    if name == "name" { return .Text { value: o.name() } }
+    if name == "type" { return .Text { value: o.type() } }
+    if name == "uuid" { return .Text { value: o.uuid() } }
+    if name == "id" { return .Number { value: o.id().to_f64() } }
+    if name == "renderOrder" { return .Number { value: o.renderOrder() } }
+    if name == "count" && hasState(o, MESH | SPRITE) { return .Number { value: o.count().to_f64() } }
+    if name == "matrixAutoUpdate" { return .Switch { value: o.matrixAutoUpdate() } }
+    if name == "matrixWorldAutoUpdate" { return .Switch { value: o.matrixWorldAutoUpdate() } }
+    if name == "matrixWorldNeedsUpdate" { return .Switch { value: o.matrixWorldNeedsUpdate() } }
+    if name == "isObject3D" { return .Switch { value: true } }
+    let bit = if name == "visible" { VISIBLE } else if name == "castShadow" { CAST_SHADOW } else if name == "receiveShadow" { RECEIVE_SHADOW }
+        else if name == "frustumCulled" { CULLED } else if name == "static" { STATIC } else { 0u32 }
+    if bit != 0 { return .Switch { value: hasState(o, bit) } }
+    // r188 gives an is... property only to nodes of that kind.
+    let kind = if name == "isScene" { SCENE } else if name == "isGroup" { GROUP } else if name == "isMesh" { MESH } else if name == "isInstancedMesh" { INSTANCED }
+        else if name == "isSkinnedMesh" { SKINNED } else if name == "isBone" { BONE } else if name == "isCamera" { CAMERA }
+        else if name == "isArrayCamera" { ARRAY } else if name == "isPerspectiveCamera" { PERSPECTIVE }
+        else if name == "isOrthographicCamera" { ORTHO }
+        else if name == "isLight" || lightNamed(o, name) { AMBIENT | DIRECTIONAL } else if name == "isLOD" { LEVELS } else if name == "isClippingGroup" { CLIPPING } else if name == "isBundleGroup" { BUNDLE } else { 0u32 }
+    if name == "isLine" { return if hasState(o, LINE) { .Switch { value: true } } else { .Absent } }
+    if name == "isLineSegments" { return if hasState(o, LINE) && get64(cell(o, PART, 8)) == 1 { .Switch { value: true } } else { .Absent } }
+    if name == "isLineLoop" { return if hasState(o, LINE) && get64(cell(o, PART, 8)) == 2 { .Switch { value: true } } else { .Absent } }
+    if name == "isPoints" { return if hasState(o, POINTS) { .Switch { value: true } } else { .Absent } }
+    if name == "isSprite" { return if hasState(o, SPRITE) { .Switch { value: true } } else { .Absent } }
+    if name == "isLine2" { return if hasState(o, MESH) && o.type() == "Line2" { .Switch { value: true } } else { .Absent } }
+    if name == "isLineSegments2" { return if hasState(o, MESH) && (o.type() == "LineSegments2" || o.type() == "Line2") { .Switch { value: true } } else { .Absent } }
+    if kind != 0 && hasState(o, kind) { .Switch { value: true } } else { .Absent }
+}
+pub fn Object3D.getObjectById(object: Object3D, id: u32) -> Option<Object3D> { object.getObjectByProperty("id", id) }
+pub fn Object3D.getObjectByName(object: Object3D, name: str) -> Option<Object3D> { object.getObjectByProperty("name", name) }
+pub fn Object3D.getObjectByProperty<T: PropertyValue>(object: Object3D, name: str, value: T) -> Option<Object3D> {
+    if value.equals(property(object, name)) { return .Some(object) }
+    for child in object.children() {
+        let found = child.getObjectByProperty(name, value)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+pub fn Object3D.getObjectsByProperty<T: PropertyValue>(object: Object3D, name: str, value: T, move result: Vec<Object3D> = Vec.new()) -> Vec<Object3D> {
+    let list = move result
+    object.traverse { node => if value.equals(property(node, name)) { list.push(node) } }
+    list
+}
+
+// ---------- transforms ----------
+pub fn Object3D.updateMatrix(object: Object3D) {
+    let flags = cell(object, FLAGS, 4)
+    composeNode(object.page, object.slot.to_u64(), get32(flags))
+    put32(flags, (get32(flags) & ~MOVED) | STALE | NEEDS)
+}
+pub fn Object3D.updateMatrixWorld(object: Object3D, force: bool = false) {
+    if hasState(object, HELPER) {
+        if parentOf(object) is .Some(parent) { let _ = parent.updateWorldMatrix(true, false) }
+        helperBeforeMatrixWorld(object)
+    }
+    updateOne(object, force)
+    updateBelow(object)
+}
+pub fn Object3D.updateWorldMatrix(object: Object3D, updateParents: bool, updateChildren: bool, force: bool = false) -> bool {
+    let forced = force
+    if updateParents { if parentOf(object) is .Some(parent) { if parent.updateWorldMatrix(true, false) { forced = true } } }
+    let changed = updateOne(object, forced)
+    if updateChildren { updateBelow(object) } else { leaveBelow(object) }
+    changed
+}
+pub fn Object3D.applyMatrix4(object: Object3D, matrix: Matrix4) {
+    if object.matrixAutoUpdate() { object.updateMatrix() }
+    let m = Matrix4.new()
+    m.multiplyMatrices(matrix, object.matrix().get())
+    object.matrix().put(m)
+    let position = Vector3 {}
+    let quaternion = Quaternion {}
+    let scale = Vector3 {}
+    m.decompose(mut position, mut quaternion, mut scale)
+    if object.pivot() is .Some(pivot) {
+        // The matrix maps the pivot to position + pivot, see composeSlow.
+        position = pivot.get()
+        position.applyMatrix4(m)
+        position.sub(pivot.get())
+    }
+    object.position().put(position)
+    object.quaternion().put(quaternion)
+    object.scale().put(scale)
+}
+
+priv fn turn(a: Quaternion, b: Quaternion) -> Quaternion {
+    Quaternion {
+        x: a.x*b.w+a.w*b.x+a.y*b.z-a.z*b.y,
+        y: a.y*b.w+a.w*b.y+a.z*b.x-a.x*b.z,
+        z: a.z*b.w+a.w*b.z+a.x*b.y-a.y*b.x,
+        w: a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z
+    }
+}
+priv fn axisAngle(axis: Vector3, angle: f64) -> Quaternion {
+    let s = std.f64.sin(angle/2.0)
+    Quaternion { x: axis.x*s, y: axis.y*s, z: axis.z*s, w: std.f64.cos(angle/2.0) }
+}
+pub fn Object3D.applyQuaternion(object: Object3D, q: Quaternion) -> Object3D {
+    object.quaternion().put(turn(q, object.quaternion().get()))
+    object
+}
+pub fn Object3D.setRotationFromAxisAngle(object: Object3D, axis: Vector3, angle: f64) { object.quaternion().put(axisAngle(axis, angle)) }
+pub fn Object3D.setRotationFromEuler(object: Object3D, euler: Euler) {
+    let q = Quaternion {}
+    q.setFromEuler(euler)
+    object.quaternion().put(q)
+}
+pub fn Object3D.setRotationFromMatrix(object: Object3D, m: Matrix4) {
+    let q = Quaternion {}
+    q.setFromRotationMatrix(m)
+    object.quaternion().put(q)
+}
+pub fn Object3D.setRotationFromQuaternion(object: Object3D, q: Quaternion) { object.quaternion().put(q) }
+pub fn Object3D.rotateOnAxis(object: Object3D, axis: Vector3, angle: f64) -> Object3D {
+    object.quaternion().put(turn(object.quaternion().get(), axisAngle(axis, angle)))
+    object
+}
+pub fn Object3D.rotateOnWorldAxis(object: Object3D, axis: Vector3, angle: f64) -> Object3D { object.applyQuaternion(axisAngle(axis, angle)) }
+pub fn Object3D.rotateX(object: Object3D, angle: f64) -> Object3D { object.rotateOnAxis(Vector3 { x: 1.0 }, angle) }
+pub fn Object3D.rotateY(object: Object3D, angle: f64) -> Object3D { object.rotateOnAxis(Vector3 { y: 1.0 }, angle) }
+pub fn Object3D.rotateZ(object: Object3D, angle: f64) -> Object3D { object.rotateOnAxis(Vector3 { z: 1.0 }, angle) }
+pub fn Object3D.translateOnAxis(object: Object3D, axis: Vector3, distance: f64) -> Object3D {
+    let q = object.quaternion().get()
+    // Vector3.applyQuaternion of r188.
+    let tx = 2.0*(q.y*axis.z-q.z*axis.y)
+    let ty = 2.0*(q.z*axis.x-q.x*axis.z)
+    let tz = 2.0*(q.x*axis.y-q.y*axis.x)
+    let p = object.position()
+    p.set(p.x()+(axis.x+q.w*tx+q.y*tz-q.z*ty)*distance, p.y()+(axis.y+q.w*ty+q.z*tx-q.x*tz)*distance, p.z()+(axis.z+q.w*tz+q.x*ty-q.y*tx)*distance)
+    object
+}
+pub fn Object3D.translateX(object: Object3D, distance: f64) -> Object3D { object.translateOnAxis(Vector3 { x: 1.0 }, distance) }
+pub fn Object3D.translateY(object: Object3D, distance: f64) -> Object3D { object.translateOnAxis(Vector3 { y: 1.0 }, distance) }
+pub fn Object3D.translateZ(object: Object3D, distance: f64) -> Object3D { object.translateOnAxis(Vector3 { z: 1.0 }, distance) }
+
+pub fn Object3D.localToWorld(object: Object3D, mut vector: Vector3) -> view Vector3 from { vector } {
+    object.updateWorldMatrix(true, false)
+    vector.applyMatrix4(object.matrixWorld().get())
+    vector
+}
+pub fn Object3D.worldToLocal(object: Object3D, mut vector: Vector3) -> view Vector3 from { vector } {
+    object.updateWorldMatrix(true, false)
+    let m = object.matrixWorld().get()
+    m.invert()
+    vector.applyMatrix4(m)
+    vector
+}
+pub fn Object3D.getWorldPosition(object: Object3D, mut target: Vector3) -> view Vector3 from { target } {
+    object.updateWorldMatrix(true, false)
+    let e = object.matrixWorld().elements()
+    target.set(e.at(12), e.at(13), e.at(14))
+    target
+}
+pub fn Object3D.getWorldQuaternion(object: Object3D, mut target: Quaternion) -> view Quaternion from { target } {
+    object.updateWorldMatrix(true, false)
+    let position = Vector3 {}
+    let scale = Vector3 {}
+    object.matrixWorld().get().decompose(mut position, mut target, mut scale)
+    target
+}
+pub fn Object3D.getWorldScale(object: Object3D, mut target: Vector3) -> view Vector3 from { target } {
+    object.updateWorldMatrix(true, false)
+    let position = Vector3 {}
+    let quaternion = Quaternion {}
+    object.matrixWorld().get().decompose(mut position, mut quaternion, mut target)
+    target
+}
+pub fn Object3D.getWorldDirection(object: Object3D, mut target: Vector3) -> view Vector3 from { target } {
+    object.updateWorldMatrix(true, false)
+    let e = object.matrixWorld().elements()
+    // Cameras look down their negative z axis.
+    let sign = if hasState(object, CAMERA) { -1.0 } else { 1.0 }
+    target.set(e.at(8), e.at(9), e.at(10))
+    target.normalize()
+    target.multiplyScalar(sign)
+    target
+}
+
+// The first argument of lookAt: a point, or its x with y and z after it.
+pub trait LookAtTarget { fn point(v: Self, y: f64, z: f64) -> Vector3 }
+impl LookAtTarget for Vector3 { fn point(v: Self, y: f64, z: f64) -> Vector3 { v.clone() } }
+impl LookAtTarget for f64 { fn point(v: Self, y: f64, z: f64) -> Vector3 { Vector3 { x: v, y, z } } }
+pub fn Object3D.lookAt<T: LookAtTarget>(object: Object3D, x: T, y: f64 = 0.0, z: f64 = 0.0) {
+    let target = x.point(y, z)
+    object.updateWorldMatrix(true, false)
+    let e = object.matrixWorld().elements()
+    let position = Vector3.new(e.at(12), e.at(13), e.at(14))
+    let m = Matrix4.new()
+    if hasState(object, CAMERA | AMBIENT | DIRECTIONAL) { m.lookAt(position, target, object.up().get()) }
+    else { m.lookAt(target, position, object.up().get()) }
+    let q = Quaternion {}
+    q.setFromRotationMatrix(m)
+    if parentOf(object) is .Some(parent) {
+        let above = Quaternion {}
+        above.setFromRotationMatrix(rotationOf(parent.matrixWorld().get()))
+        q = turn(Quaternion { x: -above.x, y: -above.y, z: -above.z, w: above.w }, q)
+    }
+    object.quaternion().put(q)
+}
+// Matrix4.extractRotation of r188.
+priv fn rotationOf(m: Matrix4) -> Matrix4 {
+    let out = Matrix4.new()
+    let e = m.elements
+    if e[0]*(e[5]*e[10]-e[9]*e[6])-e[4]*(e[1]*e[10]-e[9]*e[2])+e[8]*(e[1]*e[6]-e[5]*e[2]) == 0.0 { return out }
+    for axis: u64 in 0..3 {
+        let i = axis*4
+        let scale = 1.0/std.f64.sqrt(e[i]*e[i]+e[i+1]*e[i+1]+e[i+2]*e[i+2])
+        for j: u64 in 0..3 { out.elements[i+j] = e[i+j]*scale }
+    }
+    out
+}
+
+// ---------- copies ----------
+// Blood reserves the names clone and copy, so r188 clone is duplicate and r188 copy is copyFrom. The build step accepts both r188 names.
+pub fn Object3D.duplicate(object: Object3D, recursive: bool = true) -> Object3D {
+    let kind = get32(cell(object, STATE, 4)) & ~(VISIBLE | CAST_SHADOW | RECEIVE_SHADOW | CULLED | STATIC | OCCLUSION | DISPOSED | SKELETON | HAS_PIVOT)
+    let copy = openNode(kind)
+    openPart(copy, kind)
+    copy.copyFrom(object, recursive)
+}
+priv fn openPart(o: Object3D, kind: u32) {
+    if kind & SCENE != 0 { openScene(o) }
+    else if kind & INSTANCED != 0 { openInstances(o, 0) }
+    else if kind & SKINNED != 0 { openSkinned(o) }
+    else if kind & CUBE != 0 { openCube(o) }
+    else if kind & CAMERA != 0 { openCamera(o) }
+    else if kind & (AMBIENT | DIRECTIONAL) != 0 { openLight(o) }
+    else if kind & LEVELS != 0 { openLevels(o) }
+    else if kind & (CLIPPING | BUNDLE) != 0 { openGroup(o) }
+    else if kind & LINE != 0 { put64(cell(o, PART, 8), 0) }
+    else if kind & SPRITE != 0 {
+        let center = std.web.cells<f64>(2)
+        std.web.store<f64>(center, 0.5)
+        std.web.store<f64>(center+8, 0.5)
+        put64(cell(o, PART, 8), center)
+    }
+}
+pub fn Object3D.copyFrom(object: Object3D, source: Object3D, recursive: bool = true) -> Object3D {
+    if hasExtra(source) {
+        let from = extra(source).edit { e => e.clone() }
+        extra(object).edit { e =>
+            e.name = from.name.clone()
+            if from.type.len != 0 { e.type = from.type.clone() }
+            e.animations = from.animations.clone()
+            e.userData = from.userData.clone()
+            e.gltfNode = from.gltfNode
+            e.gltfMesh = from.gltfMesh
+            e.gltfSkin = from.gltfSkin
+            e.joint = from.joint
+        }
+    } else if hasExtra(object) {
+        extra(object).edit { e =>
+            e.name = ""
+            e.animations.clear()
+            e.userData = std.json.Value.Null
+        }
+    }
+    object.up().put(source.up().get())
+    object.position().put(source.position().get())
+    put32(cell(object, ORDERS, 4), get32(cell(source, ORDERS, 4)))
+    object.quaternion().put(source.quaternion().get())
+    object.scale().put(source.scale().get())
+    object.setPivot(if source.pivot() is .Some(pivot) { .Some(pivot.get()) } else { .None })
+    std.web.store<M16>(cell(object, LOCAL, 128), std.web.load<M16>(cell(source, LOCAL, 128)))
+    std.web.store<M16>(cell(object, WORLD, 128), std.web.load<M16>(cell(source, WORLD, 128)))
+    let kept = AUTO | WORLD_AUTO | NEEDS | MOVED
+    let flags = cell(object, FLAGS, 4)
+    put32(flags, (get32(flags) & ~kept) | (get32(cell(source, FLAGS, 4)) & kept) | STALE | WROTE)
+    let plain = VISIBLE | CAST_SHADOW | RECEIVE_SHADOW | CULLED | STATIC
+    let state = cell(object, STATE, 4)
+    put32(state, (get32(state) & ~plain) | (get32(cell(source, STATE, 4)) & plain))
+    put32(cell(object, LAYERS, 4), get32(cell(source, LAYERS, 4)))
+    object.setRenderOrder(source.renderOrder())
+    if hasState(object, LEVELS) && hasState(source, LEVELS) {
+        copyLevels(object, source)
+        return object
+    }
+    if recursive {
+        // The list can grow when source is an ancestor of object.
+        for i: u32 in 0..childCount(source) { object.add(childAt(source, i).duplicate()) }
+    }
+    copyKind(object, source)
+    object
+}
+priv fn copyKind(o: Object3D, source: Object3D) {
+    let drawable = MESH | LINE | POINTS | SPRITE
+    if hasState(o, drawable) && hasState(source, drawable) { copyMesh(o, source) }
+    if hasState(o, LINE) && hasState(source, LINE) { put64(cell(o, PART, 8), get64(cell(source, PART, 8))) }
+    if hasState(o, SPRITE) && hasState(source, SPRITE) {
+        let center = get64(cell(o, PART, 8))
+        let from = get64(cell(source, PART, 8))
+        std.web.store<f64>(center, std.web.load<f64>(from))
+        std.web.store<f64>(center+8, std.web.load<f64>(from+8))
+    }
+    if hasState(o, SKINNED) && hasState(source, SKINNED) { copySkinned(o, source) }
+    let to = get64(cell(o, PART, 8))
+    let from = get64(cell(source, PART, 8))
+    // A copy of an object to itself must not free what it reads.
+    if to == 0 || from == 0 || to == from { return }
+    if hasState(o, SCENE) && hasState(source, SCENE) { copyScene(to, from) }
+    else if hasState(o, INSTANCED) && hasState(source, INSTANCED) { copyInstances(to, from) }
+    else if hasState(o, CUBE) && hasState(source, CUBE) { copyCube(to, from) }
+    else if hasState(o, CAMERA) && hasState(source, CAMERA) { copyCamera(to, from) }
+    else if hasState(o, AMBIENT | DIRECTIONAL) && hasState(source, AMBIENT | DIRECTIONAL) { copyLight(to, from) }
+}
+
+// ---------- JSON ----------
+priv fn objectJsonNumber(x: f64) -> std.json.Value { .Number { value: std.json.Number { text: std.json.encode(x) } } }
+priv fn objectJsonList(values: [f64]) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for v in values { list.push(objectJsonNumber(v)) }
+    .List { items: list }
+}
+priv struct ObjectJSONMeta {
+    geometries: Vec<std.json.Value> = []
+    geometryIds: Vec<str> = []
+    materials: Vec<std.json.Value> = []
+    materialIds: Vec<str> = []
+    textures: Vec<std.json.Value> = []
+    textureIds: Vec<str> = []
+    images: Vec<std.json.Value> = []
+    imageIds: Vec<str> = []
+    shapes: Vec<std.json.Value> = []
+    shapeIds: Vec<str> = []
+    skeletons: Vec<std.json.Value> = []
+    skeletonIds: Vec<str> = []
+    animations: Vec<std.json.Value> = []
+    animationIds: Vec<str> = []
+}
+priv fn objectJsonRecord(full: std.json.Value, skip: [str]) -> std.json.Value {
+    let out = std.json.object()
+    if full is .Object { keys, values } {
+        for i: u64 in 0..keys.len() {
+            let k: str = keys.get(i)
+            let drop = false
+            for name in skip { if k == name { drop = true } }
+            if !drop { out.push(k.clone(), values.get(i).clone()) }
+        }
+    }
+    out.finish()
+}
+priv fn objectJsonAddValue(mut values: Vec<std.json.Value>, mut ids: Vec<str>, v: std.json.Value) {
+    let id = ""
+    if std.json.Value.get_view(v, "uuid") is .Some(uuid) { if uuid.as_str() is .Some(text) { id = text.clone() } }
+    if id.len != 0 {
+        for seen in ids { if seen == id { return } }
+        ids.push(id.clone())
+    }
+    values.push(v.clone())
+}
+priv fn objectJsonHas(ids: Vec<str>, id: str) -> bool {
+    for seen in ids { if seen == id { return true } }
+    false
+}
+priv fn objectJsonParse(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+priv fn objectJsonNumbers(values: Vec<f64>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i: u64 in 0..values.len() { items.push(objectJsonNumber(values[i])) }
+    std.json.Value.List { items }
+}
+priv fn objectJsonEuler(e: Euler) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(objectJsonNumber(e.x))
+    items.push(objectJsonNumber(e.y))
+    items.push(objectJsonNumber(e.z))
+    items.push(std.json.Value.Str { value: e.order.clone() })
+    std.json.Value.List { items }
+}
+priv fn objectJsonTexture(mut meta: ObjectJSONMeta, t: Texture) -> str {
+    let id = t.uuid()
+    if !objectJsonHas(meta.textureIds, id) {
+        let full = Texture.toJSON(t)
+        let image = TextureSource.toJSON(t.source())
+        let imageId = t.source().uuid()
+        meta.textureIds.push(id.clone())
+        meta.textures.push(objectJsonRecord(full, ["metadata"]))
+        if !objectJsonHas(meta.imageIds, imageId) {
+            meta.imageIds.push(imageId)
+            meta.images.push(image)
+        }
+    }
+    id
+}
+priv fn objectJsonTextureRecord(mut meta: ObjectJSONMeta, t: Texture) -> std.json.Value {
+    let id = objectJsonTexture(mut meta, t)
+    for i: u64 in 0..meta.textureIds.len() {
+        if meta.textureIds[i] == id { return meta.textures[i].clone() }
+    }
+    std.json.Value.Null
+}
+priv fn objectJsonGeometry(mut meta: ObjectJSONMeta, g: BufferGeometry) -> str {
+    let id = g.uuid()
+    if !objectJsonHas(meta.geometryIds, id) {
+        let full = objectJsonParse(BufferGeometry.toJSON(g))
+        meta.geometryIds.push(id.clone())
+        meta.geometries.push(objectJsonRecord(full, ["metadata"]))
+    }
+    id
+}
+priv fn objectJsonShape(mut meta: ObjectJSONMeta, s: Shape) -> str {
+    let id = Shape.uuid(s)
+    if !objectJsonHas(meta.shapeIds, id) {
+        let full = objectJsonParse(Shape.toJSON(s))
+        meta.shapeIds.push(id.clone())
+        meta.shapes.push(objectJsonRecord(full, ["metadata"]))
+    }
+    id
+}
+priv fn objectJsonGeometryShapes(mut meta: ObjectJSONMeta, g: BufferGeometry) {
+    if ShapeGeometry.parameters(g) is .Some(p) {
+        for i: u64 in 0..p.shapes.len() { let _ = objectJsonShape(mut meta, p.shapes[i]) }
+    } else if ExtrudeGeometry.parameters(g) is .Some(p) {
+        for i: u64 in 0..p.shapes.len() { let _ = objectJsonShape(mut meta, p.shapes[i]) }
+    }
+}
+priv fn objectJsonSkeleton(mut meta: ObjectJSONMeta, s: Skeleton) -> str {
+    let id = Skeleton.uuid(s)
+    if !objectJsonHas(meta.skeletonIds, id) {
+        let full = objectJsonParse(std.json.encode(Skeleton.toJSON(s)))
+        meta.skeletonIds.push(id.clone())
+        meta.skeletons.push(objectJsonRecord(full, ["metadata"]))
+    }
+    id
+}
+priv fn objectJsonTrack(t: KeyframeTrackJSON) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", std.json.Value.Str { value: t.name.clone() })
+    out.push("times", objectJsonNumbers(t.times))
+    if t.strings.len() > 0u64 {
+        let list = std.buf.new<std.json.Value>()
+        for i: u64 in 0..t.strings.len() { list.push(std.json.Value.Str { value: t.strings[i].clone() }) }
+        out.push("values", std.json.Value.List { items: list })
+    } else {
+        out.push("values", objectJsonNumbers(t.values))
+    }
+    if t.interpolation is .Some(v) { out.push("interpolation", std.json.Value.from_u64(v.to_u64())) }
+    if t.settings is .Some(st) {
+        let so = std.json.object()
+        so.push("inTangents", objectJsonNumbers(st.inTangents))
+        so.push("outTangents", objectJsonNumbers(st.outTangents))
+        out.push("settings", so.finish())
+    }
+    out.push("type", std.json.Value.Str { value: t.type.clone() })
+    out.finish()
+}
+priv fn objectJsonClip(mut meta: ObjectJSONMeta, clip: AnimationClip) -> str {
+    let id = clip.uuid()
+    if !objectJsonHas(meta.animationIds, id) {
+        let cj = AnimationClip.toJSON(clip)
+        let out = std.json.object()
+        out.push("name", std.json.Value.Str { value: cj.name.clone() })
+        out.push("duration", objectJsonNumber(cj.duration))
+        let tracks = std.buf.new<std.json.Value>()
+        for i: u64 in 0..cj.tracks.len() { tracks.push(objectJsonTrack(cj.tracks[i])) }
+        out.push("tracks", std.json.Value.List { items: tracks })
+        out.push("uuid", std.json.Value.Str { value: cj.uuid.clone() })
+        out.push("blendMode", std.json.Value.from_u64(cj.blendMode.to_u64()))
+        out.push("userData", std.json.Value.Str { value: cj.userData.clone() })
+        meta.animationIds.push(id.clone())
+        meta.animations.push(out.finish())
+    }
+    id
+}
+priv fn objectJsonDataTexture(mut meta: ObjectJSONMeta, part: u64, slot: u64, texType: u32, format: u32, colorSpace: str, typeName: str, size: u64, values: Vec<f64>) -> std.json.Value {
+    // Batch textures live in raw buffers. Give each texture and image a stable identity.
+    let textureId = batchAux(part).edit { a =>
+        while a.jsonIds.len() <= slot+1u64 { a.jsonIds.push(MathUtils.generateUUID()) }
+        a.jsonIds[slot].clone()
+    }
+    let imageId = batchAux(part).edit { a => a.jsonIds[slot+1u64].clone() }
+    let url = std.json.object()
+    let data = std.buf.new<std.json.Value>()
+    for i: u64 in 0..values.len() { data.push(objectJsonNumber(values[i])) }
+    url.push("data", std.json.Value.List { items: data })
+    url.push("width", std.json.Value.from_u64(size))
+    url.push("height", std.json.Value.from_u64(size))
+    url.push("type", std.json.Value.Str { value: typeName.clone() })
+    let image = std.json.object()
+    image.push("uuid", std.json.Value.Str { value: imageId.clone() })
+    image.push("url", url.finish())
+    let r = std.json.object()
+    r.push("uuid", std.json.Value.Str { value: textureId.clone() })
+    r.push("name", std.json.Value.Str { value: "" })
+    r.push("image", std.json.Value.Str { value: imageId.clone() })
+    r.push("mapping", std.json.Value.from_u64(UVMapping.to_u64()))
+    r.push("channel", std.json.Value.from_u64(0u64))
+    r.push("repeat", objectJsonNumbers([1.0, 1.0]))
+    r.push("offset", objectJsonNumbers([0.0, 0.0]))
+    r.push("center", objectJsonNumbers([0.0, 0.0]))
+    r.push("rotation", objectJsonNumber(0.0))
+    r.push("wrap", objectJsonNumbers([ClampToEdgeWrapping.to_f64(), ClampToEdgeWrapping.to_f64()]))
+    r.push("format", std.json.Value.from_u64(format.to_u64()))
+    r.push("internalFormat", std.json.Value.Null)
+    r.push("type", std.json.Value.from_u64(texType.to_u64()))
+    r.push("normalized", std.json.Value.Bool { value: false })
+    r.push("colorSpace", std.json.Value.Str { value: colorSpace.clone() })
+    r.push("minFilter", std.json.Value.from_u64(NearestFilter.to_u64()))
+    r.push("magFilter", std.json.Value.from_u64(NearestFilter.to_u64()))
+    r.push("anisotropy", std.json.Value.from_u64(1u64))
+    r.push("flipY", std.json.Value.Bool { value: false })
+    r.push("generateMipmaps", std.json.Value.Bool { value: false })
+    r.push("mipmapsAutoUpdate", std.json.Value.Bool { value: true })
+    r.push("premultiplyAlpha", std.json.Value.Bool { value: false })
+    r.push("unpackAlignment", std.json.Value.from_u64(1u64))
+    let record = r.finish()
+    meta.textureIds.push(textureId)
+    meta.textures.push(record.clone())
+    meta.imageIds.push(imageId)
+    meta.images.push(image.finish())
+    record
+}
+priv fn objectJsonBatchMatrices(mut meta: ObjectJSONMeta, part: u64) -> std.json.Value {
+    let maxInst = get64(part+BW_MAX_INSTANCE)
+    let rounded = std.f64.ceil(std.f64.sqrt(maxInst.to_f64()*4.0)/4.0)*4.0
+    let size = (if rounded < 4.0 { 4.0 } else { rounded }).to_u64()
+    let total = size*size*4u64
+    let room = if maxInst == 0 { 1u64 } else { maxInst }
+    let source = get64(part+BW_MATRICES)
+    let values: Vec<f64> = Vec.with_capacity<f64>(total)
+    for i: u64 in 0..total {
+        if i < room*16u64 { values.push(std.web.load<f32>(source + i*4u64).to_f64()) } else { values.push(0.0) }
+    }
+    objectJsonDataTexture(mut meta, part, 0u64, FloatType, RGBAFormat, "", "Float32Array", size, values)
+}
+priv fn objectJsonBatchIndirect(mut meta: ObjectJSONMeta, part: u64) -> std.json.Value {
+    let maxInst = get64(part+BW_MAX_INSTANCE)
+    let size = std.f64.ceil(std.f64.sqrt(maxInst.to_f64())).to_u64()
+    let total = size*size
+    let values: Vec<f64> = Vec.with_capacity<f64>(total)
+    let order = get64(part+BW_ORDER)
+    let used = get64(part+BW_ORDER_LEN)
+    for i: u64 in 0..total {
+        values.push(if i < used && i < maxInst { get32(order+i*4u64).to_f64() } else { 0.0 })
+    }
+    objectJsonDataTexture(mut meta, part, 2u64, UnsignedIntType, RedIntegerFormat, "", "Uint32Array", size, values)
+}
+priv fn objectJsonBatchColors(mut meta: ObjectJSONMeta, part: u64) -> Option<std.json.Value> {
+    let colors = get64(part+BW_COLORS)
+    if colors == 0 { return .None }
+    let maxInst = get64(part+BW_MAX_INSTANCE)
+    let size = std.f64.ceil(std.f64.sqrt(maxInst.to_f64())).to_u64()
+    let total = size*size*4u64
+    let values: Vec<f64> = Vec.with_capacity<f64>(total)
+    for i: u64 in 0..total {
+        if i < maxInst*4u64 { values.push(std.web.load<f32>(colors + i*4u64).to_f64()) } else { values.push(1.0) }
+    }
+    .Some(objectJsonDataTexture(mut meta, part, 4u64, FloatType, RGBAFormat, ColorManagement.workingColorSpace(), "Float32Array", size, values))
+}
+priv fn objectJsonBatchGeometryInfo(part: u64, id: u64) -> std.json.Value {
+    let info = batchGeoAt(part, id)
+    let out = std.json.object()
+    out.push("vertexStart", objectJsonNumber(info.vertexStart))
+    out.push("vertexCount", objectJsonNumber(info.vertexCount))
+    out.push("reservedVertexCount", objectJsonNumber(info.reservedVertexCount))
+    out.push("indexStart", objectJsonNumber(info.indexStart))
+    out.push("indexCount", objectJsonNumber(info.indexCount))
+    out.push("reservedIndexCount", objectJsonNumber(info.reservedIndexCount))
+    out.push("start", objectJsonNumber(info.start))
+    out.push("count", objectJsonNumber(info.count))
+    if info.hasBox != 0 { out.push("boundingBox", Box3.toJSON(info.box)) }
+    if info.hasSphere != 0 { out.push("boundingSphere", Sphere.toJSON(info.sphere)) }
+    out.push("active", std.json.Value.Bool { value: info.active != 0 })
+    out.finish()
+}
+priv fn objectJsonBatchInstance(info: BInstance) -> std.json.Value {
+    let out = std.json.object()
+    out.push("visible", std.json.Value.Bool { value: info.visible != 0 })
+    out.push("active", std.json.Value.Bool { value: info.active != 0 })
+    out.push("geometryIndex", objectJsonNumber(info.geometry.to_f64()))
+    out.finish()
+}
+priv fn objectJsonInstancedAttribute(array: FloatArray, itemSize: u64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("itemSize", std.json.Value.from_u64(itemSize))
+    out.push("type", std.json.Value.Str { value: "Float32Array" })
+    let items = std.buf.new<std.json.Value>()
+    for i: u64 in 0..array.length() { items.push(objectJsonNumber(array.at(i))) }
+    out.push("array", std.json.Value.List { items })
+    out.push("normalized", std.json.Value.Bool { value: false })
+    out.push("name", std.json.Value.Str { value: "" })
+    out.push("usage", std.json.Value.from_u64(StaticDrawUsage.to_u64()))
+    out.push("gpuType", std.json.Value.from_u64(FloatType.to_u64()))
+    out.push("meshPerAttribute", objectJsonNumber(1.0))
+    out.push("isInstancedBufferAttribute", std.json.Value.Bool { value: true })
+    out.finish()
+}
+priv fn objectJsonMaterial(mut meta: ObjectJSONMeta, material: Material) {
+    if material == Material.none() { return }
+    let uuid = material.uuid()
+    for seen in meta.materialIds { if seen == uuid { return } }
+    meta.materialIds.push(uuid)
+    let full = Material.toJSON(material)
+    meta.materials.push(objectJsonRecord(full, ["metadata", "textures", "images"]))
+    if std.json.Value.get_view(full, "textures") is .Some(textures) {
+        if textures is .List { items } {
+            for i: u64 in 0..items.len() {
+                if std.json.Value.at_view(textures, i) is .Some(t) { objectJsonAddValue(mut meta.textures, mut meta.textureIds, t) }
+            }
+        }
+    }
+    if std.json.Value.get_view(full, "images") is .Some(images) {
+        if images is .List { items } {
+            for i: u64 in 0..items.len() {
+                if std.json.Value.at_view(images, i) is .Some(t) { objectJsonAddValue(mut meta.images, mut meta.imageIds, t) }
+            }
+        }
+    }
+}
+priv fn objectJsonCameraView(v: CameraView) -> std.json.Value {
+    let vo = std.json.object()
+    vo.push("enabled", std.json.Value.Bool { value: v.enabled })
+    vo.push("fullWidth", objectJsonNumber(v.fullWidth))
+    vo.push("fullHeight", objectJsonNumber(v.fullHeight))
+    vo.push("offsetX", objectJsonNumber(v.offsetX))
+    vo.push("offsetY", objectJsonNumber(v.offsetY))
+    vo.push("width", objectJsonNumber(v.width))
+    vo.push("height", objectJsonNumber(v.height))
+    vo.finish()
+}
+priv fn objectJson(object: Object3D, mut meta: ObjectJSONMeta) -> std.json.Value {
+    let out = std.json.object()
+    let typeName = object.type()
+    if object.isInstancedMesh() { typeName = "InstancedMesh" }
+    else if object.isBatchedMesh() { typeName = "BatchedMesh" }
+    out.push("uuid", std.json.Value.Str { value: object.uuid() })
+    out.push("type", std.json.Value.Str { value: typeName })
+    out.push("name", std.json.Value.Str { value: object.name() })
+    out.push("castShadow", std.json.Value.Bool { value: object.castShadow() })
+    out.push("receiveShadow", std.json.Value.Bool { value: object.receiveShadow() })
+    out.push("visible", std.json.Value.Bool { value: object.visible() })
+    out.push("frustumCulled", std.json.Value.Bool { value: object.frustumCulled() })
+    out.push("renderOrder", objectJsonNumber(object.renderOrder()))
+    out.push("static", std.json.Value.Bool { value: object.static() })
+    out.push("matrixAutoUpdate", std.json.Value.Bool { value: object.matrixAutoUpdate() })
+    out.push("matrixWorldAutoUpdate", std.json.Value.Bool { value: object.matrixWorldAutoUpdate() })
+    let userData = object.userData()
+    if std.json.Value.is_object(userData) && std.json.Value.len(userData) > 0u64 { out.push("userData", userData) }
+    out.push("layers", objectJsonNumber(object.layers().mask().to_f64()))
+    let matrix = object.matrix().get().elements
+    let m = std.buf.new<std.json.Value>()
+    for i: u64 in 0..16u64 { m.push(objectJsonNumber(matrix[i])) }
+    out.push("matrix", std.json.Value.List { items: m })
+    let up = object.up().get()
+    out.push("up", objectJsonList([up.x, up.y, up.z]))
+    let pivot = object.pivot()
+    if pivot is .Some(p) { out.push("pivot", objectJsonList([p.x(), p.y(), p.z()])) }
+    if object.morphTargetDictionary() is .Some(dict) {
+        let mo = std.json.object()
+        let keys = dict.keys()
+        for i: u64 in 0..keys.len() {
+            if dict.get_cloned_str(keys[i]) is .Some(n) { mo.push(keys[i], objectJsonNumber(n.to_f64())) }
+        }
+        out.push("morphTargetDictionary", mo.finish())
+    }
+    let influences = influencesOf(object)
+    if influences is .Some(list) {
+        let values = std.buf.new<std.json.Value>()
+        for v in list { values.push(objectJsonNumber(v)) }
+        out.push("morphTargetInfluences", std.json.Value.List { items: values })
+    }
+    if object.isMesh() { out.push("count", objectJsonNumber(object.count().to_f64())) }
+    if object.isInstancedMesh() {
+        out.push("instanceMatrix", objectJsonInstancedAttribute(object.instanceMatrix().array(), 16u64))
+        if object.instanceColor() is .Some(colorAttr) {
+            out.push("instanceColor", objectJsonInstancedAttribute(colorAttr.array(), 3u64))
+        }
+        if object.morphTexture() is .Some(t) { out.push("morphTexture", objectJsonTextureRecord(mut meta, t)) }
+    }
+    if object.isBatchedMesh() {
+        let part = batchOf(object)
+        out.push("perObjectFrustumCulled", std.json.Value.Bool { value: get64(part+BW_CULL) != 0 })
+        out.push("sortObjects", std.json.Value.Bool { value: get64(part+BW_SORT) != 0 })
+        let geoCount = get64(part+BW_GEOMETRY_COUNT)
+        let geoList = std.buf.new<std.json.Value>()
+        for i: u64 in 0..geoCount { geoList.push(objectJsonBatchGeometryInfo(part, i)) }
+        out.push("geometryInfo", std.json.Value.List { items: geoList })
+        let instLen = get64(part+BW_INSTANCE_LEN)
+        let instList = std.buf.new<std.json.Value>()
+        for i: u64 in 0..instLen { instList.push(objectJsonBatchInstance(batchInstAt(part, i))) }
+        out.push("instanceInfo", std.json.Value.List { items: instList })
+        let freeInst = batchAux(part).edit { a => a.freeInstances.clone() }
+        let freeGeo = batchAux(part).edit { a => a.freeGeometries.clone() }
+        let availInst = std.buf.new<std.json.Value>()
+        for i: u64 in 0..freeInst.len() { availInst.push(objectJsonNumber(freeInst[i].to_f64())) }
+        out.push("availableInstanceIds", std.json.Value.List { items: availInst })
+        let availGeo = std.buf.new<std.json.Value>()
+        for i: u64 in 0..freeGeo.len() { availGeo.push(objectJsonNumber(freeGeo[i].to_f64())) }
+        out.push("availableGeometryIds", std.json.Value.List { items: availGeo })
+        out.push("nextIndexStart", objectJsonNumber(std.web.load<i64>(part+BW_NEXT_INDEX).to_f64()))
+        out.push("nextVertexStart", objectJsonNumber(std.web.load<i64>(part+BW_NEXT_VERTEX).to_f64()))
+        out.push("geometryCount", objectJsonNumber(geoCount.to_f64()))
+        out.push("maxInstanceCount", objectJsonNumber(get64(part+BW_MAX_INSTANCE).to_f64()))
+        out.push("maxVertexCount", objectJsonNumber(get64(part+BW_MAX_VERTEX).to_f64()))
+        out.push("maxIndexCount", objectJsonNumber(get64(part+BW_MAX_INDEX).to_f64()))
+        out.push("geometryInitialized", std.json.Value.Bool { value: get64(part+BW_INITIALIZED) != 0 })
+        out.push("matricesTexture", objectJsonBatchMatrices(mut meta, part))
+        out.push("indirectTexture", objectJsonBatchIndirect(mut meta, part))
+        if objectJsonBatchColors(mut meta, part) is .Some(colorsTexture) { out.push("colorsTexture", colorsTexture) }
+        if get64(part+BW_HAS_SPHERE) != 0 { out.push("boundingSphere", Sphere.toJSON(std.web.load<Sphere>(part+BW_SPHERE))) }
+        if get64(part+BW_HAS_BOX) != 0 { out.push("boundingBox", Box3.toJSON(std.web.load<Box3>(part+BW_BOX))) }
+    }
+    if object.isScene() {
+        if object.backgroundTexture() is .Some(t) {
+            out.push("background", std.json.Value.Str { value: objectJsonTexture(mut meta, t) })
+        } else if object.background() is .Some(c) {
+            out.push("background", objectJsonNumber(c.get().getHex()))
+        }
+        if object.environment() is .Some(env) {
+            if !env.isRenderTargetTexture() { out.push("environment", std.json.Value.Str { value: objectJsonTexture(mut meta, env) }) }
+        }
+    } else if object.isMesh() || object.isLine() || object.isPoints() {
+        let geometry = object.geometry()
+        out.push("geometry", std.json.Value.Str { value: objectJsonGeometry(mut meta, geometry) })
+        objectJsonGeometryShapes(mut meta, geometry)
+    }
+    if object.isSkinnedMesh() {
+        out.push("bindMode", std.json.Value.Str { value: object.bindMode() })
+        let bindElements = object.bindMatrix().get().elements
+        let bm = std.buf.new<std.json.Value>()
+        for i: u64 in 0..16u64 { bm.push(objectJsonNumber(bindElements[i])) }
+        out.push("bindMatrix", std.json.Value.List { items: bm })
+        if object.hasSkeleton() {
+            out.push("skeleton", std.json.Value.Str { value: objectJsonSkeleton(mut meta, object.skeleton()) })
+        }
+    }
+    if hasState(object, MESH | LINE | POINTS | SPRITE) {
+        let material = object.material()
+        if material.isMaterialList() {
+            let list = std.buf.new<std.json.Value>()
+            for i: u64 in 0..material.length() {
+                let one = material.at(i)
+                if one == Material.none() { list.push(std.json.Value.Null) }
+                else {
+                    objectJsonMaterial(mut meta, one)
+                    list.push(std.json.Value.Str { value: one.uuid() })
+                }
+            }
+            out.push("material", std.json.Value.List { items: list })
+        } else {
+            objectJsonMaterial(mut meta, material)
+            out.push("material", std.json.Value.Str { value: material.uuid() })
+        }
+    }
+    let kids = object.children()
+    if kids.length() > 0u64 {
+        let children = std.buf.new<std.json.Value>()
+        for i: u64 in 0..kids.length() { children.push(objectJson(kids.at(i), mut meta)) }
+        out.push("children", std.json.Value.List { items: children })
+    }
+    let clips = object.animations()
+    if clips.len() > 0u64 {
+        let list = std.buf.new<std.json.Value>()
+        for i: u64 in 0..clips.len() { list.push(std.json.Value.Str { value: objectJsonClip(mut meta, clips[i]) }) }
+        out.push("animations", std.json.Value.List { items: list })
+    }
+    if object.isLOD() {
+        out.push("autoUpdate", std.json.Value.Bool { value: object.autoUpdate() })
+        out.push("transition", std.json.Value.Bool { value: object.transition() })
+        let levels = object.levels()
+        let list = std.buf.new<std.json.Value>()
+        for i: u64 in 0..levels.len() {
+            let level = levels[i]
+            let lo = std.json.object()
+            lo.push("object", std.json.Value.Str { value: level.object.uuid() })
+            lo.push("distance", objectJsonNumber(level.distance))
+            lo.push("hysteresis", objectJsonNumber(level.hysteresis))
+            list.push(lo.finish())
+        }
+        out.push("levels", std.json.Value.List { items: list })
+    }
+    if object.isSprite() {
+        let center = object.center()
+        out.push("center", objectJsonList([center.x(), center.y()]))
+        out.push("count", objectJsonNumber(object.count().to_f64()))
+    }
+    if object.isScene() {
+        if object.fog() is .Some(fog) { out.push("fog", Fog.toJSON(fog)) }
+        out.push("backgroundBlurriness", objectJsonNumber(object.backgroundBlurriness()))
+        out.push("backgroundIntensity", objectJsonNumber(object.backgroundIntensity()))
+        out.push("backgroundRotation", objectJsonEuler(object.backgroundRotation().get()))
+        out.push("environmentIntensity", objectJsonNumber(object.environmentIntensity()))
+        out.push("environmentRotation", objectJsonEuler(object.environmentRotation().get()))
+    }
+    if object.isCamera() {
+        if object.isPerspectiveCamera() {
+            out.push("fov", objectJsonNumber(object.fov()))
+            out.push("zoom", objectJsonNumber(object.zoom()))
+            out.push("near", objectJsonNumber(object.near()))
+            out.push("far", objectJsonNumber(object.far()))
+            out.push("focus", objectJsonNumber(object.focus()))
+            out.push("aspect", objectJsonNumber(object.aspect()))
+            if object.view() is .Some(v) { out.push("view", objectJsonCameraView(v)) }
+            out.push("filmGauge", objectJsonNumber(object.filmGauge()))
+            out.push("filmOffset", objectJsonNumber(object.filmOffset()))
+        } else if object.isOrthographicCamera() {
+            out.push("zoom", objectJsonNumber(object.zoom()))
+            out.push("left", objectJsonNumber(object.left()))
+            out.push("right", objectJsonNumber(object.right()))
+            out.push("top", objectJsonNumber(object.top()))
+            out.push("bottom", objectJsonNumber(object.bottom()))
+            out.push("near", objectJsonNumber(object.near()))
+            out.push("far", objectJsonNumber(object.far()))
+            if object.view() is .Some(v) { out.push("view", objectJsonCameraView(v)) }
+        }
+    }
+    if object.isLight() {
+        out.push("color", objectJsonNumber(object.color().get().getHex()))
+        out.push("intensity", objectJsonNumber(object.intensity()))
+        if object.isHemisphereLight() {
+            out.push("groundColor", objectJsonNumber(object.groundColor().get().getHex()))
+        } else if object.isSunLight() {
+            out.push("shadow", LightShadow.toJSON(object.shadow()))
+        } else if object.isDirectionalLight() {
+            out.push("shadow", LightShadow.toJSON(object.shadow()))
+            out.push("target", std.json.Value.Str { value: object.target().uuid() })
+        } else if object.isPointLight() {
+            out.push("distance", objectJsonNumber(object.distance()))
+            out.push("decay", objectJsonNumber(object.decay()))
+            out.push("shadow", LightShadow.toJSON(object.shadow()))
+        } else if object.isSpotLight() {
+            out.push("distance", objectJsonNumber(object.distance()))
+            out.push("angle", objectJsonNumber(object.angle()))
+            out.push("decay", objectJsonNumber(object.decay()))
+            out.push("penumbra", objectJsonNumber(object.penumbra()))
+            out.push("target", std.json.Value.Str { value: object.target().uuid() })
+            if object.map() is .Some(t) { out.push("map", std.json.Value.Str { value: objectJsonTexture(mut meta, t) }) }
+            out.push("shadow", LightShadow.toJSON(object.shadow()))
+        } else if object.isRectAreaLight() {
+            out.push("width", objectJsonNumber(object.width()))
+            out.push("height", objectJsonNumber(object.height()))
+        } else if object.isLightProbe() {
+            let sh = object.sh()
+            let dst: [f64; 27] = [0.0; 27]
+            let _ = SphericalHarmonics3.toArray(sh, mut dst[0..27])
+            let items = std.buf.new<std.json.Value>()
+            for i: u64 in 0..27u64 { items.push(objectJsonNumber(dst[i])) }
+            out.push("sh", std.json.Value.List { items })
+        }
+    }
+    out.finish()
+}
+// JSON serialisation of an Object3D tree, as r188 builds it and in its key order. Resources
+// shared by two objects are written once.
+pub fn Object3D.toJSON(object: Object3D, meta: Option<std.json.Value> = .None) -> std.json.Value {
+    let isRoot = match meta { .None => true, .Some(v) => std.json.Value.is_str(v) }
+    let out = std.json.object()
+    let collected = ObjectJSONMeta {}
+    if isRoot {
+        let metadata = std.json.object()
+        metadata.push("version", objectJsonNumber(4.7))
+        metadata.push("type", std.json.Value.Str { value: "Object" })
+        metadata.push("generator", std.json.Value.Str { value: "Object3D.toJSON" })
+        out.push("metadata", metadata.finish())
+    }
+    let body = objectJson(object, mut collected)
+    if isRoot {
+        if collected.geometries.len() > 0u64 {
+            let items = std.buf.new<std.json.Value>()
+            for v in move collected.geometries { items.push(v) }
+            out.push("geometries", std.json.Value.List { items })
+        }
+        if collected.materials.len() > 0u64 {
+            let items = std.buf.new<std.json.Value>()
+            for v in move collected.materials { items.push(v) }
+            out.push("materials", std.json.Value.List { items })
+        }
+        if collected.textures.len() > 0u64 {
+            let items = std.buf.new<std.json.Value>()
+            for v in move collected.textures { items.push(v) }
+            out.push("textures", std.json.Value.List { items })
+        }
+        if collected.images.len() > 0u64 {
+            let items = std.buf.new<std.json.Value>()
+            for v in move collected.images { items.push(v) }
+            out.push("images", std.json.Value.List { items })
+        }
+        if collected.shapes.len() > 0u64 {
+            let items = std.buf.new<std.json.Value>()
+            for v in move collected.shapes { items.push(v) }
+            out.push("shapes", std.json.Value.List { items })
+        }
+        if collected.skeletons.len() > 0u64 {
+            let items = std.buf.new<std.json.Value>()
+            for v in move collected.skeletons { items.push(v) }
+            out.push("skeletons", std.json.Value.List { items })
+        }
+        if collected.animations.len() > 0u64 {
+            let items = std.buf.new<std.json.Value>()
+            for v in move collected.animations { items.push(v) }
+            out.push("animations", std.json.Value.List { items })
+        }
+    }
+    out.push("object", body)
+    out.finish()
+}

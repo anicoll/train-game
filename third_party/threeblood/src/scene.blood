@@ -1,0 +1,607 @@
+// Ports of three r188 Scene, Mesh and InstancedMesh. See LICENSE-three.
+namespace three
+
+// ---------- scene ----------
+// PART words: 0 background, 3 has a background, 4 blurriness, 5 intensity, 6 rotation, 9 its order,
+// 10 environment intensity, 11 rotation, 14 its order, 15 overrideMaterial, 16 fog, 17 its generation, 18 environment,
+// 20 background texture, 22 environmentNode, 23 backgroundNode. Word 3 is 1 for a color and 2 for a texture.
+priv const SCENE_WORDS: u64 = 26
+
+pub fn Scene.new() -> Object3D {
+    let scene = openNode(SCENE)
+    openScene(scene)
+    scene
+}
+priv fn openScene(o: Object3D) {
+    let at = std.web.cells<f64>(SCENE_WORDS)
+    for i: u64 in 0..SCENE_WORDS { put64(at+i*8, 0) }
+    std.web.store<f64>(at+40, 1.0)
+    std.web.store<f64>(at+80, 1.0)
+    put64(cell(o, PART, 8), at)
+}
+priv fn dropScene(at: u64) {
+    holdFog(at, .None)
+    std.web.drop(at)
+}
+priv fn copyScene(to: u64, from: u64) {
+    cloneSceneFog(to, from)
+    for i: u64 in 0..16 { put64(to+i*8, get64(from+i*8)) }
+    // r188 clones this material.
+    put64(to+120, cloneStoredMaterial(get64(from+120)))
+    for i: u64 in 18..SCENE_WORDS { put64(to+i*8, get64(from+i*8)) }
+}
+// The record of one node kind. A property of another kind is an error, as it is undefined in r188.
+@inline priv fn partOf(o: Object3D, kind: u32) -> u64 {
+    if !hasState(o, kind) { std.web.stale() }
+    get64(cell(o, PART, 8))
+}
+
+pub fn Object3D.isScene(object: Object3D) -> bool { hasState(object, SCENE) }
+pub fn Object3D.background(scene: Object3D) -> Option<ColorRef> {
+    let at = partOf(scene, SCENE)
+    if get64(at+24) != 1 { .None } else { .Some(ColorRef { at, node: .Some(scene) }) }
+}
+// r188 scene.background is a color or a texture. The build step picks the variant.
+pub enum Background { Color { color: Color }, Texture { texture: Texture } }
+pub fn Object3D.setBackground(scene: Object3D, background: Option<Background>) {
+    let at = partOf(scene, SCENE)
+    put64(at+24, 0)
+    if background is .Some(value) {
+        match value {
+            .Color { color } => { ColorRef { at, node: .Some(scene) }.put(color); put64(at+24, 1) }
+            .Texture { texture } => { let _ = openSkies(); std.web.store<Texture>(at+160, texture); put64(at+24, 2) }
+        }
+    }
+}
+// Reading a background for another scene preserves both variants and null.
+pub fn Object3D.backgroundValue(scene: Object3D) -> Option<Background> {
+    if scene.background() is .Some(color) { return .Some(.Color { color: color.get() }) }
+    if scene.backgroundTexture() is .Some(texture) { return .Some(.Texture { texture }) }
+    .None
+}
+// Blood extra: scene.background gives the color only.
+pub fn Object3D.backgroundTexture(scene: Object3D) -> Option<Texture> {
+    let at = partOf(scene, SCENE)
+    if get64(at+24) == 2 { .Some(std.web.load<Texture>(at+160)) } else { .None }
+}
+priv fn hasBackground(scene: Object3D) -> bool { get64(partOf(scene, SCENE)+24) != 0 }
+pub fn Object3D.environment(scene: Object3D) -> Option<Texture> {
+    let texture = std.web.load<Texture>(partOf(scene, SCENE)+144)
+    if texture == (Texture {}) { .None } else { .Some(texture) }
+}
+pub fn Object3D.setEnvironment(scene: Object3D, environment: Option<Texture>) {
+    std.web.store<Texture>(partOf(scene, SCENE)+144, environment ?? Texture {})
+    if environment is .Some(texture) { let _ = openSkies(); wantSky(texture, SKY_PMREM) }
+}
+priv fn storedNode(at: u64) -> Option<tsl.Node> { let node = std.web.load<tsl.Node>(at); if node == tsl.NONE { .None } else { .Some(node) } }
+pub fn Object3D.environmentNode(scene: Object3D) -> Option<tsl.Node> { storedNode(partOf(scene, SCENE)+176) }
+pub fn Object3D.setEnvironmentNode(scene: Object3D, environmentNode: Option<tsl.Node>) {
+    std.web.store<tsl.Node>(partOf(scene, SCENE)+176, environmentNode ?? tsl.NONE)
+    if environmentNode is .Some(_) { useSkyNodes() }
+}
+pub fn Object3D.backgroundNode(scene: Object3D) -> Option<tsl.Node> { storedNode(partOf(scene, SCENE)+184) }
+pub fn Object3D.setBackgroundNode(scene: Object3D, backgroundNode: Option<tsl.Node>) {
+    std.web.store<tsl.Node>(partOf(scene, SCENE)+184, backgroundNode ?? tsl.NONE)
+    if backgroundNode is .Some(_) { let _ = openSkies() }
+}
+// A node with the color of a pixel after the fog. It reads tsl.output, and it wins over scene.fog.
+pub fn Object3D.fogNode(scene: Object3D) -> Option<tsl.Node> { storedNode(partOf(scene, SCENE)+192) }
+pub fn Object3D.setFogNode(scene: Object3D, fogNode: Option<tsl.Node>) {
+    std.web.store<tsl.Node>(partOf(scene, SCENE)+192, fogNode ?? tsl.NONE)
+    std.web.store<tsl.Node>(partOf(scene, SCENE)+200, if fogNode is .Some(node) { tsl.fogContext(node) } else { tsl.NONE })
+}
+pub fn Object3D.backgroundBlurriness(scene: Object3D) -> f64 { std.web.load<f64>(partOf(scene, SCENE)+32) }
+pub fn Object3D.setBackgroundBlurriness(scene: Object3D, backgroundBlurriness: f64) { std.web.store<f64>(partOf(scene, SCENE)+32, backgroundBlurriness) }
+pub fn Object3D.backgroundIntensity(scene: Object3D) -> f64 { std.web.load<f64>(partOf(scene, SCENE)+40) }
+pub fn Object3D.setBackgroundIntensity(scene: Object3D, backgroundIntensity: f64) { std.web.store<f64>(partOf(scene, SCENE)+40, backgroundIntensity) }
+pub fn Object3D.backgroundRotation(scene: Object3D) -> EulerRef {
+    let _ = partOf(scene, SCENE)
+    EulerRef { node: scene, part: 6 }
+}
+pub fn Object3D.setBackgroundRotation(scene: Object3D, value: Euler) { scene.backgroundRotation().put(value) }
+pub fn Object3D.environmentIntensity(scene: Object3D) -> f64 { std.web.load<f64>(partOf(scene, SCENE)+80) }
+pub fn Object3D.setEnvironmentIntensity(scene: Object3D, environmentIntensity: f64) { std.web.store<f64>(partOf(scene, SCENE)+80, environmentIntensity) }
+pub fn Object3D.environmentRotation(scene: Object3D) -> EulerRef {
+    let _ = partOf(scene, SCENE)
+    EulerRef { node: scene, part: 11 }
+}
+pub fn Object3D.setEnvironmentRotation(scene: Object3D, value: Euler) { scene.environmentRotation().put(value) }
+pub fn Object3D.overrideMaterial(scene: Object3D) -> Option<Material> {
+    materialFromStored(get64(partOf(scene, SCENE)+120))
+}
+pub fn Object3D.setOverrideMaterial(scene: Object3D, overrideMaterial: Option<Material>) {
+    let at = partOf(scene, SCENE)+120
+    if overrideMaterial is .Some(material) { put64(at, storedMaterial(material)) } else { put64(at, 0) }
+}
+
+// ---------- mesh ----------
+pub fn Mesh.new<M: IntoMaterial>(geometry: BufferGeometry = BufferGeometry {}, material: Option<M> = .None) -> Object3D {
+    let actual = if geometry.ptr == 0 { BufferGeometry.new() } else { geometry }
+    let chosen: Material = if material is .Some(value) { value.toMaterial() } else { MeshBasicMaterial.new() }
+    openMesh(MESH, actual, chosen)
+}
+priv fn openMesh(kind: u32, geometry: BufferGeometry, material: Material) -> Object3D {
+    let mesh = openNode(kind)
+    std.web.store<BufferGeometry>(cell(mesh, GEOMETRY, 64), geometry)
+    std.web.store<Material>(cell(mesh, MATERIAL, 8), material)
+    mesh.updateMorphTargets()
+    mesh
+}
+priv fn copyMesh(o: Object3D, source: Object3D) {
+    o.setGeometry(source.geometry())
+    let mat = source.material()
+    o.setMaterial(if mat.isMaterialList() { mat.duplicate() } else { mat })
+    o.setCount(source.count())
+    if hasExtra(source) || hasExtra(o) {
+        o.setMorphTargetInfluences(influencesOf(source))
+        o.setMorphTargetDictionary(source.morphTargetDictionary())
+    }
+}
+
+pub fn Object3D.isMesh(object: Object3D) -> bool { hasState(object, MESH) }
+pub fn Object3D.isInstancedMesh(object: Object3D) -> bool { hasState(object, INSTANCED) }
+pub fn Object3D.isSkinnedMesh(object: Object3D) -> bool { hasState(object, SKINNED) }
+pub fn Object3D.isBone(object: Object3D) -> bool { hasState(object, BONE) }
+priv fn meshCell(o: Object3D, column: u64, size: u64) -> u64 {
+    if !hasState(o, MESH | LINE | POINTS | SPRITE) { std.web.stale() }
+    cell(o, column, size)
+}
+pub fn Object3D.geometry(mesh: Object3D) -> BufferGeometry { std.web.load<BufferGeometry>(meshCell(mesh, GEOMETRY, 64)) }
+pub fn Object3D.setGeometry(mesh: Object3D, geometry: BufferGeometry) { drawsChanged(); std.web.store<BufferGeometry>(meshCell(mesh, GEOMETRY, 64), geometry) }
+pub fn Object3D.material(mesh: Object3D) -> Material {
+    // HemisphereLightHelper.material is the material of the mesh in the helper.
+    if hasState(mesh, HELPER) && hkind(mesh) == HK_HEMISPHERE { return childAt(mesh, 0).material() }
+    std.web.load<Material>(meshCell(mesh, MATERIAL, 8))
+}
+pub fn Object3D.setMaterial<M: IntoMaterial>(mesh: Object3D, material: M) { drawsChanged(); std.web.store<Material>(meshCell(mesh, MATERIAL, 8), material.toMaterial()) }
+pub fn Object3D.count(mesh: Object3D) -> u32 { get32(cell(mesh, COUNT, 4)) }
+pub fn Object3D.setCount(mesh: Object3D, count: u32) {
+    drawsChanged()
+    if hasState(mesh, INSTANCED) { settleInstances(partOf(mesh, INSTANCED)) }
+    put32(cell(mesh, COUNT, 4), count)
+}
+priv fn influencesOf(mesh: Object3D) -> Option<Vec<f64>> { if hasExtra(mesh) { extra(mesh).edit { e => e.morphTargetInfluences.clone() } } else { .None } }
+// The live weights of the morph targets: mesh.morphTargetInfluences[0] = 1 changes the mesh.
+@derive(Copy, Eq) pub struct MorphTargetInfluences { priv mesh: Object3D, priv next: u64 = 0 }
+pub fn Object3D.morphTargetInfluences(mesh: Object3D) -> Option<MorphTargetInfluences> {
+    if isMorphed(mesh) { .Some(MorphTargetInfluences { mesh }) } else { .None }
+}
+pub fn MorphTargetInfluences.length(list: MorphTargetInfluences) -> u64 { extra(list.mesh).edit { e => if e.morphTargetInfluences is .Some(values) { values.len() } else { 0 } } }
+pub fn MorphTargetInfluences.at(list: MorphTargetInfluences, index: u64) -> f64 { present(influencesOf(list.mesh))[index] }
+pub fn MorphTargetInfluences.setAt(list: MorphTargetInfluences, index: u64, value: f64) {
+    extra(list.mesh).edit { e =>
+        let values = std.mem.replace(mut e.morphTargetInfluences, .None) ?? return
+        values[index] = value
+        e.morphTargetInfluences = .Some(move values)
+    }
+}
+impl std.Iter<f64> for MorphTargetInfluences {
+    fn next(mut s: Self) -> Option<f64> {
+        if s.next >= s.length() { return .None }
+        s.next += 1
+        .Some(s.at(s.next-1))
+    }
+}
+pub fn Object3D.setMorphTargetInfluences(mesh: Object3D, morphTargetInfluences: Option<Vec<f64>>) { extra(mesh).edit { e => e.morphTargetInfluences = morphTargetInfluences.clone() } }
+pub fn Object3D.morphTargetDictionary(mesh: Object3D) -> Option<Map<str, u32>> { if hasExtra(mesh) { extra(mesh).edit { e => e.morphTargetDictionary.clone() } } else { .None } }
+pub fn Object3D.setMorphTargetDictionary(mesh: Object3D, morphTargetDictionary: Option<Map<str, u32>>) { extra(mesh).edit { e => e.morphTargetDictionary = morphTargetDictionary.clone() } }
+
+// ---------- instanced mesh ----------
+// PART words: 0 matrix floats, 1 instances, 2 GPU buffers, 3 matrix needsUpdate, 4 color floats, 5 color needsUpdate,
+// 6 to 11 bounding box, 12 has a box, 13 morph floats, 14 floats of one instance, 15 and 16 morph texture, 17 and 18 previous morph texture, 19 version of the matrices,
+// 20 has a boundingSphere, 21 to 23 its center, 24 its radius.
+// Word 2 holds the GPU buffers of the renderer: matrices, and colors in the high half.
+// Word 25 holds two u32 usage hints for instanceMatrix and instanceColor. Word 28 holds the place of a direct
+// upload command in the stream, plus one (see settleInstances). Word 29 holds the rows buffer of a direct write,
+// with bit 0 set while the floats array holds the matrices; bit 0 clear: the rows hold them and the array is stale.
+// Bit 1 is set while some matrix is projective (its last row is not 0 0 0 1): the array holds the matrices and the
+// GPU takes 64 bytes each, the old path. 0: no rows buffer.
+priv const INSTANCE_WORDS: u64 = 30
+priv const INSTANCE_ROWS: u64 = 29 * 8
+priv const PROJECTIVE: u64 = 2u64
+// The matrices go to the GPU as three vec4 rows (48 bytes): the last row of an affine matrix is 0 0 0 1.
+priv fn rowsOf(part: u64) -> u64 { get64(part+INSTANCE_ROWS) & 0xfffffffffffffffcu64 }
+priv fn rowsStale(part: u64) -> bool {
+    let v = get64(part+INSTANCE_ROWS)
+    v != 0 && (v & 1u64) == 0
+}
+// True when the last row of a matrix (column-major elements 3, 7, 11, 15) is not 0 0 0 1.
+priv fn projectiveAt(matrix: u64) -> bool {
+    std.web.load<f32>(matrix+12) != 0.0f32 || std.web.load<f32>(matrix+28) != 0.0f32
+        || std.web.load<f32>(matrix+44) != 0.0f32 || std.web.load<f32>(matrix+60) != 1.0f32
+}
+// True when any of the count matrices in the column-major float array is projective.
+priv fn matricesProjective(array: u64, count: u64) -> bool {
+    let i: u64 = 0
+    while i < count {
+        if projectiveAt(array+i*64) { return true }
+        i += 1
+    }
+    false
+}
+// Marks the matrices of an instanced mesh projective: the GPU buffers are made again for the 64-byte layout.
+priv fn markProjective(at: u64) {
+    if (get64(at+INSTANCE_ROWS) & PROJECTIVE) != 0 { return }
+    releaseInstances(at)
+    put64(at+INSTANCE_ROWS, rowsOf(at) | 1u64 | PROJECTIVE)
+}
+priv fn scratchRows(part: u64) -> u64 {
+    let rows = rowsOf(part)
+    if rows != 0 { return rows }
+    let total = get64(part+8)
+    let fresh = std.web.cells<f32>(if total == 0 { 1 } else { total*12 })
+    put64(part+INSTANCE_ROWS, fresh | 1u64)
+    fresh
+}
+// Packs count matrices of the floats array, from index first, into the row layout. Row r holds m(r,0) m(r,1)
+// m(r,2) m(r,3); the array holds the columns.
+priv fn packRows(array: u64, rows: u64, first: u64, count: u64) {
+    for i: u64 in 0..count {
+        let src = array + (first+i)*64
+        let dst = rows + (first+i)*48
+        std.web.store<f32>(dst, std.web.load<f32>(src))
+        std.web.store<f32>(dst+4, std.web.load<f32>(src+16))
+        std.web.store<f32>(dst+8, std.web.load<f32>(src+32))
+        std.web.store<f32>(dst+12, std.web.load<f32>(src+48))
+        std.web.store<f32>(dst+16, std.web.load<f32>(src+4))
+        std.web.store<f32>(dst+20, std.web.load<f32>(src+20))
+        std.web.store<f32>(dst+24, std.web.load<f32>(src+36))
+        std.web.store<f32>(dst+28, std.web.load<f32>(src+52))
+        std.web.store<f32>(dst+32, std.web.load<f32>(src+8))
+        std.web.store<f32>(dst+36, std.web.load<f32>(src+24))
+        std.web.store<f32>(dst+40, std.web.load<f32>(src+40))
+        std.web.store<f32>(dst+44, std.web.load<f32>(src+56))
+    }
+}
+// The rows of count instances into the floats array, with the last row 0 0 0 1.
+priv fn unpackRows(rows: u64, array: u64, count: u64) {
+    for i: u64 in 0..count {
+        let src = rows + i*48
+        let dst = array + i*64
+        std.web.store<f32>(dst, std.web.load<f32>(src))
+        std.web.store<f32>(dst+4, std.web.load<f32>(src+16))
+        std.web.store<f32>(dst+8, std.web.load<f32>(src+32))
+        std.web.store<f32>(dst+12, 0.0f32)
+        std.web.store<f32>(dst+16, std.web.load<f32>(src+4))
+        std.web.store<f32>(dst+20, std.web.load<f32>(src+20))
+        std.web.store<f32>(dst+24, std.web.load<f32>(src+36))
+        std.web.store<f32>(dst+28, 0.0f32)
+        std.web.store<f32>(dst+32, std.web.load<f32>(src+8))
+        std.web.store<f32>(dst+36, std.web.load<f32>(src+24))
+        std.web.store<f32>(dst+40, std.web.load<f32>(src+40))
+        std.web.store<f32>(dst+44, 0.0f32)
+        std.web.store<f32>(dst+48, std.web.load<f32>(src+12))
+        std.web.store<f32>(dst+52, std.web.load<f32>(src+28))
+        std.web.store<f32>(dst+56, std.web.load<f32>(src+44))
+        std.web.store<f32>(dst+60, 1.0f32)
+    }
+}
+priv fn unpackInstances(at: u64) {
+    if !rowsStale(at) { return }
+    unpackRows(rowsOf(at), get64(at), get64(at+8))
+    put64(at+INSTANCE_ROWS, rowsOf(at) | 1u64)
+}
+// The rows buffer with sent instances packed from the floats array, for the upload of a write of the array.
+priv fn packInstances(part: u64, sent: u64) -> u64 {
+    let rows = scratchRows(part)
+    packRows(get64(part), rows, 0, sent)
+    rows
+}
+
+pub fn InstancedMesh.new<M: IntoMaterial>(geometry: BufferGeometry, material: M, count: u32) -> Object3D {
+    let mesh = openMesh(MESH | INSTANCED, geometry, material.toMaterial())
+    openInstances(mesh, count.to_u64())
+    mesh.setCount(count)
+    mesh
+}
+priv fn floats(count: u64) -> u64 { std.web.cells<f32>(if count == 0 { 1 } else { count }) }
+priv fn openInstances(o: Object3D, count: u64) {
+    let at = std.web.cells<u64>(INSTANCE_WORDS)
+    for i: u64 in 0..INSTANCE_WORDS { put64(at+i*8, 0) }
+    let matrices = floats(count*16)
+    for i: u64 in 0..count*16 { std.web.store<f32>(matrices+i*4, if i%16%5 == 0 { 1.0f32 } else { 0.0f32 }) }
+    put64(at, matrices)
+    put64(at+8, count)
+    // The rows of a direct write exist from the start, so that no frame allocates them.
+    put64(at+INSTANCE_ROWS, std.web.cells<f32>(if count == 0 { 1 } else { count*12 }) | 1u64)
+    std.web.store<u32>(at+200, StaticDrawUsage)
+    std.web.store<u32>(at+204, StaticDrawUsage)
+    put64(cell(o, PART, 8), at)
+}
+// Gives the GPU buffers back. The next draw makes them again.
+priv fn releaseInstances(at: u64) {
+    if get64(at+16) != 0 { release(INSTANCES_GONE, get64(at+16)) }
+    put64(at+16, 0)
+}
+priv fn dropInstances(at: u64) {
+    settleInstances(at)
+    releaseInstances(at)
+    for i: u64 in [0u64, 4, 13] { std.web.drop(get64(at+i*8)) }
+    let rows = rowsOf(at)
+    if rows != 0 { std.web.drop(rows) }
+    std.web.drop(at)
+}
+priv fn copyFloats(from: u64, count: u64) -> u64 {
+    if from == 0 { return 0 }
+    let to = floats(count)
+    for i: u64 in 0..count { put32(to+i*4, get32(from+i*4)) }
+    to
+}
+priv fn copyInstances(to: u64, from: u64) {
+    for i: u64 in [0u64, 4, 13] { std.web.drop(get64(to+i*8)) }
+    let oldRows = rowsOf(to)
+    if oldRows != 0 { std.web.drop(oldRows) }
+    let count = get64(from+8)
+    // GPU buffers have a fixed size.
+    if get64(to+8) != count
+        || (get64(to+INSTANCE_ROWS) & PROJECTIVE) != (get64(from+INSTANCE_ROWS) & PROJECTIVE) {
+        releaseInstances(to)
+    }
+    let upload = get64(to+16)
+    let version = get64(to+152)
+    for i: u64 in 0..INSTANCE_WORDS { put64(to+i*8, get64(from+i*8)) }
+    put64(to, copyFloats(get64(from), count*16))
+    put64(to+32, copyFloats(get64(from+32), count*3))
+    put64(to+104, copyFloats(get64(from+104), count*get64(from+112)))
+    // The rows of a direct write are copied with the flag, so the copy uploads as the source does.
+    put64(to+INSTANCE_ROWS, 0)
+    if get64(from+INSTANCE_ROWS) != 0 {
+        let src = rowsOf(from)
+        let rows = std.web.cells<f32>(if count == 0 { 1 } else { count*12 })
+        for i: u64 in 0..count*12 { std.web.store<f32>(rows+i*4, std.web.load<f32>(src+i*4)) }
+        put64(to+INSTANCE_ROWS, rows | (get64(from+INSTANCE_ROWS) & 3u64))
+    }
+    // The copy keeps its own GPU batch, and the batch needs the new matrices.
+    put64(to+16, upload)
+    put64(to+24, 1)
+    put64(to+40, 1)
+    put64(to+152, version+1)
+    put64(to+224, 0)
+}
+
+// r188's morphTexture and previousMorphTexture: the texture of the morph influence values, or none.
+pub fn Object3D.morphTexture(mesh: Object3D) -> Option<three.Texture> {
+    let t = std.web.load<three.Texture>(partOf(mesh, INSTANCED) + 15u64 * 8u64)
+    if t.page == 0u64 { .None } else { .Some(t) }
+}
+pub fn Object3D.setMorphTexture(mesh: Object3D, value: Option<three.Texture>) {
+    let at = partOf(mesh, INSTANCED) + 15u64 * 8u64
+    match value { .Some(t) => std.web.store<three.Texture>(at, t), .None => std.web.store<three.Texture>(at, three.Texture {}) }
+}
+pub fn Object3D.previousMorphTexture(mesh: Object3D) -> Option<three.Texture> {
+    let t = std.web.load<three.Texture>(partOf(mesh, INSTANCED) + 17u64 * 8u64)
+    if t.page == 0u64 { .None } else { .Some(t) }
+}
+pub fn Object3D.setPreviousMorphTexture(mesh: Object3D, value: Option<three.Texture>) {
+    let at = partOf(mesh, INSTANCED) + 17u64 * 8u64
+    match value { .Some(t) => std.web.store<three.Texture>(at, t), .None => std.web.store<three.Texture>(at, three.Texture {}) }
+}
+
+// The part of r188 InstancedBufferAttribute that instanceMatrix and instanceColor use.
+// word is the PART word of the floats, 0 or 4. The word of needsUpdate is 3 or 5. A copy into the mesh replaces the
+// floats, so each access reads the address again.
+@derive(Copy, Eq) pub struct InstanceAttributeRef { priv mesh: Object3D, priv word: u64 }
+@derive(Copy, Eq) pub struct FloatArray { priv source: InstanceAttributeRef }
+pub fn InstanceAttributeRef.array(a: InstanceAttributeRef) -> FloatArray { FloatArray { source: a } }
+pub fn InstanceAttributeRef.count(a: InstanceAttributeRef) -> u32 { get64(partOf(a.mesh, INSTANCED)+8).to_u32() }
+pub fn InstanceAttributeRef.itemSize(a: InstanceAttributeRef) -> u32 { if a.word == 0 { 16 } else { 3 } }
+pub fn InstanceAttributeRef.usage(a: InstanceAttributeRef) -> u32 { std.web.load<u32>(partOf(a.mesh, INSTANCED)+200+a.word) }
+pub fn InstanceAttributeRef.setUsage(a: InstanceAttributeRef, value: u32) -> InstanceAttributeRef {
+    std.web.store<u32>(partOf(a.mesh, INSTANCED)+200+a.word, value)
+    a
+}
+pub fn InstanceAttributeRef.setNeedsUpdate(a: InstanceAttributeRef, needsUpdate: bool) {
+    let at = partOf(a.mesh, INSTANCED)
+    if !needsUpdate { return }
+    put64(at+(if a.word == 0 { 24u64 } else { 40u64 }), 1)
+    if a.word == 0 { put64(at+152, get64(at+152)+1) }
+}
+pub fn FloatArray.length(a: FloatArray) -> u64 { a.source.count().to_u64()*a.source.itemSize().to_u64() }
+priv fn FloatArray.place(a: FloatArray, index: u64) -> u64 {
+    assert index < a.length()
+    let from = get64(partOf(a.source.mesh, INSTANCED)+a.source.word*8)
+    if from == 0 { std.web.stale() }
+    from+index*4
+}
+pub fn FloatArray.at(a: FloatArray, index: u64) -> f64 {
+    assert index < a.length()
+    if a.source.word == 0 {
+        let part = partOf(a.source.mesh, INSTANCED)
+        if rowsStale(part) {
+            let row = index % 16u64 % 4u64
+            let column = index % 16u64 / 4u64
+            if row < 3u64 { return std.web.load<f32>(rowsOf(part) + (index/16u64)*48u64 + row*16u64 + column*4u64).to_f64() }
+            return if column == 3u64 { 1.0 } else { 0.0 }
+        }
+    }
+    std.web.load<f32>(a.place(index)).to_f64()
+}
+pub fn FloatArray.setAt(a: FloatArray, index: u64, value: f64) {
+    let part = partOf(a.source.mesh, INSTANCED)
+    settleInstances(part)
+    if a.source.word == 0 { unpackInstances(part) }
+    std.web.store<f32>(a.place(index), value.to_f32())
+    if a.source.word == 0 {
+        // The last row of the matrix: a value other than 0 0 0 1 makes it projective.
+        let m = index % 16u64
+        if (m == 3u64 || m == 7u64 || m == 11u64 || m == 15u64) && value.to_f32() != (if m == 15u64 { 1.0f32 } else { 0.0f32 }) {
+            markProjective(part)
+        }
+    }
+}
+
+pub fn Object3D.instanceMatrix(mesh: Object3D) -> InstanceAttributeRef {
+    let _ = partOf(mesh, INSTANCED)
+    InstanceAttributeRef { mesh, word: 0 }
+}
+pub fn Object3D.instanceColor(mesh: Object3D) -> Option<InstanceAttributeRef> {
+    if get64(partOf(mesh, INSTANCED)+32) == 0 { .None } else { .Some(InstanceAttributeRef { mesh, word: 4 }) }
+}
+// r188 holds an InstancedBufferAttribute in these two properties; Blood copies its values into the mesh cells.
+pub fn Object3D.setInstanceMatrix(mesh: Object3D, value: BufferAttribute) {
+    let at = partOf(mesh, INSTANCED)
+    settleInstances(at)
+    unpackInstances(at)
+    let target = get64(at)
+    let source = value.array()
+    let total = get64(at+8)*16
+    let n = std.num.min(source.len(), total)
+    for i: u64 in 0..n { std.web.store<f32>(target+i*4, TypedArray.get(source, i.to_f64()).to_f32()) }
+    if matricesProjective(target, get64(at+8)) { markProjective(at) }
+    put64(at+24, 1)
+    put64(at+152, get64(at+152)+1)
+}
+pub fn Object3D.setInstanceColor(mesh: Object3D, value: Option<BufferAttribute>) {
+    drawsChanged()
+    let at = partOf(mesh, INSTANCED)
+    let count = get64(at+8)
+    let old = get64(at+32)
+    if old != 0 { std.web.drop(old); put64(at+32, 0) }
+    if value is .Some(attribute) {
+        let colors = floats(count*3)
+        let source = attribute.array()
+        let total = count*3
+        let n = std.num.min(source.len(), total)
+        for i: u64 in 0..n { std.web.store<f32>(colors+i*4, TypedArray.get(source, i.to_f64()).to_f32()) }
+        for i: u64 in n..total { std.web.store<f32>(colors+i*4, 1.0f32) }
+        put64(at+32, colors)
+        put64(at+40, 1)
+    }
+}
+@overflow(wrap) pub fn Object3D.setMatrixAt(mesh: Object3D, index: u32, matrix: Matrix4) -> Object3D {
+    if isBatchNode(mesh) { batchSetMatrixAt(mesh, index, matrix); return mesh }
+    let at = partOf(mesh, INSTANCED)
+    // A Float32Array ignores a write after its end.
+    if index.to_u64() < get64(at+8) {
+        settleInstances(at)
+        unpackInstances(at)
+        let to = get64(at)+index.to_u64()*64
+        for j: u64 in 0..16 { std.web.store<f32>(to+j*4, matrix.elements[j].to_f32()) }
+        if projectiveAt(to) { markProjective(at) }
+    }
+    mesh
+}
+@overflow(wrap) pub fn Object3D.getMatrixAt(mesh: Object3D, index: u32, mut matrix: Matrix4) -> view Matrix4 from { matrix } {
+    if isBatchNode(mesh) { return batchGetMatrixAt(mesh, index, mut matrix) }
+    let at = partOf(mesh, INSTANCED)
+    let inside = index.to_u64() < get64(at+8)
+    if rowsStale(at) {
+        if inside {
+            let src = rowsOf(at) + index.to_u64()*48
+            matrix.elements[0] = std.web.load<f32>(src).to_f64()
+            matrix.elements[1] = std.web.load<f32>(src+16).to_f64()
+            matrix.elements[2] = std.web.load<f32>(src+32).to_f64()
+            matrix.elements[3] = 0.0
+            matrix.elements[4] = std.web.load<f32>(src+4).to_f64()
+            matrix.elements[5] = std.web.load<f32>(src+20).to_f64()
+            matrix.elements[6] = std.web.load<f32>(src+36).to_f64()
+            matrix.elements[7] = 0.0
+            matrix.elements[8] = std.web.load<f32>(src+8).to_f64()
+            matrix.elements[9] = std.web.load<f32>(src+24).to_f64()
+            matrix.elements[10] = std.web.load<f32>(src+40).to_f64()
+            matrix.elements[11] = 0.0
+            matrix.elements[12] = std.web.load<f32>(src+12).to_f64()
+            matrix.elements[13] = std.web.load<f32>(src+28).to_f64()
+            matrix.elements[14] = std.web.load<f32>(src+44).to_f64()
+            matrix.elements[15] = 1.0
+        } else { for j: u64 in 0..16 { matrix.elements[j] = std.f64.NAN } }
+        return matrix
+    }
+    let from = get64(at)+index.to_u64()*64
+    for j: u64 in 0..16 { matrix.elements[j] = if inside { std.web.load<f32>(from+j*4).to_f64() } else { std.f64.NAN } }
+    matrix
+}
+pub fn Object3D.setColorAt(mesh: Object3D, index: u32, color: Color) -> Object3D {
+    if isBatchNode(mesh) { batchSetColorAt(mesh, index, color); return mesh }
+    let at = partOf(mesh, INSTANCED)
+    let count = get64(at+8)
+    if get64(at+32) == 0 {
+        drawsChanged()
+        let colors = floats(count*3)
+        for i: u64 in 0..count*3 { std.web.store<f32>(colors+i*4, 1.0f32) }
+        put64(at+32, colors)
+    }
+    if index.to_u64() < count {
+        let to = get64(at+32)+index.to_u64()*12
+        std.web.store<f32>(to, color.r.to_f32())
+        std.web.store<f32>(to+4, color.g.to_f32())
+        std.web.store<f32>(to+8, color.b.to_f32())
+    }
+    mesh
+}
+pub fn Object3D.getColorAt(mesh: Object3D, index: u32, mut color: Color) -> view Color from { color } {
+    if isBatchNode(mesh) { return batchGetColorAt(mesh, index, mut color) }
+    if mesh.instanceColor() is .Some(colors) {
+        let base = index.to_u64()*3
+        color.r = colors.array().at(base)
+        color.g = colors.array().at(base+1)
+        color.b = colors.array().at(base+2)
+    } else {
+        color.r = 1.0
+        color.g = 1.0
+        color.b = 1.0
+    }
+    color
+}
+pub fn Object3D.setMorphAt(mesh: Object3D, index: u32, object: Object3D) -> Object3D {
+    let influences = present(influencesOf(object))
+    let at = partOf(mesh, INSTANCED)
+    let length = influences.len()+1
+    if get64(at+104) == 0 {
+        let all = get64(at+8)*length
+        let values = floats(all)
+        for i: u64 in 0..all { std.web.store<f32>(values+i*4, 0.0f32) }
+        put64(at+104, values)
+        put64(at+112, length)
+    }
+    assert index.to_u64() < get64(at+8) && length == get64(at+112)
+    let to = get64(at+104)+index.to_u64()*length*4
+    let sum = 0.0f64
+    for i: u64 in 0..influences.len() {
+        sum += influences[i]
+        std.web.store<f32>(to+4+i*4, influences[i].to_f32())
+    }
+    // The first value is the weight of the shape without morph targets.
+    std.web.store<f32>(to, (if mesh.geometry().morphTargetsRelative() { 1.0 } else { 1.0-sum }).to_f32())
+    mesh
+}
+pub fn Object3D.getMorphAt(mesh: Object3D, index: u32, object: Object3D) {
+    let at = partOf(mesh, INSTANCED)
+    let length = get64(at+112)
+    if get64(at+104) == 0 { std.web.stale() }
+    assert index.to_u64() < get64(at+8)
+    let from = get64(at+104)+index.to_u64()*length*4
+    let influences: Vec<f64> = Vec.new()
+    for i: u64 in 1..length { influences.push(std.web.load<f32>(from+i*4).to_f64()) }
+    object.setMorphTargetInfluences(.Some(influences))
+}
+pub fn Object3D.boundingBox(mesh: Object3D) -> Option<Box3> {
+    if mesh.isLightProbeGrid() { return .Some(gridBox(mesh)) }
+    if isBatchNode(mesh) { return batchBox(mesh) }
+    if hasState(mesh, SKINNED) { return skinnedBox(mesh) }
+    let at = partOf(mesh, INSTANCED)
+    if get64(at+96) == 0 { return .None }
+    .Some(Box3 { min: std.web.load<Vector3>(at+48), max: std.web.load<Vector3>(at+72) })
+}
+pub fn Object3D.computeBoundingBox(mesh: Object3D) {
+    if isBatchNode(mesh) { batchComputeBox(mesh); return }
+    if hasState(mesh, SKINNED) { computeSkinnedBox(mesh); return }
+    let at = partOf(mesh, INSTANCED)
+    let geometry = mesh.geometry()
+    if geometry.boundingBox() is .None { geometry.computeBoundingBox() }
+    let source = geometry.boundingBox() ?? Box3.new()
+    let box = Box3.new()
+    let m = Matrix4.new()
+    for i: u32 in 0..mesh.count() {
+        mesh.getMatrixAt(i, mut m)
+        for corner: u32 in 0..8 {
+            let p = Vector3.new(if corner & 1 == 0 { source.min.x } else { source.max.x },
+                if corner & 2 == 0 { source.min.y } else { source.max.y }, if corner & 4 == 0 { source.min.z } else { source.max.z })
+            p.applyMatrix4(m)
+            box.expandByPoint(p)
+        }
+    }
+    std.web.store<Xyz>(at+48, Xyz { x: box.min.x, y: box.min.y, z: box.min.z })
+    std.web.store<Xyz>(at+72, Xyz { x: box.max.x, y: box.max.y, z: box.max.z })
+    put64(at+96, 1)
+}

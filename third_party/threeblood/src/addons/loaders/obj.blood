@@ -1,0 +1,698 @@
+// Port of three r188 OBJLoader (examples/jsm/loaders/OBJLoader.js). See LICENSE-three.
+// OBJ is text: v/vn/vt records, f faces, l lines, p points, o/g objects, usemtl materials.
+namespace three
+
+pub fn OBJLoader.new(manager: Option<LoadingManager> = .None) -> Loader { Loader.new(manager) }
+
+pub fn Loader.materials(l: Loader) -> Option<MaterialCreator> { addonLoaderState(l).materials }
+
+pub fn Loader.setMaterials(l: Loader, materials: Option<MaterialCreator>) -> Loader {
+    let table = addonLoaderTable()
+    addonEnsure(table, l.index)
+    table.edit { v => v[l.index.to_u64()].materials = materials }
+    l
+}
+
+priv struct ObjMaterialDef {
+    index: u64 = 0
+    name: str = ""
+    mtllib: str = ""
+    smooth: bool = true
+    groupStart: f64 = 0.0
+    groupEnd: f64 = -1.0
+    groupCount: f64 = -1.0
+    inherited: bool = false
+}
+
+priv struct ObjGeometry {
+    vertices: Vec<f64> = Vec.new()
+    normals: Vec<f64> = Vec.new()
+    colors: Vec<f64> = Vec.new()
+    uvs: Vec<f64> = Vec.new()
+    hasUVIndices: bool = false
+    kind: str = ""
+}
+
+priv struct ObjObject {
+    name: str = ""
+    fromDeclaration: bool = false
+    geometry: ObjGeometry = ObjGeometry {}
+    materials: Vec<ObjMaterialDef> = Vec.new()
+    smooth: bool = true
+}
+
+priv struct ObjState {
+    objects: Vec<ObjObject> = Vec.new()
+    object: ObjObject = ObjObject {}
+    vertices: Vec<f64> = Vec.new()
+    normals: Vec<f64> = Vec.new()
+    colors: Vec<f64> = Vec.new()
+    colorPresent: Vec<bool> = Vec.new()
+    uvs: Vec<f64> = Vec.new()
+    materialLibraries: Vec<str> = Vec.new()
+    materialsCache: Map<str, Material> = Map.new()
+}
+
+// ---- string helpers ----
+
+priv fn objReplaceAll(text: str, needle: str, with: str) -> str {
+    let out = ""
+    let n = text.len
+    let m = needle.len
+    if m == 0u64 { return text.clone() }
+    let i = 0u64
+    while i < n {
+        let found = false
+        if i + m <= n {
+            let ok = true
+            let j: u64 = 0
+            while j < m {
+                if std.text.byte(text, i + j) != std.text.byte(needle, j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            found = ok
+        }
+        if found {
+            out.push(with)
+            i += m
+        } else {
+            out.push(std.text.from_scalar(std.text.byte(text, i).to_u32()))
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn objLower(s: str) -> str {
+    let out = ""
+    for i: u64 in 0..s.len {
+        let b = std.text.byte(s, i)
+        let c = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push(std.text.from_scalar(c.to_u32()))
+    }
+    out
+}
+
+priv fn objTokenFloat(tokens: Vec<str>, i: u64) -> f64 {
+    if i < tokens.len() { return plyParseFloatPrefix(tokens[i]) }
+    std.f64.NAN
+}
+
+priv fn objSplitSlash(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len {
+        if std.text.byte(s, i) == 47u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[start..s.len].clone())
+    out
+}
+
+priv fn objPart(parts: Vec<str>, i: u64) -> str {
+    if i < parts.len() { return parts[i].clone() }
+    "".clone()
+}
+
+// parseInt(value) turned into a data index: len is the source array length.
+priv fn objParseIndex(value: str, len: f64) -> u64 {
+    let parsed = plyParseIntPrefix(value)
+    let index: i64 = if parsed == parsed { parsed.to_i64() } else { 0i64 }
+    let r = if index >= 0i64 { index - 1i64 } else { index + (len / 3.0).to_i64() }
+    (r * 3i64).to_u64()
+}
+
+priv fn objParseUVIndex(value: str, len: f64) -> u64 {
+    let parsed = plyParseIntPrefix(value)
+    let index: i64 = if parsed == parsed { parsed.to_i64() } else { 0i64 }
+    let r = if index >= 0i64 { index - 1i64 } else { index + (len / 2.0).to_i64() }
+    (r * 2i64).to_u64()
+}
+
+// ---- parser state methods ----
+
+priv fn objCurrentMaterial(state: ObjState) -> Option<ObjMaterialDef> {
+    let n = state.object.materials.len()
+    if n > 0u64 { return .Some(state.object.materials[n - 1u64].clone()) }
+    .None
+}
+
+priv fn objCloneMaterial(m: ObjMaterialDef, index: u64) -> ObjMaterialDef {
+    ObjMaterialDef { index: index, name: m.name.clone(), mtllib: m.mtllib.clone(), smooth: m.smooth }
+}
+
+priv fn objFinalizeObject(mut state: ObjState, end: bool) -> Option<ObjMaterialDef> {
+    let n = state.object.materials.len()
+    if n > 0u64 {
+        if state.object.materials[n - 1u64].groupEnd == -1.0 {
+            let verts = state.object.geometry.vertices.len().to_f64() / 3.0
+            let groupStart = state.object.materials[n - 1u64].groupStart
+            state.object.materials[n - 1u64].groupEnd = verts
+            state.object.materials[n - 1u64].groupCount = verts - groupStart
+            state.object.materials[n - 1u64].inherited = false
+        }
+    }
+    let updated: Option<ObjMaterialDef> = if n > 0u64 { .Some(state.object.materials[n - 1u64].clone()) } else { .None }
+    if end && state.object.materials.len() > 1u64 {
+        let i = state.object.materials.len()
+        while i > 0u64 {
+            i -= 1u64
+            if state.object.materials[i].groupCount <= 0.0 {
+                let _ = state.object.materials.remove(i) ?? ObjMaterialDef {}
+            }
+        }
+    }
+    if end && state.object.materials.len() == 0u64 {
+        let empty = ObjMaterialDef {}
+        empty.name = ""
+        empty.smooth = state.object.smooth
+        state.object.materials.push(empty)
+    }
+    updated
+}
+
+priv fn objStartMaterial(mut state: ObjState, name: str) {
+    let previousOpt = objFinalizeObject(mut state, false)
+    match previousOpt {
+        .Some(prev) => {
+            if prev.inherited || prev.groupCount <= 0.0 {
+                let idx = prev.index
+                if idx < state.object.materials.len() {
+                    let _ = state.object.materials.remove(idx) ?? ObjMaterialDef {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let mat = ObjMaterialDef {}
+    mat.index = state.object.materials.len()
+    mat.name = name.clone()
+    if state.materialLibraries.len() > 0u64 {
+        mat.mtllib = state.materialLibraries[state.materialLibraries.len() - 1u64].clone()
+    }
+    match previousOpt {
+        .Some(prev) => {
+            mat.smooth = prev.smooth
+            mat.groupStart = prev.groupEnd
+        }
+        .None => {
+            mat.smooth = state.object.smooth
+            mat.groupStart = 0.0
+        }
+    }
+    state.object.materials.push(mat)
+}
+
+priv fn objStartObject(mut state: ObjState, name: str, fromDeclaration: bool) {
+    if !state.object.fromDeclaration {
+        state.object.name = name.clone()
+        state.object.fromDeclaration = fromDeclaration
+        return
+    }
+    let prevMatOpt = objCurrentMaterial(state)
+    let _ = objFinalizeObject(mut state, true)
+    state.objects.push(state.object.clone())
+    let newObj = ObjObject { name: name.clone(), fromDeclaration: fromDeclaration }
+    match prevMatOpt {
+        .Some(pm) => {
+            if pm.name.len > 0u64 {
+                let declared = objCloneMaterial(pm, 0u64)
+                declared.inherited = true
+                newObj.materials.push(move declared)
+            }
+        }
+        .None => {}
+    }
+    state.object = newObj
+}
+
+// ---- geometry builders ----
+
+priv fn objAddVertex(mut state: ObjState, a: u64, b: u64, c: u64) {
+    let ax = state.vertices[a]
+    let ay = state.vertices[a + 1u64]
+    let az = state.vertices[a + 2u64]
+    let bx = state.vertices[b]
+    let by = state.vertices[b + 1u64]
+    let bz = state.vertices[b + 2u64]
+    let cx = state.vertices[c]
+    let cy = state.vertices[c + 1u64]
+    let cz = state.vertices[c + 2u64]
+    state.object.geometry.vertices.push(ax)
+    state.object.geometry.vertices.push(ay)
+    state.object.geometry.vertices.push(az)
+    state.object.geometry.vertices.push(bx)
+    state.object.geometry.vertices.push(by)
+    state.object.geometry.vertices.push(bz)
+    state.object.geometry.vertices.push(cx)
+    state.object.geometry.vertices.push(cy)
+    state.object.geometry.vertices.push(cz)
+}
+
+priv fn objAddVertexPoint(mut state: ObjState, a: u64) {
+    let x = state.vertices[a]
+    let y = state.vertices[a + 1u64]
+    let z = state.vertices[a + 2u64]
+    state.object.geometry.vertices.push(x)
+    state.object.geometry.vertices.push(y)
+    state.object.geometry.vertices.push(z)
+}
+
+priv fn objAddNormal(mut state: ObjState, a: u64, b: u64, c: u64) {
+    let ax = state.normals[a]
+    let ay = state.normals[a + 1u64]
+    let az = state.normals[a + 2u64]
+    let bx = state.normals[b]
+    let by = state.normals[b + 1u64]
+    let bz = state.normals[b + 2u64]
+    let cx = state.normals[c]
+    let cy = state.normals[c + 1u64]
+    let cz = state.normals[c + 2u64]
+    state.object.geometry.normals.push(ax)
+    state.object.geometry.normals.push(ay)
+    state.object.geometry.normals.push(az)
+    state.object.geometry.normals.push(bx)
+    state.object.geometry.normals.push(by)
+    state.object.geometry.normals.push(bz)
+    state.object.geometry.normals.push(cx)
+    state.object.geometry.normals.push(cy)
+    state.object.geometry.normals.push(cz)
+}
+
+priv fn objAddFaceNormal(mut state: ObjState, a: u64, b: u64, c: u64) {
+    let vAx = state.vertices[a]
+    let vAy = state.vertices[a + 1u64]
+    let vAz = state.vertices[a + 2u64]
+    let vBx = state.vertices[b]
+    let vBy = state.vertices[b + 1u64]
+    let vBz = state.vertices[b + 2u64]
+    let vCx = state.vertices[c]
+    let vCy = state.vertices[c + 1u64]
+    let vCz = state.vertices[c + 2u64]
+    let cbx = vCx - vBx
+    let cby = vCy - vBy
+    let cbz = vCz - vBz
+    let abx = vAx - vBx
+    let aby = vAy - vBy
+    let abz = vAz - vBz
+    let nx = cby * abz - cbz * aby
+    let ny = cbz * abx - cbx * abz
+    let nz = cbx * aby - cby * abx
+    let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    let d = if len == 0.0 || len != len { 1.0 } else { len }
+    let ux = nx / d
+    let uy = ny / d
+    let uz = nz / d
+    state.object.geometry.normals.push(ux)
+    state.object.geometry.normals.push(uy)
+    state.object.geometry.normals.push(uz)
+    state.object.geometry.normals.push(ux)
+    state.object.geometry.normals.push(uy)
+    state.object.geometry.normals.push(uz)
+    state.object.geometry.normals.push(ux)
+    state.object.geometry.normals.push(uy)
+    state.object.geometry.normals.push(uz)
+}
+
+priv fn objAddColor(mut state: ObjState, a: u64) {
+    if a < state.colorPresent.len() && state.colorPresent[a] {
+        let r = state.colors[a]
+        let g = state.colors[a + 1u64]
+        let b = state.colors[a + 2u64]
+        state.object.geometry.colors.push(r)
+        state.object.geometry.colors.push(g)
+        state.object.geometry.colors.push(b)
+    }
+}
+
+priv fn objAddUV(mut state: ObjState, a: u64, b: u64, c: u64) {
+    let a0 = state.uvs[a]
+    let a1 = state.uvs[a + 1u64]
+    let b0 = state.uvs[b]
+    let b1 = state.uvs[b + 1u64]
+    let c0 = state.uvs[c]
+    let c1 = state.uvs[c + 1u64]
+    state.object.geometry.uvs.push(a0)
+    state.object.geometry.uvs.push(a1)
+    state.object.geometry.uvs.push(b0)
+    state.object.geometry.uvs.push(b1)
+    state.object.geometry.uvs.push(c0)
+    state.object.geometry.uvs.push(c1)
+}
+
+priv fn objAddDefaultUV(mut state: ObjState) {
+    state.object.geometry.uvs.push(0.0)
+    state.object.geometry.uvs.push(0.0)
+    state.object.geometry.uvs.push(0.0)
+    state.object.geometry.uvs.push(0.0)
+    state.object.geometry.uvs.push(0.0)
+    state.object.geometry.uvs.push(0.0)
+}
+
+priv fn objAddUVLine(mut state: ObjState, a: u64) {
+    let x = state.uvs[a]
+    let y = state.uvs[a + 1u64]
+    state.object.geometry.uvs.push(x)
+    state.object.geometry.uvs.push(y)
+}
+
+priv fn objAddFace(mut state: ObjState, a: str, b: str, c: str, ua: str, ub: str, uc: str, na: str, nb: str, nc: str) {
+    let vLen = state.vertices.len().to_f64()
+    let ia = objParseIndex(a, vLen)
+    let ib = objParseIndex(b, vLen)
+    let ic = objParseIndex(c, vLen)
+    objAddVertex(mut state, ia, ib, ic)
+    objAddColor(mut state, ia)
+    objAddColor(mut state, ib)
+    objAddColor(mut state, ic)
+
+    if na.len > 0u64 {
+        let nLen = state.normals.len().to_f64()
+        let nia = objParseIndex(na, nLen)
+        let nib = objParseIndex(nb, nLen)
+        let nic = objParseIndex(nc, nLen)
+        objAddNormal(mut state, nia, nib, nic)
+    } else {
+        objAddFaceNormal(mut state, ia, ib, ic)
+    }
+
+    if ua.len > 0u64 {
+        let uvLen = state.uvs.len().to_f64()
+        let uia = objParseUVIndex(ua, uvLen)
+        let uib = objParseUVIndex(ub, uvLen)
+        let uic = objParseUVIndex(uc, uvLen)
+        objAddUV(mut state, uia, uib, uic)
+        state.object.geometry.hasUVIndices = true
+    } else {
+        objAddDefaultUV(mut state)
+    }
+}
+
+priv fn objAddPointGeometry(mut state: ObjState, vertices: Vec<str>) {
+    state.object.geometry.kind = "Points".clone()
+    let vLen = state.vertices.len().to_f64()
+    for vi: u64 in 0..vertices.len() {
+        let index = objParseIndex(vertices[vi], vLen)
+        objAddVertexPoint(mut state, index)
+        objAddColor(mut state, index)
+    }
+}
+
+priv fn objAddLineGeometry(mut state: ObjState, vertices: Vec<str>, uvs: Vec<str>) {
+    state.object.geometry.kind = "Line".clone()
+    let vLen = state.vertices.len().to_f64()
+    let uvLen = state.uvs.len().to_f64()
+    if vertices.len() >= 1u64 {
+        let l = vertices.len() - 1u64
+        for vi: u64 in 0..l {
+            objAddVertexPoint(mut state, objParseIndex(vertices[vi], vLen))
+            objAddVertexPoint(mut state, objParseIndex(vertices[vi + 1u64], vLen))
+        }
+    }
+    if uvs.len() >= 1u64 {
+        let l = uvs.len() - 1u64
+        for uvi: u64 in 0..l {
+            objAddUVLine(mut state, objParseUVIndex(uvs[uvi], uvLen))
+            objAddUVLine(mut state, objParseUVIndex(uvs[uvi + 1u64], uvLen))
+        }
+    }
+}
+
+// ---- mesh building ----
+
+priv fn objF32(vals: Vec<f64>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(vals.len())
+    for x in vals { out.push(x.to_f32()) }
+    out
+}
+
+priv fn objBuildMaterial(mut state: ObjState, creatorOpt: Option<MaterialCreator>, sm: ObjMaterialDef, isLine: bool, isPoints: bool, hasVertexColors: bool) -> Material {
+    let hash = sm.name.clone()
+    hash.push("_")
+    hash.push(if sm.smooth { "true" } else { "false" })
+    hash.push("_")
+    hash.push(if hasVertexColors { "true" } else { "false" })
+    let cached = state.materialsCache.get_cloned_str(hash.clone())
+    let materialOpt: Option<Material> = cached
+    match creatorOpt {
+        .Some(creator) => {
+            let createdOpt = MaterialCreator.create(creator, sm.name.clone())
+            match createdOpt {
+                .Some(mat) => {
+                    if isLine && mat.type() != "LineBasicMaterial" {
+                        let lineMat = LineBasicMaterial.new()
+                        let _ = lineMat.copyFrom(mat)
+                        lineMat.color().put(mat.color().get())
+                        materialOpt = .Some(lineMat)
+                    } else if isPoints && mat.type() != "PointsMaterial" {
+                        let pointsMat = PointsMaterial.new(.{ size: .Some(10.0), sizeAttenuation: .Some(false) })
+                        let _ = pointsMat.copyFrom(mat)
+                        pointsMat.color().put(mat.color().get())
+                        pointsMat.setMap(mat.map())
+                        materialOpt = .Some(pointsMat)
+                    } else {
+                        materialOpt = .Some(mat)
+                    }
+                }
+                .None => {
+                    materialOpt = .None
+                }
+            }
+        }
+        .None => {}
+    }
+    match materialOpt {
+        .Some(mat) => mat,
+        .None => {
+            let created = if isLine {
+                LineBasicMaterial.new()
+            } else if isPoints {
+                PointsMaterial.new(.{ size: .Some(1.0), sizeAttenuation: .Some(false) })
+            } else {
+                MeshPhongMaterial.new()
+            }
+            created.setName(sm.name.clone())
+            created.setFlatShading(!sm.smooth)
+            created.setVertexColors(hasVertexColors)
+            state.materialsCache.insert(hash.clone(), created)
+            created
+        }
+    }
+}
+
+// ---- parse ----
+
+pub fn OBJLoader.parse(l: Loader, data: str) -> Object3D {
+    let state = ObjState {}
+    let creatorOpt = addonLoaderState(l).materials
+
+    let text0 = if plyIndexOf(data, "\r\n", 0u64) >= 0i64 { objReplaceAll(data, "\r\n", "\n") } else { data.clone() }
+    let text = if plyIndexOf(text0, "\\\n", 0u64) >= 0i64 { objReplaceAll(text0, "\\\n", "") } else { text0 }
+
+    let n = text.len
+    let pos = 0u64
+    while pos <= n {
+        let end = pos
+        while end < n && std.text.byte(text, end) != 10u8 { end += 1u64 }
+        let (ta, tb) = plyTrimBounds(text, pos, end)
+        if ta < tb {
+            let line = text[ta..tb].clone()
+            let first = std.text.byte(line, 0u64)
+            if first != 35u8 {
+                if first == 118u8 {
+                    // v / vn / vt
+                    let tokens = plyTokenize(line, 0u64, line.len)
+                    if tokens.len() > 0u64 {
+                        let kind = tokens[0].clone()
+                        if kind == "v" {
+                            let x = objTokenFloat(tokens.clone(), 1u64)
+                            let y = objTokenFloat(tokens.clone(), 2u64)
+                            let z = objTokenFloat(tokens.clone(), 3u64)
+                            state.vertices.push(x)
+                            state.vertices.push(y)
+                            state.vertices.push(z)
+                            if tokens.len() >= 7u64 {
+                                let r = objTokenFloat(tokens.clone(), 4u64)
+                                let g = objTokenFloat(tokens.clone(), 5u64)
+                                let b = objTokenFloat(tokens.clone(), 6u64)
+                                let c = Color.new()
+                                let _ = c.setRGB(r, g, b, SRGBColorSpace)
+                                state.colors.push(c.r)
+                                state.colors.push(c.g)
+                                state.colors.push(c.b)
+                                state.colorPresent.push(true)
+                                state.colorPresent.push(true)
+                                state.colorPresent.push(true)
+                            } else {
+                                state.colors.push(std.f64.NAN)
+                                state.colors.push(std.f64.NAN)
+                                state.colors.push(std.f64.NAN)
+                                state.colorPresent.push(false)
+                                state.colorPresent.push(false)
+                                state.colorPresent.push(false)
+                            }
+                        } else if kind == "vn" {
+                            state.normals.push(objTokenFloat(tokens.clone(), 1u64))
+                            state.normals.push(objTokenFloat(tokens.clone(), 2u64))
+                            state.normals.push(objTokenFloat(tokens.clone(), 3u64))
+                        } else if kind == "vt" {
+                            state.uvs.push(objTokenFloat(tokens.clone(), 1u64))
+                            state.uvs.push(objTokenFloat(tokens.clone(), 2u64))
+                        }
+                    }
+                } else if first == 102u8 {
+                    // f
+                    let (fa, fb) = plyTrimBounds(line, 1u64, line.len)
+                    let vertexData = if fa < fb { plyTokenize(line, fa, fb) } else { Vec.new() }
+                    let faceVertices: Vec<Vec<str>> = Vec.new()
+                    for vertex in vertexData {
+                        if vertex.len > 0u64 { faceVertices.push(objSplitSlash(vertex)) }
+                    }
+                    let jl = if faceVertices.len() > 0u64 { faceVertices.len() - 1u64 } else { 0u64 }
+                    if jl > 1u64 {
+                        let v1 = faceVertices[0].clone()
+                        let j = 1u64
+                        while j < jl {
+                            let v2 = faceVertices[j].clone()
+                            let v3 = faceVertices[j + 1u64].clone()
+                            objAddFace(mut state, objPart(v1.clone(), 0u64), objPart(v2.clone(), 0u64), objPart(v3.clone(), 0u64), objPart(v1.clone(), 1u64), objPart(v2.clone(), 1u64), objPart(v3.clone(), 1u64), objPart(v1.clone(), 2u64), objPart(v2.clone(), 2u64), objPart(v3.clone(), 2u64))
+                            j += 1u64
+                        }
+                    }
+                } else if first == 108u8 {
+                    // l
+                    let (la, lb) = plyTrimBounds(line, 1u64, line.len)
+                    let lineParts = if la < lb { plyTokenize(line, la, lb) } else { Vec.new() }
+                    let lineVertices: Vec<str> = Vec.new()
+                    let lineUVs: Vec<str> = Vec.new()
+                    if plyIndexOf(line, "/", 0u64) < 0i64 {
+                        for part in lineParts { lineVertices.push(part.clone()) }
+                    } else {
+                        for part in lineParts {
+                            let parts = objSplitSlash(part)
+                            let p0 = objPart(parts.clone(), 0u64)
+                            if p0.len > 0u64 { lineVertices.push(p0) }
+                            let p1 = objPart(parts, 1u64)
+                            if p1.len > 0u64 { lineUVs.push(p1) }
+                        }
+                    }
+                    objAddLineGeometry(mut state, lineVertices, lineUVs)
+                } else if first == 112u8 {
+                    // p
+                    let (pa, pb) = plyTrimBounds(line, 1u64, line.len)
+                    let pointData = if pa < pb { plyTokenize(line, pa, pb) } else { Vec.new() }
+                    objAddPointGeometry(mut state, pointData)
+                } else if first == 111u8 || first == 103u8 {
+                    // o / g
+                    let (na, nb) = plyTrimBounds(line, 1u64, line.len)
+                    let name = if na < nb { line[na..nb].clone() } else { "" }
+                    objStartObject(mut state, name, true)
+                } else if line.starts_with("usemtl ") {
+                    let (ma, mb) = plyTrimBounds(line, 7u64, line.len)
+                    let name = if ma < mb { line[ma..mb].clone() } else { "" }
+                    objStartMaterial(mut state, name)
+                } else if line.starts_with("mtllib ") {
+                    let (ma, mb) = plyTrimBounds(line, 7u64, line.len)
+                    if ma < mb { state.materialLibraries.push(line[ma..mb].clone()) }
+                } else if line.starts_with("usemap ") {
+                    // ignored: textures come from MTL files
+                } else if first == 115u8 {
+                    // s
+                    let idx = plyIndexOf(line, " ", 0u64)
+                    let smoothVal = true
+                    if idx >= 0i64 {
+                        let startTok = idx.to_u64() + 1u64
+                        let endTok = startTok
+                        while endTok < line.len && std.text.byte(line, endTok) != 32u8 { endTok += 1u64 }
+                        let (va, vb) = plyTrimBounds(line, startTok, endTok)
+                        let value = objLower(line[va..vb])
+                        if value == "0" || value == "off" { smoothVal = false }
+                    }
+                    state.object.smooth = smoothVal
+                    let matCount = state.object.materials.len()
+                    if matCount > 0u64 { state.object.materials[matCount - 1u64].smooth = smoothVal }
+                } else if line.len == 1u64 && first == 0u8 {
+                    // null terminated file
+                }
+            }
+        }
+        if end >= n { break }
+        pos = end + 1u64
+    }
+
+    let _ = objFinalizeObject(mut state, true)
+    state.objects.push(state.object.clone())
+
+    let container = Group.new()
+    // r188 also sets container.materialLibraries; an Object3D has no field for it in Blood.
+    let objects = state.objects
+    let hasPrimitives = !(objects.len() == 1u64 && objects[0].geometry.vertices.len() == 0u64)
+
+    if hasPrimitives {
+        for oi: u64 in 0..objects.len() {
+            let object = objects[oi].clone()
+            let geometry = object.geometry
+            if geometry.vertices.len() == 0u64 { continue }
+            let isLine = geometry.kind == "Line"
+            let isPoints = geometry.kind == "Points"
+            let hasVertexColors = geometry.colors.len() > 0u64
+
+            let bg = BufferGeometry.new()
+            let _ = bg.setAttribute("position", Float32BufferAttribute.new(objF32(geometry.vertices.clone()), 3.0, false))
+            if geometry.normals.len() > 0u64 {
+                let _ = bg.setAttribute("normal", Float32BufferAttribute.new(objF32(geometry.normals.clone()), 3.0, false))
+            }
+            if geometry.colors.len() > 0u64 {
+                let _ = bg.setAttribute("color", Float32BufferAttribute.new(objF32(geometry.colors.clone()), 3.0, false))
+            }
+            if geometry.hasUVIndices {
+                let _ = bg.setAttribute("uv", Float32BufferAttribute.new(objF32(geometry.uvs.clone()), 2.0, false))
+            }
+
+            let createdMaterials: Vec<Material> = Vec.new()
+            for mi: u64 in 0..object.materials.len() {
+                let sm = object.materials[mi].clone()
+                let mat = objBuildMaterial(mut state, creatorOpt, sm, isLine, isPoints, hasVertexColors)
+                createdMaterials.push(mat)
+            }
+
+            if createdMaterials.len() > 1u64 {
+                for mi: u64 in 0..object.materials.len() {
+                    bg.addGroup(object.materials[mi].groupStart, object.materials[mi].groupCount, mi.to_f64())
+                }
+            }
+            if createdMaterials.len() == 0u64 { continue }
+            let chosen = if createdMaterials.len() > 1u64 { Material.list(createdMaterials.clone()) } else { createdMaterials[0] }
+            let material: Option<Material> = .Some(chosen)
+            let mesh = if isLine {
+                LineSegments.new(bg, material)
+            } else if isPoints {
+                Points.new(bg, material)
+            } else {
+                Mesh.new(bg, material)
+            }
+            mesh.setName(object.name.clone())
+            let _ = container.add(mesh)
+        }
+    } else {
+        if state.vertices.len() > 0u64 {
+            let material = PointsMaterial.new(.{ size: .Some(1.0), sizeAttenuation: .Some(false) })
+            let bg = BufferGeometry.new()
+            let _ = bg.setAttribute("position", Float32BufferAttribute.new(objF32(state.vertices.clone()), 3.0, false))
+            if state.colorPresent.len() > 0u64 && state.colorPresent[0] {
+                let _ = bg.setAttribute("color", Float32BufferAttribute.new(objF32(state.colors.clone()), 3.0, false))
+                material.setVertexColors(true)
+            }
+            let points = Points.new(bg, .Some(material))
+            let _ = container.add(points)
+        }
+    }
+    container
+}

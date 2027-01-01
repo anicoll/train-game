@@ -1,0 +1,198 @@
+// Writes the Blood side of webgpu.h: the structs with their default values, the numbers of the enums and flags with a
+// reader for the WebGPU names, and the functions. The host in host/blood/ uses them.
+//   bind <webgpu.h>
+// The rules follow the regular form of that header. A type that they do not know stops the program.
+namespace bind
+
+struct Field { name: str, value: str }
+
+struct Header { structs: Set<str>, enums: Set<str>, flags: Set<str> }
+
+// The text between two markers, or nothing.
+priv fn between(line: str, from: str, to: str) -> str {
+    let start = std.text.find(line, from) ?? return ""
+    let end = std.text.find_from(line, to, start + from.len()) ?? return ""
+    line[start + from.len()..end].trim()
+}
+priv fn after(text: str, at: u64) -> str { text[at..].clone() }
+priv fn lower(byte: u8) -> u8 { if byte >= 65 && byte <= 90 { byte + 32 } else { byte } }
+priv fn lowerFirst(name: str) -> str {
+    let out: str = ""
+    for i: u64 in 0..name.len() { out.push_byte(if i == 0 { lower(name.byte(i)) } else { name.byte(i) }) }
+    out
+}
+// The WebGPU name without its dashes: "2d-array" and "2DArray" both give "2darray".
+priv fn fold(name: str) -> str {
+    let out: str = ""
+    for i: u64 in 0..name.len() {
+        let byte = name.byte(i)
+        if byte != 45 && byte != 95 { out.push_byte(lower(byte)) }
+    }
+    out
+}
+// Words that Blood keeps for itself.
+priv fn safe(name: str) -> str {
+    if name == "type" { return "kind" }
+    if name == "view" { return "target" }
+    name.clone()
+}
+priv fn member(name: str) -> str {
+    let first = name.byte(0)
+    if first >= 48 && first <= 57 { "D$name" } else { name.clone() }
+}
+
+// The Blood type of a C type.
+priv fn typeOf(h: Header, text: str) -> str {
+    let c = text.replace("WGPU_NULLABLE", "").replace("struct ", "").replace("const", "").trim()
+    if c.contains("*") { return "u64" }
+    if c == "uint32_t" || c == "WGPUBool" { return "u32" }
+    if c == "int32_t" { return "i32" }
+    if c == "uint16_t" { return "u16" }
+    if c == "uint64_t" || c == "size_t" { return "u64" }
+    if c == "float" { return "f32" }
+    if c == "double" { return "f64" }
+    if h.enums.contains(c) { return "u32" }
+    if h.flags.contains(c) { return "u64" }
+    if h.structs.contains(c) { return after(c, 4) }
+    // An object or a function pointer.
+    assert c.starts_with("WGPU")
+    "u64"
+}
+
+// The Blood form of a value of an INIT macro.
+priv fn valueOf(h: Header, kind: str, value: str) -> str {
+    if h.structs.contains("WGPU$kind") { return "$kind {}" }
+    if value == "WGPU_TRUE" { return "1" }
+    if value == "WGPU_FALSE" { return "0" }
+    if value == "WGPU_DEPTH_CLEAR_VALUE_UNDEFINED" { return "std.f32.NAN" }
+    if value == "WGPU_LIMIT_U64_UNDEFINED" || value == "WGPU_WHOLE_SIZE" || value == "WGPU_STRLEN" { return "0xffffffffffffffff" }
+    if value.starts_with("WGPU_") && value.ends_with("_UNDEFINED") { return "0xffffffff" }
+    if value.starts_with("WGPU") {
+        let at = std.text.find(value, "_") ?? 0
+        return "${value[4..at]}.${member(after(value, at + 1))}"
+    }
+    if kind == "f32" || kind == "f64" { return if value.contains(".") { (if value.ends_with(".") { "${value}0" } else { value.replace(".f", ".0") }) } else { "$value.0" } }
+    let first = value.byte(0)
+    if first >= 48 && first <= 57 { value.clone() } else { "0" }
+}
+
+priv fn numbers(h: Header, lines: Vec<str>, mut out: str) {
+    let names: Vec<str> = []
+    let lists: Vec<Vec<Field>> = []
+    let inside: str = ""
+    for line in lines {
+        if line.starts_with("typedef enum WGPU") { inside = between(line, "enum ", " {") }
+        if line.starts_with("}") { inside = "" }
+        let entry = line.trim()
+        let kind: str = ""
+        if inside != "" && entry.starts_with("${inside}_") { kind = inside.clone() }
+        if line.starts_with("static const WGPU") { kind = between(line, "const ", " ") }
+        if kind == "" || entry.contains("Force32") { continue }
+        let name = between(entry, "${kind}_", " = ")
+        let value = after(entry, (std.text.find(entry, " = ") ?? 0) + 3).replace(",", "").replace(";", "").trim()
+        if names.len() == 0 || names[names.len() - 1] != kind {
+            names.push(kind)
+            lists.push([])
+        }
+        lists[lists.len() - 1].push(Field { name, value })
+    }
+    for i: u64 in 0..names.len() {
+        let short = after(names[i], 4)
+        let word = if h.flags.contains(names[i]) { "u64" } else { "u32" }
+        out.push("pub struct $short {}\n")
+        for one in lists[i] { out.push("pub const $short.${member(one.name)}: $word = ${one.value}\n") }
+        if word == "u32" {
+            // 0 is an unknown name.
+            out.push("pub fn $short.parse(name: str) -> u32 {\n")
+            for one in lists[i] { out.push("    if name == \"${fold(one.name)}\" { return ${one.value} }\n") }
+            out.push("    0\n}\n")
+        }
+        out.push("\n")
+    }
+}
+
+// Each field has its default value from the INIT macro.
+priv fn structs(h: Header, lines: Vec<str>, mut out: str) {
+    let defaults: Map<str, str> = Map.new()
+    let inside: str = ""
+    for line in lines {
+        if line.contains("_INIT _wgpu_MAKE_INIT_STRUCT(") { inside = between(line, "STRUCT(", ",") }
+        if inside != "" && line.starts_with("    /*.") {
+            defaults.insert("$inside.${between(line, "/*.", "=*/")}", between(line, "=*/", " _wgpu_COMMA"))
+        }
+        if line.starts_with("})") { inside = "" }
+    }
+    let zeros: Map<str, str> = Map.new()
+    for line in lines {
+        if line.starts_with("typedef struct WGPU") && line.ends_with("{") {
+            inside = between(line, "struct ", " {")
+            out.push("@repr(C) @derive(Copy) pub struct ${after(inside, 4)} {\n")
+            continue
+        }
+        if inside == "" { continue }
+        if line.starts_with("}") {
+            out.push("}\n\n")
+            inside = ""
+            continue
+        }
+        let entry = line.trim()
+        if !entry.ends_with(";") || entry.starts_with("*") { continue }
+        let body = entry.replace(";", "")
+        let words = body.split(" ")
+        let name = words[words.len() - 1].clone()
+        let kind = typeOf(h, body[..body.len() - name.len()].clone())
+        let found = defaults.lookup("$inside.$name") ?? "0"
+        // The nested structs of a bind group layout entry start at 0, which is "not used", and not at their own defaults.
+        let value = if found == "_wgpu_STRUCT_ZERO_INIT" { "$kind { ${zeros.lookup(kind) ?? ""} }" } else { valueOf(h, kind, if found == "" { "0" } else { found }) }
+        out.push("    pub ${safe(name)}: $kind = $value\n")
+        if value.ends_with(".Undefined") {
+            let zero = zeros.lookup(after(inside, 4)) ?? ""
+            zeros.insert(after(inside, 4), if zero == "" { "${safe(name)}: 0" } else { "$zero, ${safe(name)}: 0" })
+        }
+    }
+}
+
+// A const struct pointer that cannot be NULL is a read, an output struct is mut, and a struct by value moves. All other
+// pointers and handles are addresses.
+priv fn functions(h: Header, lines: Vec<str>, mut out: str) {
+    out.push("extern service Gpu {\n")
+    for line in lines {
+        if !line.starts_with("WGPU_EXPORT ") { continue }
+        let symbol = "wgpu${between(line, " wgpu", "(")}"
+        let result = between(line, "WGPU_EXPORT ", " wgpu")
+        let list: str = ""
+        for argument in between(line, "(", ") WGPU_FUNCTION").split(",") {
+            let one = argument.trim()
+            if one == "void" || one == "" { continue }
+            let words = one.split(" ")
+            let name = words[words.len() - 1].clone()
+            let form = one[..one.len() - name.len()].trim()
+            let plain = form.replace(" const *", "").replace(" *", "").trim()
+            if list != "" { list.push(", ") }
+            if h.structs.contains(plain) && !form.contains("WGPU_NULLABLE") {
+                let how = if form.contains("const *") { "" } else { if form.contains("*") { "mut " } else { "move " } }
+                list.push("$how${safe(name)}: ${after(plain, 4)}")
+            } else { list.push("${safe(name)}: ${typeOf(h, form)}") }
+        }
+        let back = if result == "void" { "" } else { " -> ${typeOf(h, result)}" }
+        out.push("    fn ${lowerFirst(after(symbol, 4))}($list)$back = \"$symbol\"\n")
+    }
+    out.push("}\n")
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text(std.os.args()[0])?.lines()
+        let h = Header { structs: Set.new(), enums: Set.new(), flags: Set.new() }
+        for line in lines {
+            if line.starts_with("typedef struct WGPU") && line.ends_with("{") { h.structs.insert(between(line, "struct ", " {")) }
+            if line.starts_with("typedef enum WGPU") { h.enums.insert(between(line, "enum ", " {")) }
+            if line.starts_with("typedef WGPUFlags ") { h.flags.insert(between(line, "WGPUFlags ", ";")) }
+        }
+        let out: str = "// Made from webgpu.h by tools/native/bind. Do not edit.\nnamespace wgpu\n\n"
+        numbers(h, lines, mut out)
+        structs(h, lines, mut out)
+        functions(h, lines, mut out)
+        std.sys.Stdio.write_out(out)?
+    }
+}

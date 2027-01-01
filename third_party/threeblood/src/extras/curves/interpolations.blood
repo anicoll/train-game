@@ -1,0 +1,20 @@
+// Helpers from three r188 extras/core/Interpolations.js, used by the curve classes. See LICENSE-three.
+namespace three
+
+pub fn CatmullRom(t: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
+    let v0 = (p2 - p0) * 0.5
+    let v1 = (p3 - p1) * 0.5
+    let t2 = t * t
+    let t3 = t * t2
+    (2.0 * p1 - 2.0 * p2 + v0 + v1) * t3 + (-3.0 * p1 + 3.0 * p2 - 2.0 * v0 - v1) * t2 + v0 * t + p1
+}
+
+pub fn QuadraticBezier(t: f64, p0: f64, p1: f64, p2: f64) -> f64 {
+    let k = 1.0 - t
+    (k * k * p0) + (2.0 * (1.0 - t) * t * p1) + (t * t * p2)
+}
+
+pub fn CubicBezier(t: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
+    let k = 1.0 - t
+    (k * k * k * p0) + (3.0 * k * k * t * p1) + (3.0 * (1.0 - t) * t * t * p2) + (t * t * t * p3)
+}

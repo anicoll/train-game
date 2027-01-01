@@ -1,0 +1,179 @@
+// Port of three r188 Path. See LICENSE-three.
+// Path is a 2D view over the shared Curve cell: its sampling methods return Vector2 and
+// Path.setFromPoints accepts Vector2 samples directly.
+namespace three
+
+@derive(Copy, Eq) pub struct Path { priv curve: Curve }
+
+impl CurveSource for Path { fn curveOf(p: Path) -> Curve { p.curve } }
+
+pub fn Path.new(points: Option<[Vector2]> = .None) -> Path {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "Path"
+        d.kind = CURVE_KIND_PATH
+        d.currentPoint = Vector2 {}
+    }}
+    let p = Path { curve: c }
+    if points is .Some(list) {
+        if list.len() > 0 {
+            let _ = Path.setFromPoints(p, list)
+        }
+    }
+    p
+}
+
+pub fn Path.copyFrom(p: Path, source: Path) -> Path { let _ = p.curve.copyFrom(source.curve); p }
+pub fn Path.duplicate(p: Path) -> Path { Path { curve: p.curve.duplicate() } }
+pub fn Path.dispose(p: Path) { p.curve.dispose() }
+pub fn Path.type(p: Path) -> str { Curve.type(p.curve) }
+pub fn Path.setType(p: Path, value: str) { Curve.setType(p.curve, value) }
+pub fn Path.arcLengthDivisions(p: Path) -> f64 { Curve.arcLengthDivisions(p.curve) }
+pub fn Path.setArcLengthDivisions(p: Path, value: f64) { Curve.setArcLengthDivisions(p.curve, value) }
+pub fn Path.needsUpdate(p: Path) -> bool { Curve.needsUpdate(p.curve) }
+pub fn Path.setNeedsUpdate(p: Path, value: bool) { Curve.setNeedsUpdate(p.curve, value) }
+pub fn Path.autoClose(p: Path) -> bool { Curve.autoClose(p.curve) }
+pub fn Path.setAutoClose(p: Path, value: bool) { Curve.setAutoClose(p.curve, value) }
+pub fn Path.currentPoint(p: Path) -> Vector2 { Curve.currentPoint(p.curve) }
+pub fn Path.setCurrentPoint(p: Path, value: Vector2) { Curve.setCurrentPoint(p.curve, value) }
+pub fn Path.curves(p: Path) -> CurveList { Curve.curves(p.curve) }
+
+pub fn Path.getPoint(p: Path, t: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 {
+    let v = Curve.getPoint(p.curve, t, Vector3.new(optionalTarget.x, optionalTarget.y, 0.0))
+    Vector2.new(v.x, v.y)
+}
+
+pub fn Path.getPointAt(p: Path, u: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 {
+    let v = Curve.getPointAt(p.curve, u, Vector3.new(optionalTarget.x, optionalTarget.y, 0.0))
+    Vector2.new(v.x, v.y)
+}
+
+pub fn Path.getPoints(p: Path, divisions: f64 = -1.0) -> Vec<Vector2> {
+    let pts = Curve.getPoints(p.curve, divisions)
+    let out: Vec<Vector2> = Vec.new()
+    for q in pts { out.push(Vector2.new(q.x, q.y)) }
+    out
+}
+
+pub fn Path.getSpacedPoints(p: Path, divisions: f64 = -1.0) -> Vec<Vector2> {
+    let pts = Curve.getSpacedPoints(p.curve, divisions)
+    let out: Vec<Vector2> = Vec.new()
+    for q in pts { out.push(Vector2.new(q.x, q.y)) }
+    out
+}
+
+pub fn Path.getLength(p: Path) -> f64 { Curve.getLength(p.curve) }
+pub fn Path.getLengths(p: Path, divisions: f64 = -1.0) -> Vec<f64> { Curve.getLengths(p.curve, divisions) }
+pub fn Path.updateArcLengths(p: Path) { Curve.updateArcLengths(p.curve) }
+pub fn Path.getUtoTmapping(p: Path, u: f64, distance: f64 = std.f64.NAN) -> f64 { Curve.getUtoTmapping(p.curve, u, distance) }
+
+pub fn Path.getTangent(p: Path, t: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 {
+    let v = Curve.getTangent(p.curve, t, Vector3.new(optionalTarget.x, optionalTarget.y, 0.0))
+    Vector2.new(v.x, v.y)
+}
+
+pub fn Path.getTangentAt(p: Path, u: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 {
+    let v = Curve.getTangentAt(p.curve, u, Vector3.new(optionalTarget.x, optionalTarget.y, 0.0))
+    Vector2.new(v.x, v.y)
+}
+
+pub fn Path.computeFrenetFrames(p: Path, segments: f64, closed: bool = false) -> FrenetFrames {
+    Curve.computeFrenetFrames(p.curve, segments, closed)
+}
+
+pub fn Path.add<T: CurveSource>(p: Path, curve: T) {
+    CurvePath.add(p.curve, curve)
+}
+
+pub fn Path.closePath(p: Path) -> Path {
+    let _ = Curve.closePath(p.curve)
+    p
+}
+
+pub fn Path.getCurveLengths(p: Path) -> Vec<f64> { CurvePath.getCurveLengths(p.curve) }
+
+pub fn Path.setFromPoints(p: Path, points: [Vector2]) -> Path {
+    if points.len() == 0 { return p }
+    let _ = Path.moveTo(p, points[0].x, points[0].y)
+    let i: u64 = 1
+    while i < points.len() {
+        let _ = Path.lineTo(p, points[i].x, points[i].y)
+        i += 1
+    }
+    p
+}
+
+pub fn Path.moveTo(p: Path, x: f64, y: f64) -> Path {
+    editCurve(p.curve) { mut d => { d.currentPoint.set(x, y) } }
+    p
+}
+
+pub fn Path.lineTo(p: Path, x: f64, y: f64) -> Path {
+    let cp = Path.currentPoint(p)
+    let curve = LineCurve.new(cp, Vector2.new(x, y))
+    appendMade(p.curve, curve)
+    editCurve(p.curve) { mut d => { d.currentPoint.set(x, y) } }
+    p
+}
+
+pub fn Path.quadraticCurveTo(p: Path, aCPx: f64, aCPy: f64, aX: f64, aY: f64) -> Path {
+    let cp = Path.currentPoint(p)
+    let curve = QuadraticBezierCurve.new(cp, Vector2.new(aCPx, aCPy), Vector2.new(aX, aY))
+    appendMade(p.curve, curve)
+    editCurve(p.curve) { mut d => { d.currentPoint.set(aX, aY) } }
+    p
+}
+
+pub fn Path.bezierCurveTo(p: Path, aCP1x: f64, aCP1y: f64, aCP2x: f64, aCP2y: f64, aX: f64, aY: f64) -> Path {
+    let cp = Path.currentPoint(p)
+    let curve = CubicBezierCurve.new(cp, Vector2.new(aCP1x, aCP1y), Vector2.new(aCP2x, aCP2y), Vector2.new(aX, aY))
+    appendMade(p.curve, curve)
+    editCurve(p.curve) { mut d => { d.currentPoint.set(aX, aY) } }
+    p
+}
+
+pub fn Path.splineThru(p: Path, pts: [Vector2]) -> Path {
+    let npts: Vec<Vector2> = Vec.new()
+    npts.push(Path.currentPoint(p))
+    for pt in pts { npts.push(pt) }
+    let curve = SplineCurve.new(.Some(npts.view_linear()))
+    appendMade(p.curve, curve)
+    if pts.len() > 0 {
+        let last = pts[pts.len() - 1]
+        editCurve(p.curve) { mut d => { d.currentPoint = last } }
+    }
+    p
+}
+
+pub fn Path.arc(p: Path, aX: f64 = std.f64.NAN, aY: f64 = std.f64.NAN, aRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false) -> Path {
+    let cp = Path.currentPoint(p)
+    let _ = Path.absarc(p, aX + cp.x, aY + cp.y, aRadius, aStartAngle, aEndAngle, aClockwise)
+    p
+}
+
+pub fn Path.absarc(p: Path, aX: f64 = 0.0, aY: f64 = 0.0, aRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false) -> Path {
+    let _ = Path.absellipse(p, aX, aY, aRadius, aRadius, aStartAngle, aEndAngle, aClockwise)
+    p
+}
+
+pub fn Path.ellipse(p: Path, aX: f64 = std.f64.NAN, aY: f64 = std.f64.NAN, xRadius: f64 = 1.0, yRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false, aRotation: f64 = 0.0) -> Path {
+    let cp = Path.currentPoint(p)
+    let _ = Path.absellipse(p, aX + cp.x, aY + cp.y, xRadius, yRadius, aStartAngle, aEndAngle, aClockwise, aRotation)
+    p
+}
+
+pub fn Path.absellipse(p: Path, aX: f64 = 0.0, aY: f64 = 0.0, xRadius: f64 = 1.0, yRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false, aRotation: f64 = 0.0) -> Path {
+    let curve = EllipseCurve.new(aX, aY, xRadius, yRadius, aStartAngle, aEndAngle, aClockwise, aRotation)
+    let count = editCurve(p.curve) { d => d.curves.len() }
+    if count > 0 {
+        let firstPoint = Curve.getPoint(curve, 0.0)
+        let cp = Path.currentPoint(p)
+        if !firstPoint.equals(Vector3.new(cp.x, cp.y, 0.0)) {
+            let _ = Path.lineTo(p, firstPoint.x, firstPoint.y)
+        }
+    }
+    let lastPoint = Curve.getPoint(curve, 1.0)
+    appendMade(p.curve, curve)
+    editCurve(p.curve) { mut d => { d.currentPoint.set(lastPoint.x, lastPoint.y) } }
+    p
+}

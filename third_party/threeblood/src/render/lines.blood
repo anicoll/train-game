@@ -1,0 +1,185 @@
+// The shaders of sprites and wide lines, and the scene fog. See r188 SpriteNodeMaterial.js, Line2NodeMaterial.js and
+// Fog.js in ../core/LICENSE-three.
+namespace three
+
+priv fn applyFog(n: ShaderNodes, color: tsl.Node, key: u64) -> tsl.Node {
+    if key & V_FOG == 0 { return color }
+    let dist = tsl.positionView.z().mul(-1.0f64)
+    let rangeFactor = tsl.smoothstep(n.fogParams.x(), n.fogParams.y(), dist)
+    let density = n.fogParams.z()
+    let expFactor = tsl.oneMinus(tsl.exp(density.mul(density).mul(dist).mul(dist).mul(-1.0f64)))
+    let factor = tsl.select(n.fogParams.w().greaterThan(0.5f64), expFactor, rangeFactor)
+    tsl.mix(color, n.fogColor, factor)
+}
+// r188 SpriteNodeMaterial.setupPositionView. The third column of the row carries 0.5 - center, see spriteRow().
+priv fn spriteClip(n: ShaderNodes, key: u64, look: Look) -> tsl.Node {
+    let p = tsl.positionGeometry
+    let scale = tsl.vec2(
+        tsl.length(tsl.modelWorldMatrix.element(0u64).xyz()),
+        tsl.length(tsl.modelWorldMatrix.element(1u64).xyz()))
+    if look.node(N_SCALE) != tsl.NONE { scale = scale.mul(look.node(N_SCALE).toVec2()) }
+    // The row of a Sprite holds the center in its third column, so its place keeps x and y only.
+    let place = if look.node(N_POSITION) != tsl.NONE { tsl.positionLocal } else { tsl.vec3(0.0f64) }
+    let mv = tsl.modelViewMatrix.mul(tsl.vec4(place, tsl.float(1.0f64)))
+    let sized = if key & V_NO_ATTEN != 0 && key & V_ORTHO == 0 { scale.mul(mv.z().mul(-1.0f64)) } else { scale }
+    let aligned = (if key & V_SPRITE_MESH == V_SPRITE { p.xy().add(tsl.modelWorldMatrix.element(2u64).xy()) } else { p.xy() }).mul(sized)
+    let rotated = tsl.rotate(aligned, n.rotation)
+    let viewPos = tsl.vec4(mv.xy().add(rotated), mv.z(), mv.w())
+    tsl.cameraProjectionMatrix.mul(viewPos)
+}
+
+// r188 PointsNodeMaterial.setupVertexSprite: a quad with a size in pixels.
+priv fn pointClip(n: ShaderNodes, key: u64, look: Look) -> tsl.Node {
+    let clip = tsl.cameraProjectionMatrix.mul(tsl.modelViewMatrix).mul(tsl.vec4(tsl.positionLocal, tsl.float(1.0f64))).toVar()
+    let size = (if look.node(N_SIZE) != tsl.NONE { look.node(N_SIZE).toVec2() } else { tsl.vec2(n.pointSize) }).mul(tsl.screenDPR())
+    if key & (V_ORTHO | V_NO_ATTEN) == 0 { size = size.mul(n.halfHeight.div(tsl.positionView.z().mul(-1.0f64))) }
+    if look.node(N_SCALE) != tsl.NONE { size = size.mul(look.node(N_SCALE).toVec2()) }
+    let offset = tsl.positionGeometry.xy()
+    if look.node(N_ROTATION) != tsl.NONE { offset = tsl.rotate(offset, look.node(N_ROTATION).toFloat()) }
+    offset = offset.mul(size).div(tsl.vec2(tsl.viewport().z(), tsl.viewport().w()).mul(0.5f64)).mul(clip.w())
+    clip.add(tsl.vec4(offset, tsl.float(0.0f64), tsl.float(0.0f64)))
+}
+
+priv struct WideVertex {
+    clip: tsl.Node
+    start: tsl.Node
+    finish: tsl.Node
+    worldPos: tsl.Node
+    lineDistance: tsl.Node
+    uv: tsl.Node
+}
+priv fn wideZero3() -> tsl.Node { tsl.vec3(0.0f64, tsl.float(0.0f64), tsl.float(0.0f64)) }
+priv fn wideZero2() -> tsl.Node { tsl.vec2(0.0f64, tsl.float(0.0f64)) }
+priv fn wideVertexValue(n: ShaderNodes, key: u64) -> WideVertex {
+    let pos = tsl.positionGeometry
+    let start0 = tsl.modelViewMatrix.mul(tsl.vec4(tsl.attribute("instanceStart", "vec3"), tsl.float(1.0f64)))
+    let end0 = tsl.modelViewMatrix.mul(tsl.vec4(tsl.attribute("instanceEnd", "vec3"), tsl.float(1.0f64)))
+    let dStart0 = tsl.float(tsl.attribute("instanceDistanceStart", "float"))
+    let dEnd0 = tsl.float(tsl.attribute("instanceDistanceEnd", "float"))
+    let a = tsl.cameraProjectionMatrix.element(2u64).element(2u64)
+    let b = tsl.cameraProjectionMatrix.element(3u64).element(2u64)
+    let perspective = tsl.cameraProjectionMatrix.element(2u64).element(3u64).equal(-1.0f64)
+    let nearEstimate = tsl.select(a.greaterThan(0.0f64), b.mul(-1.0f64).div(a.add(1.0f64)), b.mul(-0.5f64).div(a))
+    let alpha1 = nearEstimate.sub(start0.z()).div(end0.z().sub(start0.z()))
+    let cond1 = perspective.and(start0.z().lessThan(0.0f64)).and(end0.z().greaterThan(0.0f64))
+    let end1 = tsl.vec4(tsl.mix(start0.xyz(), end0.xyz(), alpha1), end0.w())
+    let alpha2 = nearEstimate.sub(end0.z()).div(start0.z().sub(end0.z()))
+    let cond2 = perspective.and(end0.z().lessThan(0.0f64)).and(start0.z().greaterThanEqual(0.0f64))
+    let start2 = tsl.vec4(tsl.mix(end0.xyz(), start0.xyz(), alpha2), start0.w())
+    let start = tsl.select(cond2, start2, start0)
+    let finish = tsl.select(cond1, end1, end0)
+    let dStart = tsl.select(cond2, tsl.mix(dEnd0, dStart0, alpha2), dStart0)
+    let dEnd = tsl.select(cond1, tsl.mix(dStart0, dEnd0, alpha1), dEnd0)
+    let useDash = key & V_DASH != 0
+    let useWorld = key & V_WIDE_WORLD != 0
+    let lineDistance = if useDash {
+        tsl.varying(tsl.select(pos.y().lessThan(0.5f64), dStart, dEnd).mul(n.lineScale).add(n.dashOffset))
+    } else { tsl.NONE }
+    let aspect = tsl.viewport().z().div(tsl.viewport().w())
+    let clipStart = tsl.cameraProjectionMatrix.mul(start)
+    let clipEnd = tsl.cameraProjectionMatrix.mul(finish)
+    let ndcStart = clipStart.xyz().div(clipStart.w())
+    let ndcEnd = clipEnd.xyz().div(clipEnd.w())
+    let dir = ndcEnd.xy().sub(ndcStart.xy())
+    let dirScaled = tsl.vec2(dir.x().mul(aspect), dir.y())
+    let dirNorm = dirScaled.normalize()
+    let clip = tsl.vec4(tsl.float(0.0f64), tsl.float(0.0f64), tsl.float(0.0f64), tsl.float(0.0f64))
+    let worldPos = start
+    if useWorld {
+        let worldDir = finish.xyz().sub(start.xyz()).normalize()
+        let tmpFwd = tsl.select(perspective, tsl.mix(start.xyz(), finish.xyz(), tsl.float(0.5f64)).normalize(), tsl.vec3(0.0f64, tsl.float(0.0f64), tsl.float(-1.0f64)))
+        let worldUp = worldDir.cross(tmpFwd).normalize()
+        let worldFwd = worldDir.cross(worldUp)
+        let hw = n.lineWidth.mul(0.5f64)
+        let side = tsl.select(pos.x().lessThan(0.0f64), hw, hw.mul(-1.0f64))
+        worldPos = tsl.select(pos.y().lessThan(0.5f64), start, finish)
+        worldPos = worldPos.add(tsl.vec4(worldUp.mul(side), tsl.float(0.0f64)))
+        if !useDash {
+            let capSide = tsl.select(pos.y().lessThan(0.5f64), hw.mul(-1.0f64), hw)
+            worldPos = worldPos.add(tsl.vec4(worldDir.mul(capSide), tsl.float(0.0f64)))
+            // In two steps as in r188: the depth of neighbors must round in the same way.
+            worldPos = worldPos.add(tsl.vec4(worldFwd.mul(hw), tsl.float(0.0f64)))
+            let endcap = pos.y().greaterThan(1.0f64).or(pos.y().lessThan(0.0f64))
+            worldPos = tsl.select(endcap, worldPos.sub(tsl.vec4(worldFwd.mul(2.0f64).mul(hw), tsl.float(0.0f64))), worldPos)
+        }
+        clip = tsl.cameraProjectionMatrix.mul(worldPos)
+        let clipPose = tsl.select(pos.y().lessThan(0.5f64), ndcStart, ndcEnd)
+        clip = tsl.vec4(clip.x(), clip.y(), tsl.select(clip.w().greaterThan(0.0f64), clipPose.z().mul(clip.w()), clip.z()), clip.w())
+        // r188 takes each vertex back to camera space and projects it again. The rounding decides which of two neighbors is in front.
+        let back = tsl.cameraProjectionMatrixInverse().mul(clip)
+        let local = tsl.cameraWorldMatrix().mul(tsl.vec4(back.xyz().div(back.w()), tsl.float(1.0f64))).xyz()
+        let again = tsl.modelViewMatrix.mul(tsl.vec4(local, tsl.float(1.0f64))).xyz()
+        clip = tsl.cameraProjectionMatrix.mul(tsl.vec4(again, tsl.float(1.0f64)))
+    } else {
+        let offset0 = tsl.vec2(dirNorm.y(), dirNorm.x().mul(-1.0f64))
+        let dirUndo = tsl.vec2(dirNorm.x().div(aspect), dirNorm.y())
+        let offsetAspect = tsl.vec2(offset0.x().div(aspect), offset0.y())
+        let flipped = tsl.select(pos.x().lessThan(0.0f64), offsetAspect.mul(-1.0f64), offsetAspect)
+        let cap = tsl.select(pos.y().lessThan(0.0f64), dirUndo.mul(-1.0f64), tsl.select(pos.y().greaterThan(1.0f64), dirUndo, wideZero2()))
+        let offset = flipped.add(cap).mul(n.lineWidth).div(tsl.viewport().w().div(tsl.screenDPR()))
+        clip = tsl.select(pos.y().lessThan(0.5f64), clipStart, clipEnd)
+        clip = clip.add(tsl.vec4(offset.mul(clip.w()), tsl.float(0.0f64), tsl.float(0.0f64)))
+    }
+    let startV = if useWorld { tsl.varying(start0.xyz()) } else { tsl.NONE }
+    let finishV = if useWorld { tsl.varying(end0.xyz()) } else { tsl.NONE }
+    let worldPosV = if useWorld { tsl.varying(worldPos) } else { tsl.NONE }
+    WideVertex { clip, start: startV, finish: finishV, worldPos: worldPosV, lineDistance, uv: tsl.varying(tsl.uv()) }
+}
+priv fn wideFragmentBody(n: ShaderNodes, key: u64, wv: WideVertex, color: tsl.Node, alpha: tsl.Node) -> tsl.Node {
+    let useDash = key & V_DASH != 0
+    let useWorld = key & V_WIDE_WORLD != 0
+    let a2c = key & V_A2C != 0 && key & V_MULTISAMPLE != 0
+    let orthographic = key & V_ORTHO != 0
+    let uv = wv.uv
+    if useDash {
+        tsl.Discard(wv.lineDistance.mod(n.dashSize.add(n.gapSize)).greaterThan(n.dashSize))
+        tsl.Discard(uv.y().lessThan(-1.0f64).or(uv.y().greaterThan(1.0f64)))
+    }
+    let alphaLine = tsl.float(1.0f64)
+    if useWorld {
+        let len = if orthographic {
+            let lineDir = wv.finish.xy().sub(wv.start.xy())
+            let t = wv.worldPos.xy().sub(wv.start.xy()).dot(lineDir).div(lineDir.dot(lineDir)).clamp()
+            tsl.length(wv.start.xy().add(lineDir.mul(t)).sub(wv.worldPos.xy()))
+        } else {
+            let rayEnd = wv.worldPos.xyz().normalize().mul(100000.0f64)
+            let lineDir = wv.finish.sub(wv.start)
+            let zero = wideZero3()
+            let p13 = wv.start.sub(zero)
+            let p43 = rayEnd.sub(zero)
+            let d1343 = p13.dot(p43)
+            let d4321 = p43.dot(lineDir)
+            let d1321 = p13.dot(lineDir)
+            let d4343 = p43.dot(p43)
+            let d2121 = lineDir.dot(lineDir)
+            let denom = d2121.mul(d4343).sub(d4321.mul(d4321))
+            let numer = d1343.mul(d4321).sub(d1321.mul(d4343))
+            let mua = numer.div(denom).clamp()
+            let mub = d1343.add(d4321.mul(mua)).div(d4343).clamp()
+            let p1 = wv.start.add(lineDir.mul(mua))
+            let p2 = rayEnd.mul(mub)
+            tsl.length(p1.sub(p2))
+        }
+        let norm = len.div(n.lineWidth)
+        if !useDash {
+            if a2c {
+                let dnorm = tsl.fwidth(norm)
+                alphaLine = tsl.oneMinus(tsl.smoothstep(dnorm.mul(-1.0f64).add(0.5f64), dnorm.add(0.5f64), norm))
+            } else {
+                tsl.Discard(norm.greaterThan(0.5f64))
+            }
+        }
+    } else {
+        let a = uv.x()
+        let b = tsl.select(uv.y().greaterThan(0.0f64), uv.y().sub(1.0f64), uv.y().add(1.0f64))
+        let len2 = a.mul(a).add(b.mul(b))
+        if a2c {
+            let dlen = tsl.fwidth(len2)
+            let rounded = tsl.oneMinus(tsl.smoothstep(tsl.oneMinus(dlen), dlen.add(1.0f64), len2))
+            alphaLine = tsl.select(uv.y().abs().greaterThan(1.0f64), rounded, tsl.float(1.0f64))
+        } else {
+            tsl.Discard(uv.y().abs().greaterThan(1.0f64).and(len2.greaterThan(1.0f64)))
+        }
+    }
+    tsl.vec4(color, alpha.mul(alphaLine))
+}

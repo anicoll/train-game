@@ -1,0 +1,651 @@
+// Port of three r188 Material.toJSON and Material.fromJSON. See ../core/LICENSE-three.
+// A material is one packed store row (src/materials/material.blood); which optional fields a class
+// writes is the same field set that copyFrom uses (kindFields / fieldBit).
+namespace three
+
+// Field bits of kindFields, named after the r188 property each one guards.
+priv const W0_ALLOW_OVERRIDE: u64 = 0x1
+priv const W0_ALPHA_HASH: u64 = 0x2
+priv const W0_ALPHA_MAP: u64 = 0x4
+priv const W0_ALPHA_TEST: u64 = 0x8
+priv const W0_ALPHA_TO_COVERAGE: u64 = 0x10
+priv const W0_ANISOTROPY: u64 = 0x20
+priv const W0_ANISOTROPY_MAP: u64 = 0x40
+priv const W0_ANISOTROPY_ROTATION: u64 = 0x80
+priv const W0_AO_MAP: u64 = 0x100
+priv const W0_AO_MAP_INTENSITY: u64 = 0x200
+priv const W0_ATTENUATION_COLOR: u64 = 0x400
+priv const W0_ATTENUATION_DISTANCE: u64 = 0x800
+priv const W0_BLEND_ALPHA: u64 = 0x1000
+priv const W0_BLEND_COLOR: u64 = 0x2000
+priv const W0_BLEND_DST: u64 = 0x4000
+priv const W0_BLEND_DST_ALPHA: u64 = 0x8000
+priv const W0_BLEND_EQUATION: u64 = 0x10000
+priv const W0_BLEND_EQUATION_ALPHA: u64 = 0x20000
+priv const W0_BLENDING: u64 = 0x40000
+priv const W0_BLEND_SRC: u64 = 0x80000
+priv const W0_BLEND_SRC_ALPHA: u64 = 0x100000
+priv const W0_BUMP_MAP: u64 = 0x200000
+priv const W0_BUMP_SCALE: u64 = 0x400000
+priv const W0_CLEARCOAT: u64 = 0x800000
+priv const W0_CLEARCOAT_MAP: u64 = 0x1000000
+priv const W0_CLEARCOAT_NORMAL_MAP: u64 = 0x2000000
+priv const W0_CLEARCOAT_ROUGHNESS: u64 = 0x8000000
+priv const W0_CLEARCOAT_ROUGHNESS_MAP: u64 = 0x10000000
+priv const W0_CLIP_INTERSECTION: u64 = 0x20000000
+priv const W0_CLIPPING_PLANES: u64 = 0x40000000
+priv const W0_CLIP_SHADOWS: u64 = 0x80000000
+priv const W0_COLOR: u64 = 0x100000000
+priv const W0_COLOR_WRITE: u64 = 0x200000000
+priv const W0_COMBINE: u64 = 0x400000000
+priv const W0_DEFINES: u64 = 0x800000000
+priv const W0_DEPTH_FUNC: u64 = 0x1000000000
+priv const W0_DEPTH_PACKING: u64 = 0x2000000000
+priv const W0_DEPTH_TEST: u64 = 0x4000000000
+priv const W0_DEPTH_WRITE: u64 = 0x8000000000
+priv const W0_DIFFUSE_ROUGHNESS: u64 = 0x10000000000
+priv const W0_DIFFUSE_ROUGHNESS_MAP: u64 = 0x20000000000
+priv const W0_DISPERSION: u64 = 0x40000000000
+priv const W0_DISPLACEMENT_BIAS: u64 = 0x80000000000
+priv const W0_DISPLACEMENT_MAP: u64 = 0x100000000000
+priv const W0_DISPLACEMENT_SCALE: u64 = 0x200000000000
+priv const W0_DITHERING: u64 = 0x400000000000
+priv const W0_EMISSIVE: u64 = 0x800000000000
+priv const W0_EMISSIVE_INTENSITY: u64 = 0x1000000000000
+priv const W0_EMISSIVE_MAP: u64 = 0x2000000000000
+priv const W0_ENV_MAP: u64 = 0x4000000000000
+priv const W0_ENV_MAP_INTENSITY: u64 = 0x8000000000000
+priv const W0_FLAT_SHADING: u64 = 0x20000000000000
+priv const W0_FOG: u64 = 0x40000000000000
+priv const W0_FORCE_SINGLE_PASS: u64 = 0x80000000000000
+priv const W0_GRADIENT_MAP: u64 = 0x100000000000000
+priv const W0_IOR: u64 = 0x200000000000000
+priv const W0_IRIDESCENCE: u64 = 0x400000000000000
+priv const W0_IRIDESCENCE_IOR: u64 = 0x800000000000000
+priv const W0_IRIDESCENCE_MAP: u64 = 0x1000000000000000
+priv const W0_IRIDESCENCE_THICKNESS_MAP: u64 = 0x2000000000000000
+priv const W0_IRIDESCENCE_THICKNESS_MAXIMUM: u64 = 0x4000000000000000
+priv const W0_IRIDESCENCE_THICKNESS_MINIMUM: u64 = 0x8000000000000000
+priv const W1_LIGHT_MAP: u64 = 0x1
+priv const W1_LIGHT_MAP_INTENSITY: u64 = 0x2
+priv const W1_MAP: u64 = 0x4
+priv const W1_MATCAP: u64 = 0x8
+priv const W1_METALNESS: u64 = 0x10
+priv const W1_METALNESS_MAP: u64 = 0x20
+priv const W1_NAME: u64 = 0x40
+priv const W1_NORMAL_MAP: u64 = 0x80
+priv const W1_NORMAL_MAP_TYPE: u64 = 0x100
+priv const W1_OPACITY: u64 = 0x400
+priv const W1_POLYGON_OFFSET: u64 = 0x800
+priv const W1_POLYGON_OFFSET_FACTOR: u64 = 0x1000
+priv const W1_POLYGON_OFFSET_UNITS: u64 = 0x2000
+priv const W1_PRECISION: u64 = 0x4000
+priv const W1_PREMULTIPLIED_ALPHA: u64 = 0x8000
+priv const W1_REFLECTIVITY: u64 = 0x10000
+priv const W1_REFRACTION_RATIO: u64 = 0x20000
+priv const W1_RETROREFLECTIVITY: u64 = 0x40000
+priv const W1_ROUGHNESS: u64 = 0x80000
+priv const W1_ROUGHNESS_MAP: u64 = 0x100000
+priv const W1_SHADOW_SIDE: u64 = 0x200000
+priv const W1_SHEEN: u64 = 0x400000
+priv const W1_SHEEN_COLOR: u64 = 0x800000
+priv const W1_SHEEN_COLOR_MAP: u64 = 0x1000000
+priv const W1_SHEEN_ROUGHNESS: u64 = 0x2000000
+priv const W1_SHEEN_ROUGHNESS_MAP: u64 = 0x4000000
+priv const W1_SHININESS: u64 = 0x8000000
+priv const W1_SIDE: u64 = 0x10000000
+priv const W1_SPECULAR: u64 = 0x20000000
+priv const W1_SPECULAR_COLOR: u64 = 0x40000000
+priv const W1_SPECULAR_COLOR_MAP: u64 = 0x80000000
+priv const W1_SPECULAR_INTENSITY: u64 = 0x100000000
+priv const W1_SPECULAR_INTENSITY_MAP: u64 = 0x200000000
+priv const W1_SPECULAR_MAP: u64 = 0x400000000
+priv const W1_STENCIL_FAIL: u64 = 0x800000000
+priv const W1_STENCIL_FUNC: u64 = 0x1000000000
+priv const W1_STENCIL_FUNC_MASK: u64 = 0x2000000000
+priv const W1_STENCIL_REF: u64 = 0x4000000000
+priv const W1_STENCIL_WRITE: u64 = 0x8000000000
+priv const W1_STENCIL_WRITE_MASK: u64 = 0x10000000000
+priv const W1_STENCIL_Z_FAIL: u64 = 0x20000000000
+priv const W1_STENCIL_Z_PASS: u64 = 0x40000000000
+priv const W1_STEPS: u64 = 0x80000000000
+priv const W1_THICKNESS: u64 = 0x100000000000
+priv const W1_THICKNESS_MAP: u64 = 0x200000000000
+priv const W1_TONE_MAPPED: u64 = 0x400000000000
+priv const W1_TRANSMISSION_MAP: u64 = 0x1000000000000
+priv const W1_TRANSPARENT: u64 = 0x2000000000000
+priv const W1_USER_DATA: u64 = 0x4000000000000
+priv const W1_VERTEX_COLORS: u64 = 0x8000000000000
+priv const W1_VISIBLE: u64 = 0x10000000000000
+priv const W1_WIREFRAME: u64 = 0x20000000000000
+priv const W1_WIREFRAME_LINECAP: u64 = 0x40000000000000
+priv const W1_WIREFRAME_LINEJOIN: u64 = 0x80000000000000
+priv const W1_WIREFRAME_LINEWIDTH: u64 = 0x100000000000000
+priv const W1_TRANSMISSION: u64 = 0x800000000000
+
+priv fn mHas(m: Material, word: u32, mask: u64) -> bool { fieldBit(kindFields(matKindOf(m)), word, mask) }
+
+priv fn mjNum(v: f64) -> std.json.Value { std.json.Value.from_f64(v) }
+priv fn jsonInt(v: u64) -> std.json.Value { std.json.Value.from_u64(v) }
+priv fn jsonStr(v: str) -> std.json.Value { std.json.Value.Str { value: v.clone() } }
+priv fn mjBool(v: bool) -> std.json.Value { std.json.Value.Bool { value: v } }
+priv fn jsonOptInt(v: Option<u32>) -> std.json.Value {
+    if v is .Some(n) { jsonInt(n.to_u64()) } else { std.json.Value.Null }
+}
+priv fn jsonHex(c: ColorRef) -> std.json.Value { jsonInt(c.get().getHex().to_u64()) }
+
+priv fn mPushNum(mut o: std.json.ObjectBuilder, key: str, value: f64) { o.push(key, mjNum(value)) }
+priv fn mPushInt(mut o: std.json.ObjectBuilder, key: str, value: u64) { o.push(key, jsonInt(value)) }
+priv fn mPushBool(mut o: std.json.ObjectBuilder, key: str, value: bool) { o.push(key, mjBool(value)) }
+
+// Drops the metadata member that Texture.toJSON writes, as r188 extractFromCache does.
+priv fn withoutMetadata(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i: u64 in 0..keys.len() {
+            let k: str = keys.get(i)
+            if k == "metadata" { continue }
+            let item: std.json.Value = values.get(i)
+            o.push(k.clone(), item.clone())
+        }
+    }
+    o.finish()
+}
+
+// The texture and image JSON lists of a root toJSON call. A non-root call (meta given) returns
+// only the material record, as in r188; Blood cannot fill the caller's meta value in place.
+priv struct MaterialJSONTables {
+    root: bool
+    textures: Vec<std.json.Value> = Vec.new()
+    textureIds: Vec<str> = Vec.new()
+    images: Vec<std.json.Value> = Vec.new()
+    imageIds: Vec<str> = Vec.new()
+}
+
+priv fn addTextureJSON(mut tables: MaterialJSONTables, t: Texture) {
+    if !tables.root { return }
+    let id = t.uuid()
+    for i: u64 in 0..tables.textureIds.len() {
+        if tables.textureIds[i] == id { return }
+    }
+    let full = Texture.toJSON(t, .None)
+    let image = TextureSource.toJSON(t.source(), .None)
+    let imageId = t.source().uuid()
+    tables.textureIds.push(id.clone())
+    tables.textures.push(withoutMetadata(full))
+    let seen = false
+    for i: u64 in 0..tables.imageIds.len() { if tables.imageIds[i] == imageId { seen = true } }
+    if !seen {
+        tables.imageIds.push(imageId)
+        tables.images.push(image)
+    }
+}
+
+// A map field: the texture uuid string, or nothing when the material has no texture there.
+priv fn mapEntry(mut tables: MaterialJSONTables, mut o: std.json.ObjectBuilder, key: str, tex: Option<Texture>) {
+    if tex is .Some(t) {
+        addTextureJSON(mut tables, t)
+        o.push(key, jsonStr(t.uuid()))
+    }
+}
+
+pub fn Material.toJSON(material: Material, meta: Option<std.json.Value> = .None) -> std.json.Value {
+    let isRoot = match meta { .None => true, .Some(.Str { .. }) => true, .Some(_) => false }
+    let tables = MaterialJSONTables { root: isRoot }
+    let kind = matKindOf(material)
+    let isNode = matIsNode(kind)
+    let o = std.json.object()
+    let metadata = std.json.object()
+    metadata.push("version", mjNum(4.7))
+    metadata.push("type", jsonStr("Material"))
+    metadata.push("generator", jsonStr("Material.toJSON"))
+    o.push("metadata", metadata.finish())
+    o.push("uuid", jsonStr(material.uuid()))
+    o.push("type", jsonStr(material.type()))
+    mPushInt(mut o, "blending", material.blending().to_u64())
+    mPushInt(mut o, "side", material.side().to_u64())
+    o.push("shadowSide", jsonOptInt(material.shadowSide()))
+    // r188 Line2NodeMaterial sets vertexColors to undefined: it has no vertex colors.
+    if kind != K_LINE2_NODE_MATERIAL { mPushBool(mut o, "vertexColors", material.vertexColors()) }
+    mPushNum(mut o, "opacity", material.opacity())
+    mPushBool(mut o, "transparent", material.transparent())
+    mPushInt(mut o, "blendSrc", material.blendSrc().to_u64())
+    mPushInt(mut o, "blendDst", material.blendDst().to_u64())
+    mPushInt(mut o, "blendEquation", material.blendEquation().to_u64())
+    o.push("blendSrcAlpha", jsonOptInt(material.blendSrcAlpha()))
+    o.push("blendDstAlpha", jsonOptInt(material.blendDstAlpha()))
+    o.push("blendEquationAlpha", jsonOptInt(material.blendEquationAlpha()))
+    o.push("blendColor", jsonHex(material.blendColor()))
+    mPushNum(mut o, "blendAlpha", material.blendAlpha())
+    mPushInt(mut o, "depthFunc", material.depthFunc().to_u64())
+    mPushBool(mut o, "depthTest", material.depthTest())
+    mPushBool(mut o, "depthWrite", material.depthWrite())
+    mPushBool(mut o, "colorWrite", material.colorWrite())
+    mPushBool(mut o, "clipIntersection", material.clipIntersection())
+    mPushBool(mut o, "clipShadows", material.clipShadows())
+    mPushInt(mut o, "stencilWriteMask", material.stencilWriteMask().to_u64())
+    mPushInt(mut o, "stencilFunc", material.stencilFunc().to_u64())
+    mPushInt(mut o, "stencilRef", material.stencilRef().to_u64())
+    mPushInt(mut o, "stencilFuncMask", material.stencilFuncMask().to_u64())
+    mPushInt(mut o, "stencilFail", material.stencilFail().to_u64())
+    mPushInt(mut o, "stencilZFail", material.stencilZFail().to_u64())
+    mPushInt(mut o, "stencilZPass", material.stencilZPass().to_u64())
+    mPushBool(mut o, "stencilWrite", material.stencilWrite())
+    mPushBool(mut o, "polygonOffset", material.polygonOffset())
+    mPushNum(mut o, "polygonOffsetFactor", material.polygonOffsetFactor())
+    mPushNum(mut o, "polygonOffsetUnits", material.polygonOffsetUnits())
+    mPushBool(mut o, "dithering", material.dithering())
+    mPushNum(mut o, "alphaTest", material.alphaTest())
+    mPushBool(mut o, "alphaHash", material.alphaHash())
+    mPushBool(mut o, "alphaToCoverage", material.alphaToCoverage())
+    mPushBool(mut o, "premultipliedAlpha", material.premultipliedAlpha())
+    mPushBool(mut o, "forceSinglePass", material.forceSinglePass())
+    mPushBool(mut o, "allowOverride", material.allowOverride())
+    mPushBool(mut o, "visible", material.visible())
+    mPushBool(mut o, "toneMapped", material.toneMapped())
+    o.push("name", jsonStr(material.name()))
+
+    if mHas(material, 0u32, W0_COLOR) { o.push("color", jsonHex(material.color())) }
+    if mHas(material, 1u32, W1_ROUGHNESS) { mPushNum(mut o, "roughness", material.roughness()) }
+    if mHas(material, 1u32, W1_METALNESS) { mPushNum(mut o, "metalness", material.metalness()) }
+    if mHas(material, 1u32, W1_SHEEN) { mPushNum(mut o, "sheen", material.sheen()) }
+    if mHas(material, 1u32, W1_SHEEN_COLOR) { o.push("sheenColor", jsonHex(material.sheenColor())) }
+    if mHas(material, 1u32, W1_SHEEN_ROUGHNESS) { mPushNum(mut o, "sheenRoughness", material.sheenRoughness()) }
+    if mHas(material, 0u32, W0_EMISSIVE) { o.push("emissive", jsonHex(material.emissive())) }
+    if mHas(material, 0u32, W0_EMISSIVE_INTENSITY) { mPushNum(mut o, "emissiveIntensity", material.emissiveIntensity()) }
+    if mHas(material, 1u32, W1_SPECULAR) { o.push("specular", jsonHex(material.specular())) }
+    if mHas(material, 1u32, W1_SPECULAR_INTENSITY) { mPushNum(mut o, "specularIntensity", material.specularIntensity()) }
+    if mHas(material, 1u32, W1_SPECULAR_COLOR) { o.push("specularColor", jsonHex(material.specularColor())) }
+    if mHas(material, 1u32, W1_SHININESS) { mPushNum(mut o, "shininess", material.shininess()) }
+    if mHas(material, 0u32, W0_CLEARCOAT) { mPushNum(mut o, "clearcoat", material.clearcoat()) }
+    if mHas(material, 0u32, W0_CLEARCOAT_ROUGHNESS) { mPushNum(mut o, "clearcoatRoughness", material.clearcoatRoughness()) }
+    if mHas(material, 0u32, W0_DIFFUSE_ROUGHNESS) { mPushNum(mut o, "diffuseRoughness", material.diffuseRoughness()) }
+    if mHas(material, 0u32, W0_CLEARCOAT_MAP) { mapEntry(mut tables, mut o, "clearcoatMap", material.clearcoatMap()) }
+    if mHas(material, 0u32, W0_CLEARCOAT_ROUGHNESS_MAP) { mapEntry(mut tables, mut o, "clearcoatRoughnessMap", material.clearcoatRoughnessMap()) }
+    if mHas(material, 0u32, W0_CLEARCOAT_NORMAL_MAP) {
+        if material.clearcoatNormalMap() is .Some(t) {
+            mapEntry(mut tables, mut o, "clearcoatNormalMap", .Some(t))
+            let s = material.clearcoatNormalScale()
+            let list = std.buf.new<std.json.Value>()
+            list.push(mjNum(s.x()))
+            list.push(mjNum(s.y()))
+            o.push("clearcoatNormalScale", std.json.Value.List { items: list })
+        }
+    }
+    if mHas(material, 0u32, W0_DIFFUSE_ROUGHNESS_MAP) { mapEntry(mut tables, mut o, "diffuseRoughnessMap", material.diffuseRoughnessMap()) }
+    if mHas(material, 1u32, W1_SHEEN_COLOR_MAP) { mapEntry(mut tables, mut o, "sheenColorMap", material.sheenColorMap()) }
+    if mHas(material, 1u32, W1_SHEEN_ROUGHNESS_MAP) { mapEntry(mut tables, mut o, "sheenRoughnessMap", material.sheenRoughnessMap()) }
+    if mHas(material, 0u32, W0_DISPERSION) { mPushNum(mut o, "dispersion", material.dispersion()) }
+    if mHas(material, 1u32, W1_RETROREFLECTIVITY) { mPushNum(mut o, "retroreflectivity", material.retroreflectivity()) }
+    if mHas(material, 0u32, W0_IRIDESCENCE) { mPushNum(mut o, "iridescence", material.iridescence()) }
+    if mHas(material, 0u32, W0_IRIDESCENCE_IOR) { mPushNum(mut o, "iridescenceIOR", material.iridescenceIOR()) }
+    if mHas(material, 0u32, W0_IRIDESCENCE_THICKNESS_MINIMUM) { mPushNum(mut o, "iridescenceThicknessMinimum", material.iridescenceThicknessMinimum()) }
+    if mHas(material, 0u32, W0_IRIDESCENCE_THICKNESS_MAXIMUM) { mPushNum(mut o, "iridescenceThicknessMaximum", material.iridescenceThicknessMaximum()) }
+    if mHas(material, 0u32, W0_IRIDESCENCE_MAP) { mapEntry(mut tables, mut o, "iridescenceMap", material.iridescenceMap()) }
+    if mHas(material, 0u32, W0_IRIDESCENCE_THICKNESS_MAP) { mapEntry(mut tables, mut o, "iridescenceThicknessMap", material.iridescenceThicknessMap()) }
+    if mHas(material, 0u32, W0_ANISOTROPY) { mPushNum(mut o, "anisotropy", material.anisotropy()) }
+    if mHas(material, 0u32, W0_ANISOTROPY_ROTATION) { mPushNum(mut o, "anisotropyRotation", material.anisotropyRotation()) }
+    if mHas(material, 0u32, W0_ANISOTROPY_MAP) { mapEntry(mut tables, mut o, "anisotropyMap", material.anisotropyMap()) }
+    if mHas(material, 1u32, W1_MAP) { mapEntry(mut tables, mut o, "map", material.map()) }
+    if mHas(material, 1u32, W1_MATCAP) { mapEntry(mut tables, mut o, "matcap", material.matcap()) }
+    if mHas(material, 0u32, W0_ALPHA_MAP) { mapEntry(mut tables, mut o, "alphaMap", material.alphaMap()) }
+    if mHas(material, 1u32, W1_LIGHT_MAP) {
+        if material.lightMap() is .Some(t) {
+            mapEntry(mut tables, mut o, "lightMap", .Some(t))
+            mPushNum(mut o, "lightMapIntensity", material.lightMapIntensity())
+        }
+    }
+    if mHas(material, 0u32, W0_AO_MAP) {
+        if material.aoMap() is .Some(t) {
+            mapEntry(mut tables, mut o, "aoMap", .Some(t))
+            mPushNum(mut o, "aoMapIntensity", material.aoMapIntensity())
+        }
+    }
+    if mHas(material, 0u32, W0_BUMP_MAP) {
+        if material.bumpMap() is .Some(t) {
+            mapEntry(mut tables, mut o, "bumpMap", .Some(t))
+            mPushNum(mut o, "bumpScale", material.bumpScale())
+        }
+    }
+    if mHas(material, 1u32, W1_NORMAL_MAP) {
+        if material.normalMap() is .Some(t) {
+            mapEntry(mut tables, mut o, "normalMap", .Some(t))
+            mPushInt(mut o, "normalMapType", material.normalMapType().to_u64())
+            let s = material.normalScale()
+            let list = std.buf.new<std.json.Value>()
+            list.push(mjNum(s.x()))
+            list.push(mjNum(s.y()))
+            o.push("normalScale", std.json.Value.List { items: list })
+        }
+    }
+    if mHas(material, 0u32, W0_DISPLACEMENT_MAP) {
+        if material.displacementMap() is .Some(t) {
+            mapEntry(mut tables, mut o, "displacementMap", .Some(t))
+            mPushNum(mut o, "displacementScale", material.displacementScale())
+            mPushNum(mut o, "displacementBias", material.displacementBias())
+        }
+    }
+    if mHas(material, 1u32, W1_ROUGHNESS_MAP) { mapEntry(mut tables, mut o, "roughnessMap", material.roughnessMap()) }
+    if mHas(material, 1u32, W1_METALNESS_MAP) { mapEntry(mut tables, mut o, "metalnessMap", material.metalnessMap()) }
+    if mHas(material, 0u32, W0_EMISSIVE_MAP) { mapEntry(mut tables, mut o, "emissiveMap", material.emissiveMap()) }
+    if mHas(material, 1u32, W1_SPECULAR_MAP) { mapEntry(mut tables, mut o, "specularMap", material.specularMap()) }
+    if mHas(material, 1u32, W1_SPECULAR_INTENSITY_MAP) { mapEntry(mut tables, mut o, "specularIntensityMap", material.specularIntensityMap()) }
+    if mHas(material, 1u32, W1_SPECULAR_COLOR_MAP) { mapEntry(mut tables, mut o, "specularColorMap", material.specularColorMap()) }
+    if mHas(material, 0u32, W0_ENV_MAP) {
+        if material.envMap() is .Some(t) {
+            mapEntry(mut tables, mut o, "envMap", .Some(t))
+            if mHas(material, 0u32, W0_COMBINE) { mPushInt(mut o, "combine", material.combine().to_u64()) }
+        }
+    }
+    if mHas(material, 0u32, W0_ENV_MAP) {
+        let r = material.envMapRotation()
+        let list = std.buf.new<std.json.Value>()
+        list.push(mjNum(r.x()))
+        list.push(mjNum(r.y()))
+        list.push(mjNum(r.z()))
+        list.push(jsonStr(r.order()))
+        o.push("envMapRotation", std.json.Value.List { items: list })
+    }
+    if mHas(material, 0u32, W0_ENV_MAP_INTENSITY) { mPushNum(mut o, "envMapIntensity", material.envMapIntensity()) }
+    if mHas(material, 1u32, W1_REFLECTIVITY) { mPushNum(mut o, "reflectivity", material.reflectivity()) }
+    if mHas(material, 1u32, W1_REFRACTION_RATIO) { mPushNum(mut o, "refractionRatio", material.refractionRatio()) }
+    if mHas(material, 0u32, W0_GRADIENT_MAP) { mapEntry(mut tables, mut o, "gradientMap", material.gradientMap()) }
+    if mHas(material, 1u32, W1_TRANSMISSION) { mPushNum(mut o, "transmission", material.transmission()) }
+    if mHas(material, 1u32, W1_TRANSMISSION_MAP) { mapEntry(mut tables, mut o, "transmissionMap", material.transmissionMap()) }
+    if mHas(material, 1u32, W1_THICKNESS) { mPushNum(mut o, "thickness", material.thickness()) }
+    if mHas(material, 1u32, W1_THICKNESS_MAP) { mapEntry(mut tables, mut o, "thicknessMap", material.thicknessMap()) }
+    if mHas(material, 0u32, W0_ATTENUATION_DISTANCE) { mPushNum(mut o, "attenuationDistance", material.attenuationDistance()) }
+    if mHas(material, 0u32, W0_ATTENUATION_COLOR) { o.push("attenuationColor", jsonHex(material.attenuationColor())) }
+
+    let pointsKind = kind == K_POINTS_MATERIAL || kind == K_POINTS_NODE_MATERIAL
+    let spriteKind = kind == K_SPRITE_MATERIAL || kind == K_SPRITE_NODE_MATERIAL
+    let lineKind = kind == K_LINE_BASIC_MATERIAL || kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_BASIC_NODE_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL
+    let dashedKind = kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL
+    if pointsKind { mPushNum(mut o, "size", material.size()) }
+    if pointsKind || spriteKind { mPushBool(mut o, "sizeAttenuation", material.sizeAttenuation()) }
+
+    if mHas(material, 0u32, W0_CLIPPING_PLANES) {
+        if material.clippingPlanes() is .Some(planes) {
+            if planes.len() > 0u64 {
+                let list = std.buf.new<std.json.Value>()
+                for i: u64 in 0..planes.len() {
+                    let p = planes[i]
+                    let item = std.json.object()
+                    let normal = std.buf.new<std.json.Value>()
+                    normal.push(mjNum(p.normalX))
+                    normal.push(mjNum(p.normalY))
+                    normal.push(mjNum(p.normalZ))
+                    item.push("normal", std.json.Value.List { items: normal })
+                    item.push("constant", mjNum(p.constant))
+                    list.push(item.finish())
+                }
+                o.push("clippingPlanes", std.json.Value.List { items: list })
+            }
+        }
+    }
+    // r188 PointsNodeMaterial extends SpriteNodeMaterial, so it has rotation too.
+    if spriteKind || kind == K_POINTS_NODE_MATERIAL { mPushNum(mut o, "rotation", material.rotation()) }
+    if mHas(material, 0u32, W0_DEPTH_PACKING) { mPushInt(mut o, "depthPacking", material.depthPacking().to_u64()) }
+    if lineKind {
+        mPushNum(mut o, "linewidth", material.linewidth())
+        o.push("linecap", jsonStr(material.linecap()))
+        o.push("linejoin", jsonStr(material.linejoin()))
+    }
+    if dashedKind {
+        mPushNum(mut o, "dashSize", material.dashSize())
+        mPushNum(mut o, "gapSize", material.gapSize())
+        mPushNum(mut o, "scale", material.scale())
+    }
+    if mHas(material, 1u32, W1_WIREFRAME) { mPushBool(mut o, "wireframe", material.wireframe()) }
+    if mHas(material, 1u32, W1_WIREFRAME_LINEWIDTH) { mPushNum(mut o, "wireframeLinewidth", material.wireframeLinewidth()) }
+    if mHas(material, 1u32, W1_WIREFRAME_LINECAP) { o.push("wireframeLinecap", jsonStr(material.wireframeLinecap())) }
+    if mHas(material, 1u32, W1_WIREFRAME_LINEJOIN) { o.push("wireframeLinejoin", jsonStr(material.wireframeLinejoin())) }
+    if mHas(material, 0u32, W0_FLAT_SHADING) { mPushBool(mut o, "flatShading", material.flatShading()) }
+    if mHas(material, 0u32, W0_FOG) { mPushBool(mut o, "fog", material.fog()) }
+
+    let userData = material.userData()
+    if userData is .Object { keys, values } {
+        if keys.len() > 0 || values.len() > 0 { o.push("userData", userData) }
+    } else if userData is .Null {
+    } else { o.push("userData", userData) }
+
+    // r188 NodeMaterial.toJSON writes the node children as inputNodes. A Blood node is a flat handle
+    // without a uuid or JSON, so the record is empty (differs: see api/r188/checked/006c.txt).
+    if isNode { o.push("inputNodes", { let e = std.json.object(); e.finish() }) }
+
+    if isRoot {
+        if tables.textures.len() > 0u64 { o.push("textures", std.json.Value.List { items: vecToBuf(mut tables.textures) }) }
+        if tables.images.len() > 0u64 { o.push("images", std.json.Value.List { items: vecToBuf(mut tables.images) }) }
+    }
+    o.finish()
+}
+
+priv fn vecToBuf(mut v: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i: u64 in 0..v.len() { out.push(std.Vec.replace(mut v, i, std.json.Value.Null) ?? std.json.Value.Null) }
+    out
+}
+
+// ---------- fromJSON ----------
+
+priv fn jNum(json: std.json.Value, key: str) -> Option<f64> {
+    if std.json.Value.get_view(json, key) is .Some(v) { return v.as_f64() }
+    .None
+}
+priv fn jU32(json: std.json.Value, key: str) -> Option<u32> {
+    if std.json.Value.get_view(json, key) is .Some(v) { if v.as_u64() is .Some(n) { return .Some(n.to_u32()) } }
+    .None
+}
+priv fn jFlag(json: std.json.Value, key: str) -> Option<bool> {
+    if std.json.Value.get_view(json, key) is .Some(v) { return v.as_bool() }
+    .None
+}
+priv fn jStr(json: std.json.Value, key: str) -> Option<str> {
+    if std.json.Value.get_view(json, key) is .Some(v) { return v.as_str() }
+    .None
+}
+priv fn jHex(json: std.json.Value, key: str) -> Option<u32> {
+    if std.json.Value.get_view(json, key) is .Some(v) {
+        if v.as_f64() is .Some(n) { return .Some(n.to_u32()) }
+    }
+    .None
+}
+priv fn jOptU32(v: std.json.Value) -> Option<u32> {
+    if v is .Null { return .None }
+    if v.as_u64() is .Some(n) { return .Some(n.to_u32()) }
+    .None
+}
+priv fn jOptU32Key(json: std.json.Value, key: str) -> Option<Option<u32>> {
+    if std.json.Value.get_view(json, key) is .Some(v) { return .Some(jOptU32(v)) }
+    .None
+}
+
+// A map field: .None when the key is absent; .Some(.None) when the texture uuid is unknown.
+priv fn jTexture(json: std.json.Value, key: str, textures: Map<str, Texture>) -> Option<Option<Texture>> {
+    if std.json.Value.get_view(json, key) is .Some(v) {
+        if v.as_str() is .Some(id) {
+            if textures.get_cloned_str(id) is .Some(t) { return .Some(.Some(t)) }
+        }
+        return .Some(.None)
+    }
+    .None
+}
+
+priv fn jPair(v: std.json.Value) -> Vector2 {
+    let out = Vector2 {}
+    if v.as_f64() is .Some(n) { out.x = n; out.y = n }
+    else if v is .List { items } {
+        let n = items.len()
+        if n > 0u64 { if std.json.Value.at_view(v, 0) is .Some(a) { out.x = a.as_f64() ?? 0.0 } }
+        if n > 1u64 { if std.json.Value.at_view(v, 1) is .Some(a) { out.y = a.as_f64() ?? 0.0 } }
+    }
+    out
+}
+
+pub fn Material.fromJSON(material: Material, json: std.json.Value, textures: Map<str, Texture>) -> Material {
+    if jStr(json, "uuid") is .Some(v) { material.setUuid(v) }
+    if jStr(json, "name") is .Some(v) { material.setName(v) }
+    if mHas(material, 0u32, W0_COLOR) { if jHex(json, "color") is .Some(v) { material.color().setHex(v) } }
+    if jNum(json, "roughness") is .Some(v) { material.setRoughness(v) }
+    if jNum(json, "metalness") is .Some(v) { material.setMetalness(v) }
+    if jNum(json, "sheen") is .Some(v) { material.setSheen(v) }
+    if jHex(json, "sheenColor") is .Some(v) { material.sheenColor().setHex(v) }
+    if jNum(json, "sheenRoughness") is .Some(v) { material.setSheenRoughness(v) }
+    if mHas(material, 0u32, W0_EMISSIVE) { if jHex(json, "emissive") is .Some(v) { material.emissive().setHex(v) } }
+    if mHas(material, 1u32, W1_SPECULAR) { if jHex(json, "specular") is .Some(v) { material.specular().setHex(v) } }
+    if jNum(json, "specularIntensity") is .Some(v) { material.setSpecularIntensity(v) }
+    if mHas(material, 1u32, W1_SPECULAR_COLOR) { if jHex(json, "specularColor") is .Some(v) { material.specularColor().setHex(v) } }
+    if jNum(json, "shininess") is .Some(v) { material.setShininess(v) }
+    if jNum(json, "clearcoat") is .Some(v) { material.setClearcoat(v) }
+    if jNum(json, "clearcoatRoughness") is .Some(v) { material.setClearcoatRoughness(v) }
+    if jNum(json, "diffuseRoughness") is .Some(v) { material.setDiffuseRoughness(v) }
+    if jNum(json, "dispersion") is .Some(v) { material.setDispersion(v) }
+    if jNum(json, "retroreflectivity") is .Some(v) { material.setRetroreflectivity(v) }
+    if jNum(json, "iridescence") is .Some(v) { material.setIridescence(v) }
+    if jNum(json, "iridescenceIOR") is .Some(v) { material.setIridescenceIOR(v) }
+    if jNum(json, "iridescenceThicknessMinimum") is .Some(v) { material.setIridescenceThicknessMinimum(v) }
+    if jNum(json, "iridescenceThicknessMaximum") is .Some(v) { material.setIridescenceThicknessMaximum(v) }
+    if std.json.Value.get_view(json, "iridescenceThicknessRange") is .Some(v) {
+        if std.json.Value.at_view(v, 0) is .Some(a) { material.setIridescenceThicknessMinimum(a.as_f64() ?? 0.0) }
+        if std.json.Value.at_view(v, 1) is .Some(a) { material.setIridescenceThicknessMaximum(a.as_f64() ?? 0.0) }
+    }
+    if jNum(json, "transmission") is .Some(v) { material.setTransmission(v) }
+    if jNum(json, "thickness") is .Some(v) { material.setThickness(v) }
+    if std.json.Value.get_view(json, "attenuationDistance") is .Some(v) {
+        if v is .Null { material.setAttenuationDistance(std.f64.INFINITY) }
+        else if v.as_f64() is .Some(n) { material.setAttenuationDistance(n) }
+    }
+    if mHas(material, 0u32, W0_ATTENUATION_COLOR) { if jHex(json, "attenuationColor") is .Some(v) { material.attenuationColor().setHex(v) } }
+    if jNum(json, "anisotropy") is .Some(v) { material.setAnisotropy(v) }
+    if jNum(json, "anisotropyRotation") is .Some(v) { material.setAnisotropyRotation(v) }
+    if jFlag(json, "fog") is .Some(v) { material.setFog(v) }
+    if jFlag(json, "flatShading") is .Some(v) { material.setFlatShading(v) }
+    if jU32(json, "blending") is .Some(v) { material.setBlending(v) }
+    if jU32(json, "combine") is .Some(v) { material.setCombine(v) }
+    if jU32(json, "side") is .Some(v) { material.setSide(v) }
+    if jOptU32Key(json, "shadowSide") is .Some(v) { material.setShadowSide(v) }
+    if jNum(json, "opacity") is .Some(v) { material.setOpacity(v) }
+    if jFlag(json, "transparent") is .Some(v) { material.setTransparent(v) }
+    if jNum(json, "alphaTest") is .Some(v) { material.setAlphaTest(v) }
+    if jFlag(json, "alphaHash") is .Some(v) { material.setAlphaHash(v) }
+    if jU32(json, "depthFunc") is .Some(v) { material.setDepthFunc(v) }
+    if jFlag(json, "depthTest") is .Some(v) { material.setDepthTest(v) }
+    if jFlag(json, "depthWrite") is .Some(v) { material.setDepthWrite(v) }
+    if jFlag(json, "colorWrite") is .Some(v) { material.setColorWrite(v) }
+    if std.json.Value.get_view(json, "clippingPlanes") is .Some(v) {
+        let planes: Vec<ClipPlane> = Vec.new()
+        let i: u64 = 0
+        while std.json.Value.at_view(v, i) is .Some(plane) {
+            let n = [0.0f64, 0.0, 0.0]
+            if std.json.Value.get_view(plane, "normal") is .Some(normal) {
+                for k: u64 in 0..3u64 {
+                    if std.json.Value.at_view(normal, k) is .Some(x) { n[k] = x.as_f64() ?? 0.0 }
+                }
+            }
+            let constant = 0.0
+            if std.json.Value.get_view(plane, "constant") is .Some(c) { constant = c.as_f64() ?? 0.0 }
+            planes.push(ClipPlane { normalX: n[0], normalY: n[1], normalZ: n[2], constant })
+            i += 1
+        }
+        material.setClippingPlanes(.Some(planes))
+    }
+    if jFlag(json, "clipIntersection") is .Some(v) { material.setClipIntersection(v) }
+    if jFlag(json, "clipShadows") is .Some(v) { material.setClipShadows(v) }
+    if jU32(json, "depthPacking") is .Some(v) { material.setDepthPacking(v) }
+    if jU32(json, "blendSrc") is .Some(v) { material.setBlendSrc(v) }
+    if jU32(json, "blendDst") is .Some(v) { material.setBlendDst(v) }
+    if jU32(json, "blendEquation") is .Some(v) { material.setBlendEquation(v) }
+    if jOptU32Key(json, "blendSrcAlpha") is .Some(v) { material.setBlendSrcAlpha(v) }
+    if jOptU32Key(json, "blendDstAlpha") is .Some(v) { material.setBlendDstAlpha(v) }
+    if jOptU32Key(json, "blendEquationAlpha") is .Some(v) { material.setBlendEquationAlpha(v) }
+    if jHex(json, "blendColor") is .Some(v) { material.blendColor().setHex(v) }
+    if jNum(json, "blendAlpha") is .Some(v) { material.setBlendAlpha(v) }
+    if jU32(json, "stencilWriteMask") is .Some(v) { material.setStencilWriteMask(v) }
+    if jU32(json, "stencilFunc") is .Some(v) { material.setStencilFunc(v) }
+    if jU32(json, "stencilRef") is .Some(v) { material.setStencilRef(v) }
+    if jU32(json, "stencilFuncMask") is .Some(v) { material.setStencilFuncMask(v) }
+    if jU32(json, "stencilFail") is .Some(v) { material.setStencilFail(v) }
+    if jU32(json, "stencilZFail") is .Some(v) { material.setStencilZFail(v) }
+    if jU32(json, "stencilZPass") is .Some(v) { material.setStencilZPass(v) }
+    if jFlag(json, "stencilWrite") is .Some(v) { material.setStencilWrite(v) }
+    if jFlag(json, "wireframe") is .Some(v) { material.setWireframe(v) }
+    if jNum(json, "wireframeLinewidth") is .Some(v) { material.setWireframeLinewidth(v) }
+    if jStr(json, "wireframeLinecap") is .Some(v) { material.setWireframeLinecap(v) }
+    if jStr(json, "wireframeLinejoin") is .Some(v) { material.setWireframeLinejoin(v) }
+    if jNum(json, "rotation") is .Some(v) { material.setRotation(v) }
+    if jNum(json, "linewidth") is .Some(v) { material.setLinewidth(v) }
+    if jStr(json, "linecap") is .Some(v) { material.setLinecap(v) }
+    if jStr(json, "linejoin") is .Some(v) { material.setLinejoin(v) }
+    if jNum(json, "dashSize") is .Some(v) { material.setDashSize(v) }
+    if jNum(json, "gapSize") is .Some(v) { material.setGapSize(v) }
+    if jNum(json, "scale") is .Some(v) { material.setScale(v) }
+    if jFlag(json, "polygonOffset") is .Some(v) { material.setPolygonOffset(v) }
+    if jNum(json, "polygonOffsetFactor") is .Some(v) { material.setPolygonOffsetFactor(v) }
+    if jNum(json, "polygonOffsetUnits") is .Some(v) { material.setPolygonOffsetUnits(v) }
+    if jFlag(json, "dithering") is .Some(v) { material.setDithering(v) }
+    if jFlag(json, "alphaToCoverage") is .Some(v) { material.setAlphaToCoverage(v) }
+    if jFlag(json, "premultipliedAlpha") is .Some(v) { material.setPremultipliedAlpha(v) }
+    if jFlag(json, "forceSinglePass") is .Some(v) { material.setForceSinglePass(v) }
+    if jFlag(json, "allowOverride") is .Some(v) { material.setAllowOverride(v) }
+    if jFlag(json, "visible") is .Some(v) { material.setVisible(v) }
+    if jFlag(json, "toneMapped") is .Some(v) { material.setToneMapped(v) }
+    if std.json.Value.get_view(json, "userData") is .Some(v) { material.setUserData(v.to_owned()) }
+    if std.json.Value.get_view(json, "vertexColors") is .Some(v) {
+        if v.as_bool() is .Some(b) { material.setVertexColors(b) }
+        else if v.as_f64() is .Some(n) { material.setVertexColors(n > 0.0) }
+    }
+    if jNum(json, "size") is .Some(v) { material.setSize(v) }
+    if jFlag(json, "sizeAttenuation") is .Some(v) { material.setSizeAttenuation(v) }
+    if jTexture(json, "map", textures) is .Some(v) { material.setMap(v) }
+    if jTexture(json, "matcap", textures) is .Some(v) { material.setMatcap(v) }
+    if jTexture(json, "alphaMap", textures) is .Some(v) { material.setAlphaMap(v) }
+    if jTexture(json, "bumpMap", textures) is .Some(v) { material.setBumpMap(v) }
+    if jNum(json, "bumpScale") is .Some(v) { material.setBumpScale(v) }
+    if jTexture(json, "normalMap", textures) is .Some(v) { material.setNormalMap(v) }
+    if jU32(json, "normalMapType") is .Some(v) { material.setNormalMapType(v) }
+    if std.json.Value.get_view(json, "normalScale") is .Some(v) { material.setNormalScale(jPair(v)) }
+    if jTexture(json, "displacementMap", textures) is .Some(v) { material.setDisplacementMap(v) }
+    if jNum(json, "displacementScale") is .Some(v) { material.setDisplacementScale(v) }
+    if jNum(json, "displacementBias") is .Some(v) { material.setDisplacementBias(v) }
+    if jTexture(json, "roughnessMap", textures) is .Some(v) { material.setRoughnessMap(v) }
+    if jTexture(json, "metalnessMap", textures) is .Some(v) { material.setMetalnessMap(v) }
+    if jTexture(json, "emissiveMap", textures) is .Some(v) { material.setEmissiveMap(v) }
+    if jNum(json, "emissiveIntensity") is .Some(v) { material.setEmissiveIntensity(v) }
+    if jTexture(json, "specularMap", textures) is .Some(v) { material.setSpecularMap(v) }
+    if jTexture(json, "specularIntensityMap", textures) is .Some(v) { material.setSpecularIntensityMap(v) }
+    if jTexture(json, "specularColorMap", textures) is .Some(v) { material.setSpecularColorMap(v) }
+    if jTexture(json, "envMap", textures) is .Some(v) { material.setEnvMap(v) }
+    if std.json.Value.get_view(json, "envMapRotation") is .Some(v) {
+        let e = material.envMapRotation().get()
+        let x = e.x
+        let y = e.y
+        let z = e.z
+        let order = e.order
+        if std.json.Value.at_view(v, 0) is .Some(a) { x = a.as_f64() ?? x }
+        if std.json.Value.at_view(v, 1) is .Some(a) { y = a.as_f64() ?? y }
+        if std.json.Value.at_view(v, 2) is .Some(a) { z = a.as_f64() ?? z }
+        if std.json.Value.at_view(v, 3) is .Some(a) { if a.as_str() is .Some(o) { order = o } }
+        material.setEnvMapRotation(Euler { x, y, z, order })
+    }
+    if jNum(json, "envMapIntensity") is .Some(v) { material.setEnvMapIntensity(v) }
+    if jNum(json, "reflectivity") is .Some(v) { material.setReflectivity(v) }
+    if jNum(json, "refractionRatio") is .Some(v) { material.setRefractionRatio(v) }
+    if jTexture(json, "lightMap", textures) is .Some(v) { material.setLightMap(v) }
+    if jNum(json, "lightMapIntensity") is .Some(v) { material.setLightMapIntensity(v) }
+    if jTexture(json, "aoMap", textures) is .Some(v) { material.setAoMap(v) }
+    if jNum(json, "aoMapIntensity") is .Some(v) { material.setAoMapIntensity(v) }
+    if jTexture(json, "gradientMap", textures) is .Some(v) { material.setGradientMap(v) }
+    if jTexture(json, "clearcoatMap", textures) is .Some(v) { material.setClearcoatMap(v) }
+    if jTexture(json, "clearcoatRoughnessMap", textures) is .Some(v) { material.setClearcoatRoughnessMap(v) }
+    if jTexture(json, "clearcoatNormalMap", textures) is .Some(v) { material.setClearcoatNormalMap(v) }
+    if std.json.Value.get_view(json, "clearcoatNormalScale") is .Some(v) { material.setClearcoatNormalScale(jPair(v)) }
+    if jTexture(json, "diffuseRoughnessMap", textures) is .Some(v) { material.setDiffuseRoughnessMap(v) }
+    if jTexture(json, "iridescenceMap", textures) is .Some(v) { material.setIridescenceMap(v) }
+    if jTexture(json, "iridescenceThicknessMap", textures) is .Some(v) { material.setIridescenceThicknessMap(v) }
+    if jTexture(json, "transmissionMap", textures) is .Some(v) { material.setTransmissionMap(v) }
+    if jTexture(json, "thicknessMap", textures) is .Some(v) { material.setThicknessMap(v) }
+    if jTexture(json, "anisotropyMap", textures) is .Some(v) { material.setAnisotropyMap(v) }
+    if jTexture(json, "sheenColorMap", textures) is .Some(v) { material.setSheenColorMap(v) }
+    if jTexture(json, "sheenRoughnessMap", textures) is .Some(v) { material.setSheenRoughnessMap(v) }
+    material
+}

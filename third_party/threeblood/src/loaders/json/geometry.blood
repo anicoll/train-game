@@ -1,0 +1,312 @@
+// Port of three r188 BufferGeometryLoader (src/loaders/BufferGeometryLoader.js). See
+// ../../core/LICENSE-three. Reads the JSON written by BufferGeometry.toJSON.
+namespace three
+
+priv struct GeometryJSONState {
+    interleaved: Map<str, InterleavedBuffer> = Map.new()
+    arrayBuffers: Map<str, Vec<u8>> = Map.new()
+}
+
+// A typed array from a JSON list of numbers, as r188 getTypedArray(type, array).
+priv fn typedFromNumbers(typeName: str, array: std.json.Value) -> TypedArray {
+    let n = jsonListLen(array)
+    if typeName == "Int8Array" {
+        let v: Vec<i8> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(wrapI8(jsonListItem(array, i))) }
+        return makeTypedArray(AttributeElements.I8(v))
+    }
+    if typeName == "Uint8Array" {
+        let v: Vec<u8> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(wrapMod(jsonListItem(array, i), 256.0).to_u8()) }
+        return makeTypedArray(AttributeElements.U8(v))
+    }
+    if typeName == "Uint8ClampedArray" {
+        let v: Vec<u8> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(clampedU8(jsonListItem(array, i))) }
+        return makeTypedArray(AttributeElements.U8C(v))
+    }
+    if typeName == "Int16Array" {
+        let v: Vec<i16> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(wrapI16(jsonListItem(array, i))) }
+        return makeTypedArray(AttributeElements.I16(v))
+    }
+    if typeName == "Uint16Array" {
+        let v: Vec<u16> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(wrapMod(jsonListItem(array, i), 65536.0).to_u16()) }
+        return makeTypedArray(AttributeElements.U16(v))
+    }
+    if typeName == "Int32Array" {
+        let v: Vec<i32> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(wrapI32(jsonListItem(array, i))) }
+        return makeTypedArray(AttributeElements.I32(v))
+    }
+    if typeName == "Uint32Array" {
+        let v: Vec<u32> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(wrapMod(jsonListItem(array, i), 4294967296.0).to_u32()) }
+        return makeTypedArray(AttributeElements.U32(v))
+    }
+    if typeName == "Float16Array" {
+        let v: Vec<u16> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(halfBits(jsonListItem(array, i))) }
+        return makeTypedArray(AttributeElements.F16(v))
+    }
+    if typeName == "Float64Array" {
+        let v: Vec<f64> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(jsonListItem(array, i)) }
+        return makeTypedArray(AttributeElements.F64(v))
+    }
+    // Float32Array, and the fallback for an unknown type name.
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i: u64 in 0..n { v.push(jsonListItem(array, i).to_f32()) }
+    makeTypedArray(AttributeElements.F32(v))
+}
+
+priv fn jsonListLen(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+priv fn jsonListItem(v: std.json.Value, i: u64) -> f64 {
+    if std.json.Value.at_view(v, i) is .Some(item) {
+        if item.as_f64() is .Some(x) { return x }
+    }
+    0.0
+}
+
+// The bytes of an arrayBuffers entry: a list of u32 words in little-endian order.
+priv fn geometryArrayBufferBytes(mut state: GeometryJSONState, data: std.json.Value, uuid: str) -> Vec<u8> {
+    if state.arrayBuffers.get_cloned_str(uuid) is .Some(cached) { return cached }
+    let bytes: Vec<u8> = Vec.new()
+    if std.json.Value.get_view(data, "arrayBuffers") is .Some(tables) {
+        if std.json.Value.get_view(tables, uuid) is .Some(words) {
+            let n = jsonListLen(words)
+            let total = n * 4u64
+            bytes = Vec.with_capacity(total)
+            for w: u64 in 0..n {
+                let word = wrapMod(jsonListItem(words, w), 4294967296.0).to_u32()
+                for k: u64 in 0..4u64 { bytes.push(((word >> (k * 8u64).to_u32()) & 0xffu32).to_u8()) }
+            }
+        }
+    }
+    state.arrayBuffers.insert(uuid.clone(), bytes.clone())
+    bytes
+}
+
+// A typed array over the bytes of a buffer, as r188 getTypedArray(type, buffer).
+priv fn typedFromBytes(typeName: str, bytes: Vec<u8>) -> TypedArray {
+    if typeName == "Int8Array" {
+        let n = bytes.len()
+        let v: Vec<i8> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(wrapI8(bytes[i].to_f64())) }
+        return makeTypedArray(AttributeElements.I8(v))
+    }
+    if typeName == "Uint8Array" || typeName == "Uint8ClampedArray" {
+        let n = bytes.len()
+        let v: Vec<u8> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(bytes[i]) }
+        return makeTypedArray(if typeName == "Uint8Array" { AttributeElements.U8(v) } else { AttributeElements.U8C(v) })
+    }
+    if typeName == "Int16Array" || typeName == "Uint16Array" || typeName == "Float16Array" {
+        let n = bytes.len() / 2u64
+        let elapsed = n
+        if typeName == "Int16Array" {
+            let v: Vec<i16> = Vec.with_capacity(elapsed)
+            for i: u64 in 0..elapsed {
+                let bits = bytes[i * 2u64].to_u32() | (bytes[i * 2u64 + 1u64].to_u32() << 8u32)
+                v.push(wrapI16(bits.to_f64()))
+            }
+            return makeTypedArray(AttributeElements.I16(v))
+        }
+        if typeName == "Uint16Array" {
+            let v: Vec<u16> = Vec.with_capacity(elapsed)
+            for i: u64 in 0..elapsed {
+                v.push(bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8u16))
+            }
+            return makeTypedArray(AttributeElements.U16(v))
+        }
+        let v: Vec<u16> = Vec.with_capacity(elapsed)
+        for i: u64 in 0..elapsed {
+            v.push(bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8u16))
+        }
+        return makeTypedArray(AttributeElements.F16(v))
+    }
+    if typeName == "Int32Array" || typeName == "Uint32Array" || typeName == "Float32Array" {
+        let n = bytes.len() / 4u64
+        let words: Vec<u32> = Vec.with_capacity(n)
+        for i: u64 in 0..n {
+            let at = i * 4u64
+            words.push(bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32))
+        }
+        if typeName == "Int32Array" {
+            let v: Vec<i32> = Vec.with_capacity(n)
+            for i: u64 in 0..n { v.push(wrapI32(words[i].to_f64())) }
+            return makeTypedArray(AttributeElements.I32(v))
+        }
+        if typeName == "Uint32Array" { return makeTypedArray(AttributeElements.U32(words)) }
+        let v: Vec<f32> = Vec.with_capacity(n)
+        for i: u64 in 0..n { v.push(std.f32.from_bits(words[i])) }
+        return makeTypedArray(AttributeElements.F32(v))
+    }
+    // Float64Array, and the fallback.
+    let n = bytes.len() / 8u64
+    let v: Vec<f64> = Vec.with_capacity(n)
+    for i: u64 in 0..n {
+        let at = i * 8u64
+        let lo = bytes[at].to_u64() | (bytes[at + 1u64].to_u64() << 8u64) | (bytes[at + 2u64].to_u64() << 16u64) | (bytes[at + 3u64].to_u64() << 24u64)
+        let hi = bytes[at + 4u64].to_u64() | (bytes[at + 5u64].to_u64() << 8u64) | (bytes[at + 6u64].to_u64() << 16u64) | (bytes[at + 7u64].to_u64() << 24u64)
+        v.push(std.f64.from_bits(lo | (hi << 32u64)))
+    }
+    makeTypedArray(AttributeElements.F64(v))
+}
+
+priv fn jsonStringKey(json: std.json.Value, key: str) -> str {
+    if std.json.Value.get_view(json, key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+priv fn geometryGetInterleaved(mut state: GeometryJSONState, data: std.json.Value, uuid: str) -> InterleavedBuffer {
+    if state.interleaved.get_cloned_str(uuid) is .Some(found) { return found }
+    let out = InterleavedBuffer {}
+    if std.json.Value.get_view(data, "interleavedBuffers") is .Some(tables) {
+        if std.json.Value.get_view(tables, uuid) is .Some(entry) {
+            let bufferKey = jsonStringKey(entry, "buffer")
+            let bytes = geometryArrayBufferBytes(mut state, data, bufferKey)
+            let array = typedFromBytes(jsonStringKey(entry, "type"), bytes)
+            let stride = jNum(entry, "stride") ?? 0.0
+            let count = if stride == 0.0 { std.f64.INFINITY } else { TypedArray.len(array).to_f64() / stride }
+            let usage = jU32(entry, "usage") ?? USAGE_STATIC
+            let instanced = jFlag(entry, "isInstancedInterleavedBuffer") ?? false
+            let meshPer = jNum(entry, "meshPerAttribute") ?? 1.0
+            let id = jsonStringKey(entry, "uuid")
+            out = storeInterleavedBuffer(InterleavedBufferState {
+                generation: 0u32,
+                array,
+                stride,
+                count,
+                usage,
+                version: 0u32,
+                uuid: if id.len > 0 { id } else { makeUuid(2) },
+                arrayKey: makeUuid(4),
+                updateRanges: Vec.new(),
+                onUploadCallback: noUploadCallback,
+                isInstanced: instanced,
+                meshPerAttribute: meshPer,
+                refs: 0u64,
+            })
+        }
+    }
+    state.interleaved.insert(uuid.clone(), out)
+    out
+}
+
+priv fn geometryAttribute(mut state: GeometryJSONState, data: std.json.Value, attribute: std.json.Value) -> BufferAttribute {
+    let itemSize = jNum(attribute, "itemSize") ?? 0.0
+    let normalized = jFlag(attribute, "normalized") ?? false
+    let out = BufferAttribute {}
+    if jFlag(attribute, "isInterleavedBufferAttribute") ?? false {
+        let uuid = jsonStringKey(attribute, "data")
+        let buffer = geometryGetInterleaved(mut state, data, uuid)
+        out = InterleavedBufferAttribute.new(buffer, itemSize, jNum(attribute, "offset") ?? 0.0, normalized)
+    } else {
+        let typeName = jsonStringKey(attribute, "type")
+        let array: std.json.Value = if std.json.Value.get_view(attribute, "array") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+        let typed = typedFromNumbers(typeName, array)
+        let attribute16 = typeName == "Float16Array"
+        out = makeAttribute(typed, itemSize, normalized, attribute16)
+        if jFlag(attribute, "isInstancedBufferAttribute") ?? false {
+            editAttr(out) { mut s =>
+                s.isInstanced = true
+                s.meshPerAttribute = jNum(attribute, "meshPerAttribute") ?? 1.0
+            }
+        }
+    }
+    if jStr(attribute, "name") is .Some(v) { out = out.setName(v) }
+    if jNum(attribute, "usage") is .Some(v) { out = out.setUsage(v) }
+    if jNum(attribute, "gpuType") is .Some(v) { out = out.setGpuType(v) }
+    out
+}
+
+pub fn BufferGeometryLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }
+
+pub fn BufferGeometryLoader.parse(l: Loader, json: std.json.Value) -> BufferGeometry {
+    let _ = l
+    let state = GeometryJSONState {}
+    let data: std.json.Value = if std.json.Value.get_view(json, "data") is .Some(d) { d.to_owned() } else { std.json.object().finish() }
+    let instanced = jFlag(json, "isInstancedBufferGeometry") ?? false
+    let geometry = if instanced { InstancedBufferGeometry.new() } else { BufferGeometry.new() }
+    if instanced {
+        if jNum(json, "instanceCount") is .Some(v) { geometry.setInstanceCount(v) }
+    }
+    if std.json.Value.get_view(data, "index") is .Some(index) {
+        let typed = typedFromNumbers(jsonStringKey(index, "type"), if std.json.Value.get_view(index, "array") is .Some(a) { a.to_owned() } else { std.json.Value.Null })
+        geometry.setIndex(makeAttribute(typed, 1.0, false, false))
+    }
+    if std.json.Value.get_view(data, "attributes") is .Some(attributes) {
+        if attributes is .Object { keys, values } {
+            for i: u64 in 0..keys.len() {
+                let key: str = keys.get(i)
+                let attribute: std.json.Value = values.get(i)
+                geometry.setAttribute(key.clone(), geometryAttribute(mut state, data, attribute))
+            }
+        }
+    }
+    if std.json.Value.get_view(data, "morphAttributes") is .Some(morphs) {
+        if morphs is .Object { keys, values } {
+            let lists: Map<str, Vec<BufferAttribute>> = Map.new()
+            for i: u64 in 0..keys.len() {
+                let key: str = keys.get(i)
+                let list: Vec<BufferAttribute> = Vec.new()
+                let entry: std.json.Value = values.get(i)
+                let count = jsonListLen(entry)
+                for j: u64 in 0..count {
+                    let item: std.json.Value = if std.json.Value.at_view(entry, j) is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+                    list.push(geometryAttribute(mut state, data, item))
+                }
+                lists.insert(key.clone(), list)
+            }
+            geometry.setMorphAttributes(lists)
+        }
+    }
+    if jFlag(data, "morphTargetsRelative") ?? false { geometry.setMorphTargetsRelative(true) }
+    let groups: Option<std.json.Value> = if std.json.Value.get_view(data, "groups") is .Some(g) { .Some(g.to_owned()) }
+        else if std.json.Value.get_view(data, "drawcalls") is .Some(g) { .Some(g.to_owned()) }
+        else if std.json.Value.get_view(data, "offsets") is .Some(g) { .Some(g.to_owned()) }
+        else { .None }
+    if groups is .Some(list) {
+        let n = jsonListLen(list)
+        for i: u64 in 0..n {
+            let group: std.json.Value = if std.json.Value.at_view(list, i) is .Some(g) { g.to_owned() } else { std.json.Value.Null }
+            let start = jNum(group, "start") ?? 0.0
+            let count = if std.json.Value.get_view(group, "count") is .Some(c) && c is .Null { std.f64.INFINITY } else { jNum(group, "count") ?? 0.0 }
+            let materialIndex = jNum(group, "materialIndex") ?? 0.0
+            geometry.addGroup(start, count, materialIndex)
+        }
+    }
+    if std.json.Value.get_view(data, "boundingSphere") is .Some(bs) {
+        let sphere = BoundingSphere {}
+        if std.json.Value.get_view(bs, "center") is .Some(c) {
+            sphere.center.x = jsonListItem(c, 0)
+            sphere.center.y = jsonListItem(c, 1)
+            sphere.center.z = jsonListItem(c, 2)
+        }
+        sphere.radius = jNum(bs, "radius") ?? -1.0
+        geometry.setBoundingSphere(.Some(sphere))
+    }
+    if jStr(json, "name") is .Some(name) { if name.len > 0 { geometry.setName(name) } }
+    if std.json.Value.get_view(json, "userData") is .Some(user) {
+        if user is .Object { keys, values } {
+            let mapped: Map<str, str> = Map.new()
+            for i: u64 in 0..keys.len() {
+                let key: str = keys.get(i)
+                let value: std.json.Value = values.get(i)
+                if value.as_str() is .Some(s) { mapped.insert(key.clone(), s) }
+                else { mapped.insert(key.clone(), std.json.Value.encode(value)) }
+            }
+            geometry.setUserData(mapped)
+        }
+    }
+    geometry
+}

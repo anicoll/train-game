@@ -1,0 +1,868 @@
+// Port of three r188 PLYLoader (examples/jsm/loaders/PLYLoader.js). See LICENSE-three.
+// PLY is a header line, then ASCII or binary elements of vertex positions, normals, uvs,
+// colors, custom properties and face indices.
+namespace three
+
+// r188 parse() takes an ArrayBuffer or a string; a Blood trait takes either one by value.
+pub enum PLYData { Text(str), Bytes(Vec<u8>) }
+
+pub trait PLYDataSource {
+    fn toPlyData(move data: Self) -> PLYData;
+}
+
+impl PLYDataSource for str {
+    fn toPlyData(move data: str) -> PLYData { PLYData.Text(data) }
+}
+
+impl PLYDataSource for Vec<u8> {
+    fn toPlyData(move data: Vec<u8>) -> PLYData { PLYData.Bytes(data) }
+}
+
+pub fn PLYLoader.new(manager: Option<LoadingManager> = .None) -> Loader { Loader.new(manager) }
+
+pub fn Loader.propertyNameMapping(l: Loader) -> Map<str, str> { addonLoaderState(l).propertyNameMapping.clone() }
+
+pub fn Loader.setPropertyNameMapping(l: Loader, mapping: Map<str, str>) -> Loader {
+    let table = addonLoaderTable()
+    addonEnsure(table, l.index)
+    table.edit { v => v[l.index.to_u64()].propertyNameMapping = mapping.clone() }
+    l
+}
+
+pub fn Loader.customPropertyMapping(l: Loader) -> Map<str, Vec<str>> { addonLoaderState(l).customPropertyMapping.clone() }
+pub fn Loader.setCustomPropertyMapping(l: Loader, mapping: Map<str, Vec<str>>) -> Loader { l.setCustomPropertyNameMapping(mapping) }
+
+pub fn Loader.setCustomPropertyNameMapping(l: Loader, mapping: Map<str, Vec<str>>) -> Loader {
+    let table = addonLoaderTable()
+    addonEnsure(table, l.index)
+    table.edit { v => v[l.index.to_u64()].customPropertyMapping = mapping.clone() }
+    l
+}
+
+// ---- header and descriptors ----
+
+priv struct PlyProperty {
+    name: str = ""
+    ty: str = ""
+    countType: str = ""
+    itemType: str = ""
+}
+
+priv struct PlyElementDesc {
+    name: str = ""
+    count: u64 = 0
+    properties: Vec<PlyProperty> = Vec.new()
+}
+
+priv struct PlyHeader {
+    format: str = ""
+    version: str = ""
+    elements: Vec<PlyElementDesc> = Vec.new()
+    headerLength: u64 = 0
+}
+
+priv struct PlyFieldDesc {
+    names: Vec<str> = Vec.new()
+    ty: str = "float32"
+    usage: bool = false
+}
+
+priv struct PlyTexDesc {
+    ty: str = "float32"
+    usage: bool = false
+}
+
+priv struct PlyCustomDesc {
+    ty: str = "float32"
+    usage: bool = false
+}
+
+priv struct PlyDescriptor {
+    position: PlyFieldDesc = PlyFieldDesc {}
+    normal: PlyFieldDesc = PlyFieldDesc {}
+    uv: PlyFieldDesc = PlyFieldDesc {}
+    texcoord: PlyTexDesc = PlyTexDesc {}
+    color: PlyFieldDesc = PlyFieldDesc {}
+    custom: Map<str, PlyCustomDesc> = Map.new()
+}
+
+priv struct PlyField {
+    name: str = ""
+    num: f64 = 0.0
+    isList: bool = false
+    list: Vec<f64> = Vec.new()
+}
+
+priv struct PlyTokens {
+    tokens: Vec<str> = Vec.new()
+    at: u64 = 0
+}
+
+priv struct PlyBuffers {
+    indices: Vec<f64> = Vec.new()
+    vertices: Vec<f64> = Vec.new()
+    normals: Vec<f64> = Vec.new()
+    uvs: Vec<f64> = Vec.new()
+    faceVertexUvs: Vec<f64> = Vec.new()
+    colors: Vec<f64> = Vec.new()
+    faceVertexColors: Vec<f64> = Vec.new()
+    custom: Map<str, Vec<f64>> = Map.new()
+    descriptors: Map<str, PlyDescriptor> = Map.new()
+}
+
+priv fn plyIsSpace(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn plyIndexOf(text: str, needle: str, from: u64) -> i64 {
+    let n = text.len
+    let m = needle.len
+    if m == 0u64 { return from.to_i64() }
+    let i = from
+    while i + m <= n {
+        let ok = true
+        let j: u64 = 0
+        while j < m {
+            if std.text.byte(text, i + j) != std.text.byte(needle, j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn plyTokenize(text: str, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = from
+    while i < to {
+        while i < to && plyIsSpace(std.text.byte(text, i)) { i += 1u64 }
+        if i >= to { break }
+        let start = i
+        while i < to && !plyIsSpace(std.text.byte(text, i)) { i += 1u64 }
+        out.push(text[start..i].clone())
+    }
+    out
+}
+
+priv fn plyTrimBounds(text: str, from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && plyIsSpace(std.text.byte(text, a)) { a += 1u64 }
+    while b > a && plyIsSpace(std.text.byte(text, b - 1u64)) { b -= 1u64 }
+    (a, b)
+}
+
+priv fn plyJoin(toks: Vec<str>, from: u64) -> str {
+    let out = ""
+    let i = from
+    while i < toks.len() {
+        if i > from { out.push(" ") }
+        out.push(toks[i])
+        i += 1u64
+    }
+    out
+}
+
+// parseInt of a token prefix: sign then digits, NaN when none.
+priv fn plyParseIntPrefix(s: str) -> f64 {
+    let n = s.len
+    let i = 0u64
+    if i < n {
+        let b = std.text.byte(s, i)
+        if b == 43u8 || b == 45u8 { i += 1u64 }
+    }
+    let start = i
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 48u8 && b <= 57u8 { i += 1u64 } else { break }
+    }
+    if i == start { return std.f64.NAN }
+    std.num.parse_f64(s[0..i]) catch { _ => std.f64.NAN }
+}
+
+// parseFloat of a token prefix: sign, digits with optional dot, optional exponent.
+priv fn plyParseFloatPrefix(s: str) -> f64 {
+    let n = s.len
+    let i = 0u64
+    if i < n {
+        let b = std.text.byte(s, i)
+        if b == 43u8 || b == 45u8 { i += 1u64 }
+    }
+    let digits = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b >= 48u8 && b <= 57u8 {
+            i += 1u64
+            digits += 1u64
+        } else { break }
+    }
+    if i < n && std.text.byte(s, i) == 46u8 {
+        i += 1u64
+        while i < n {
+            let b = std.text.byte(s, i)
+            if b >= 48u8 && b <= 57u8 {
+                i += 1u64
+                digits += 1u64
+            } else { break }
+        }
+    }
+    if digits == 0u64 { return std.f64.NAN }
+    let endMantissa = i
+    if i < n {
+        let b = std.text.byte(s, i)
+        if b == 101u8 || b == 69u8 {
+            let j = i + 1u64
+            if j < n {
+                let sb = std.text.byte(s, j)
+                if sb == 43u8 || sb == 45u8 { j += 1u64 }
+            }
+            let expDigits = 0u64
+            while j < n {
+                let db = std.text.byte(s, j)
+                if db >= 48u8 && db <= 57u8 {
+                    j += 1u64
+                    expDigits += 1u64
+                } else { break }
+            }
+            if expDigits > 0u64 { i = j }
+        }
+    }
+    if i == endMantissa { return std.num.parse_f64(s[0..endMantissa]) catch { _ => std.f64.NAN } }
+    std.num.parse_f64(s[0..i]) catch { _ => std.f64.NAN }
+}
+
+priv fn plyIsIntType(ty: str) -> bool {
+    ty == "char" || ty == "uchar" || ty == "short" || ty == "ushort" || ty == "int" || ty == "uint" ||
+    ty == "int8" || ty == "uint8" || ty == "int16" || ty == "uint16" || ty == "int32" || ty == "uint32"
+}
+
+priv fn plyIsFloatType(ty: str) -> bool {
+    ty == "float" || ty == "double" || ty == "float32" || ty == "float64"
+}
+
+priv fn plyParseASCIINumber(s: str, ty: str) -> f64 {
+    if plyIsIntType(ty) { return plyParseIntPrefix(s) }
+    if plyIsFloatType(ty) { return plyParseFloatPrefix(s) }
+    std.f64.NAN
+}
+
+priv fn plyFindProp(props: Vec<PlyProperty>, name: str) -> i64 {
+    for i: u64 in 0..props.len() {
+        if props[i].name == name { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn plyFindAnyProp(props: Vec<PlyProperty>, names: Vec<str>) -> i64 {
+    for name in names {
+        let idx = plyFindProp(props, name)
+        if idx >= 0i64 { return idx }
+    }
+    -1i64
+}
+
+priv fn plyCands(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone())
+    if b != "" { v.push(b.clone()) }
+    if c != "" { v.push(c.clone()) }
+    if d != "" { v.push(d.clone()) }
+    v
+}
+
+priv fn plyFieldDescOf(props: Vec<PlyProperty>, cands: Vec<Vec<str>>, defaults: Vec<str>, defaultType: str) -> PlyFieldDesc {
+    let out = PlyFieldDesc { ty: defaultType.clone() }
+    let used = true
+    for ai: u64 in 0..cands.len() {
+        let idx = plyFindAnyProp(props, cands[ai].clone())
+        if idx < 0i64 {
+            used = false
+            out.names.push(defaults[ai].clone())
+        } else {
+            let pi = idx.to_u64()
+            out.names.push(props[pi].name.clone())
+            if ai == 0u64 { out.ty = props[pi].ty.clone() }
+        }
+    }
+    out.usage = used
+    out
+}
+
+priv fn plyDescriptorOf(props: Vec<PlyProperty>, mapping: Map<str, Vec<str>>) -> PlyDescriptor {
+    let desc = PlyDescriptor {}
+    let posCands: Vec<Vec<str>> = Vec.new()
+    posCands.push(plyCands("x", "px", "posx", ""))
+    posCands.push(plyCands("y", "py", "posy", ""))
+    posCands.push(plyCands("z", "pz", "posz", ""))
+    desc.position = plyFieldDescOf(props.clone(), posCands, plyCands("x", "y", "z", ""), "float32")
+
+    let nrmCands: Vec<Vec<str>> = Vec.new()
+    nrmCands.push(plyCands("nx", "normalx", "", ""))
+    nrmCands.push(plyCands("ny", "normaly", "", ""))
+    nrmCands.push(plyCands("nz", "normalz", "", ""))
+    desc.normal = plyFieldDescOf(props.clone(), nrmCands, plyCands("nx", "ny", "nz", ""), "float32")
+
+    let uvCands: Vec<Vec<str>> = Vec.new()
+    uvCands.push(plyCands("s", "u", "texture_u", "tx"))
+    uvCands.push(plyCands("t", "v", "texture_v", "ty"))
+    desc.uv = plyFieldDescOf(props.clone(), uvCands, plyCands("s", "t", "", ""), "float32")
+
+    let colCands: Vec<Vec<str>> = Vec.new()
+    colCands.push(plyCands("red", "diffuse_red", "r", "diffuse_r"))
+    colCands.push(plyCands("green", "diffuse_green", "g", "diffuse_g"))
+    colCands.push(plyCands("blue", "diffuse_blue", "b", "diffuse_b"))
+    desc.color = plyFieldDescOf(props.clone(), colCands, plyCands("red", "green", "blue", ""), "uchar")
+
+    let tcIdx = plyFindProp(props.clone(), "texcoord")
+    if tcIdx >= 0i64 {
+        desc.texcoord.usage = true
+        desc.texcoord.ty = props[tcIdx.to_u64()].itemType.clone()
+    }
+
+    let custom: Map<str, PlyCustomDesc> = Map.new()
+    for key in mapping.keys() {
+        let propNames = mapping.get_cloned_str(key) ?? Vec.new<str>()
+        let types: Vec<str> = Vec.new()
+        let allPresent = true
+        for pname in propNames {
+            let idx = plyFindProp(props.clone(), pname)
+            if idx < 0i64 {
+                allPresent = false
+            } else {
+                types.push(props[idx.to_u64()].ty.clone())
+            }
+        }
+        let uniform = types.len() > 0u64
+        if uniform {
+            for ti: u64 in 1..types.len() {
+                if types[ti] != types[0] { uniform = false }
+            }
+        }
+        let ty = if uniform { types[0].clone() } else { "float32".clone() }
+        let _ = custom.insert(key.clone(), PlyCustomDesc { ty: ty, usage: allPresent })
+    }
+    desc.custom = custom
+    desc
+}
+
+priv fn plyExtractHeader(bytes: [u8]) -> (str, u64) {
+    let i = 0u64
+    let cont = true
+    let line = ""
+    let lines: Vec<str> = Vec.new()
+    let hasCRNL = bytes.len() >= 5u64 && bytes[3] == 13u8 && bytes[4] == 10u8
+    while cont && i < bytes.len() {
+        let b = bytes[i]
+        i += 1u64
+        if b != 10u8 && b != 13u8 {
+            line.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            if line == "end_header" { cont = false }
+            if line.len > 0u64 {
+                lines.push(line.clone())
+                line = ""
+            }
+        }
+    }
+    if hasCRNL { i += 1u64 }
+    let headerText = ""
+    for li: u64 in 0..lines.len() {
+        headerText.push(lines[li])
+        headerText.push("\r")
+    }
+    (headerText, i)
+}
+
+priv fn plyMakeProperty(toks: Vec<str>, nameMap: Map<str, str>) -> PlyProperty {
+    let prop = PlyProperty {}
+    if toks.len() > 1u64 && toks[1] == "list" {
+        prop.ty = "list".clone()
+        if toks.len() > 3u64 {
+            prop.countType = toks[2].clone()
+            prop.itemType = toks[3].clone()
+        }
+        if toks.len() > 4u64 { prop.name = toks[4].clone() }
+    } else {
+        if toks.len() > 1u64 { prop.ty = toks[1].clone() }
+        if toks.len() > 2u64 { prop.name = toks[2].clone() }
+    }
+    match nameMap.get_cloned_str(prop.name) {
+        .Some(mapped) => { prop.name = mapped }
+        .None => {}
+    }
+    prop
+}
+
+priv fn plyParseHeader(text: str, headerLength: u64, nameMap: Map<str, str>) -> PlyHeader {
+    let header = PlyHeader { headerLength: headerLength }
+    let n = text.len
+    let pos = 0u64
+    let hasCurrent = false
+    let current = PlyElementDesc {}
+    while pos < n {
+        let end = pos
+        while end < n && std.text.byte(text, end) != 10u8 && std.text.byte(text, end) != 13u8 { end += 1u64 }
+        let (a, b) = plyTrimBounds(text, pos, end)
+        if a < b {
+            let toks = plyTokenize(text, a, b)
+            if toks.len() > 0u64 {
+                let lineType = toks[0].clone()
+                if lineType == "format" {
+                    if toks.len() > 1u64 { header.format = toks[1].clone() }
+                    if toks.len() > 2u64 { header.version = toks[2].clone() }
+                } else if lineType == "comment" {
+                    let _ = plyJoin(toks, 1u64)
+                } else if lineType == "element" {
+                    if hasCurrent { header.elements.push(move current) }
+                    let name = if toks.len() > 1u64 { toks[1].clone() } else { "" }
+                    let countVal = if toks.len() > 2u64 { plyParseIntPrefix(toks[2]) } else { std.f64.NAN }
+                    let countU = if countVal == countVal { countVal.to_u64() } else { 0u64 }
+                    current = PlyElementDesc { name: name, count: countU }
+                    hasCurrent = true
+                } else if lineType == "property" {
+                    if hasCurrent {
+                        current.properties.push(plyMakeProperty(toks.clone(), nameMap.clone()))
+                    }
+                }
+            }
+        }
+        if end >= n {
+            pos = n
+        } else if std.text.byte(text, end) == 13u8 && end + 1u64 < n && std.text.byte(text, end + 1u64) == 10u8 {
+            pos = end + 2u64
+        } else {
+            pos = end + 1u64
+        }
+    }
+    if hasCurrent { header.elements.push(move current) }
+    header
+}
+
+// ---- typed arrays and attributes ----
+
+priv fn plyTypedFor(ty: str, n: u64) -> TypedArray {
+    if ty == "int8" || ty == "char" { return makeTypedArray(AttributeElements.I8(Vec.filled(n, 0i8))) }
+    if ty == "uint8" || ty == "uchar" { return makeTypedArray(AttributeElements.U8(Vec.filled(n, 0u8))) }
+    if ty == "int16" || ty == "short" { return makeTypedArray(AttributeElements.I16(Vec.filled(n, 0i16))) }
+    if ty == "uint16" || ty == "ushort" { return makeTypedArray(AttributeElements.U16(Vec.filled(n, 0u16))) }
+    if ty == "int32" || ty == "int" { return makeTypedArray(AttributeElements.I32(Vec.filled(n, 0i32))) }
+    if ty == "uint32" || ty == "uint" { return makeTypedArray(AttributeElements.U32(Vec.filled(n, 0u32))) }
+    if ty == "float64" || ty == "double" { return makeTypedArray(AttributeElements.F64(Vec.filled(n, 0.0f64))) }
+    makeTypedArray(AttributeElements.F32(Vec.filled(n, 0.0f32)))
+}
+
+// A BufferAttribute of the type the PLY type names, its values converted as a JS typed array does.
+priv fn plyAttrOf(ty: str, move vals: Vec<f64>, itemSize: f64, normalized: bool) -> BufferAttribute {
+    let arr = plyTypedFor(ty, vals.len())
+    let i = 0u64
+    for x in vals {
+        TypedArray.set(arr, i.to_f64(), x)
+        i += 1u64
+    }
+    makeAttribute(arr, itemSize, normalized, false)
+}
+
+// ---- element handling ----
+
+priv fn plyFieldNum(fields: Vec<PlyField>, name: str) -> f64 {
+    for i: u64 in 0..fields.len() {
+        if fields[i].name == name {
+            if fields[i].isList { return std.f64.NAN }
+            return fields[i].num
+        }
+    }
+    std.f64.NAN
+}
+
+priv fn plyFieldList(fields: Vec<PlyField>, name: str) -> Option<Vec<f64>> {
+    for i: u64 in 0..fields.len() {
+        if fields[i].name == name {
+            if fields[i].isList { return .Some(fields[i].list.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn plyRound(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+priv fn plyColorScale(ty: str) -> f64 {
+    if ty == "uchar" || ty == "uint8" { return 1.0 / 255.0 }
+    if ty == "ushort" || ty == "uint16" { return 1.0 / 65535.0 }
+    if plyIsFloatType(ty) { return 1.0 }
+    1.0 / 255.0
+}
+
+// The r188 path: Color.setRGB in sRGB, then back to the property's type range.
+priv fn plyColors(r: f64, g: f64, b: f64, ty: str) -> (f64, f64, f64) {
+    let scale = plyColorScale(ty)
+    let isFloat = plyIsFloatType(ty)
+    let c = Color.new()
+    let _ = c.setRGB(r * scale, g * scale, b * scale, SRGBColorSpace)
+    let invScale = 1.0 / scale
+    if isFloat { return (c.r, c.g, c.b) }
+    (plyRound(c.r * invScale), plyRound(c.g * invScale), plyRound(c.b * invScale))
+}
+
+priv fn plyHandleElement(mut buf: PlyBuffers, elementName: str, fields: Vec<PlyField>, desc: PlyDescriptor, mapping: Map<str, Vec<str>>) {
+    if elementName == "vertex" {
+        if desc.position.usage {
+            let x = plyFieldNum(fields.clone(), desc.position.names[0])
+            let y = plyFieldNum(fields.clone(), desc.position.names[1])
+            let z = plyFieldNum(fields.clone(), desc.position.names[2])
+            buf.vertices.push(x)
+            buf.vertices.push(y)
+            buf.vertices.push(z)
+        }
+        if desc.normal.usage {
+            let x = plyFieldNum(fields.clone(), desc.normal.names[0])
+            let y = plyFieldNum(fields.clone(), desc.normal.names[1])
+            let z = plyFieldNum(fields.clone(), desc.normal.names[2])
+            buf.normals.push(x)
+            buf.normals.push(y)
+            buf.normals.push(z)
+        }
+        if desc.uv.usage {
+            let s = plyFieldNum(fields.clone(), desc.uv.names[0])
+            let t = plyFieldNum(fields.clone(), desc.uv.names[1])
+            buf.uvs.push(s)
+            buf.uvs.push(t)
+        }
+        if desc.color.usage {
+            let r = plyFieldNum(fields.clone(), desc.color.names[0])
+            let g = plyFieldNum(fields.clone(), desc.color.names[1])
+            let b = plyFieldNum(fields.clone(), desc.color.names[2])
+            let (rr, gg, bb) = plyColors(r, g, b, desc.color.ty.clone())
+            buf.colors.push(rr)
+            buf.colors.push(gg)
+            buf.colors.push(bb)
+        }
+        let keys = mapping.keys()
+        for key in keys {
+            let propNames = mapping.get_cloned_str(key) ?? Vec.new<str>()
+            let cur = buf.custom.get_cloned_str(key) ?? Vec.new<f64>()
+            for pname in propNames {
+                cur.push(plyFieldNum(fields.clone(), pname))
+            }
+            let _ = buf.custom.insert(key.clone(), cur)
+        }
+    } else if elementName == "face" {
+        let viOpt: Option<Vec<f64>> = match plyFieldList(fields.clone(), "vertex_indices") {
+            .Some(list) => .Some(list)
+            .None => plyFieldList(fields.clone(), "vertex_index")
+        }
+        let vertexIndices = viOpt ?? Vec.new<f64>()
+        let texcoord = plyFieldList(fields.clone(), "texcoord") ?? Vec.new<f64>()
+        let n = vertexIndices.len()
+        if n == 3u64 {
+            buf.indices.push(vertexIndices[0])
+            buf.indices.push(vertexIndices[1])
+            buf.indices.push(vertexIndices[2])
+            if texcoord.len() == 6u64 {
+                for k: u64 in 0..6u64 { buf.faceVertexUvs.push(texcoord[k]) }
+            }
+        } else if n == 4u64 {
+            buf.indices.push(vertexIndices[0])
+            buf.indices.push(vertexIndices[1])
+            buf.indices.push(vertexIndices[2])
+            buf.indices.push(vertexIndices[0])
+            buf.indices.push(vertexIndices[2])
+            buf.indices.push(vertexIndices[3])
+            if texcoord.len() == 8u64 {
+                let order: Vec<u64> = Vec.new()
+                order.push(0u64)
+                order.push(1u64)
+                order.push(2u64)
+                order.push(3u64)
+                order.push(4u64)
+                order.push(5u64)
+                order.push(0u64)
+                order.push(1u64)
+                order.push(4u64)
+                order.push(5u64)
+                order.push(6u64)
+                order.push(7u64)
+                for k: u64 in 0..12u64 { buf.faceVertexUvs.push(texcoord[order[k]]) }
+            }
+        }
+        if desc.color.usage {
+            let r = plyFieldNum(fields.clone(), desc.color.names[0])
+            let g = plyFieldNum(fields.clone(), desc.color.names[1])
+            let b = plyFieldNum(fields.clone(), desc.color.names[2])
+            let (rr, gg, bb) = plyColors(r, g, b, desc.color.ty.clone())
+            buf.faceVertexColors.push(rr)
+            buf.faceVertexColors.push(gg)
+            buf.faceVertexColors.push(bb)
+            buf.faceVertexColors.push(rr)
+            buf.faceVertexColors.push(gg)
+            buf.faceVertexColors.push(bb)
+            buf.faceVertexColors.push(rr)
+            buf.faceVertexColors.push(gg)
+            buf.faceVertexColors.push(bb)
+            if n == 4u64 {
+                buf.faceVertexColors.push(rr)
+                buf.faceVertexColors.push(gg)
+                buf.faceVertexColors.push(bb)
+                buf.faceVertexColors.push(rr)
+                buf.faceVertexColors.push(gg)
+                buf.faceVertexColors.push(bb)
+                buf.faceVertexColors.push(rr)
+                buf.faceVertexColors.push(gg)
+                buf.faceVertexColors.push(bb)
+            }
+        }
+    }
+}
+
+// ---- ASCII ----
+
+priv fn plyParseASCIIElement(props: Vec<PlyProperty>, mut tok: PlyTokens) -> Option<Vec<PlyField>> {
+    let fields: Vec<PlyField> = Vec.new()
+    for i: u64 in 0..props.len() {
+        if tok.at >= tok.tokens.len() { return .None }
+        if props[i].ty == "list" {
+            let n = plyParseASCIINumber(tok.tokens[tok.at], props[i].countType)
+            tok.at += 1u64
+            let list: Vec<f64> = Vec.new()
+            let j = 0.0
+            while j < n {
+                if tok.at >= tok.tokens.len() { return .None }
+                list.push(plyParseASCIINumber(tok.tokens[tok.at], props[i].itemType))
+                tok.at += 1u64
+                j += 1.0
+            }
+            fields.push(PlyField { name: props[i].name.clone(), isList: true, list: list, num: 0.0 })
+        } else {
+            let value = plyParseASCIINumber(tok.tokens[tok.at], props[i].ty)
+            tok.at += 1u64
+            fields.push(PlyField { name: props[i].name.clone(), num: value, isList: false, list: Vec.new() })
+        }
+    }
+    .Some(fields)
+}
+
+priv fn plyCreateBuffer(mapping: Map<str, Vec<str>>) -> PlyBuffers {
+    let custom: Map<str, Vec<f64>> = Map.new()
+    for key in mapping.keys() {
+        let _ = custom.insert(key.clone(), Vec.new())
+    }
+    PlyBuffers { custom: custom }
+}
+
+priv fn plyParseASCII(text: str, header: PlyHeader, mapping: Map<str, Vec<str>>) -> BufferGeometry {
+    let buf = plyCreateBuffer(mapping.clone())
+    let tokens: Vec<str> = Vec.new()
+    let endIdx = plyIndexOf(text, "end_header", 0u64)
+    if endIdx >= 0i64 {
+        let start = endIdx.to_u64() + 10u64
+        let (a, b) = plyTrimBounds(text, if start < text.len { start } else { text.len }, text.len)
+        if a < b {
+            let bodyTokens = plyTokenize(text, a, b)
+            for tok in bodyTokens { tokens.push(tok.clone()) }
+        }
+    }
+    let stream = PlyTokens { tokens: tokens, at: 0u64 }
+    let stop = false
+    for ei: u64 in 0..header.elements.len() {
+        if stop { break }
+        let elementDesc = header.elements[ei].clone()
+        let descriptor = plyDescriptorOf(elementDesc.properties.clone(), mapping.clone())
+        let _ = buf.descriptors.insert(elementDesc.name.clone(), descriptor.clone())
+        for j: u64 in 0..elementDesc.count {
+            match plyParseASCIIElement(elementDesc.properties.clone(), mut stream) {
+                .None => {
+                    stop = true
+                    break
+                }
+                .Some(fields) => {
+                    plyHandleElement(mut buf, elementDesc.name.clone(), fields, descriptor.clone(), mapping.clone())
+                }
+            }
+        }
+    }
+    plyPostProcess(move buf, mapping)
+}
+
+// ---- binary ----
+
+priv fn plyU16(data: [u8], at: u64, little: bool) -> u16 {
+    if little { return (data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32)).to_u16() }
+    (data[at + 1u64].to_u32() | (data[at].to_u32() << 8u32)).to_u16()
+}
+
+priv fn plyU32(data: [u8], at: u64, little: bool) -> u32 {
+    if little {
+        return data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32) | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)
+    }
+    data[at + 3u64].to_u32() | (data[at + 2u64].to_u32() << 8u32) | (data[at + 1u64].to_u32() << 16u32) | (data[at].to_u32() << 24u32)
+}
+
+priv fn plyU64(data: [u8], at: u64, little: bool) -> u64 {
+    if little {
+        return plyU32(data, at, true).to_u64() | (plyU32(data, at + 4u64, true).to_u64() << 32u64)
+    }
+    plyU32(data, at + 4u64, false).to_u64() | (plyU32(data, at, false).to_u64() << 32u64)
+}
+
+priv fn plyReadScalar(data: [u8], at: u64, ty: str, little: bool) -> (f64, u64) {
+    if ty == "int8" || ty == "char" {
+        let b = data[at]
+        if b >= 128u8 { return ((b.to_i64() - 256i64).to_f64(), 1u64) }
+        return (b.to_f64(), 1u64)
+    }
+    if ty == "uint8" || ty == "uchar" { return (data[at].to_f64(), 1u64) }
+    if ty == "int16" || ty == "short" {
+        let raw = plyU16(data, at, little)
+        if raw >= 32768u16 { return ((raw.to_i64() - 65536i64).to_f64(), 2u64) }
+        return (raw.to_f64(), 2u64)
+    }
+    if ty == "uint16" || ty == "ushort" { return (plyU16(data, at, little).to_f64(), 2u64) }
+    if ty == "int32" || ty == "int" {
+        let raw = plyU32(data, at, little)
+        if raw >= 2147483648u32 { return ((raw.to_i64() - 4294967296i64).to_f64(), 4u64) }
+        return (raw.to_f64(), 4u64)
+    }
+    if ty == "uint32" || ty == "uint" { return (plyU32(data, at, little).to_f64(), 4u64) }
+    if ty == "float32" || ty == "float" { return (std.f32.from_bits(plyU32(data, at, little)).to_f64(), 4u64) }
+    if ty == "float64" || ty == "double" { return (std.f64.from_bits(plyU64(data, at, little)), 8u64) }
+    (std.f64.NAN, 0u64)
+}
+
+priv fn plyParseBinary(data: [u8], header: PlyHeader, mapping: Map<str, Vec<str>>) -> BufferGeometry {
+    let buf = plyCreateBuffer(mapping.clone())
+    let little = header.format == "binary_little_endian"
+    let loc = 0u64
+    for ei: u64 in 0..header.elements.len() {
+        let elementDesc = header.elements[ei].clone()
+        let descriptor = plyDescriptorOf(elementDesc.properties.clone(), mapping.clone())
+        let _ = buf.descriptors.insert(elementDesc.name.clone(), descriptor.clone())
+        for j: u64 in 0..elementDesc.count {
+            let fields: Vec<PlyField> = Vec.new()
+            for pi: u64 in 0..elementDesc.properties.len() {
+                if elementDesc.properties[pi].ty == "list" {
+                    let (nVal, nSize) = plyReadScalar(data, header.headerLength + loc, elementDesc.properties[pi].countType.clone(), little)
+                    loc += nSize
+                    let list: Vec<f64> = Vec.new()
+                    let n = nVal.to_u64()
+                    for k: u64 in 0..n {
+                        let (v, size) = plyReadScalar(data, header.headerLength + loc, elementDesc.properties[pi].itemType.clone(), little)
+                        loc += size
+                        list.push(v)
+                    }
+                    fields.push(PlyField { name: elementDesc.properties[pi].name.clone(), isList: true, list: list, num: 0.0 })
+                } else {
+                    let (v, size) = plyReadScalar(data, header.headerLength + loc, elementDesc.properties[pi].ty.clone(), little)
+                    loc += size
+                    fields.push(PlyField { name: elementDesc.properties[pi].name.clone(), num: v, isList: false, list: Vec.new() })
+                }
+            }
+            plyHandleElement(mut buf, elementDesc.name.clone(), fields, descriptor.clone(), mapping.clone())
+        }
+    }
+    plyPostProcess(move buf, mapping)
+}
+
+// ---- post process ----
+
+priv fn plyPostProcess(move buf: PlyBuffers, mapping: Map<str, Vec<str>>) -> BufferGeometry {
+    let geometry = BufferGeometry.new()
+    let vdOpt = buf.descriptors.get_cloned_str("vertex")
+    let hasVertex = vdOpt is .Some(_)
+    let vd = vdOpt ?? PlyDescriptor {}
+
+    if buf.indices.len() > 0u64 {
+        let idx: Vec<u32> = Vec.with_capacity(buf.indices.len())
+        for x in buf.indices { idx.push(x.to_u32()) }
+        let _ = geometry.setIndex(idx)
+    }
+
+    let posType = if hasVertex { vd.position.ty.clone() } else { "float32".clone() }
+    let _ = geometry.setAttribute("position", plyAttrOf(posType, move buf.vertices, 3.0, false))
+
+    if buf.normals.len() > 0u64 {
+        let _ = geometry.setAttribute("normal", plyAttrOf(vd.normal.ty.clone(), move buf.normals, 3.0, false))
+    }
+    if buf.uvs.len() > 0u64 {
+        let _ = geometry.setAttribute("uv", plyAttrOf(vd.uv.ty.clone(), move buf.uvs, 2.0, false))
+    }
+    if buf.colors.len() > 0u64 {
+        let ty = vd.color.ty.clone()
+        let normalized = !plyIsFloatType(ty.clone())
+        let _ = geometry.setAttribute("color", plyAttrOf(ty, move buf.colors, 3.0, normalized))
+    }
+    for key in mapping.keys() {
+        let valsOpt = buf.custom.shift_remove(key)
+        match valsOpt {
+            .Some(vals) => {
+                if vals.len() > 0u64 {
+                    let cdesc = vd.custom.get_cloned_str(key) ?? PlyCustomDesc {}
+                    let props = mapping.get_cloned_str(key) ?? Vec.new<str>()
+                    let itemSize = props.len().to_f64()
+                    let _ = geometry.setAttribute(key.clone(), plyAttrOf(cdesc.ty.clone(), move vals, itemSize, false))
+                }
+            }
+            .None => {}
+        }
+    }
+
+    if buf.faceVertexUvs.len() > 0u64 || buf.faceVertexColors.len() > 0u64 {
+        let converted = geometry.toNonIndexed()
+        if buf.faceVertexUvs.len() > 0u64 {
+            let faceDesc = buf.descriptors.get_cloned_str("face") ?? PlyDescriptor {}
+            let _ = converted.setAttribute("uv", plyAttrOf(faceDesc.texcoord.ty.clone(), move buf.faceVertexUvs, 2.0, false))
+        }
+        if buf.faceVertexColors.len() > 0u64 {
+            let faceDesc = buf.descriptors.get_cloned_str("face") ?? PlyDescriptor {}
+            let ty = faceDesc.color.ty.clone()
+            let normalized = !plyIsFloatType(ty.clone())
+            let _ = converted.setAttribute("color", plyAttrOf(ty, move buf.faceVertexColors, 3.0, normalized))
+        }
+        converted.computeBoundingSphere()
+        return converted
+    }
+    geometry.computeBoundingSphere()
+    geometry
+}
+
+// ---- parse ----
+
+pub fn PLYLoader.parse<T: PLYDataSource>(l: Loader, move data: T) -> BufferGeometry {
+    let input = T.toPlyData(move data)
+    let state = addonLoaderState(l)
+    let nameMap = state.propertyNameMapping.clone()
+    let mapping = state.customPropertyMapping.clone()
+    match input {
+        PLYData.Text(text) => {
+            let headerText = ""
+            if text.starts_with("ply") {
+                let idx = plyIndexOf(text, "end_header", 3u64)
+                if idx >= 0i64 {
+                    let after = idx.to_u64() + 10u64
+                    if after < text.len {
+                        let b = std.text.byte(text, after)
+                        if b == 13u8 || b == 10u8 { headerText = text[3u64..idx.to_u64()].clone() }
+                    }
+                }
+            }
+            let header = plyParseHeader(headerText, 0u64, nameMap)
+            plyParseASCII(text, header, mapping)
+        }
+        PLYData.Bytes(bytes) => {
+            let (headerText, headerLength) = plyExtractHeader(bytes.view_of())
+            let header = plyParseHeader(headerText, headerLength, nameMap)
+            if header.format == "ascii" {
+                let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "".clone() }
+                plyParseASCII(text, header, mapping)
+            } else {
+                plyParseBinary(bytes.view_of(), header, mapping)
+            }
+        }
+    }
+}

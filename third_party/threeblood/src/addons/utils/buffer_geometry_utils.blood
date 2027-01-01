@@ -1,0 +1,1087 @@
+// Port of three r188 BufferGeometryUtils. See LICENSE-three.
+namespace three
+
+// ---- helpers ----
+
+priv fn bguMin(a: f64, b: f64) -> f64 {
+    if a != a { return a }
+    if b != b { return b }
+    if a < b { a } else { b }
+}
+
+priv fn bguMax(a: f64, b: f64) -> f64 {
+    if a != a { return a }
+    if b != b { return b }
+    if a > b { a } else { b }
+}
+
+// BYTES_PER_ELEMENT of the typed array kind.
+priv fn bguBytesPerElement(typeName: str) -> f64 {
+    if typeName == "Float64Array" { return 8.0 }
+    if typeName == "Float32Array" || typeName == "Int32Array" || typeName == "Uint32Array" { return 4.0 }
+    if typeName == "Float16Array" || typeName == "Int16Array" || typeName == "Uint16Array" { return 2.0 }
+    1.0
+}
+
+// A zeroed typed array of the same kind as `a`.
+priv fn bguTypedLike(a: TypedArray, n: u64) -> TypedArray {
+    if a.ptr == 0 { return TypedArray {} }
+    let blank = editArray(a) { c => elementsZeroed(c.elements, n) }
+    makeTypedArray(blank)
+}
+
+// The Blood spelling of r188's `Map<InterleavedBuffer, InterleavedBuffer>`: remapAttribute
+// shares copied interleaved buffers through it.
+@derive(Copy, Eq)
+pub struct AttributeBuffers { priv at: u64 = 0 }
+
+pub fn AttributeBuffers.new() -> AttributeBuffers {
+    let r = std.web.Ref.new<Vec<BguBufferPair>>(Vec.new())
+    AttributeBuffers { at: std.web.Ref.id(r) }
+}
+
+priv struct BguBufferPair { source: u64 = 0, copy: InterleavedBuffer = InterleavedBuffer {} }
+
+priv fn bguBuffersGet(b: AttributeBuffers, source: InterleavedBuffer) -> Option<InterleavedBuffer> {
+    if b.at == 0 { return .None }
+    let table = std.web.Ref.from_id<Vec<BguBufferPair>>(b.at)
+    table.edit { v =>
+        let found: Option<InterleavedBuffer> = .None
+        for i: u64 in 0..v.len() {
+            if v[i].source == source.ptr { found = .Some(v[i].copy) }
+        }
+        found
+    }
+}
+
+priv fn bguBuffersSet(b: AttributeBuffers, source: InterleavedBuffer, value: InterleavedBuffer) {
+    if b.at == 0 { return }
+    let table = std.web.Ref.from_id<Vec<BguBufferPair>>(b.at)
+    table.edit { v =>
+        let found = false
+        for i: u64 in 0..v.len() {
+            if v[i].source == source.ptr {
+                v[i].copy = value
+                found = true
+            }
+        }
+        if !found { v.push(BguBufferPair { source: source.ptr, copy: value }) }
+    }
+}
+
+// ---- public API, in r188 order ----
+
+pub fn estimateBytesUsed(geometry: BufferGeometry) -> f64 {
+    let mem = 0.0
+    let names = geometry.attributes().keys()
+    for name in names {
+        match geometry.getAttribute(name) {
+            .Some(attr) => {
+                mem += attr.count() * attr.itemSize() * bguBytesPerElement(TypedArray.typeName(attr.array()))
+            }
+            .None => {}
+        }
+    }
+    match geometry.getIndex() {
+        .Some(indices) => {
+            mem += indices.count() * indices.itemSize() * bguBytesPerElement(TypedArray.typeName(indices.array()))
+        }
+        .None => {}
+    }
+    mem
+}
+
+pub fn deepCloneAttribute(attribute: BufferAttribute) -> BufferAttribute {
+    if attribute.isInterleavedBufferAttribute() {
+        return deinterleaveAttribute(attribute)
+    }
+    attribute.duplicate()
+}
+
+// r188 source names the parameter `attribute`; the declared type says `geometry`, so the
+// parameter keeps that name and takes one attribute.
+pub fn deinterleaveAttribute(geometry: BufferAttribute) -> BufferAttribute {
+    let attribute = geometry
+    let data = attribute.data()
+    let srcArray = InterleavedBuffer.array(data)
+    let count = attribute.count()
+    let itemSize = attribute.itemSize()
+    let normalized = attribute.normalized()
+    let total = (count * itemSize).to_u64()
+    let arr = bguTypedLike(srcArray, total)
+    let out = BufferAttribute {}
+    if InterleavedBuffer.isInstancedInterleavedBuffer(data) {
+        out = InstancedBufferAttribute.new(arr, itemSize, normalized, InterleavedBuffer.meshPerAttribute(data))
+        arrayRelease(arr)
+    } else {
+        out = makeAttribute(arr, itemSize, normalized, false)
+    }
+    let n = count.to_u64()
+    for i: u64 in 0..n {
+        let idx = i.to_f64()
+        let _ = out.setX(idx, attribute.getX(idx))
+        if itemSize >= 2.0 { let _ = out.setY(idx, attribute.getY(idx)) }
+        if itemSize >= 3.0 { let _ = out.setZ(idx, attribute.getZ(idx)) }
+        if itemSize >= 4.0 { let _ = out.setW(idx, attribute.getW(idx)) }
+    }
+    out
+}
+
+pub fn deinterleaveGeometry(geometry: BufferGeometry) {
+    let attrMap: Vec<(BufferAttribute, BufferAttribute)> = Vec.new()
+    let names = geometry.attributes().keys()
+    for key in names {
+        match geometry.getAttribute(key) {
+            .Some(attr) => {
+                if attr.isInterleavedBufferAttribute() {
+                    let replacement = bguDeinterleaveCached(mut attrMap, attr)
+                    let _ = geometry.setAttribute(key, replacement)
+                }
+            }
+            .None => {}
+        }
+    }
+    let morph = geometry.morphAttributes()
+    let morphNames = morph.keys()
+    let changedMorph = false
+    for key in morphNames {
+        let list = morph.get_cloned_str(key) ?? Vec.new<BufferAttribute>()
+        let out: Vec<BufferAttribute> = Vec.new()
+        let listChanged = false
+        for attr in list {
+            if attr.isInterleavedBufferAttribute() {
+                out.push(bguDeinterleaveCached(mut attrMap, attr))
+                listChanged = true
+            } else {
+                out.push(attr)
+            }
+        }
+        if listChanged {
+            let _ = morph.insert(key.clone(), out)
+            changedMorph = true
+        }
+    }
+    if changedMorph { let _ = geometry.setMorphAttributes(morph) }
+}
+
+priv fn bguDeinterleaveCached(mut attrMap: Vec<(BufferAttribute, BufferAttribute)>, attr: BufferAttribute) -> BufferAttribute {
+    for i: u64 in 0..attrMap.len() {
+        if attrMap[i].0 == attr { return attrMap[i].1 }
+    }
+    let replacement = deinterleaveAttribute(attr)
+    attrMap.push((attr, replacement))
+    replacement
+}
+
+pub fn interleaveAttributes(attributes: Vec<BufferAttribute>) -> Option<Vec<BufferAttribute>> {
+    let typeName = ""
+    let arrayLength = 0u64
+    let stride = 0.0
+    for attribute in attributes.clone() {
+        let array = attribute.array()
+        let tn = TypedArray.typeName(array)
+        if typeName == "" { typeName = tn.clone() }
+        if typeName != tn { return .None }
+        arrayLength += TypedArray.len(array)
+        stride += attribute.itemSize()
+    }
+    if typeName == "" { return .None }
+
+    let arr = bguTypedLike(attributes[0].array(), arrayLength)
+    let interleavedBuffer = InterleavedBuffer.new(arr, stride)
+    arrayRelease(arr)
+    let offset = 0.0
+    let res: Vec<BufferAttribute> = Vec.new()
+    for attribute in attributes {
+        let itemSize = attribute.itemSize()
+        let count = attribute.count().to_u64()
+        let iba = InterleavedBufferAttribute.new(interleavedBuffer, itemSize, offset, attribute.normalized())
+        res.push(iba)
+        offset += itemSize
+        let its = itemSize.to_u64()
+        for c: u64 in 0..count {
+            for k: u64 in 0..its {
+                let value = attribute.getComponent(c.to_f64(), k.to_f64())
+                let _ = iba.setComponent(c.to_f64(), k.to_f64(), value)
+            }
+        }
+    }
+    .Some(res)
+}
+
+pub fn mergeAttributes(attributes: Vec<BufferAttribute>) -> Option<BufferAttribute> {
+    let typeName = ""
+    let itemSize = 0.0
+    let normalized = false
+    let gpuType = -1.0
+    let arrayLength = 0u64
+
+    let initialized = false
+    for attribute in attributes.clone() {
+        let array = attribute.array()
+        let tn = TypedArray.typeName(array)
+        let attrItemSize = attribute.itemSize()
+        let attrNormalized = attribute.normalized()
+        let attributeGpuType = if attribute.isInterleavedBufferAttribute() { 1015.0 } else { attribute.gpuType() }
+        if !initialized {
+            typeName = tn.clone()
+            itemSize = attrItemSize
+            normalized = attrNormalized
+            gpuType = attributeGpuType
+            initialized = true
+        }
+        if typeName != tn { return .None }
+        if itemSize != attrItemSize { return .None }
+        if normalized != attrNormalized { return .None }
+        if gpuType != attributeGpuType { return .None }
+        arrayLength += (attribute.count() * itemSize).to_u64()
+    }
+    if !initialized { return .None }
+
+    let arr = bguTypedLike(attributes[0].array(), arrayLength)
+    let result = makeAttribute(arr, itemSize, normalized, false)
+    let offset = 0u64
+    for attribute in attributes {
+        if attribute.isInterleavedBufferAttribute() {
+            let tupleOffset = offset.to_f64() / itemSize
+            let count = attribute.count().to_u64()
+            let its = itemSize.to_u64()
+            for j: u64 in 0..count {
+                for c: u64 in 0..its {
+                    let value = attribute.getComponent(j.to_f64(), c.to_f64())
+                    let _ = result.setComponent(j.to_f64() + tupleOffset, c.to_f64(), value)
+                }
+            }
+        } else {
+            let source = attribute.array()
+            let dest = result.array()
+            let len = TypedArray.len(source)
+            for e: u64 in 0..len {
+                TypedArray.set(dest, offset.to_f64() + e.to_f64(), TypedArray.get(source, e.to_f64()))
+            }
+        }
+        offset += (attribute.count() * itemSize).to_u64()
+    }
+    let _ = result.setGpuType(gpuType)
+    .Some(result)
+}
+
+pub fn remapAttribute(attribute: BufferAttribute, sourceIndices: [u32], buffers: Option<AttributeBuffers> = .None) -> BufferAttribute {
+    let interleaved = attribute.isInterleavedBufferAttribute()
+    let stride = if interleaved { InterleavedBuffer.stride(attribute.data()) } else { attribute.itemSize() }
+    let strideU = stride.to_u64()
+    let n = sourceIndices.len()
+    let result = BufferAttribute {}
+
+    if interleaved {
+        let source = attribute.data()
+        let srcArray = InterleavedBuffer.array(source)
+        let cached: Option<InterleavedBuffer> = match buffers { .Some(b) => bguBuffersGet(b, source), .None => .None }
+        let ib = match cached {
+            .Some(found) => found,
+            .None => {
+                let arr = bguTypedLike(srcArray, n * strideU)
+                for i: u64 in 0..n {
+                    let si = sourceIndices[i].to_u64()
+                    for j: u64 in 0..strideU {
+                        TypedArray.set(arr, (i * strideU + j).to_f64(), TypedArray.get(srcArray, (si * strideU + j).to_f64()))
+                    }
+                }
+                let created = if InterleavedBuffer.isInstancedInterleavedBuffer(source) {
+                    InstancedInterleavedBuffer.new(arr, stride, InterleavedBuffer.meshPerAttribute(source))
+                } else {
+                    InterleavedBuffer.new(arr, stride)
+                }
+                arrayRelease(arr)
+                let _ = InterleavedBuffer.setUsage(created, InterleavedBuffer.usage(source))
+                match buffers { .Some(b) => bguBuffersSet(b, source, created), .None => {} }
+                created
+            }
+        }
+        result = InterleavedBufferAttribute.new(ib, attribute.itemSize(), attribute.offset(), attribute.normalized())
+    } else {
+        let srcArray = attribute.array()
+        let arr = bguTypedLike(srcArray, n * strideU)
+        for i: u64 in 0..n {
+            let si = sourceIndices[i].to_u64()
+            for j: u64 in 0..strideU {
+                TypedArray.set(arr, (i * strideU + j).to_f64(), TypedArray.get(srcArray, (si * strideU + j).to_f64()))
+            }
+        }
+        let created = if attribute.isInstancedBufferAttribute() {
+            let a = InstancedBufferAttribute.new(arr, attribute.itemSize(), attribute.normalized(), attribute.meshPerAttribute())
+            arrayRelease(arr)
+            a
+        } else {
+            makeAttribute(arr, attribute.itemSize(), attribute.normalized(), attribute.isFloat16BufferAttribute())
+        }
+        let _ = created.setUsage(attribute.usage())
+        let _ = created.setGpuType(attribute.gpuType())
+        result = created
+    }
+    let _ = result.setName(attribute.name())
+    result
+}
+
+pub fn mergeGeometries(geometries: Vec<BufferGeometry>, useGroups: bool = false) -> Option<BufferGeometry> {
+    if geometries.len() == 0 { return .None }
+    let first = geometries[0]
+    let isIndexed = first.getIndex() is .Some(_)
+    let attributesUsed = first.attributes().keys()
+    let morphAttributesUsed = first.morphAttributes().keys()
+    let morphTargetsRelative = first.morphTargetsRelative()
+    let mergedGeometry = BufferGeometry.new()
+    let _ = mergedGeometry.setMorphTargetsRelative(morphTargetsRelative)
+
+    let offset = 0.0
+    let attributeNames: Vec<str> = Vec.new()
+    let attributeLists: Vec<Vec<BufferAttribute>> = Vec.new()
+    let morphNames: Vec<str> = Vec.new()
+    let morphLists: Vec<Vec<Vec<BufferAttribute>>> = Vec.new()
+
+    for gi: u64 in 0..geometries.len() {
+        let geometry = geometries[gi]
+        if isIndexed != (geometry.getIndex() is .Some(_)) { return .None }
+
+        let names = geometry.attributes().keys()
+        let attributesCount = 0u64
+        for name in names {
+            if !bguHasStr(attributesUsed, name) { return .None }
+            let slot = bguFindStr(attributeNames, name)
+            if slot < 0i64 {
+                attributeNames.push(name.clone())
+                let fresh: Vec<BufferAttribute> = Vec.new()
+                match geometry.getAttribute(name) {
+                    .Some(attr) => { fresh.push(attr) }
+                    .None => {}
+                }
+                attributeLists.push(fresh)
+            } else {
+                match geometry.getAttribute(name) {
+                    .Some(attr) => { attributeLists[slot.to_u64()].push(attr) }
+                    .None => {}
+                }
+            }
+            attributesCount += 1u64
+        }
+        if attributesCount != attributesUsed.len() { return .None }
+        if morphTargetsRelative != geometry.morphTargetsRelative() { return .None }
+
+        let geometryMorph = geometry.morphAttributes()
+        let gMorphNames = geometryMorph.keys()
+        let morphCount = 0u64
+        for name in gMorphNames {
+            if !bguHasStr(morphAttributesUsed, name) { return .None }
+            let list = geometryMorph.get_cloned_str(name) ?? Vec.new<BufferAttribute>()
+            let firstList = first.morphAttributes().get_cloned_str(name) ?? Vec.new<BufferAttribute>()
+            if list.len() != firstList.len() { return .None }
+            let slot = bguFindStr(morphNames, name)
+            if slot < 0i64 {
+                morphNames.push(name.clone())
+                let perGeometry: Vec<Vec<BufferAttribute>> = Vec.new()
+                perGeometry.push(list)
+                morphLists.push(perGeometry)
+            } else {
+                morphLists[slot.to_u64()].push(list)
+            }
+            morphCount += 1u64
+        }
+        if morphCount != morphAttributesUsed.len() { return .None }
+
+        if useGroups {
+            let count = 0.0
+            let hasCount = false
+            if isIndexed {
+                match geometry.getIndex() {
+                    .Some(index) => { count = index.count(); hasCount = true }
+                    .None => {}
+                }
+            } else {
+                match geometry.getAttribute("position") {
+                    .Some(position) => { count = position.count(); hasCount = true }
+                    .None => {}
+                }
+            }
+            if !hasCount { return .None }
+            mergedGeometry.addGroup(offset, count, gi.to_f64())
+            offset += count
+        }
+    }
+
+    if isIndexed {
+        let indexOffset = 0.0
+        let mergedIndex: Vec<u32> = Vec.new()
+        for gi: u64 in 0..geometries.len() {
+            let geometry = geometries[gi]
+            match geometry.getIndex() {
+                .Some(index) => {
+                    let n = index.count().to_u64()
+                    for j: u64 in 0..n {
+                        mergedIndex.push((index.getX(j.to_f64()) + indexOffset).to_u32())
+                    }
+                }
+                .None => {}
+            }
+            match geometry.getAttribute("position") {
+                .Some(position) => { indexOffset += position.count() }
+                .None => {}
+            }
+        }
+        let _ = mergedGeometry.setIndex(mergedIndex)
+    }
+
+    for ai: u64 in 0..attributeNames.len() {
+        let list = attributeLists[ai].clone()
+        match mergeAttributes(list) {
+            .Some(mergedAttribute) => { let _ = mergedGeometry.setAttribute(attributeNames[ai], mergedAttribute) }
+            .None => { return .None }
+        }
+    }
+
+    let morphOut: Map<str, Vec<BufferAttribute>> = Map.new()
+    for mi: u64 in 0..morphNames.len() {
+        let perGeometry = morphLists[mi]
+        if perGeometry.len() == 0 { continue }
+        let numMorphTargets = perGeometry[0].len()
+        if numMorphTargets == 0 { continue }
+        let outList: Vec<BufferAttribute> = Vec.new()
+        for ti: u64 in 0..numMorphTargets {
+            let toMerge: Vec<BufferAttribute> = Vec.new()
+            for gi: u64 in 0..perGeometry.len() {
+                toMerge.push(perGeometry[gi][ti])
+            }
+            match mergeAttributes(toMerge) {
+                .Some(mergedMorph) => { outList.push(mergedMorph) }
+                .None => { return .None }
+            }
+        }
+        let _ = morphOut.insert(morphNames[mi].clone(), outList)
+    }
+    let _ = mergedGeometry.setMorphAttributes(morphOut)
+    .Some(mergedGeometry)
+}
+
+priv fn bguHasStr(list: Vec<str>, value: str) -> bool {
+    for item in list { if item == value { return true } }
+    false
+}
+
+priv fn bguFindStr(list: Vec<str>, value: str) -> i64 {
+    for i: u64 in 0..list.len() {
+        if list[i] == value { return i.to_i64() }
+    }
+    -1i64
+}
+
+pub fn toTrianglesDrawMode(geometry: BufferGeometry, drawMode: u32) -> BufferGeometry {
+    if drawMode == 0u32 { return geometry }
+    if drawMode == 2u32 || drawMode == 1u32 {
+        let index = geometry.getIndex() ?? BufferAttribute {}
+        if index.ptr == 0 {
+            let position = geometry.getAttribute("position") ?? BufferAttribute {}
+            if position.ptr == 0 { return geometry }
+            let indices: Vec<u32> = Vec.new()
+            let n = position.count().to_u64()
+            for i: u64 in 0..n { indices.push(i.to_u32()) }
+            let _ = geometry.setIndex(indices)
+            index = geometry.getIndex() ?? BufferAttribute {}
+        }
+        let numberOfTriangles = index.count() - 2.0
+        let newIndices: Vec<u32> = Vec.new()
+        if drawMode == 2u32 {
+            let i = 1.0
+            while i <= numberOfTriangles {
+                newIndices.push(index.getX(0.0).to_u32())
+                newIndices.push(index.getX(i).to_u32())
+                newIndices.push(index.getX(i + 1.0).to_u32())
+                i += 1.0
+            }
+        } else {
+            let i = 0.0
+            while i < numberOfTriangles {
+                if i.to_i64() % 2i64 == 0i64 {
+                    newIndices.push(index.getX(i).to_u32())
+                    newIndices.push(index.getX(i + 1.0).to_u32())
+                    newIndices.push(index.getX(i + 2.0).to_u32())
+                } else {
+                    newIndices.push(index.getX(i + 2.0).to_u32())
+                    newIndices.push(index.getX(i + 1.0).to_u32())
+                    newIndices.push(index.getX(i).to_u32())
+                }
+                i += 1.0
+            }
+        }
+        let _ = geometry.setIndex(newIndices)
+        geometry.clearGroups()
+        return geometry
+    }
+    geometry
+}
+
+pub fn mergeGroups(geometry: BufferGeometry) -> BufferGeometry {
+    let groups = geometry.groups()
+    if groups.len() == 0 { return geometry }
+    bguSortGroups(mut groups)
+
+    if geometry.getIndex() is .None {
+        match geometry.getAttribute("position") {
+            .Some(position) => {
+                let indices: Vec<u32> = Vec.new()
+                let count = position.count()
+                let i = 0.0
+                while i < count {
+                    indices.push(i.to_u32())
+                    indices.push((i + 1.0).to_u32())
+                    indices.push((i + 2.0).to_u32())
+                    i += 3.0
+                }
+                let _ = geometry.setIndex(indices)
+            }
+            .None => {}
+        }
+    }
+    let index = geometry.getIndex() ?? BufferAttribute {}
+    if index.ptr == 0 { return geometry }
+
+    let newIndices: Vec<u32> = Vec.new()
+    let resolved: Vec<GeometryGroup> = Vec.new()
+    for gi: u64 in 0..groups.len() {
+        let start = groups[gi].start
+        let count = groups[gi].count
+        let materialIndex = groups[gi].materialIndex
+        let actual = if count == std.f64.INFINITY { index.count() - start } else { count }
+        resolved.push(GeometryGroup { start: start, count: actual, materialIndex: materialIndex })
+        let j = start
+        let end = start + actual
+        while j < end {
+            newIndices.push(index.getX(j).to_u32())
+            j += 1.0
+        }
+    }
+    // r188 calls dispose() here to force GPU buffer recreation; setIndex marks the geometry changed.
+    let _ = geometry.setIndex(newIndices)
+
+    let renumbered: Vec<GeometryGroup> = Vec.new()
+    let cursor = 0.0
+    for gi: u64 in 0..resolved.len() {
+        renumbered.push(GeometryGroup { start: cursor, count: resolved[gi].count, materialIndex: resolved[gi].materialIndex })
+        cursor += resolved[gi].count
+    }
+
+    let final: Vec<GeometryGroup> = Vec.new()
+    if renumbered.len() > 0 {
+        let curStart = renumbered[0].start
+        let curCount = renumbered[0].count
+        let curMat = renumbered[0].materialIndex
+        for gi: u64 in 1..renumbered.len() {
+            if renumbered[gi].materialIndex == curMat {
+                curCount += renumbered[gi].count
+            } else {
+                final.push(GeometryGroup { start: curStart, count: curCount, materialIndex: curMat })
+                curStart = renumbered[gi].start
+                curCount = renumbered[gi].count
+                curMat = renumbered[gi].materialIndex
+            }
+        }
+        final.push(GeometryGroup { start: curStart, count: curCount, materialIndex: curMat })
+    }
+    let _ = geometry.setGroups(final)
+    geometry
+}
+
+priv fn bguSortGroups(mut groups: Vec<GeometryGroup>) {
+    std.slice.sort_by(mut groups, { (a: GeometryGroup, b: GeometryGroup) -> Ordering =>
+        if a.materialIndex != b.materialIndex {
+            if a.materialIndex < b.materialIndex { Ordering.Less } else { Ordering.Greater }
+        } else if a.start < b.start {
+            Ordering.Less
+        } else if a.start > b.start {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+}
+
+@overflow(wrap)
+pub fn mergeVertices(geometry: BufferGeometry, tolerance: f64 = 1e-4) -> BufferGeometry {
+    let tol = bguMax(tolerance, std.f64.EPSILON)
+    let indices = geometry.getIndex()
+    let names = geometry.attributes().keys()
+
+    let stride = 0u64
+    for name in names {
+        match geometry.getAttribute(name) {
+            .Some(attr) => { stride += attr.itemSize().to_u64() }
+            .None => {}
+        }
+    }
+
+    let sourceCount = 0u64
+    if names.len() > 0 {
+        match geometry.getAttribute(names[0]) {
+            .Some(attr) => { sourceCount = attr.count().to_u64() }
+            .None => {}
+        }
+    }
+    let vertexCount = sourceCount
+    match indices {
+        .Some(index) => { vertexCount = index.count().to_u64() }
+        .None => {}
+    }
+
+    let halfTolerance = tol * 0.5
+    let hashMultiplier = std.f64.pow(10.0, std.f64.log10(1.0 / tol))
+    let hashAdditive = halfTolerance * hashMultiplier
+
+    let quantized: Vec<f64> = Vec.filled(sourceCount * stride, 0.0)
+    let offset = 0u64
+    for name in names {
+        match geometry.getAttribute(name) {
+            .Some(attr) => {
+                let itemSize = attr.itemSize().to_u64()
+                for i: u64 in 0..sourceCount {
+                    for k: u64 in 0..itemSize {
+                        let v = std.f64.trunc(attr.getComponent(i.to_f64(), k.to_f64()) * hashMultiplier + hashAdditive) + 0.0
+                        quantized[i * stride + offset + k] = if v == v { v } else { 0.5 }
+                    }
+                }
+                offset += itemSize
+            }
+            .None => {}
+        }
+    }
+
+    let tableSize = 1u64
+    while tableSize < sourceCount * 2u64 { tableSize = tableSize << 1u64 }
+    let tableMask = (tableSize - 1u64).to_u32()
+    let table: Vec<u32> = Vec.filled(tableSize, 0xffffffffu32)
+    let remap: Vec<u32> = Vec.filled(sourceCount, 0xffffffffu32)
+    let sourceIndicesAll: Vec<u32> = Vec.filled(sourceCount, 0u32)
+    let newIndices: Vec<u32> = Vec.filled(vertexCount, 0u32)
+    let nextIndex = 0u32
+
+    let vi: u64 = 0
+    while vi < vertexCount {
+        let index = match indices {
+            .Some(idx) => idx.getX(vi.to_f64()).to_u32()
+            .None => vi.to_u32()
+        }
+        let merged = remap[index.to_u64()]
+        if merged == 0xffffffffu32 {
+            let base = index.to_u64() * stride
+            let hash = 0x811c9dc5u32
+            let k: u64 = 0
+            while k < stride {
+                let bits = std.f64.to_bits(quantized[base + k])
+                let lo = (bits & 0xffffffffu64).to_u32()
+                let hi = (bits >> 32u64).to_u32()
+                hash = hash ^ (lo ^ hi)
+                hash = hash * 0x9e3779b1u32
+                hash = hash ^ (hash >> 16u32)
+                k += 1
+            }
+            hash = hash * 0x85ebca6bu32
+            hash = hash ^ (hash >> 13u32)
+            hash = hash * 0xc2b2ae35u32
+            hash = hash ^ (hash >> 16u32)
+            let slot = hash & tableMask
+            let probing = true
+            while probing {
+                let entry = table[slot.to_u64()]
+                if entry == 0xffffffffu32 {
+                    sourceIndicesAll[nextIndex.to_u64()] = index
+                    merged = nextIndex
+                    nextIndex += 1u32
+                    table[slot.to_u64()] = index
+                    probing = false
+                } else {
+                    let otherBase = entry.to_u64() * stride
+                    let matched = true
+                    let kk: u64 = 0
+                    while kk < stride {
+                        if quantized[otherBase + kk] != quantized[base + kk] { matched = false }
+                        kk += 1
+                    }
+                    if matched {
+                        merged = remap[entry.to_u64()]
+                        probing = false
+                    } else {
+                        slot = (slot + 1u32) & tableMask
+                    }
+                }
+            }
+            remap[index.to_u64()] = merged
+        }
+        newIndices[vi] = merged
+        vi += 1
+    }
+
+    let sourceIndices: Vec<u32> = Vec.with_capacity(nextIndex.to_u64())
+    for j: u64 in 0..nextIndex.to_u64() { sourceIndices.push(sourceIndicesAll[j]) }
+
+    let buffers = AttributeBuffers.new()
+    let result = geometry.duplicate()
+    for name in names {
+        match geometry.getAttribute(name) {
+            .Some(attr) => {
+                let remapped = remapAttribute(attr, sourceIndices.view_of(), .Some(buffers))
+                let _ = result.setAttribute(name, remapped)
+            }
+            .None => {}
+        }
+    }
+    let morph = geometry.morphAttributes()
+    let morphNames = morph.keys()
+    let outMorph: Map<str, Vec<BufferAttribute>> = Map.new()
+    for name in morphNames {
+        let list = morph.get_cloned_str(name) ?? Vec.new<BufferAttribute>()
+        let out: Vec<BufferAttribute> = Vec.new()
+        for attr in list {
+            out.push(remapAttribute(attr, sourceIndices.view_of(), .Some(buffers)))
+        }
+        let _ = outMorph.insert(name.clone(), out)
+    }
+    let _ = result.setMorphAttributes(outMorph)
+
+    if nextIndex > 65535u32 {
+        let _ = result.setIndex(Uint32BufferAttribute.new(newIndices, 1.0, false))
+    } else {
+        let narrow: Vec<u16> = Vec.with_capacity(newIndices.len())
+        for value in newIndices { narrow.push(value.to_u16()) }
+        let _ = result.setIndex(Uint16BufferAttribute.new(narrow, 1.0, false))
+    }
+    result
+}
+
+pub struct MorphedAttributes {
+    pub positionAttribute: BufferAttribute = BufferAttribute {}
+    pub normalAttribute: Option<BufferAttribute> = .None
+    pub morphedPositionAttribute: BufferAttribute = BufferAttribute {}
+    pub morphedNormalAttribute: Option<BufferAttribute> = .None
+}
+
+pub fn computeMorphedAttributes(object: Object3D) -> MorphedAttributes {
+    let geometry = object.geometry()
+    let index = geometry.getIndex()
+    let positionAttribute = geometry.getAttribute("position") ?? BufferAttribute {}
+    let normalOption = geometry.getAttribute("normal")
+    let morphMap = geometry.morphAttributes()
+    let morphPosition = morphMap.get_cloned_str("position") ?? Vec.new<BufferAttribute>()
+    let morphNormal = morphMap.get_cloned_str("normal") ?? Vec.new<BufferAttribute>()
+    let morphTargetsRelative = geometry.morphTargetsRelative()
+    let drawRange = geometry.drawRange()
+
+    let hasNormal = normalOption is .Some(_)
+    let normalAttribute = normalOption ?? BufferAttribute {}
+
+    let modifiedPosition: Vec<f32> = Vec.filled((positionAttribute.count() * positionAttribute.itemSize()).to_u64(), 0.0f32)
+    let modifiedNormalCount = if hasNormal { (normalAttribute.count() * normalAttribute.itemSize()).to_u64() } else { 0u64 }
+    let modifiedNormal: Vec<f32> = Vec.filled(modifiedNormalCount, 0.0f32)
+
+    // r188 also branches on Array.isArray(material) over geometry.groups; a Blood mesh has one material,
+    // so only the single-material branch below runs.
+    let i = 0.0
+    let end = 0.0
+    let hasIndex = index is .Some(_)
+    let indexAttr = index ?? BufferAttribute {}
+    if hasIndex {
+        let start = bguMax(0.0, drawRange.start)
+        end = bguMin(indexAttr.count(), drawRange.start + drawRange.count)
+        i = start
+        while i < end {
+            let a = indexAttr.getX(i)
+            let b = indexAttr.getX(i + 1.0)
+            let c = indexAttr.getX(i + 2.0)
+            bguMorphedData(object, positionAttribute, morphPosition.view_of(), morphTargetsRelative, a, b, c, mut modifiedPosition)
+            if hasNormal {
+                bguMorphedData(object, normalAttribute, morphNormal.view_of(), morphTargetsRelative, a, b, c, mut modifiedNormal)
+            }
+            i += 3.0
+        }
+    } else {
+        let start = bguMax(0.0, drawRange.start)
+        end = bguMin(positionAttribute.count(), drawRange.start + drawRange.count)
+        i = start
+        while i < end {
+            let a = i
+            let b = i + 1.0
+            let c = i + 2.0
+            bguMorphedData(object, positionAttribute, morphPosition.view_of(), morphTargetsRelative, a, b, c, mut modifiedPosition)
+            if hasNormal {
+                bguMorphedData(object, normalAttribute, morphNormal.view_of(), morphTargetsRelative, a, b, c, mut modifiedNormal)
+            }
+            i += 3.0
+        }
+    }
+
+    let morphedPositionAttribute = Float32BufferAttribute.new(modifiedPosition, 3.0, false)
+    let morphedNormalAttribute: Option<BufferAttribute> = if hasNormal {
+        .Some(Float32BufferAttribute.new(modifiedNormal, 3.0, false))
+    } else { .None }
+    MorphedAttributes {
+        positionAttribute: positionAttribute,
+        normalAttribute: normalOption,
+        morphedPositionAttribute: morphedPositionAttribute,
+        morphedNormalAttribute: morphedNormalAttribute,
+    }
+}
+
+priv fn bguMorphedData(object: Object3D, attribute: BufferAttribute, morphAttribute: [BufferAttribute], morphTargetsRelative: bool, a: f64, b: f64, c: f64, mut modified: Vec<f32>) {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    let ci = c.to_u64()
+    let vA = Vector3.new(attribute.getX(a), attribute.getY(a), attribute.getZ(a))
+    let vB = Vector3.new(attribute.getX(b), attribute.getY(b), attribute.getZ(b))
+    let vC = Vector3.new(attribute.getX(c), attribute.getY(c), attribute.getZ(c))
+
+    let influencesOpt = influencesOf(object)
+    if influencesOpt is .Some(_) && morphAttribute.len() > 0 {
+        let influences = influencesOpt ?? Vec.new<f64>()
+        let morphA = Vector3.new(0.0, 0.0, 0.0)
+        let morphB = Vector3.new(0.0, 0.0, 0.0)
+        let morphC = Vector3.new(0.0, 0.0, 0.0)
+        for mi: u64 in 0..morphAttribute.len() {
+            let influence = if mi < influences.len() { influences[mi] } else { std.f64.NAN }
+            if influence != 0.0 {
+                let morph = morphAttribute[mi]
+                let tempA = Vector3.new(morph.getX(a), morph.getY(a), morph.getZ(a))
+                let tempB = Vector3.new(morph.getX(b), morph.getY(b), morph.getZ(b))
+                let tempC = Vector3.new(morph.getX(c), morph.getY(c), morph.getZ(c))
+                if morphTargetsRelative {
+                    let _ = morphA.addScaledVector(tempA, influence)
+                    let _ = morphB.addScaledVector(tempB, influence)
+                    let _ = morphC.addScaledVector(tempC, influence)
+                } else {
+                    tempA.x = tempA.x - vA.x
+                    tempA.y = tempA.y - vA.y
+                    tempA.z = tempA.z - vA.z
+                    tempB.x = tempB.x - vB.x
+                    tempB.y = tempB.y - vB.y
+                    tempB.z = tempB.z - vB.z
+                    tempC.x = tempC.x - vC.x
+                    tempC.y = tempC.y - vC.y
+                    tempC.z = tempC.z - vC.z
+                    let _ = morphA.addScaledVector(tempA, influence)
+                    let _ = morphB.addScaledVector(tempB, influence)
+                    let _ = morphC.addScaledVector(tempC, influence)
+                }
+            }
+        }
+        vA.x = vA.x + morphA.x
+        vA.y = vA.y + morphA.y
+        vA.z = vA.z + morphA.z
+        vB.x = vB.x + morphB.x
+        vB.y = vB.y + morphB.y
+        vB.z = vB.z + morphB.z
+        vC.x = vC.x + morphC.x
+        vC.y = vC.y + morphC.y
+        vC.z = vC.z + morphC.z
+    }
+
+    if object.isSkinnedMesh() {
+        let normalAttr = object.geometry().getAttribute("normal")
+        let isNormal = match normalAttr {
+            .Some(n) => n == attribute
+            .None => false
+        }
+        if isNormal {
+            let tA = Vector4.new(vA.x, vA.y, vA.z, 0.0)
+            let rA = object.applyBoneTransform(ai, mut tA)
+            vA.x = rA.x
+            vA.y = rA.y
+            vA.z = rA.z
+            let tB = Vector4.new(vB.x, vB.y, vB.z, 0.0)
+            let rB = object.applyBoneTransform(bi, mut tB)
+            vB.x = rB.x
+            vB.y = rB.y
+            vB.z = rB.z
+            let tC = Vector4.new(vC.x, vC.y, vC.z, 0.0)
+            let rC = object.applyBoneTransform(ci, mut tC)
+            vC.x = rC.x
+            vC.y = rC.y
+            vC.z = rC.z
+        } else {
+            let tA = Vector4.new(vA.x, vA.y, vA.z, 1.0)
+            let rA = object.applyBoneTransform(ai, mut tA)
+            vA.x = rA.x
+            vA.y = rA.y
+            vA.z = rA.z
+            let tB = Vector4.new(vB.x, vB.y, vB.z, 1.0)
+            let rB = object.applyBoneTransform(bi, mut tB)
+            vB.x = rB.x
+            vB.y = rB.y
+            vB.z = rB.z
+            let tC = Vector4.new(vC.x, vC.y, vC.z, 1.0)
+            let rC = object.applyBoneTransform(ci, mut tC)
+            vC.x = rC.x
+            vC.y = rC.y
+            vC.z = rC.z
+        }
+    }
+
+    modified[ai * 3u64 + 0u64] = vA.x.to_f32()
+    modified[ai * 3u64 + 1u64] = vA.y.to_f32()
+    modified[ai * 3u64 + 2u64] = vA.z.to_f32()
+    modified[bi * 3u64 + 0u64] = vB.x.to_f32()
+    modified[bi * 3u64 + 1u64] = vB.y.to_f32()
+    modified[bi * 3u64 + 2u64] = vB.z.to_f32()
+    modified[ci * 3u64 + 0u64] = vC.x.to_f32()
+    modified[ci * 3u64 + 1u64] = vC.y.to_f32()
+    modified[ci * 3u64 + 2u64] = vC.z.to_f32()
+}
+
+pub fn toCreasedNormals(geometry: BufferGeometry, creaseAngle: f64 = 1.0471975511965976, tolerance: f64 = 1e-4) -> BufferGeometry {
+    let tol = bguMax(tolerance, std.f64.EPSILON)
+    let resultGeometry = match geometry.getIndex() {
+        .Some(_) => geometry.toNonIndexed()
+        .None => geometry
+    }
+    let posAttr = resultGeometry.getAttribute("position") ?? BufferAttribute {}
+    let vertexCount = posAttr.count().to_u64()
+
+    let positions: Vec<f64> = Vec.with_capacity(vertexCount * 3u64)
+    for i: u64 in 0..vertexCount {
+        let idx = i.to_f64()
+        positions.push(posAttr.getX(idx))
+        positions.push(posAttr.getY(idx))
+        positions.push(posAttr.getZ(idx))
+    }
+
+    let creaseDot = std.f64.cos(creaseAngle)
+    let hashMultiplier = (1.0 + 1e-10) / tol
+    let faceCount = vertexCount / 3u64
+
+    let faceNormals: Vec<f64> = Vec.filled(faceCount * 3u64, 0.0)
+    for f: u64 in 0..faceCount {
+        let f9 = 9u64 * f
+        let ax = positions[f9 + 0u64]
+        let ay = positions[f9 + 1u64]
+        let az = positions[f9 + 2u64]
+        let bx = positions[f9 + 3u64]
+        let by = positions[f9 + 4u64]
+        let bz = positions[f9 + 5u64]
+        let cx = positions[f9 + 6u64]
+        let cy = positions[f9 + 7u64]
+        let cz = positions[f9 + 8u64]
+        let v1x = cx - bx
+        let v1y = cy - by
+        let v1z = cz - bz
+        let v2x = ax - bx
+        let v2y = ay - by
+        let v2z = az - bz
+        let nx = v1y * v2z - v1z * v2y
+        let ny = v1z * v2x - v1x * v2z
+        let nz = v1x * v2y - v1y * v2x
+        let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        let denom = if len == 0.0 || len != len { 1.0 } else { len }
+        let invLength = 1.0 / denom
+        faceNormals[3u64 * f + 0u64] = nx * invLength
+        faceNormals[3u64 * f + 1u64] = ny * invLength
+        faceNormals[3u64 * f + 2u64] = nz * invLength
+    }
+
+    let vertexIds: Vec<u32> = Vec.filled(vertexCount, 0u32)
+    let quantized: Vec<f64> = Vec.filled(vertexCount * 3u64, 0.0)
+    let tableSize = 1u64
+    while tableSize < vertexCount * 2u64 { tableSize = tableSize << 1u64 }
+    let tableMask = (tableSize - 1u64).to_u32()
+    let table: Vec<u32> = Vec.filled(tableSize, 0u32)
+
+    let uniqueCount = 0u64
+    for i: u64 in 0..vertexCount {
+        let i3 = 3u64 * i
+        let qx = std.f64.trunc(positions[i3 + 0u64] * hashMultiplier)
+        let qy = std.f64.trunc(positions[i3 + 1u64] * hashMultiplier)
+        let qz = std.f64.trunc(positions[i3 + 2u64] * hashMultiplier)
+        let slot = bguCreaseSlot(qx, qy, qz, tableMask)
+        let probing = true
+        while probing {
+            let id = table[slot.to_u64()]
+            if id == 0u32 {
+                let q3 = 3u64 * uniqueCount
+                quantized[q3 + 0u64] = qx
+                quantized[q3 + 1u64] = qy
+                quantized[q3 + 2u64] = qz
+                table[slot.to_u64()] = (uniqueCount + 1u64).to_u32()
+                vertexIds[i] = uniqueCount.to_u32()
+                uniqueCount += 1u64
+                probing = false
+            } else {
+                let q3 = 3u64 * (id - 1u32).to_u64()
+                if quantized[q3 + 0u64] == qx && quantized[q3 + 1u64] == qy && quantized[q3 + 2u64] == qz {
+                    vertexIds[i] = id - 1u32
+                    probing = false
+                } else {
+                    slot = (slot + 1u32) & tableMask
+                }
+            }
+        }
+    }
+
+    let bucketOffsets: Vec<u32> = Vec.filled(uniqueCount + 1u64, 0u32)
+    for i: u64 in 0..vertexCount {
+        let id = vertexIds[i].to_u64()
+        bucketOffsets[id + 1u64] += 1u32
+    }
+    for i: u64 in 0..uniqueCount {
+        bucketOffsets[i + 1u64] += bucketOffsets[i]
+    }
+    let bucketFaces: Vec<u32> = Vec.filled(vertexCount, 0u32)
+    let bucketCursors: Vec<u32> = Vec.with_capacity(uniqueCount)
+    for i: u64 in 0..uniqueCount { bucketCursors.push(bucketOffsets[i]) }
+    for f: u64 in 0..faceCount {
+        let f3 = 3u64 * f
+        for n: u64 in 0..3u64 {
+            let id = vertexIds[f3 + n].to_u64()
+            let at = bucketCursors[id].to_u64()
+            bucketFaces[at] = f.to_u32()
+            bucketCursors[id] = bucketCursors[id] + 1u32
+        }
+    }
+
+    let normalArray: Vec<f32> = Vec.with_capacity(vertexCount * 3u64)
+    for i: u64 in 0..vertexCount * 3u64 { normalArray.push(0.0f32) }
+    for f: u64 in 0..faceCount {
+        let f3 = 3u64 * f
+        let nx = faceNormals[f3 + 0u64]
+        let ny = faceNormals[f3 + 1u64]
+        let nz = faceNormals[f3 + 2u64]
+        for n: u64 in 0..3u64 {
+            let i = f3 + n
+            let id = vertexIds[i].to_u64()
+            let sumX = 0.0
+            let sumY = 0.0
+            let sumZ = 0.0
+            let k = bucketOffsets[id].to_u64()
+            let end = bucketOffsets[id + 1u64].to_u64()
+            while k < end {
+                let o3 = 3u64 * bucketFaces[k].to_u64()
+                let ox = faceNormals[o3 + 0u64]
+                let oy = faceNormals[o3 + 1u64]
+                let oz = faceNormals[o3 + 2u64]
+                if nx * ox + ny * oy + nz * oz > creaseDot {
+                    sumX += ox
+                    sumY += oy
+                    sumZ += oz
+                }
+                k += 1u64
+            }
+            let len = std.f64.sqrt(sumX * sumX + sumY * sumY + sumZ * sumZ)
+            let denom = if len == 0.0 || len != len { 1.0 } else { len }
+            let invLength = 1.0 / denom
+            normalArray[3u64 * i + 0u64] = (sumX * invLength).to_f32()
+            normalArray[3u64 * i + 1u64] = (sumY * invLength).to_f32()
+            normalArray[3u64 * i + 2u64] = (sumZ * invLength).to_f32()
+        }
+    }
+
+    let _ = resultGeometry.setAttribute("normal", Float32BufferAttribute.new(normalArray, 3.0, false))
+    resultGeometry
+}
+
+@overflow(wrap)
+priv fn bguCreaseSlot(qx: f64, qy: f64, qz: f64, tableMask: u32) -> u32 {
+    let h = (qx.to_i32().to_u32() * 73856093u32) ^ (qy.to_i32().to_u32() * 19349663u32) ^ (qz.to_i32().to_u32() * 83492791u32)
+    h & tableMask
+}

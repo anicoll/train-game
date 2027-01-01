@@ -1,0 +1,675 @@
+// MaterialX noise of r188 nodes/materialx/MaterialXNoise.js, as typed helpers for src/tsl/math.blood.
+namespace mathlib
+
+priv fn u(x: f64) -> tsl.Node { tsl.uint(x) }
+priv fn f(x: tsl.Node) -> tsl.Node { tsl.float(x) }
+priv fn toInt(x: tsl.Node) -> tsl.Node { tsl.int(x) }
+priv fn toUint(x: tsl.Node) -> tsl.Node { tsl.uint(x) }
+
+pub fn selectf(b: tsl.Node, t: tsl.Node, fa: tsl.Node) -> tsl.Node { tsl.select(b, t, fa) }
+pub fn negate_if(val: tsl.Node, b: tsl.Node) -> tsl.Node { tsl.select(b, tsl.negate(val), val) }
+
+pub fn fade(t: tsl.Node) -> tsl.Node {
+    t.mul(t).mul(t).mul(t.mul(t.mul(n(6.0)).sub(n(15.0))).add(n(10.0)))
+}
+
+pub fn rotl32(x: tsl.Node, k: tsl.Node) -> tsl.Node {
+    let xu = toUint(x)
+    let ku = toUint(k)
+    xu.shiftLeft(ku).bitOr(xu.shiftRight(u(32.0).sub(ku)))
+}
+
+pub fn bjmix(a: tsl.Node, b: tsl.Node, c: tsl.Node) -> tsl.Node {
+    let a0 = toUint(a)
+    let b0 = toUint(b)
+    let c0 = toUint(c)
+    let a1 = a0.sub(c0)
+    let a2 = a1.bitXor(rotl32(c0, i(4.0)))
+    let c1 = c0.add(b0)
+    let b1 = b0.sub(a2)
+    let b2 = b1.bitXor(rotl32(a2, i(6.0)))
+    let a3 = a2.add(c1)
+    let c2 = c1.sub(b2)
+    let c3 = c2.bitXor(rotl32(b2, i(8.0)))
+    let b3 = b2.add(a3)
+    let a4 = a3.sub(c3)
+    let a5 = a4.bitXor(rotl32(c3, i(16.0)))
+    let c4 = c3.add(b3)
+    let b4 = b3.sub(a5)
+    let b5 = b4.bitXor(rotl32(a5, i(19.0)))
+    let a6 = a5.add(c4)
+    let c5 = c4.sub(b5)
+    let c6 = c5.bitXor(rotl32(b5, i(4.0)))
+    let b6 = b5.add(a6)
+    tsl.uvec3(a6, b6, c6)
+}
+
+pub fn bjfinal(a: tsl.Node, b: tsl.Node, c: tsl.Node) -> tsl.Node {
+    let a0 = toUint(a)
+    let b0 = toUint(b)
+    let c0 = toUint(c)
+    let c1 = c0.bitXor(b0)
+    let c2 = c1.sub(rotl32(b0, i(14.0)))
+    let a1 = a0.bitXor(c2)
+    let a2 = a1.sub(rotl32(c2, i(11.0)))
+    let b1 = b0.bitXor(a2)
+    let b2 = b1.sub(rotl32(a2, i(25.0)))
+    let c3 = c2.bitXor(b2)
+    let c4 = c3.sub(rotl32(b2, i(16.0)))
+    let a3 = a2.bitXor(c4)
+    let a4 = a3.sub(rotl32(c4, i(4.0)))
+    let b3 = b2.bitXor(a4)
+    let b4 = b3.sub(rotl32(a4, i(14.0)))
+    let c5 = c4.bitXor(b4)
+    c5.sub(rotl32(b4, i(24.0)))
+}
+
+pub fn bits_to_01(bits: tsl.Node) -> tsl.Node {
+    tsl.float(bits).div(n(4294967295.0))
+}
+
+priv fn seed(len: f64) -> tsl.Node {
+    u(3735928559.0).add(u(len).shiftLeft(u(2.0))).add(u(13.0))
+}
+pub fn hash1(x: tsl.Node) -> tsl.Node {
+    let s = seed(1.0)
+    bjfinal(s.add(toUint(x)), s, s)
+}
+pub fn hash2(x: tsl.Node, y: tsl.Node) -> tsl.Node {
+    let s = seed(2.0)
+    bjfinal(s.add(toUint(x)), s.add(toUint(y)), s)
+}
+pub fn hash3(x: tsl.Node, y: tsl.Node, z: tsl.Node) -> tsl.Node {
+    let s = seed(3.0)
+    bjfinal(s.add(toUint(x)), s.add(toUint(y)), s.add(toUint(z)))
+}
+pub fn hash4(x: tsl.Node, y: tsl.Node, z: tsl.Node, w: tsl.Node) -> tsl.Node {
+    let s = seed(4.0)
+    let m = bjmix(s.add(toUint(x)), s.add(toUint(y)), s.add(toUint(z)))
+    bjfinal(toUint(m.x()).add(toUint(w)), toUint(m.y()), toUint(m.z()))
+}
+
+pub fn hashv2(x: tsl.Node, y: tsl.Node) -> tsl.Node {
+    let h = hash2(x, y)
+    tsl.uvec3(h.bitAnd(u(255.0)), h.shiftRight(u(8.0)).bitAnd(u(255.0)), h.shiftRight(u(16.0)).bitAnd(u(255.0)))
+}
+pub fn hashv3(x: tsl.Node, y: tsl.Node, z: tsl.Node) -> tsl.Node {
+    let h = hash3(x, y, z)
+    tsl.uvec3(h.bitAnd(u(255.0)), h.shiftRight(u(8.0)).bitAnd(u(255.0)), h.shiftRight(u(16.0)).bitAnd(u(255.0)))
+}
+
+pub fn gradient_float2(hash: tsl.Node, x: tsl.Node, y: tsl.Node) -> tsl.Node {
+    let h = hash.bitAnd(u(7.0))
+    let p = selectf(h.lessThan(u(4.0)), x, y)
+    let v = selectf(h.lessThan(u(4.0)), y, x).mul(n(2.0))
+    negate_if(p, h.bitAnd(u(1.0)).greaterThan(u(0.0))).add(negate_if(v, h.bitAnd(u(2.0)).greaterThan(u(0.0))))
+}
+pub fn gradient_float3(hash: tsl.Node, x: tsl.Node, y: tsl.Node, z: tsl.Node) -> tsl.Node {
+    let h = hash.bitAnd(u(15.0))
+    let p = selectf(h.lessThan(u(8.0)), x, y)
+    let v = selectf(h.lessThan(u(4.0)), y, selectf(h.equal(u(12.0)).or(h.equal(u(14.0))), x, z))
+    negate_if(p, h.bitAnd(u(1.0)).greaterThan(u(0.0))).add(negate_if(v, h.bitAnd(u(2.0)).greaterThan(u(0.0))))
+}
+pub fn gradient_vec3_2(hash: tsl.Node, x: tsl.Node, y: tsl.Node) -> tsl.Node {
+    tsl.vec3(gradient_float2(hash.x(), x, y), gradient_float2(hash.y(), x, y), gradient_float2(hash.z(), x, y))
+}
+pub fn gradient_vec3_3(hash: tsl.Node, x: tsl.Node, y: tsl.Node, z: tsl.Node) -> tsl.Node {
+    tsl.vec3(gradient_float3(hash.x(), x, y, z), gradient_float3(hash.y(), x, y, z), gradient_float3(hash.z(), x, y, z))
+}
+pub fn scale2d(v: tsl.Node) -> tsl.Node { v.mul(n(0.6616)) }
+pub fn scale3d(v: tsl.Node) -> tsl.Node { v.mul(n(0.9820)) }
+
+pub fn bilerp(v0: tsl.Node, v1: tsl.Node, v2: tsl.Node, v3: tsl.Node, s: tsl.Node, t: tsl.Node) -> tsl.Node {
+    let s1 = f(tsl.sub(n(1.0), s))
+    tsl.sub(n(1.0), t).mul(v0.mul(s1).add(v1.mul(s))).add(t.mul(v2.mul(s1).add(v3.mul(s))))
+}
+pub fn trilerp(v0: tsl.Node, v1: tsl.Node, v2: tsl.Node, v3: tsl.Node, v4: tsl.Node, v5: tsl.Node, v6: tsl.Node, v7: tsl.Node,
+    s: tsl.Node, t: tsl.Node, r: tsl.Node) -> tsl.Node {
+    let s1 = f(tsl.sub(n(1.0), s))
+    let t1 = f(tsl.sub(n(1.0), t))
+    let r1 = f(tsl.sub(n(1.0), r))
+    r1.mul(t1.mul(v0.mul(s1).add(v1.mul(s))).add(t.mul(v2.mul(s1).add(v3.mul(s))))).add(
+        r.mul(t1.mul(v4.mul(s1).add(v5.mul(s))).add(t.mul(v6.mul(s1).add(v7.mul(s))))))
+}
+
+// ---------- perlin noise ----------
+pub fn perlin_float2(p: tsl.Node) -> tsl.Node {
+    let px = p.x()
+    let py = p.y()
+    let X = toInt(tsl.floor(px))
+    let Y = toInt(tsl.floor(py))
+    let fx = f(px.sub(tsl.float(X)))
+    let fy = f(py.sub(tsl.float(Y)))
+    let sx = fade(fx)
+    let sy = fade(fy)
+    let X1 = X.add(i(1.0))
+    let Y1 = Y.add(i(1.0))
+    let result = bilerp(
+        gradient_float2(hash2(X, Y), fx, fy),
+        gradient_float2(hash2(X1, Y), fx.sub(n(1.0)), fy),
+        gradient_float2(hash2(X, Y1), fx, fy.sub(n(1.0))),
+        gradient_float2(hash2(X1, Y1), fx.sub(n(1.0)), fy.sub(n(1.0))), sx, sy)
+    scale2d(result)
+}
+pub fn perlin_float3(p: tsl.Node) -> tsl.Node {
+    let px = p.x()
+    let py = p.y()
+    let pz = p.z()
+    let X = toInt(tsl.floor(px))
+    let Y = toInt(tsl.floor(py))
+    let Z = toInt(tsl.floor(pz))
+    let fx = f(px.sub(tsl.float(X)))
+    let fy = f(py.sub(tsl.float(Y)))
+    let fz = f(pz.sub(tsl.float(Z)))
+    let sx = fade(fx)
+    let sy = fade(fy)
+    let sz = fade(fz)
+    let X1 = X.add(i(1.0))
+    let Y1 = Y.add(i(1.0))
+    let Z1 = Z.add(i(1.0))
+    let fx1 = fx.sub(n(1.0))
+    let fy1 = fy.sub(n(1.0))
+    let fz1 = fz.sub(n(1.0))
+    let result = trilerp(
+        gradient_float3(hash3(X, Y, Z), fx, fy, fz),
+        gradient_float3(hash3(X1, Y, Z), fx1, fy, fz),
+        gradient_float3(hash3(X, Y1, Z), fx, fy1, fz),
+        gradient_float3(hash3(X1, Y1, Z), fx1, fy1, fz),
+        gradient_float3(hash3(X, Y, Z1), fx, fy, fz1),
+        gradient_float3(hash3(X1, Y, Z1), fx1, fy, fz1),
+        gradient_float3(hash3(X, Y1, Z1), fx, fy1, fz1),
+        gradient_float3(hash3(X1, Y1, Z1), fx1, fy1, fz1), sx, sy, sz)
+    scale3d(result)
+}
+pub fn perlin_vec3_2(p: tsl.Node) -> tsl.Node {
+    let px = p.x()
+    let py = p.y()
+    let X = toInt(tsl.floor(px))
+    let Y = toInt(tsl.floor(py))
+    let fx = f(px.sub(tsl.float(X)))
+    let fy = f(py.sub(tsl.float(Y)))
+    let sx = fade(fx)
+    let sy = fade(fy)
+    let X1 = X.add(i(1.0))
+    let Y1 = Y.add(i(1.0))
+    let result = bilerp(
+        gradient_vec3_2(hashv2(X, Y), fx, fy),
+        gradient_vec3_2(hashv2(X1, Y), fx.sub(n(1.0)), fy),
+        gradient_vec3_2(hashv2(X, Y1), fx, fy.sub(n(1.0))),
+        gradient_vec3_2(hashv2(X1, Y1), fx.sub(n(1.0)), fy.sub(n(1.0))), sx, sy)
+    scale2d(result)
+}
+pub fn perlin_vec3_3(p: tsl.Node) -> tsl.Node {
+    let px = p.x()
+    let py = p.y()
+    let pz = p.z()
+    let X = toInt(tsl.floor(px))
+    let Y = toInt(tsl.floor(py))
+    let Z = toInt(tsl.floor(pz))
+    let fx = f(px.sub(tsl.float(X)))
+    let fy = f(py.sub(tsl.float(Y)))
+    let fz = f(pz.sub(tsl.float(Z)))
+    let sx = fade(fx)
+    let sy = fade(fy)
+    let sz = fade(fz)
+    let X1 = X.add(i(1.0))
+    let Y1 = Y.add(i(1.0))
+    let Z1 = Z.add(i(1.0))
+    let fx1 = fx.sub(n(1.0))
+    let fy1 = fy.sub(n(1.0))
+    let fz1 = fz.sub(n(1.0))
+    let result = trilerp(
+        gradient_vec3_3(hashv3(X, Y, Z), fx, fy, fz),
+        gradient_vec3_3(hashv3(X1, Y, Z), fx1, fy, fz),
+        gradient_vec3_3(hashv3(X, Y1, Z), fx, fy1, fz),
+        gradient_vec3_3(hashv3(X1, Y1, Z), fx1, fy1, fz),
+        gradient_vec3_3(hashv3(X, Y, Z1), fx, fy, fz1),
+        gradient_vec3_3(hashv3(X1, Y, Z1), fx1, fy, fz1),
+        gradient_vec3_3(hashv3(X, Y1, Z1), fx, fy1, fz1),
+        gradient_vec3_3(hashv3(X1, Y1, Z1), fx1, fy1, fz1), sx, sy, sz)
+    scale3d(result)
+}
+
+// ---------- cell noise ----------
+pub fn cell_float2(p: tsl.Node) -> tsl.Node {
+    let ix = toInt(tsl.floor(p.x()))
+    let iy = toInt(tsl.floor(p.y()))
+    bits_to_01(hash2(ix, iy))
+}
+pub fn cell_float3(p: tsl.Node) -> tsl.Node {
+    let ix = toInt(tsl.floor(p.x()))
+    let iy = toInt(tsl.floor(p.y()))
+    let iz = toInt(tsl.floor(p.z()))
+    bits_to_01(hash3(ix, iy, iz))
+}
+pub fn cell_vec3_2(p: tsl.Node) -> tsl.Node {
+    let ix = toInt(tsl.floor(p.x()))
+    let iy = toInt(tsl.floor(p.y()))
+    tsl.vec3(bits_to_01(hash3(ix, iy, i(0.0))), bits_to_01(hash3(ix, iy, i(1.0))), bits_to_01(hash3(ix, iy, i(2.0))))
+}
+pub fn cell_vec3_manual3(p: tsl.Node) -> tsl.Node {
+    let ix = toInt(tsl.floor(p.x()))
+    let iy = toInt(tsl.floor(p.y()))
+    let iz = toInt(tsl.floor(p.z()))
+    let s = seed(4.0)
+    let a = s.add(toUint(ix))
+    let b = s.add(toUint(iy))
+    let c = s.add(toUint(iz))
+    let m = bjmix(a, b, c)
+    let mx = toUint(m.x())
+    let my = toUint(m.y())
+    let mz = toUint(m.z())
+    tsl.vec3(bits_to_01(bjfinal(mx, my, mz)), bits_to_01(bjfinal(mx.add(u(1.0)), my, mz)),
+        bits_to_01(bjfinal(mx.add(u(2.0)), my, mz)))
+}
+
+// ---------- fractal noise ----------
+pub fn fractal_float_2d(p: tsl.Node, octaves: tsl.Node, lacunarity: tsl.Node, diminish: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let dim = a[3]
+        let lac = a[2]
+        let oct = a[1]
+        let pv = tsl.vec2(a[0]).toVar()
+        let result = tsl.float(n(0.0)).toVar()
+        let amplitude = tsl.float(n(1.0)).toVar()
+        tsl.Loop(oct, { _ =>
+            result.addAssign(amplitude.mul(perlin_float2(pv)))
+            amplitude.mulAssign(dim)
+            pv.mulAssign(lac)
+        })
+        result
+    }, tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "p", type: "vec2" }, tsl.FnInput { name: "octaves", type: "int" },
+        tsl.FnInput { name: "lacunarity", type: "float" }, tsl.FnInput { name: "diminish", type: "float" }] })
+    body.call(p, octaves, lacunarity, diminish)
+}
+pub fn fractal_float_3d(p: tsl.Node, octaves: tsl.Node, lacunarity: tsl.Node, diminish: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let dim = a[3]
+        let lac = a[2]
+        let oct = a[1]
+        let pv = tsl.vec3(a[0]).toVar()
+        let result = tsl.float(n(0.0)).toVar()
+        let amplitude = tsl.float(n(1.0)).toVar()
+        tsl.Loop(oct, { _ =>
+            result.addAssign(amplitude.mul(perlin_float3(pv)))
+            amplitude.mulAssign(dim)
+            pv.mulAssign(lac)
+        })
+        result
+    }, tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "p", type: "vec3" }, tsl.FnInput { name: "octaves", type: "int" },
+        tsl.FnInput { name: "lacunarity", type: "float" }, tsl.FnInput { name: "diminish", type: "float" }] })
+    body.call(p, octaves, lacunarity, diminish)
+}
+pub fn fractal_vec3_3d(p: tsl.Node, octaves: tsl.Node, lacunarity: tsl.Node, diminish: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let dim = a[3]
+        let lac = a[2]
+        let oct = a[1]
+        let pv = tsl.vec3(a[0]).toVar()
+        let result = tsl.vec3(n(0.0)).toVar()
+        let amplitude = tsl.float(n(1.0)).toVar()
+        tsl.Loop(oct, { _ =>
+            result.addAssign(amplitude.mul(perlin_vec3_3(pv)))
+            amplitude.mulAssign(dim)
+            pv.mulAssign(lac)
+        })
+        result
+    }, tsl.FnLayout { type: "vec3", inputs: [tsl.FnInput { name: "p", type: "vec3" }, tsl.FnInput { name: "octaves", type: "int" },
+        tsl.FnInput { name: "lacunarity", type: "float" }, tsl.FnInput { name: "diminish", type: "float" }] })
+    body.call(p, octaves, lacunarity, diminish)
+}
+
+// ---------- worley noise ----------
+pub fn worley_distance_2d(p: tsl.Node, x: tsl.Node, y: tsl.Node, xoff: tsl.Node, yoff: tsl.Node, jitter: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let tmp = cell_vec3_2(tsl.vec2(x.add(xoff), y.add(yoff)))
+    let off = tsl.vec2(tmp.x(), tmp.y()).sub(n(0.5)).mul(jitter).add(n(0.5))
+    let cellpos = tsl.vec2(tsl.float(x), tsl.float(y)).add(off)
+    let diff = cellpos.sub(p)
+    let m0 = diff.dot(diff)
+    let m2 = diff.x().abs().add(diff.y().abs())
+    let m3 = tsl.max(diff.x().abs(), diff.y().abs())
+    tsl.select(metric.equal(i(2.0)), m2, tsl.select(metric.equal(i(3.0)), m3, m0))
+}
+pub fn worley_distance_3d(p: tsl.Node, x: tsl.Node, y: tsl.Node, z: tsl.Node, xoff: tsl.Node, yoff: tsl.Node, zoff: tsl.Node,
+    jitter: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let off = cell_vec3_manual3(tsl.vec3(tsl.float(x.add(xoff)), tsl.float(y.add(yoff)), tsl.float(z.add(zoff))))
+    let o = off.sub(n(0.5)).mul(jitter).add(n(0.5))
+    let cellpos = tsl.vec3(tsl.float(x), tsl.float(y), tsl.float(z)).add(o)
+    let diff = cellpos.sub(p)
+    let m0 = diff.dot(diff)
+    let m2 = diff.x().abs().add(diff.y().abs()).add(diff.z().abs())
+    let m3 = tsl.max(tsl.max(diff.x().abs(), diff.y().abs()), diff.z().abs())
+    tsl.select(metric.equal(i(2.0)), m2, tsl.select(metric.equal(i(3.0)), m3, m0))
+}
+
+pub fn worley_float_2d(texcoord: tsl.Node, jitter: tsl.Node, style: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let tc = tsl.vec2(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let st = tsl.int(a[2]).toVar()
+        let floorPos = tsl.floor(tc).toVar()
+        let localpos = tsl.vec2(tsl.fract(tc.x()), tsl.fract(tc.y())).toVar()
+        let sqdist = tsl.float(n(1e6)).toVar()
+        let minpos = tsl.vec2(n(0.0)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                let cell = tsl.vec2(tsl.float(x), tsl.float(y)).toVar()
+                let seedv = tsl.vec2(cell.x().add(floorPos.x()), cell.y().add(floorPos.y())).toVar()
+                let off = tsl.vec2(
+                    cell_float3(tsl.vec3(seedv.x(), seedv.y(), n(0.0))),
+                    cell_float3(tsl.vec3(seedv.x(), seedv.y(), n(1.0)))).toVar()
+                off.subAssign(n(0.5))
+                off.mulAssign(jit)
+                off.addAssign(n(0.5))
+                let cellpos = tsl.vec2(cell.add(off).sub(localpos)).toVar()
+                let dist = cellpos.dot(cellpos).toVar()
+                tsl.If(dist.lessThan(sqdist), { =>
+                    sqdist.assign(dist)
+                    minpos.assign(cellpos)
+                })
+            })
+        })
+        tsl.select(st.equal(i(1.0)), cell_float2(minpos.add(tc)), tsl.sqrt(sqdist))
+    }, tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "texcoord", type: "vec2" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "style", type: "int" }] })
+    body.call(texcoord, jitter, style)
+}
+
+pub fn worley_float_3d(position: tsl.Node, jitter: tsl.Node, style: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let pos = tsl.vec3(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let st = tsl.int(a[2]).toVar()
+        let X = toInt(tsl.floor(pos.x())).toVar()
+        let Y = toInt(tsl.floor(pos.y())).toVar()
+        let Z = toInt(tsl.floor(pos.z())).toVar()
+        let localpos = tsl.vec3(pos.x().sub(tsl.float(X)), pos.y().sub(tsl.float(Y)), pos.z().sub(tsl.float(Z))).toVar()
+        let sqdist = tsl.float(n(1e6)).toVar()
+        let minpos = tsl.vec3(n(0.0)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { z =>
+                    let dist = worley_distance_3d(localpos, x, y, z, X, Y, Z, jit, i(0.0)).toVar()
+                    let off = cell_vec3_manual3(tsl.vec3(tsl.float(X.add(x)), tsl.float(Y.add(y)), tsl.float(Z.add(z)))).toVar()
+                    off.subAssign(n(0.5))
+                    off.mulAssign(jit)
+                    off.addAssign(n(0.5))
+                    let cellpos = tsl.vec3(tsl.float(x), tsl.float(y), tsl.float(z)).add(off).sub(localpos).toVar()
+                    tsl.If(dist.lessThan(sqdist), { =>
+                        sqdist.assign(dist)
+                        minpos.assign(cellpos)
+                    })
+                })
+            })
+        })
+        tsl.select(st.equal(i(1.0)), cell_float3(minpos.add(pos)), tsl.sqrt(sqdist))
+    }, tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "position", type: "vec3" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "style", type: "int" }] })
+    body.call(position, jitter, style)
+}
+
+pub fn worley_vec2_2d(p: tsl.Node, jitter: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let pv = tsl.vec2(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let met = tsl.int(a[2]).toVar()
+        let X = toInt(tsl.floor(pv.x())).toVar()
+        let Y = toInt(tsl.floor(pv.y())).toVar()
+        let localpos = tsl.vec2(pv.x().sub(tsl.float(X)), pv.y().sub(tsl.float(Y))).toVar()
+        let sqdist = tsl.vec2(n(1e6), n(1e6)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                let dist = worley_distance_2d(localpos, x, y, X, Y, jit, met).toVar()
+                tsl.If(dist.lessThan(sqdist.x()), { =>
+                    sqdist.y().assign(sqdist.x())
+                    sqdist.x().assign(dist)
+                }).ElseIf(dist.lessThan(sqdist.y()), { =>
+                    sqdist.y().assign(dist)
+                })
+            })
+        })
+        tsl.If(met.equal(i(0.0)), { =>
+            sqdist.assign(tsl.sqrt(sqdist))
+        })
+        sqdist
+    }, tsl.FnLayout { type: "vec2", inputs: [tsl.FnInput { name: "p", type: "vec2" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "metric", type: "int" }] })
+    body.call(p, jitter, metric)
+}
+
+pub fn worley_vec2_3d(p: tsl.Node, jitter: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let pv = tsl.vec3(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let met = tsl.int(a[2]).toVar()
+        let X = toInt(tsl.floor(pv.x())).toVar()
+        let Y = toInt(tsl.floor(pv.y())).toVar()
+        let Z = toInt(tsl.floor(pv.z())).toVar()
+        let localpos = tsl.vec3(pv.x().sub(tsl.float(X)), pv.y().sub(tsl.float(Y)), pv.z().sub(tsl.float(Z))).toVar()
+        let sqdist = tsl.vec2(n(1e6), n(1e6)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { z =>
+                    let dist = worley_distance_3d(localpos, x, y, z, X, Y, Z, jit, met).toVar()
+                    tsl.If(dist.lessThan(sqdist.x()), { =>
+                        sqdist.y().assign(sqdist.x())
+                        sqdist.x().assign(dist)
+                    }).ElseIf(dist.lessThan(sqdist.y()), { =>
+                        sqdist.y().assign(dist)
+                    })
+                })
+            })
+        })
+        tsl.If(met.equal(i(0.0)), { =>
+            sqdist.assign(tsl.sqrt(sqdist))
+        })
+        sqdist
+    }, tsl.FnLayout { type: "vec2", inputs: [tsl.FnInput { name: "p", type: "vec3" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "metric", type: "int" }] })
+    body.call(p, jitter, metric)
+}
+
+pub fn worley_vec3_2d(p: tsl.Node, jitter: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let pv = tsl.vec2(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let met = tsl.int(a[2]).toVar()
+        let X = toInt(tsl.floor(pv.x())).toVar()
+        let Y = toInt(tsl.floor(pv.y())).toVar()
+        let localpos = tsl.vec2(pv.x().sub(tsl.float(X)), pv.y().sub(tsl.float(Y))).toVar()
+        let sqdist = tsl.vec3(n(1e6), n(1e6), n(1e6)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                let dist = worley_distance_2d(localpos, x, y, X, Y, jit, met).toVar()
+                tsl.If(dist.lessThan(sqdist.x()), { =>
+                    sqdist.z().assign(sqdist.y())
+                    sqdist.y().assign(sqdist.x())
+                    sqdist.x().assign(dist)
+                }).ElseIf(dist.lessThan(sqdist.y()), { =>
+                    sqdist.z().assign(sqdist.y())
+                    sqdist.y().assign(dist)
+                }).ElseIf(dist.lessThan(sqdist.z()), { =>
+                    sqdist.z().assign(dist)
+                })
+            })
+        })
+        tsl.If(met.equal(i(0.0)), { =>
+            sqdist.assign(tsl.sqrt(sqdist))
+        })
+        sqdist
+    }, tsl.FnLayout { type: "vec3", inputs: [tsl.FnInput { name: "p", type: "vec2" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "metric", type: "int" }] })
+    body.call(p, jitter, metric)
+}
+
+pub fn worley_vec3_3d(p: tsl.Node, jitter: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let pv = tsl.vec3(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let met = tsl.int(a[2]).toVar()
+        let X = toInt(tsl.floor(pv.x())).toVar()
+        let Y = toInt(tsl.floor(pv.y())).toVar()
+        let Z = toInt(tsl.floor(pv.z())).toVar()
+        let localpos = tsl.vec3(pv.x().sub(tsl.float(X)), pv.y().sub(tsl.float(Y)), pv.z().sub(tsl.float(Z))).toVar()
+        let sqdist = tsl.vec3(n(1e6), n(1e6), n(1e6)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { z =>
+                    let dist = worley_distance_3d(localpos, x, y, z, X, Y, Z, jit, met).toVar()
+                    tsl.If(dist.lessThan(sqdist.x()), { =>
+                        sqdist.z().assign(sqdist.y())
+                        sqdist.y().assign(sqdist.x())
+                        sqdist.x().assign(dist)
+                    }).ElseIf(dist.lessThan(sqdist.y()), { =>
+                        sqdist.z().assign(sqdist.y())
+                        sqdist.y().assign(dist)
+                    }).ElseIf(dist.lessThan(sqdist.z()), { =>
+                        sqdist.z().assign(dist)
+                    })
+                })
+            })
+        })
+        tsl.If(met.equal(i(0.0)), { =>
+            sqdist.assign(tsl.sqrt(sqdist))
+        })
+        sqdist
+    }, tsl.FnLayout { type: "vec3", inputs: [tsl.FnInput { name: "p", type: "vec3" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "metric", type: "int" }] })
+    body.call(p, jitter, metric)
+}
+
+pub fn worley_vec3_style_2d(p: tsl.Node, jitter: tsl.Node, style: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let pv = tsl.vec2(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let st = tsl.int(a[2]).toVar()
+        let met = tsl.int(a[3]).toVar()
+        let X = toInt(tsl.floor(pv.x())).toVar()
+        let Y = toInt(tsl.floor(pv.y())).toVar()
+        let localpos = tsl.vec2(pv.x().sub(tsl.float(X)), pv.y().sub(tsl.float(Y))).toVar()
+        let sqdist = tsl.float(n(1e6)).toVar()
+        let minpos = tsl.vec2(n(0.0)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                let dist = worley_distance_2d(localpos, x, y, X, Y, jit, met).toVar()
+                let tmp = cell_vec3_2(tsl.vec2(X.add(x), Y.add(y))).toVar()
+                let off = tsl.vec2(tmp.x(), tmp.y()).toVar()
+                off.subAssign(n(0.5))
+                off.mulAssign(jit)
+                off.addAssign(n(0.5))
+                let cellpos = tsl.vec2(tsl.float(x), tsl.float(y)).add(off).sub(localpos).toVar()
+                tsl.If(dist.lessThan(sqdist), { =>
+                    sqdist.assign(dist)
+                    minpos.assign(cellpos)
+                })
+            })
+        })
+        tsl.select(st.equal(i(1.0)), cell_vec3_2(minpos.add(pv)), worley_vec3_2d(pv, jit, met))
+    }, tsl.FnLayout { type: "vec3", inputs: [tsl.FnInput { name: "p", type: "vec2" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "style", type: "int" }, tsl.FnInput { name: "metric", type: "int" }] })
+    body.call(p, jitter, style, metric)
+}
+
+pub fn worley_vec3_style_3d(p: tsl.Node, jitter: tsl.Node, style: tsl.Node, metric: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a =>
+        let pv = tsl.vec3(a[0]).toVar()
+        let jit = tsl.float(a[1]).toVar()
+        let st = tsl.int(a[2]).toVar()
+        let met = tsl.int(a[3]).toVar()
+        let X = toInt(tsl.floor(pv.x())).toVar()
+        let Y = toInt(tsl.floor(pv.y())).toVar()
+        let Z = toInt(tsl.floor(pv.z())).toVar()
+        let localpos = tsl.vec3(pv.x().sub(tsl.float(X)), pv.y().sub(tsl.float(Y)), pv.z().sub(tsl.float(Z))).toVar()
+        let sqdist = tsl.float(n(1e6)).toVar()
+        let minpos = tsl.vec3(n(0.0)).toVar()
+        tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { x =>
+            tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { y =>
+                tsl.Loop(tsl.LoopRange { start: i(-1.0), end: i(1.0), type: "int", condition: "<=" }, { z =>
+                    let dist = worley_distance_3d(localpos, x, y, z, X, Y, Z, jit, met).toVar()
+                    let off = cell_vec3_manual3(tsl.vec3(tsl.float(X.add(x)), tsl.float(Y.add(y)), tsl.float(Z.add(z)))).toVar()
+                    off.subAssign(n(0.5))
+                    off.mulAssign(jit)
+                    off.addAssign(n(0.5))
+                    let cellpos = tsl.vec3(tsl.float(x), tsl.float(y), tsl.float(z)).add(off).sub(localpos).toVar()
+                    tsl.If(dist.lessThan(sqdist), { =>
+                        sqdist.assign(dist)
+                        minpos.assign(cellpos)
+                    })
+                })
+            })
+        })
+        tsl.select(st.equal(i(1.0)), cell_vec3_manual3(minpos.add(pv)), worley_vec3_3d(pv, jit, met))
+    }, tsl.FnLayout { type: "vec3", inputs: [tsl.FnInput { name: "p", type: "vec3" }, tsl.FnInput { name: "jitter", type: "float" },
+        tsl.FnInput { name: "style", type: "int" }, tsl.FnInput { name: "metric", type: "int" }] })
+    body.call(p, jitter, style, metric)
+}
+
+// ---------- unified noise ----------
+pub fn perlin_scaled2(p: tsl.Node) -> tsl.Node { perlin_float2(p).mul(n(0.5)).add(n(0.5)) }
+pub fn perlin_scaled3(p: tsl.Node) -> tsl.Node { perlin_float3(p).mul(n(0.5)).add(n(0.5)) }
+
+// r188 computes this inside a layout Fn, so the subtraction rounds in f32 before the product.
+pub fn jitter_mult(jitter: tsl.Node) -> tsl.Node {
+    let body = tsl.Fn({ a => a[0].sub(n(1.0)).mul(n(90000.0)) },
+        tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "jitter", type: "float" }] })
+    body.call(jitter)
+}
+
+pub fn unified2d(noiseType: tsl.Node, texcoord: tsl.Node, freq: tsl.Node, offset: tsl.Node, jitter: tsl.Node,
+    outmin: tsl.Node, outmax: tsl.Node, clampoutput: tsl.Node, octaves: tsl.Node, lacunarity: tsl.Node, diminish: tsl.Node, style: tsl.Node) -> tsl.Node {
+    let nt = toInt(noiseType)
+    let tc = tsl.vec2(texcoord)
+    let fr = tsl.vec2(freq)
+    let of = tsl.vec2(offset)
+    let jit = f(jitter)
+    let lo = f(outmin)
+    let hi = f(outmax)
+    let cl = f(clampoutput)
+    let oct = toInt(octaves)
+    let lac = f(lacunarity)
+    let dim = f(diminish)
+    let st = toInt(style)
+    let applyOffset = tc.mul(fr).add(of)
+    let cellJitterMult = jitter_mult(jit)
+    let applyCellJitter = rotate2d(applyOffset, cellJitterMult)
+    let fractalInput = tsl.vec3(applyOffset.x(), applyOffset.y(), cellJitterMult)
+    let perlin = perlin_scaled2(applyCellJitter)
+    let cell = cell_float2(applyCellJitter)
+    let worley = worley_float_2d(applyOffset, jit, st)
+    let fractal = fractal_float_3d(fractalInput, oct, lac, dim)
+    let r0 = tsl.select(nt.equal(i(0.0)), perlin, n(0.0))
+    let r1 = tsl.select(nt.equal(i(1.0)), cell, r0)
+    let r2 = tsl.select(nt.equal(i(2.0)), worley, r1)
+    let result = tsl.select(nt.equal(i(3.0)), fractal, r2)
+    let ranged = lo.add(result.mul(hi.sub(lo)))
+    let clamped = tsl.clamp(ranged, lo, hi)
+    tsl.select(cl.equal(n(1.0)), clamped, ranged)
+}
+pub fn unified3d(noiseType: tsl.Node, position: tsl.Node, freq: tsl.Node, offset: tsl.Node, jitter: tsl.Node,
+    outmin: tsl.Node, outmax: tsl.Node, clampoutput: tsl.Node, octaves: tsl.Node, lacunarity: tsl.Node, diminish: tsl.Node, style: tsl.Node) -> tsl.Node {
+    let nt = toInt(noiseType)
+    let pos = tsl.vec3(position)
+    let fr = tsl.vec3(freq)
+    let of = tsl.vec3(offset)
+    let jit = f(jitter)
+    let lo = f(outmin)
+    let hi = f(outmax)
+    let cl = f(clampoutput)
+    let oct = toInt(octaves)
+    let lac = f(lacunarity)
+    let dim = f(diminish)
+    let st = toInt(style)
+    let applyOffset = pos.mul(fr).add(of)
+    let cellJitterMult = jitter_mult(jit)
+    let applyCellJitter = rotate3d(applyOffset, cellJitterMult, tsl.vec3(n(0.1), n(1.0), n(0.0)))
+    let perlin = perlin_scaled3(applyCellJitter)
+    let cell = cell_float3(applyCellJitter)
+    let worley = worley_float_3d(applyOffset, jit, st)
+    let fractal = fractal_float_3d(applyCellJitter, oct, lac, dim)
+    let r0 = tsl.select(nt.equal(i(1.0)), cell, perlin)
+    let r1 = tsl.select(nt.equal(i(2.0)), worley, r0)
+    let result = tsl.select(nt.equal(i(3.0)), fractal, r1)
+    let ranged = lo.add(result.mul(hi.sub(lo)))
+    let clamped = tsl.clamp(ranged, lo, hi)
+    tsl.select(cl.equal(n(1.0)), clamped, ranged)
+}

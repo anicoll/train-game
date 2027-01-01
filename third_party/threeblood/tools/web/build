@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd)
+blood=${BLOOD:-"$root/.tools/blood"}
+"$blood" --version | grep -F 'blood 0.0.23 (#304e45c1' >/dev/null
+# train-game vendor patch: upstream pins clang 23.1.7 exactly; 23.1.x (verified 23.1.5) accepted here.
+clang --version | grep -F 'clang version 23.1' >/dev/null
+wasm-ld --version | grep -F 'LLD 23.1.7' >/dev/null
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p dist
+engine=${ENGINE:-$root}
+"$engine/tools/workspace" "$work" "$1" wasm
+"$root/tools/acl/link" "$work" "$work/tools/entry" wasm
+host=$root/host/web/gpu
+if grep -qs 'pub fn marker(' "$work/game"/*.blood; then host=$root/host/web; fi
+if grep -qs '^    name: "stress"$' "$work/game/package.blood"; then
+    (
+        printf '['
+        sep=''
+        for file in "$work/game/assets"/*; do
+            [ -f "$file" ] || continue
+            case "$file" in *.glb) ;; *) continue ;; esac
+            printf '%s"%s"' "$sep" "${file##*/}"
+            sep=','
+        done
+        printf ']'
+    ) > dist/assets.json
+fi
+"$engine/tools/lower/build" "$work" game web.root --release --emit cdylib --target wasm32-unknown-unknown -o app.wasm
+cp "$work/app.wasm" "$host"/*.* dist/
+if [ "$host" = "$root/host/web/gpu" ]; then
+    mkdir -p dist/assets
+    # An app names its files from its assets folder, as on the native host.
+    if [ -d "$work/game/assets" ]; then cp -R "$work/game/assets/." dist/assets/; fi
+    cp "$root/host/web/input.js" dist/
+    cp "$root/host/web/assets/index.js" dist/assets/
+fi
+cp "$root/src/core/LICENSE-three" dist/
+cp "$root/vendor/blood-3d-formats/LICENSE" dist/LICENSE-blood-3d-formats
+cp "$root/vendor/blood-3d-formats/draco/LICENSE" dist/LICENSE-draco
+if [ -d "$work/acllib" ]; then cp "$root/tools/acl/LICENSE-ACL" dist/; fi

@@ -1,0 +1,140 @@
+// The compute functions of three/tsl: storage buffers, atomics, workgroup arrays, barriers, subgroups and dispatch.
+// r188 sources: src/nodes/gpgpu/, src/nodes/accessors/StorageBufferNode.js and Arrays.js. See ../core/LICENSE-three.
+namespace tsl
+
+// ---------- storage buffers ----------
+// r188 storage(value, type): `value` is the id of a storage buffer that the host binds.
+pub fn storage<V: StorageValue>(value: V, type: str = "float") -> Node { storageRow(buffer_type("storage", type), value.storageId()) }
+// A number, or a three.StorageBufferAttribute.
+pub trait StorageValue { fn storageId(v: Self) -> u32 }
+impl StorageValue for u32 { fn storageId(v: u32) -> u32 { v } }
+// r188 instancedArray(count, type): the host allocates `count` elements.
+pub trait ArrayType { fn elementType(t: Self) -> u32 }
+impl ArrayType for str { fn elementType(t: str) -> u32 { buffer_type("array", t) } }
+impl ArrayType for StructTypeNode { fn elementType(t: StructTypeNode) -> u32 { STRUCT + t.id } }
+// Arrays.js accepts either an element count or initialized typed storage.
+pub trait InstancedArraySource { fn instancedRow(v: Self, type: u32, instanced: bool) -> Node }
+impl InstancedArraySource for u32 { fn instancedRow(v: u32, type: u32, instanced: bool) -> Node { arrayRow(type, v, instanced) } }
+// The property lowerer gives plain decimal arguments to generic methods type f64.
+impl InstancedArraySource for f64 { fn instancedRow(v: f64, type: u32, instanced: bool) -> Node { assert v == v.to_u32().to_f64(); arrayRow(type, v.to_u32(), instanced) } }
+priv fn initializedRow<A: three.StorageArray>(v: A, type: u32, instanced: bool) -> Node {
+    let attribute = if instanced { three.StorageInstancedBufferAttribute.new(v, type_length(type)) } else { three.StorageBufferAttribute.new(v, type_length(type)) }
+    storageRow(type, attribute.storageId())
+}
+impl InstancedArraySource for Vec<f32> { fn instancedRow(v: Vec<f32>, type: u32, instanced: bool) -> Node { initializedRow(v, type, instanced) } }
+impl InstancedArraySource for Vec<u32> { fn instancedRow(v: Vec<u32>, type: u32, instanced: bool) -> Node { initializedRow(v, type, instanced) } }
+impl InstancedArraySource for Vec<i32> { fn instancedRow(v: Vec<i32>, type: u32, instanced: bool) -> Node { initializedRow(v, type, instanced) } }
+pub fn instancedArray<A: InstancedArraySource, T: ArrayType>(count: A, type: T) -> Node { count.instancedRow(type.elementType(), true) }
+pub fn attributeArray<A: InstancedArraySource, T: ArrayType>(count: A, type: T) -> Node { count.instancedRow(type.elementType(), false) }
+pub fn buffer<V: IntoNode>(value: [V], type: str, count: u32) -> Node {
+    let t = buffer_type("buffer", type)
+    let words: Vec<f64> = [x.value().data[0] for x in value]
+    edit { g =>
+        if count == 0 || value.len() != count.to_u64() * type_length(t).to_u64() { return g.fail("TSL: buffer(): wrong number of components") }
+        let a = g.values.len().to_u32()
+        for x in words { g.values.push(x) }
+        g.push(Row { op: .UniformArray, type: t, a, b: count, c: MATERIAL })
+    }
+}
+
+// ---------- workgroup memory ----------
+// r188 workgroupArray(type, count): an array in workgroup memory. Write it, then workgroupBarrier().
+pub fn workgroupArray(type: str, count: u32 = 0) -> Node {
+    if count == 0 { edit { g => g.fail("TSL: workgroupArray(): a workgroup array needs its count") } }
+    workgroupRow(buffer_type("workgroupArray", type), count)
+}
+pub fn workgroupBarrier() -> Node { barrierRow("workgroupBarrier") }
+pub fn storageBarrier() -> Node { barrierRow("storageBarrier") }
+pub fn textureBarrier() -> Node { barrierRow("textureBarrier") }
+
+// ---------- atomics ----------
+// r188 atomicFunc(method, pointerNode, valueNode): one call of the WGSL atomic function `method`.
+pub fn atomicFunc(method: str, pointerNode: Node, valueNode: Node = NONE) -> Node { atomicRow(method, pointerNode, valueNode) }
+pub fn atomicLoad(pointerNode: Node) -> Node { atomicRow("atomicLoad", pointerNode, NONE) }
+pub fn atomicStore<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicStore", pointerNode, valueNode.node()) }
+pub fn atomicAdd<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicAdd", pointerNode, valueNode.node()) }
+pub fn atomicSub<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicSub", pointerNode, valueNode.node()) }
+pub fn atomicMax<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicMax", pointerNode, valueNode.node()) }
+pub fn atomicMin<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicMin", pointerNode, valueNode.node()) }
+pub fn atomicAnd<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicAnd", pointerNode, valueNode.node()) }
+pub fn atomicOr<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicOr", pointerNode, valueNode.node()) }
+pub fn atomicXor<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicXor", pointerNode, valueNode.node()) }
+pub fn atomicExchange<V: IntoNode>(pointerNode: Node, valueNode: V) -> Node { atomicRow("atomicExchange", pointerNode, valueNode.node()) }
+
+// ---------- compute builtins ----------
+// r188 ComputeBuiltinNode. They have a value only in a compute shader.
+pub const globalId: Node = Node { id: 35 }
+pub const localId: Node = Node { id: 36 }
+pub const workgroupId: Node = Node { id: 37 }
+pub const numWorkgroups: Node = Node { id: 38 }
+pub const subgroupSize: Node = Node { id: 39 }
+// r188 IndexNode scopes of a compute shader.
+pub const invocationLocalIndex: Node = Node { id: 40 }
+pub const invocationSubgroupIndex: Node = Node { id: 41 }
+pub const subgroupIndex: Node = Node { id: 42 }
+
+// ---------- subgroups ----------
+pub fn subgroupAdd<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupAdd", e.node(), NONE, 0) }
+pub fn subgroupExclusiveAdd<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupExclusiveAdd", e.node(), NONE, 0) }
+pub fn subgroupInclusiveAdd<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupInclusiveAdd", e.node(), NONE, 0) }
+pub fn subgroupMul<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupMul", e.node(), NONE, 0) }
+pub fn subgroupExclusiveMul<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupExclusiveMul", e.node(), NONE, 0) }
+pub fn subgroupInclusiveMul<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupInclusiveMul", e.node(), NONE, 0) }
+pub fn subgroupAnd<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupAnd", e.node(), NONE, 0) }
+pub fn subgroupOr<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupOr", e.node(), NONE, 0) }
+pub fn subgroupXor<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupXor", e.node(), NONE, 0) }
+pub fn subgroupMin<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupMin", e.node(), NONE, 0) }
+pub fn subgroupMax<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupMax", e.node(), NONE, 0) }
+pub fn subgroupAll<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupAll", e.node(), NONE, 0) }
+pub fn subgroupAny<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupAny", e.node(), NONE, 0) }
+pub fn subgroupBroadcastFirst<X: IntoNode>(e: X) -> Node { subgroupRow("subgroupBroadcastFirst", e.node(), NONE, 0) }
+// A subgroup function without an operand, in bool.
+pub fn subgroupElect() -> Node { subgroupRow("subgroupElect", NONE, NONE, BOOL) }
+// A bitfield of the predicate of each invocation of the subgroup, in uvec4.
+pub fn subgroupBallot<C: IntoNode>(pred: C) -> Node { subgroupRow("subgroupBallot", pred.node(), NONE, vector(2, 4)) }
+pub fn subgroupBroadcast<V: IntoNode, I: IntoNode>(e: V, id: I) -> Node { subgroupRow("subgroupBroadcast", e.node(), id.node(), 0) }
+pub fn subgroupShuffle<V: IntoNode, I: IntoNode>(v: V, id: I) -> Node { subgroupRow("subgroupShuffle", v.node(), id.node(), 0) }
+pub fn subgroupShuffleXor<V: IntoNode, M: IntoNode>(v: V, mask: M) -> Node { subgroupRow("subgroupShuffleXor", v.node(), mask.node(), 0) }
+pub fn subgroupShuffleUp<V: IntoNode, D: IntoNode>(v: V, delta: D) -> Node { subgroupRow("subgroupShuffleUp", v.node(), delta.node(), 0) }
+pub fn subgroupShuffleDown<V: IntoNode, D: IntoNode>(v: V, delta: D) -> Node { subgroupRow("subgroupShuffleDown", v.node(), delta.node(), 0) }
+pub fn quadBroadcast<V: IntoNode, I: IntoNode>(e: V, id: I) -> Node { subgroupRow("quadBroadcast", e.node(), id.node(), 0) }
+pub fn quadSwapX<X: IntoNode>(e: X) -> Node { subgroupRow("quadSwapX", e.node(), NONE, 0) }
+pub fn quadSwapY<X: IntoNode>(e: X) -> Node { subgroupRow("quadSwapY", e.node(), NONE, 0) }
+pub fn quadSwapDiagonal<X: IntoNode>(e: X) -> Node { subgroupRow("quadSwapDiagonal", e.node(), NONE, 0) }
+
+// ---------- dispatch ----------
+// r188 computeKernel(node, workgroupSize): a compute body without a count.
+pub fn computeKernel(node: Node, workgroupSize: Vec<u32> = []) -> Node { computeRow(node, workgroup_size(workgroupSize), (ONCE, 0)) }
+// r188 compute(node, count, workgroupSize): `count` is a number of invocations, a grid of workgroups [x, y, z],
+// or a storage buffer that holds the grid. The host dispatches from it: Program.indirect.
+pub fn compute<C: DispatchSize>(node: Node, count: C, workgroupSize: Vec<u32> = []) -> Node {
+    computeRow(node, workgroup_size(workgroupSize), count.dispatch())
+}
+// The same call as a method, as in r188: Fn(...)().compute(count, workgroupSize).
+pub fn Node.compute<C: DispatchSize>(node: Node, count: C, workgroupSize: Vec<u32> = []) -> Node { compute(node, count, workgroupSize) }
+
+priv fn workgroup_size(size: [u32]) -> u32 {
+    if size.len() > 3 { edit { g => g.fail("TSL: compute(): workgroupSize must have 1, 2 or 3 elements") } }
+    let x: u32 = if size.len() > 0 { size[0] } else { 64 }
+    let y: u32 = if size.len() > 1 { size[1] } else { 1 }
+    let z: u32 = if size.len() > 2 { size[2] } else { 1 }
+    x | y << 10 | z << 20
+}
+
+// ---------- Skinning.js ----------
+// The position of vertex instanceIndex with the bones of a skinned mesh, for a compute shader. WebGPURenderer.compute sends the
+// bones before each dispatch.
+pub fn computeSkinning(skinnedMesh: three.Object3D, toPosition: Node = NONE) -> Node {
+    let skin = three.skinBuffers(skinnedMesh)
+    let bones = storage(skin.bones, "mat4").toReadOnly()
+    let joints = storage(skin.joints, "uvec4").toReadOnly().element(instanceIndex).toVar()
+    let weights = storage(skin.weights, "vec4").toReadOnly().element(instanceIndex).toVar()
+    let bound = skin.bind.mul(vec4(storage(skin.positions, "vec3").toReadOnly().element(instanceIndex), float(1f64))).toVar()
+    let posed = bones.element(joints.x()).mul(bound).mul(weights.x())
+        .add(bones.element(joints.y()).mul(bound).mul(weights.y()))
+        .add(bones.element(joints.z()).mul(bound).mul(weights.z()))
+        .add(bones.element(joints.w()).mul(bound).mul(weights.w()))
+    let position = skin.inverse.mul(posed).xyz()
+    if toPosition != NONE { let _ = toPosition.assign(position) }
+    position
+}

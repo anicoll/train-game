@@ -1,0 +1,161 @@
+// Port of three r188 FontLoader and Font (examples/jsm/loaders/FontLoader.js). See LICENSE-three.
+// Font data is the parsed JSON of a typeface.json file (std.json.Value).
+namespace three
+
+priv struct FontState { data: std.json.Value }
+
+// A Copy handle to the font data, like a JavaScript object reference.
+@derive(Copy) pub struct Font { priv at: u64 = 0 }
+
+priv fn fontState(f: Font) -> std.web.Ref<FontState> { std.web.Ref.from_id<FontState>(f.at) }
+
+pub fn Font.new(data: std.json.Value) -> Font {
+    let r = std.web.Ref.new<FontState>(FontState { data: data.clone() })
+    Font { at: std.web.Ref.id(r) }
+}
+
+pub fn Font.isFont(f: Font) -> bool { let _ = f; true }
+pub fn Font.type(f: Font) -> str { let _ = f; "Font" }
+pub fn Font.data(f: Font) -> std.json.Value { fontState(f).edit { s => s.data.clone() } }
+
+pub fn FontLoader.new(manager: Option<LoadingManager> = .None) -> Loader { Loader.new(manager) }
+pub fn FontLoader.parse(l: Loader, json: std.json.Value) -> Font {
+    let _ = l
+    Font.new(json)
+}
+
+priv fn fontNumber(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match std.json.Value.get_view(v, key) {
+        .Some(x) => match x.as_f64() { .Some(n) => n, .None => fallback },
+        .None => fallback,
+    }
+}
+
+// r188 data.glyphs[char] || data.glyphs['?'].
+priv fn fontGlyph(data: std.json.Value, ch: str) -> Option<std.json.Value> {
+    let glyphs = match std.json.Value.get_view(data, "glyphs") { .Some(g) => g.to_owned(), .None => return .None }
+    match std.json.Value.get_view(glyphs, ch) {
+        .Some(glyph) => .Some(glyph.to_owned()),
+        .None => match std.json.Value.get_view(glyphs, "?") {
+            .Some(glyph) => .Some(glyph.to_owned()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn fontOutlineNumber(tokens: Vec<str>, index: u64, scale: f64, offset: f64) -> f64 {
+    let text = tokens[index]
+    let value = std.num.parse_f64(text) catch { _ => std.f64.NAN }
+    value * scale + offset
+}
+
+// The path of one glyph at its offset, and the advance of the next glyph.
+priv fn fontCreatePath(ch: str, scale: f64, offsetX: f64, offsetY: f64, data: std.json.Value) -> (f64, ShapePath) {
+    let path = ShapePath.new()
+    let glyph = match fontGlyph(data, ch) {
+        .Some(g) => g,
+        .None => return (0.0, path),
+    }
+    match std.json.Value.get_view(glyph, "o") {
+        .Some(oValue) => match oValue.as_str_view() {
+            .Some(outlineText) => {
+                let outline = std.text.split(outlineText.to_owned(), " ")
+                let l = outline.len()
+                let i = 0u64
+                while i < l {
+                    let action = outline[i]
+                    i += 1u64
+                    if action == "m" {
+                        let x = fontOutlineNumber(outline, i, scale, offsetX)
+                        i += 1u64
+                        let y = fontOutlineNumber(outline, i, scale, offsetY)
+                        i += 1u64
+                        let _ = ShapePath.moveTo(path, x, y)
+                    } else if action == "l" {
+                        let x = fontOutlineNumber(outline, i, scale, offsetX)
+                        i += 1u64
+                        let y = fontOutlineNumber(outline, i, scale, offsetY)
+                        i += 1u64
+                        let _ = ShapePath.lineTo(path, x, y)
+                    } else if action == "q" {
+                        let cpx = fontOutlineNumber(outline, i, scale, offsetX)
+                        i += 1u64
+                        let cpy = fontOutlineNumber(outline, i, scale, offsetY)
+                        i += 1u64
+                        let cpx1 = fontOutlineNumber(outline, i, scale, offsetX)
+                        i += 1u64
+                        let cpy1 = fontOutlineNumber(outline, i, scale, offsetY)
+                        i += 1u64
+                        let _ = ShapePath.quadraticCurveTo(path, cpx1, cpy1, cpx, cpy)
+                    } else if action == "b" {
+                        let cpx = fontOutlineNumber(outline, i, scale, offsetX)
+                        i += 1u64
+                        let cpy = fontOutlineNumber(outline, i, scale, offsetY)
+                        i += 1u64
+                        let cpx1 = fontOutlineNumber(outline, i, scale, offsetX)
+                        i += 1u64
+                        let cpy1 = fontOutlineNumber(outline, i, scale, offsetY)
+                        i += 1u64
+                        let cpx2 = fontOutlineNumber(outline, i, scale, offsetX)
+                        i += 1u64
+                        let cpy2 = fontOutlineNumber(outline, i, scale, offsetY)
+                        i += 1u64
+                        let _ = ShapePath.bezierCurveTo(path, cpx1, cpy1, cpx2, cpy2, cpx, cpy)
+                    }
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    (fontNumber(glyph, "ha", 0.0) * scale, path)
+}
+
+pub fn Font.generateShapes(f: Font, text: str, size: f64 = 100.0, direction: str = "ltr") -> Vec<Shape> {
+    let data = Font.data(f)
+    // Array.from(text): one entry per Unicode scalar
+    let chars: Vec<str> = Vec.new()
+    let at = 0u64
+    while at < text.len {
+        let d = std.text.decode_char(text, at)
+        chars.push(std.text.from_scalar(d.c))
+        at += d.len
+    }
+    let scale = size / fontNumber(data, "resolution", 1.0)
+    let top = 0.0
+    let bottom = 0.0
+    if std.json.Value.get_view(data, "boundingBox") is .Some(box) {
+        top = fontNumber(box.to_owned(), "yMax", 0.0)
+        bottom = fontNumber(box.to_owned(), "yMin", 0.0)
+    }
+    let lineHeight = (top - bottom + fontNumber(data, "underlineThickness", 0.0)) * scale
+    let ascender = fontNumber(data, "ascender", 0.0)
+
+    let paths: Vec<ShapePath> = Vec.new()
+    let offsetX: f64 = 0.0
+    let offsetY: f64 = 0.0
+    if direction == "rtl" || direction == "tb" {
+        chars.reverse()
+    }
+    for ch in chars {
+        if ch == "\n" {
+            offsetX = 0.0
+            offsetY -= lineHeight
+        } else {
+            let (advance, path) = fontCreatePath(ch, scale, offsetX, offsetY, data.clone())
+            if direction == "tb" {
+                offsetX = 0.0
+                offsetY += ascender * scale
+            } else {
+                offsetX += advance
+            }
+            paths.push(path)
+        }
+    }
+    let shapes: Vec<Shape> = Vec.new()
+    for p in paths {
+        let list = ShapePath.toShapes(p)
+        for shape in list { shapes.push(shape) }
+    }
+    shapes
+}
