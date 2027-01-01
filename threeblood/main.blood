@@ -1,0 +1,891 @@
+// Train-game rendered by ThreeBlood (Blood implementation of the
+// three.js r188 API) instead of three.js in TypeScript. Route and
+// terrain data come from src/track.ts / src/scenery.ts via
+// scripts/export-route.mjs + scripts/gen-route-blood.mjs (see
+// route_data.blood). The train auto-drives the main loop with a
+// curvature-based speed profile; cameras cycle cab / chase /
+// trackside / orbit. This is an experiment slice: sim, HUD,
+// timetable, switches and branch driving stay in the TS app.
+namespace traingame
+
+pub fn root() {}
+
+pub struct App {
+    scene: three.Object3D,
+    camera: three.Object3D,
+    renderer: three.WebGPURenderer,
+    controls: three.OrbitControls,
+    sun: three.Object3D,
+    loopPts: Vec<f64>,
+    curvature: Vec<f64>,
+    vehicles: Vec<three.Object3D>,
+    s: f64,
+    v: f64,
+    last: f64,
+    camMode: u64,
+    camAt: f64,
+    tracksideS: f64,
+}
+
+// --- small numeric helpers (f64) ---
+
+priv fn clampF(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+priv fn absF(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+priv fn wrapMain(s: f64) -> f64 {
+    let l = MAIN_LENGTH
+    s - std.f64.floor(s / l) * l
+}
+
+// Main-loop sample index (0-based) covering master position s.
+priv fn mainIdx(s: f64) -> u64 {
+    let i = (wrapMain(s) / STEP).floor().to_u64()
+    let n = (MAIN_LENGTH / 4.0).floor().to_u64() + 1u64
+    if i >= n { n - 1u64 } else { i }
+}
+
+// Interpolated main-loop point + tangent at master s: (x,y,z,tx,ty,tz).
+priv fn mainSample(pts: Vec<f64>, s: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let w = wrapMain(s)
+    let f = w / STEP
+    let i = f.floor().to_u64()
+    let frac = f - f.floor()
+    let n = (pts.len() / 6u64) - 1u64
+    let i0 = if i > n { n } else { i }
+    let i1 = if i0 >= n { 0u64 } else { i0 + 1u64 }
+    let b0 = i0 * 6u64
+    let b1 = i1 * 6u64
+    let a = 1.0 - frac
+    (
+        pts[b0] * a + pts[b1] * frac,
+        pts[b0 + 1u64] * a + pts[b1 + 1u64] * frac,
+        pts[b0 + 2u64] * a + pts[b1 + 2u64] * frac,
+        pts[b0 + 3u64] * a + pts[b1 + 3u64] * frac,
+        pts[b0 + 4u64] * a + pts[b1 + 4u64] * frac,
+        pts[b0 + 5u64] * a + pts[b1 + 5u64] * frac,
+    )
+}
+
+priv fn curveAt(curv: Vec<f64>, s: f64) -> f64 {
+    curv[mainIdx(s)]
+}
+
+// Lowest comfortable speed looking ahead from s (curve approach).
+priv fn targetSpeed(curv: Vec<f64>, s: f64) -> f64 {
+    let target = 26.0
+    let ahead = 0.0
+    while ahead < 180.0 {
+        let k = curveAt(curv, s + ahead)
+        if k > 0.0001 {
+            let v = std.f64.sqrt(0.55 / k)
+            if v < target { target = v }
+        }
+        ahead = ahead + 12.0
+    }
+    clampF(target, 5.0, 26.0)
+}
+
+priv fn f32vec(src: Vec<f64>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].to_f32())
+        i = i + 1u64
+    }
+    out
+}
+
+// --- procedural textures (DataTexture, echoing textures.ts) ---
+
+priv fn hash01(seed: u64) -> (f64, u64) {
+    let z0 = seed.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z1 = (z0 ^ (z0 >> 30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let z2 = (z1 ^ (z1 >> 27u32)).wrapping_mul(0x94d049bb133111ebu64)
+    let z3 = z2 ^ (z2 >> 31u32)
+    ((z3 >> 11u32).to_f64() / 9007199254740992.0, z0)
+}
+
+priv fn noiseTexture(base: (u64, u64, u64), spread: u64, patch: u64) -> three.Texture {
+    let w: u32 = 256
+    let h: u32 = 256
+    let state0 = 1234567u64
+    let state = state0
+    let data: Vec<u8> = Vec.with_capacity(4u64 * 256u64 * 256u64)
+    let y: u64 = 0u64
+    while y < 256u64 {
+        let x: u64 = 0u64
+        while x < 256u64 {
+            let hn = hash01(state)
+            let n = hn.0
+            let hp = hash01(hn.1)
+            let p = hp.0
+            let state = hp.1
+            let d = if p > 0.93 { patch } else { 0u64 }
+            let rr = clampF(base.0.to_f64() * (0.82 + n * (0.3 + spread.to_f64() / 255.0 * 0.2)) + d.to_f64() * 0.25, 0.0, 255.0).to_u8()
+            let gg = clampF(base.1.to_f64() * (0.82 + n * 0.36) + d.to_f64() * 0.1, 0.0, 255.0).to_u8()
+            let bb = clampF(base.2.to_f64() * (0.82 + n * 0.36), 0.0, 255.0).to_u8()
+            data.push(rr)
+            data.push(gg)
+            data.push(bb)
+            data.push(255u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let tex = three.DataTexture.new(data.view_of(), w, h, three.RGBAFormat)
+    tex.wrapS = three.RepeatWrapping
+    tex.wrapT = three.RepeatWrapping
+    tex.colorSpace = three.SRGBColorSpace
+    tex.needsUpdate = true
+    tex
+}
+
+// --- profile-strip geometry (port of profileStrip in world.ts) ---
+
+// data layout per point: [s, x, y, z, tx, ty, tz] (7 values).
+// profile: flat pairs [offset, dy, offset, dy, ...].
+priv fn stripGeo(
+    data: Vec<f64>,
+    base: u64,
+    count: u64,
+    profile: Vec<f64>,
+    yBase: f64,
+    uvLen: f64,
+) -> three.BufferGeometry {
+    let cols = (profile.len() / 2u64)
+    let pos: Vec<f64> = []
+    let uv: Vec<f64> = []
+    let idx: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < count {
+        let b = base + i * 7u64
+        let s = data[b]
+        let px = data[b + 1u64]
+        let py = data[b + 2u64]
+        let pz = data[b + 3u64]
+        let tx = data[b + 4u64]
+        let tz = data[b + 6u64]
+        let il = std.f64.sqrt(tx * tx + tz * tz)
+        let sideX = if il > 0.0001 { tz / il } else { 1.0 }
+        let sideZ = if il > 0.0001 { -tx / il } else { 0.0 }
+        let j: u64 = 0u64
+        while j < cols {
+            let off = profile[j * 2u64]
+            let dy = profile[j * 2u64 + 1u64]
+            pos.push(px + sideX * off)
+            pos.push(py + yBase + dy)
+            pos.push(pz + sideZ * off)
+            uv.push(s / uvLen)
+            uv.push(off / uvLen)
+            j = j + 1u64
+        }
+        if i + 1u64 < count {
+            let a = (i * cols).to_u32()
+            let bb = ((i + 1u64) * cols).to_u32()
+            let j2: u64 = 0u64
+            while j2 + 1u64 < cols {
+                let a0 = a + j2.to_u32()
+                let b0 = bb + j2.to_u32()
+                idx.push(a0)
+                idx.push(b0)
+                idx.push(a0 + 1u32)
+                idx.push(b0)
+                idx.push(b0 + 1u32)
+                idx.push(a0 + 1u32)
+                j2 = j2 + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let geo = three.BufferGeometry.new()
+    let _ = geo.setAttribute("position", three.Float32BufferAttribute.new(f32vec(pos), 3.0))
+    let _ = geo.setAttribute("uv", three.Float32BufferAttribute.new(f32vec(uv), 2.0))
+    let _ = geo.setIndex(move idx)
+    geo.computeVertexNormals()
+    geo
+}
+
+// --- materials ---
+
+priv fn stdMat(color: u32, rough: f64, metal: f64) -> three.Material {
+    three.MeshStandardMaterial.new(.{ color: color, roughness: rough, metalness: metal })
+}
+
+// --- ground grid from exported heights ---
+
+priv fn groundHeight(heights: Vec<f64>, x: f64, z: f64) -> f64 {
+    let n = GROUND_N
+    let fx = clampF((x + GROUND_SIZE / 2.0) / GROUND_SIZE, 0.0, 1.0) * (n.to_f64() - 1.0)
+    let fz = clampF((z + GROUND_SIZE / 2.0) / GROUND_SIZE, 0.0, 1.0) * (n.to_f64() - 1.0)
+    let i0 = fx.floor().to_u64()
+    let j0 = fz.floor().to_u64()
+    let i1 = if i0 + 1u64 >= n { n - 1u64 } else { i0 + 1u64 }
+    let j1 = if j0 + 1u64 >= n { n - 1u64 } else { j0 + 1u64 }
+    let tx = fx - fx.floor()
+    let tz = fz - fz.floor()
+    let h00 = heights[j0 * n + i0]
+    let h10 = heights[j0 * n + i1]
+    let h01 = heights[j1 * n + i0]
+    let h11 = heights[j1 * n + i1]
+    let top = h00 * (1.0 - tx) + h10 * tx
+    let bot = h01 * (1.0 - tx) + h11 * tx
+    top * (1.0 - tz) + bot * tz
+}
+
+priv fn buildGround(scene: three.Object3D, heights: Vec<f64>, grass: three.Texture) {
+    let n = GROUND_N
+    let pos: Vec<f64> = []
+    let uv: Vec<f64> = []
+    let idx: Vec<u32> = []
+    let j: u64 = 0u64
+    while j < n {
+        let i: u64 = 0u64
+        while i < n {
+            let x = -GROUND_SIZE / 2.0 + (i.to_f64() / (n.to_f64() - 1.0)) * GROUND_SIZE
+            let z = -GROUND_SIZE / 2.0 + (j.to_f64() / (n.to_f64() - 1.0)) * GROUND_SIZE
+            pos.push(x)
+            pos.push(heights[j * n + i])
+            pos.push(z)
+            uv.push(x / 26.0)
+            uv.push(z / 26.0)
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    let j2: u64 = 0u64
+    while j2 + 1u64 < n {
+        let i2: u64 = 0u64
+        while i2 + 1u64 < n {
+            let a = (j2 * n + i2).to_u32()
+            let b = ((j2 + 1u64) * n + i2).to_u32()
+            idx.push(a)
+            idx.push(b)
+            idx.push(a + 1u32)
+            idx.push(b)
+            idx.push(b + 1u32)
+            idx.push(a + 1u32)
+            i2 = i2 + 1u64
+        }
+        j2 = j2 + 1u64
+    }
+    let geo = three.BufferGeometry.new()
+    let _ = geo.setAttribute("position", three.Float32BufferAttribute.new(f32vec(pos), 3.0))
+    let _ = geo.setAttribute("uv", three.Float32BufferAttribute.new(f32vec(uv), 2.0))
+    let _ = geo.setIndex(move idx)
+    geo.computeVertexNormals()
+    let mat = three.MeshStandardMaterial.new(.{ map: grass, roughness: 1.0, metalness: 0.0 })
+    let mesh = three.Mesh.new(geo, mat)
+    mesh.receiveShadow = true
+    scene.add(mesh)
+}
+
+// --- sky dome: vertex-colour gradient (world.ts TODP row 0) ---
+
+priv fn buildDome(scene: three.Object3D) {
+    let geo = three.SphereGeometry.new(3400.0, 32.0, 18.0)
+    let posAttr = geo.attributes.position
+    let count = posAttr.count.to_u64()
+    let cols: Vec<f64> = []
+    let zen: (f64, f64, f64) = (47.0 / 255.0, 123.0 / 255.0, 214.0 / 255.0)
+    let hor: (f64, f64, f64) = (207.0 / 255.0, 231.0 / 255.0, 247.0 / 255.0)
+    let gnd: (f64, f64, f64) = (169.0 / 255.0, 185.0 / 255.0, 138.0 / 255.0)
+    let i: u64 = 0u64
+    while i < count {
+        let y = posAttr.getY(i.to_f64()) / 3400.0
+        let h = clampF(y, -1.0, 1.0)
+        let r = 0.0
+        let g = 0.0
+        let b = 0.0
+        if h > 0.0 {
+            let t = std.f64.pow(h, 0.62)
+            r = hor.0 * (1.0 - t) + zen.0 * t
+            g = hor.1 * (1.0 - t) + zen.1 * t
+            b = hor.2 * (1.0 - t) + zen.2 * t
+        } else {
+            let t = clampF(-h * 3.0, 0.0, 1.0)
+            r = hor.0 * (1.0 - t) + gnd.0 * t
+            g = hor.1 * (1.0 - t) + gnd.1 * t
+            b = hor.2 * (1.0 - t) + gnd.2 * t
+        }
+        cols.push(r)
+        cols.push(g)
+        cols.push(b)
+        i = i + 1u64
+    }
+    let _ = geo.setAttribute("color", three.Float32BufferAttribute.new(f32vec(cols), 3.0))
+    let mat = three.MeshBasicMaterial.new(.{ vertexColors: true, side: three.BackSide, depthWrite: false, fog: false })
+    let dome = three.Mesh.new(geo, mat)
+    dome.frustumCulled = false
+    dome.renderOrder = -1
+    scene.add(dome)
+}
+
+// --- track: ballast + rails per edge, sleepers instanced ---
+
+priv fn buildTrack(scene: three.Object3D, ballastTex: three.Texture) {
+    let data = edgePoints()
+    let starts = edgeStart()
+    let counts = edgePointCount()
+    let lengths = edgeLength()
+    let ballastProfile: Vec<f64> = [-2.7, 0.0, -1.4, 0.09, 1.4, 0.09, 2.7, 0.0]
+    let ballastMat = three.MeshStandardMaterial.new(.{ map: ballastTex, roughness: 1.0, metalness: 0.0 })
+    let railMat = three.MeshStandardMaterial.new(.{ color: 0xd6dade, roughness: 0.3, metalness: 1.0 })
+    let sleeperGeo = three.BoxGeometry.new(2.6, 0.14, 0.25)
+    let sleeperMat = three.MeshStandardMaterial.new(.{ color: 0x8a8378, roughness: 0.95, metalness: 0.0 })
+
+    // Count sleepers first (0.65 m spacing, interpolated inside edges).
+    let totalLen = 0.0
+    let e: u64 = 0u64
+    while e < EDGE_COUNT {
+        totalLen = totalLen + lengths[e]
+        e = e + 1u64
+    }
+    let sleeperCount = (totalLen / 0.65).floor().to_u32()
+    let sleepers = three.InstancedMesh.new(sleeperGeo, sleeperMat, sleeperCount)
+    sleepers.receiveShadow = true
+    let dummy = three.Object3D.new()
+
+    let placed: u32 = 0u32
+    e = 0u64
+    while e < EDGE_COUNT {
+        let base = starts[e] * 7u64
+        let count = counts[e]
+        // Ballast ribbon.
+        let ballast = three.Mesh.new(stripGeo(data, base, count, ballastProfile, 0.08, 3.0), ballastMat)
+        ballast.receiveShadow = true
+        scene.add(ballast)
+        // Rails: two profile strips merged (world.ts mergeGeoParts).
+        let offs: Vec<f64> = [-0.75, 0.75]
+        let railGeos: Vec<three.BufferGeometry> = []
+        let oi: u64 = 0u64
+        while oi < 2u64 {
+            let off = offs[oi]
+            let prof: Vec<f64> = [
+                off - 0.075, 0.28, off - 0.075, 0.31, off - 0.02, 0.33, off - 0.018, 0.39,
+                off - 0.036, 0.412, off - 0.03, 0.446, off + 0.03, 0.446, off + 0.036, 0.412,
+                off + 0.018, 0.39, off + 0.02, 0.33, off + 0.075, 0.31, off + 0.075, 0.28,
+            ]
+            railGeos.push(stripGeo(data, base, count, prof, 0.0, 10.0))
+            oi = oi + 1u64
+        }
+        if three.mergeGeometries(railGeos) is .Some(merged) {
+            let rails = three.Mesh.new(merged, railMat)
+            rails.receiveShadow = true
+            scene.add(rails)
+        }
+        // Sleepers along this edge by interpolation between samples.
+        let len = lengths[e]
+        let steps = (len / 0.65).floor().to_u64()
+        let k: u64 = 0u64
+        while k < steps && placed < sleeperCount {
+            let s = k.to_f64() * 0.65
+            let f = s / STEP
+            let i0 = f.floor().to_u64()
+            let frac = f - f.floor()
+            let i1 = if i0 + 1u64 >= count { count - 1u64 } else { i0 + 1u64 }
+            let b0 = base + i0 * 7u64
+            let b1 = base + i1 * 7u64
+            let a = 1.0 - frac
+            let px = data[b0 + 1u64] * a + data[b1 + 1u64] * frac
+            let py = data[b0 + 2u64] * a + data[b1 + 2u64] * frac
+            let pz = data[b0 + 3u64] * a + data[b1 + 3u64] * frac
+            let tx = data[b0 + 4u64] * a + data[b1 + 4u64] * frac
+            let tz = data[b0 + 6u64] * a + data[b1 + 6u64] * frac
+            dummy.position.set(px, py + 0.22, pz)
+            dummy.rotation.set(0.0, std.f64.atan2(tx, tz), 0.0)
+            dummy.updateMatrix()
+            sleepers.setMatrixAt(placed, dummy.matrix)
+            placed = placed + 1u32
+            k = k + 1u64
+        }
+        e = e + 1u64
+    }
+    sleepers.count = placed
+    scene.add(sleepers)
+}
+
+// --- stations: platform + shelter (world.ts station rigs, simplified) ---
+
+priv fn buildStations(scene: three.Object3D) {
+    let data = stationData()
+    let platMat = three.MeshStandardMaterial.new(.{ color: 0x9c968c, roughness: 0.95, metalness: 0.0 })
+    let shelterMat = three.MeshStandardMaterial.new(.{ color: 0xe8e2d2, roughness: 0.85, metalness: 0.0 })
+    let roofMat = three.MeshStandardMaterial.new(.{ color: 0x14555a, roughness: 0.8, metalness: 0.0 })
+    let i: u64 = 0u64
+    while i < STATION_COUNT {
+        let b = i * 10u64
+        let px = data[b]
+        let py = data[b + 1u64]
+        let pz = data[b + 2u64]
+        let tx = data[b + 3u64]
+        let tz = data[b + 5u64]
+        let sxv = data[b + 6u64]
+        let szv = data[b + 8u64]
+        let sign = data[b + 9u64]
+        let yaw = std.f64.atan2(tx, tz)
+        let plat = three.Mesh.new(three.BoxGeometry.new(3.2, 0.9, 64.0), platMat)
+        plat.position.set(px + sxv * sign * 3.6, py + 0.35, pz + szv * sign * 3.6)
+        plat.rotation.set(0.0, yaw, 0.0)
+        plat.receiveShadow = true
+        plat.castShadow = true
+        scene.add(plat)
+        let shelter = three.Mesh.new(three.BoxGeometry.new(2.4, 2.5, 9.0), shelterMat)
+        shelter.position.set(px + sxv * sign * 4.1, py + 2.0, pz + szv * sign * 4.1)
+        shelter.rotation.set(0.0, yaw, 0.0)
+        shelter.castShadow = true
+        scene.add(shelter)
+        let roof = three.Mesh.new(three.BoxGeometry.new(3.0, 0.18, 10.0), roofMat)
+        roof.position.set(px + sxv * sign * 4.1, py + 3.35, pz + szv * sign * 4.1)
+        roof.rotation.set(0.0, yaw, 0.0)
+        roof.castShadow = true
+        scene.add(roof)
+        i = i + 1u64
+    }
+}
+
+// --- tunnels: arch tube + portal frame + hill dome ---
+
+priv fn buildTunnels(scene: three.Object3D, grass: three.Texture) {
+    let tun = tunnelData()
+    let data = edgePoints()
+    let starts = edgeStart()
+    let counts = edgePointCount()
+    let rockMat = three.MeshStandardMaterial.new(.{ color: 0x6b6259, roughness: 1.0, metalness: 0.0, side: three.DoubleSide })
+    let portalMat = three.MeshStandardMaterial.new(.{ color: 0x8d8578, roughness: 0.95, metalness: 0.0 })
+    let hillMat = three.MeshStandardMaterial.new(.{ map: grass, roughness: 1.0, metalness: 0.0 })
+    let ti: u64 = 0u64
+    while ti < TUNNEL_COUNT {
+        let edge = tun[ti * 3u64].floor().to_u64()
+        let s0 = tun[ti * 3u64 + 1u64]
+        let s1 = tun[ti * 3u64 + 2u64]
+        let base = starts[edge] * 7u64
+        let count = counts[edge]
+        // Arch profile: semicircle-ish, radius 5.4 across, 4.8 high.
+        let prof: Vec<f64> = []
+        let ai: u64 = 0u64
+        while ai <= 12u64 {
+            let ang = std.f64.PI * ai.to_f64() / 12.0
+            prof.push(std.f64.cos(ang) * 5.4)
+            prof.push(std.f64.sin(ang) * 4.8 + 0.2)
+            ai = ai + 1u64
+        }
+        // Sub-range strip: reuse stripGeo over a sliced copy.
+        let sub: Vec<f64> = []
+        let steps = ((s1 - s0) / 4.0).floor().to_u64()
+        let k: u64 = 0u64
+        while k <= steps {
+            let s = s0 + k.to_f64() * 4.0
+            let f = s / STEP
+            let i0 = f.floor().to_u64()
+            let frac = f - f.floor()
+            let i1 = if i0 + 1u64 >= count { count - 1u64 } else { i0 + 1u64 }
+            let b0 = base + i0 * 7u64
+            let b1 = base + i1 * 7u64
+            let a = 1.0 - frac
+            sub.push(s)
+            sub.push(data[b0 + 1u64] * a + data[b1 + 1u64] * frac)
+            sub.push(data[b0 + 2u64] * a + data[b1 + 2u64] * frac)
+            sub.push(data[b0 + 3u64] * a + data[b1 + 3u64] * frac)
+            sub.push(data[b0 + 4u64] * a + data[b1 + 4u64] * frac)
+            sub.push(data[b0 + 5u64] * a + data[b1 + 5u64] * frac)
+            sub.push(data[b0 + 6u64] * a + data[b1 + 6u64] * frac)
+            k = k + 1u64
+        }
+        let tube = three.Mesh.new(stripGeo(sub, 0u64, steps + 1u64, prof, 0.0, 6.0), rockMat)
+        tube.receiveShadow = true
+        scene.add(tube)
+        // Portal frames + hill dome at the span midpoint.
+        let ends: Vec<f64> = [s0, s1]
+        let ei: u64 = 0u64
+        while ei < 2u64 {
+            let s = ends[ei]
+            let f = s / STEP
+            let i0 = f.floor().to_u64()
+            let b0 = base + i0 * 7u64
+            let yaw = std.f64.atan2(data[b0 + 4u64], data[b0 + 6u64])
+            let beam = three.Mesh.new(three.BoxGeometry.new(12.5, 2.2, 1.6), portalMat)
+            beam.position.set(data[b0 + 1u64], data[b0 + 2u64] + 5.6, data[b0 + 3u64])
+            beam.rotation.set(0.0, yaw, 0.0)
+            beam.castShadow = true
+            scene.add(beam)
+            ei = ei + 1u64
+        }
+        let midS = (s0 + s1) / 2.0
+        let fm = midS / STEP
+        let im = fm.floor().to_u64()
+        let bm = base + im * 7u64
+        let hill = three.Mesh.new(three.SphereGeometry.new(1.0, 24.0, 14.0), hillMat)
+        hill.scale.set(85.0, 30.0, (s1 - s0) / 2.0 + 42.0)
+        hill.position.set(data[bm + 1u64], data[bm + 2u64] - 4.0, data[bm + 3u64])
+        hill.rotation.set(0.0, std.f64.atan2(data[bm + 4u64], data[bm + 6u64]), 0.0)
+        hill.receiveShadow = true
+        scene.add(hill)
+        ti = ti + 1u64
+    }
+}
+
+// --- tree scatter: instanced trunks + canopies clear of the track ---
+
+priv fn buildTrees(scene: three.Object3D, heights: Vec<f64>) {
+    let data = edgePoints()
+    let starts = edgeStart()
+    let counts = edgePointCount()
+    let spots: Vec<(f64, f64, f64, f64)> = []
+    let state = 987654321u64
+    let dummy = three.Object3D.new()
+    let tries = 0u64
+    while tries < 6000u64 && spots.len() < 650u64 {
+        tries = tries + 1u64
+        let hx = hash01(state)
+        let state = hx.1
+        let x = (hx.0 - 0.5) * 1650.0
+        let hz = hash01(state)
+        let state = hz.1
+        let z = (hz.0 - 0.5) * 1650.0
+        // Keep clear of every edge sample (checked at sample stride).
+        let clear = true
+        let e: u64 = 0u64
+        while e < EDGE_COUNT && clear {
+            let base = starts[e] * 7u64
+            let count = counts[e]
+            let i: u64 = 0u64
+            while i < count {
+                let px = data[base + i * 7u64 + 1u64]
+                let pz = data[base + i * 7u64 + 3u64]
+                let dx = px - x
+                let dz = pz - z
+                if dx * dx + dz * dz < 144.0 { clear = false }
+                i = i + 2u64
+            }
+            e = e + 1u64
+        }
+        if clear {
+            let y = groundHeight(heights, x, z)
+            if y > -1.0 {
+                let hs = hash01(state)
+                let state = hs.1
+                spots.push((x, y, z, 0.8 + hs.0 * 0.7))
+            }
+        }
+    }
+    let trunkGeo = three.CylinderGeometry.new(0.14, 0.22, 1.8, 6.0)
+    let trunkMat = three.MeshStandardMaterial.new(.{ color: 0x6b4a2f, roughness: 1.0, metalness: 0.0 })
+    let canGeo = three.ConeGeometry.new(1.7, 3.6, 8.0)
+    let canMat = three.MeshStandardMaterial.new(.{ color: 0x4a7c3a, roughness: 1.0, metalness: 0.0 })
+    let n = spots.len().to_u32()
+    let trunks = three.InstancedMesh.new(trunkGeo, trunkMat, n)
+    let canopies = three.InstancedMesh.new(canGeo, canMat, n)
+    trunks.castShadow = true
+    canopies.castShadow = true
+    let i: u32 = 0u32
+    while i.to_u64() < spots.len() {
+        let sp = spots[i.to_u64()]
+        let sc = sp.3
+        dummy.position.set(sp.0, sp.1 + 0.9 * sc, sp.2)
+        let hr = hash01(state)
+        let state = hr.1
+        dummy.rotation.set(0.0, hr.0 * 6.283, 0.0)
+        dummy.scale.set(sc, sc, sc)
+        dummy.updateMatrix()
+        trunks.setMatrixAt(i, dummy.matrix)
+        dummy.position.set(sp.0, sp.1 + (1.8 + 1.7) * sc, sp.2)
+        dummy.updateMatrix()
+        canopies.setMatrixAt(i, dummy.matrix)
+        i = i + 1u32
+    }
+    scene.add(trunks)
+    scene.add(canopies)
+}
+
+// --- train vehicles (loco + coaches, Classic Teal livery) ---
+
+priv fn box(parent: three.Object3D, geo: three.BufferGeometry, mat: three.Material, x: f64, y: f64, z: f64, shadow: bool) -> three.Object3D {
+    let m = three.Mesh.new(geo, mat)
+    m.position.set(x, y, z)
+    m.castShadow = shadow
+    m.receiveShadow = true
+    parent.add(m)
+    m
+}
+
+priv fn vehicle(len: f64, bodyCol: u32, accentCol: u32, isLoco: bool) -> three.Object3D {
+    let g = three.Group.new()
+    let bodyMat = three.MeshStandardMaterial.new(.{ color: bodyCol, roughness: 0.55, metalness: 0.15 })
+    let accentMat = three.MeshStandardMaterial.new(.{ color: accentCol, roughness: 0.6, metalness: 0.1 })
+    let roofMat = three.MeshStandardMaterial.new(.{ color: 0x9aa3a1, roughness: 0.8, metalness: 0.05 })
+    let glassMat = three.MeshStandardMaterial.new(.{ color: 0x1c2b33, roughness: 0.25, metalness: 0.4 })
+    let darkMat = three.MeshStandardMaterial.new(.{ color: 0x2c2f31, roughness: 0.9, metalness: 0.2 })
+    let body = box(g, three.RoundedBoxGeometry.new(2.85, 2.5, len, 2.0, 0.18), bodyMat, 0.0, 1.95, 0.0, true)
+    let _ = body
+    let _ = box(g, three.BoxGeometry.new(2.88, 0.72, len - 1.6), glassMat, 0.0, 2.5, 0.0, false)
+    let _ = box(g, three.BoxGeometry.new(2.88, 0.34, len - 1.2), accentMat, 0.0, 1.62, 0.0, false)
+    let _ = box(g, three.RoundedBoxGeometry.new(2.5, 0.32, len - 0.9, 2.0, 0.12), roofMat, 0.0, 3.3, 0.0, true)
+    let _ = box(g, three.BoxGeometry.new(2.3, 0.5, len - 2.0), darkMat, 0.0, 0.62, 0.0, false)
+    // Bogies + wheels.
+    let bogieOff = len / 2.0 - 2.4
+    let wheelGeo = three.CylinderGeometry.new(0.42, 0.42, 0.16, 14.0)
+    let sideSign: u64 = 0u64
+    while sideSign < 2u64 {
+        let sz = if sideSign == 0u64 { 1.0 } else { -1.0 }
+        let _ = box(g, three.BoxGeometry.new(2.1, 0.55, 2.7), darkMat, 0.0, 0.55, sz * bogieOff, false)
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            let wx = if wi % 2u64 == 0u64 { -0.78 } else { 0.78 }
+            let wz = sz * bogieOff + (if wi < 2u64 { 0.75 } else { -0.75 })
+            let wheel = three.Mesh.new(wheelGeo, darkMat)
+            wheel.position.set(wx, 0.42, wz)
+            wheel.rotation.set(0.0, 0.0, std.f64.PI / 2.0)
+            g.add(wheel)
+            wi = wi + 1u64
+        }
+        sideSign = sideSign + 1u64
+    }
+    if isLoco {
+        // Cab front window + plow + headlights.
+        let _ = box(g, three.BoxGeometry.new(2.2, 0.8, 0.18), glassMat, 0.0, 2.55, len / 2.0 + 0.02, false)
+        let _ = box(g, three.BoxGeometry.new(2.4, 0.7, 0.5), accentMat, 0.0, 0.75, len / 2.0 + 0.2, true)
+        let lampMat = three.MeshStandardMaterial.new(.{ color: 0xffeeaa, emissive: 0xffdd88, emissiveIntensity: 2.0, roughness: 0.4, metalness: 0.0 })
+        let _ = box(g, three.BoxGeometry.new(0.34, 0.34, 0.12), lampMat, -0.8, 1.9, len / 2.0 + 0.06, false)
+        let _ = box(g, three.BoxGeometry.new(0.34, 0.34, 0.12), lampMat, 0.8, 1.9, len / 2.0 + 0.06, false)
+    }
+    g
+}
+
+priv fn buildTrain() -> Vec<three.Object3D> {
+    let vehicles: Vec<three.Object3D> = []
+    vehicles.push(vehicle(16.0, 0x14555a, 0xd9a441, true))
+    let i: u64 = 0u64
+    while i < 3u64 {
+        vehicles.push(vehicle(15.0, 0x14555a, 0xd9a441, false))
+        i = i + 1u64
+    }
+    vehicles
+}
+
+// Pose one vehicle group by its centre master-s, bogie wheelbase wb.
+priv fn poseVehicle(pts: Vec<f64>, veh: three.Object3D, centreS: f64, wb: f64) {
+    let pf = mainSample(pts, centreS + wb / 2.0)
+    let pb = mainSample(pts, centreS - wb / 2.0)
+    let pc = mainSample(pts, centreS)
+    veh.position.set(pc.0, pc.1, pc.2)
+    // Basis: z = forward (rear->front), x = side, y = up.
+    let zx = pf.0 - pb.0
+    let zy = pf.1 - pb.1
+    let zz = pf.2 - pb.2
+    let zl = std.f64.sqrt(zx * zx + zy * zy + zz * zz)
+    zx = zx / zl
+    zy = zy / zl
+    zz = zz / zl
+    let xx = zz
+    let xy = 0.0
+    let xz = -zx
+    let xl = std.f64.sqrt(xx * xx + xz * xz)
+    if xl > 0.0001 {
+        xx = xx / xl
+        xz = xz / xl
+    }
+    let yx = zy * xz - zz * xy
+    let yy = zz * xx - zx * xz
+    let yz = zx * xy - zy * xx
+    let m = three.Matrix4.new()
+    m.makeBasis(three.Vector3.new(xx, xy, xz), three.Vector3.new(yx, yy, yz), three.Vector3.new(zx, zy, zz))
+    let q = three.Quaternion.new()
+    q.setFromRotationMatrix(m)
+    veh.quaternion.copy(q)
+}
+
+// Camera quaternion looking from eye toward target (three lookAt).
+priv fn lookQuat(ex: f64, ey: f64, ez: f64, tx: f64, ty: f64, tz: f64) -> three.Quaternion {
+    let zx = ex - tx
+    let zy = ey - ty
+    let zz = ez - tz
+    let zl = std.f64.sqrt(zx * zx + zy * zy + zz * zz)
+    zx = zx / zl
+    zy = zy / zl
+    zz = zz / zl
+    let xx = -zz
+    let xy = 0.0
+    let xz = zx
+    let xl = std.f64.sqrt(xx * xx + xz * xz)
+    if xl > 0.0001 {
+        xx = xx / xl
+        xz = xz / xl
+    }
+    let yx = zy * xz - zz * xy
+    let yy = zz * xx - zx * xz
+    let yz = zx * xy - zy * xx
+    let m = three.Matrix4.new()
+    m.makeBasis(three.Vector3.new(xx, xy, xz), three.Vector3.new(yx, yy, yz), three.Vector3.new(zx, zy, zz))
+    let q = three.Quaternion.new()
+    q.setFromRotationMatrix(m)
+    q
+}
+
+pub fn start(width: f64, height: f64) -> App {
+    let scene = three.Scene.new()
+    scene.fog = three.FogExp2.new(0xd9dfd0, 0.0006)
+    let camera = three.PerspectiveCamera.new(62, width / height, 0.1, 5200)
+
+    let heights = groundHeights()
+    let grassTex = noiseTexture((111u64, 143u64, 74u64), 40u64, 30u64)
+    let ballastTex = noiseTexture((128u64, 122u64, 112u64), 50u64, 18u64)
+    buildDome(scene)
+    buildGround(scene, heights, grassTex)
+    buildTrack(scene, ballastTex)
+    buildStations(scene)
+    buildTunnels(scene, grassTex)
+    buildTrees(scene, heights)
+
+    // Sun (TODP row 0) + hemisphere; shadow rig follows the train.
+    let sun = three.DirectionalLight.new(0xfff0d2, 3.4)
+    sun.castShadow = true
+    sun.shadow.mapSize.set(2048.0, 2048.0)
+    sun.shadow.camera.left = -95.0
+    sun.shadow.camera.right = 95.0
+    sun.shadow.camera.top = 95.0
+    sun.shadow.camera.bottom = -95.0
+    sun.shadow.camera.near = 20.0
+    sun.shadow.camera.far = 340.0
+    sun.shadow.bias = -0.0002
+    sun.shadow.normalBias = 0.8
+    scene.add(sun)
+    scene.add(sun.target)
+    scene.add(three.HemisphereLight.new(0xcfe0f2, 0x86a353, 0.6))
+
+    let vehicles = buildTrain()
+    let vi: u64 = 0u64
+    while vi < vehicles.len() {
+        scene.add(vehicles[vi])
+        vi = vi + 1u64
+    }
+
+    let loopPts = mainLoopData()
+    // Curvature per main-loop sample (tangent angle change / step).
+    let n = (loopPts.len() / 6u64)
+    let curvature: Vec<f64> = []
+    let ci: u64 = 0u64
+    while ci < n {
+        let b0 = ci * 6u64
+        let b1 = ((ci + 1u64) % n) * 6u64
+        let dot = loopPts[b0 + 3u64] * loopPts[b1 + 3u64]
+            + loopPts[b0 + 4u64] * loopPts[b1 + 4u64]
+            + loopPts[b0 + 5u64] * loopPts[b1 + 5u64]
+        let ang = std.f64.acos(clampF(dot, -1.0, 1.0))
+        curvature.push(ang / STEP)
+        ci = ci + 1u64
+    }
+
+    let renderer = three.WebGPURenderer.new(.{ antialias: true })
+    renderer.setSize(width, height)
+    renderer.shadowMap.enabled = true
+    renderer.shadowMap.type = three.PCFSoftShadowMap
+    renderer.toneMapping = three.ACESFilmicToneMapping
+    renderer.toneMappingExposure = 0.95
+
+    let controls = three.OrbitControls.new(camera, renderer.domElement)
+    controls.enableDamping = true
+    controls.enabled = false
+    controls.maxPolarAngle = std.f64.PI * 0.55
+    controls.minDistance = 4.0
+    controls.maxDistance = 400.0
+
+    App {
+        scene: scene,
+        camera: camera,
+        renderer: renderer,
+        controls: controls,
+        sun: sun,
+        loopPts: loopPts,
+        curvature: curvature,
+        vehicles: vehicles,
+        s: 0.02 * MAIN_LENGTH,
+        v: 8.0,
+        last: 0.0,
+        camMode: 0u64,
+        camAt: 0.0,
+        tracksideS: 0.02 * MAIN_LENGTH,
+    }
+}
+
+pub fn resize(mut app: App, width: f64, height: f64) {
+    app.camera.aspect = width / height
+    app.camera.updateProjectionMatrix()
+    app.renderer.setSize(width, height)
+}
+
+pub fn animate(mut app: App, time: f64) {
+    let dt = 0.0
+    if app.last > 0.0 { dt = (time - app.last) / 1000.0 }
+    if dt > 0.05 { dt = 0.05 }
+    if dt < 0.0 { dt = 0.0 }
+    app.last = time
+
+    // Auto-drive: ease toward the curvature-limited target speed.
+    let target = targetSpeed(app.curvature, app.s)
+    if app.v < target {
+        app.v = app.v + 0.55 * dt
+        if app.v > target { app.v = target }
+    } else if app.v > target {
+        app.v = app.v - 0.9 * dt
+        if app.v < target { app.v = target }
+    }
+    app.s = wrapMain(app.s + app.v * dt)
+
+    // Pose vehicles: loco at s, coaches trailing at fixed offsets.
+    let offsets: Vec<f64> = [0.0, -16.7, -33.9, -51.1]
+    let wheelbases: Vec<f64> = [10.5, 9.5, 9.5, 9.5]
+    let vi: u64 = 0u64
+    while vi < app.vehicles.len() {
+        poseVehicle(app.loopPts, app.vehicles[vi], app.s + offsets[vi], wheelbases[vi])
+        vi = vi + 1u64
+    }
+    let tp = mainSample(app.loopPts, app.s)
+
+    // Sun shadow rig follows the train (sunDir from TODP row 0).
+    app.sun.position.set(tp.0 - 0.537 * 150.0, tp.1 + 0.731 * 150.0, tp.2 - 0.420 * 150.0)
+    app.sun.target.position.set(tp.0, tp.1, tp.2)
+    app.sun.target.updateMatrixWorld()
+
+    // Camera cycle: cab -> chase -> trackside -> orbit, 11 s each.
+    if time - app.camAt > 11000.0 {
+        app.camAt = time
+        app.camMode = app.camMode + 1u64
+        if app.camMode > 3u64 { app.camMode = 0u64 }
+        if app.camMode == 2u64 { app.tracksideS = app.s }
+        app.controls.enabled = app.camMode == 3u64
+        if app.camMode == 3u64 {
+            let cp = mainSample(app.loopPts, app.s - 16.0)
+            app.camera.position.set(cp.0, cp.1 + 6.5, cp.2)
+            app.controls.target.set(tp.0, tp.1 + 2.0, tp.2)
+            app.controls.update()
+        }
+    }
+    if app.camMode == 0u64 {
+        let cp = mainSample(app.loopPts, app.s + 5.0)
+        let la = mainSample(app.loopPts, app.s + 45.0)
+        app.camera.position.set(cp.0, cp.1 + 3.0, cp.2)
+        app.camera.quaternion.copy(lookQuat(cp.0, cp.1 + 3.0, cp.2, la.0, la.1 + 2.2, la.2))
+    } else if app.camMode == 1u64 {
+        let cp = mainSample(app.loopPts, app.s - 17.0)
+        app.camera.position.set(cp.0, cp.1 + 6.5, cp.2)
+        app.camera.quaternion.copy(lookQuat(cp.0, cp.1 + 6.5, cp.2, tp.0, tp.1 + 2.0, tp.2))
+    } else if app.camMode == 2u64 {
+        let a = mainSample(app.loopPts, app.tracksideS)
+        let il = std.f64.sqrt(a.3 * a.3 + a.5 * a.5)
+        let sx = if il > 0.0001 { a.5 / il } else { 1.0 }
+        let sz = if il > 0.0001 { -a.3 / il } else { 0.0 }
+        let ex = a.0 + sx * 10.0
+        let ey = a.1 + 3.0
+        let ez = a.2 + sz * 10.0
+        app.camera.position.set(ex, ey, ez)
+        app.camera.quaternion.copy(lookQuat(ex, ey, ez, tp.0, tp.1 + 2.0, tp.2))
+    } else {
+        app.controls.target.set(tp.0, tp.1 + 2.0, tp.2)
+        app.controls.update()
+    }
+
+    app.renderer.render(app.scene, app.camera)
+}
