@@ -11,7 +11,10 @@
     "test:blood": "cd blood && PATH=\"$OLDPWD/.blood-root/bin:$PATH\" blood test",
     "test:blood-browser": "node scripts/blood-browser-drive.mjs",
     "check:track": "node scripts/check-track.mjs",
-    "check:hud": "node scripts/check-hud.mjs"
+    "check:hud": "node scripts/check-hud.mjs",
+    "build:threeblood": "sh scripts/build-threeblood.sh",
+    "dev:threeblood": "npm run build:threeblood && python3 -m http.server 8000 --bind 127.0.0.1 --directory dist-threeblood",
+    "perf:threeblood": "node scripts/threeblood-perf.mjs"
   },
   "dependencies": {
     "@fontsource/nunito": "^6.0.1",
