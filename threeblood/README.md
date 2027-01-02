@@ -10,7 +10,7 @@ this is a parallel page rendering the same main line.
 
 Needs: Linux x86-64, clang 23.1.x and `wasm-ld` reporting
 `LLD 23.1.7` on PATH (ThreeBlood's pinned toolchain; see
-`third_party/threeblood/VERSION`). Blood 0.0.23 is downloaded and
+`third_party/threeblood/VERSION`). Blood 0.0.30 is downloaded and
 checksum-verified by the build script.
 
 ```sh

@@ -4,8 +4,8 @@
 # dist-threeblood/ (serve it with: npm run dev:threeblood).
 #
 # Toolchain (upstream requirements, see third_party/threeblood/VERSION):
-# - Blood 0.0.23 (downloaded below into the engine .tools/, checksum-verified;
-#   note the TS sim in blood/ uses 0.0.26 — the two coexist deliberately)
+# - Blood 0.0.30 (downloaded below into the engine .tools/, checksum-verified;
+#   same version as the TS sim in blood/ — one toolchain everywhere)
 # - clang 23.1.x on PATH (vendored build script accepts patch versions)
 # - wasm-ld reporting "LLD 23.1.x" on PATH
 set -eu
@@ -18,8 +18,8 @@ echo "wasm-ld: $(wasm-ld --version | head -n 1)"
 
 if [ ! -x "$engine/.tools/blood" ]; then
     mkdir -p "$engine/.tools"
-    curl -fL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o "$engine/.tools/blood.tar.gz"
-    echo '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  '"$engine"'/.tools/blood.tar.gz' | sha256sum -c -
+    curl -fL https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o "$engine/.tools/blood.tar.gz"
+    echo '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  '"$engine"'/.tools/blood.tar.gz' | sha256sum -c -
     tar xf "$engine/.tools/blood.tar.gz" -C "$engine/.tools"
 fi
 "$engine/.tools/blood" --version

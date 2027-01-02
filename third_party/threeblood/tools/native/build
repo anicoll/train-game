@@ -10,7 +10,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 target=${3:-linux-x64}
 blood=${BLOOD:-"$root/.tools/blood"}
 version=$("$blood" --version)
-case $version in "blood 0.0.23 "*) ;; *) echo "tools/native/build needs blood 0.0.23, not $version" >&2; exit 1 ;; esac
+case $version in "blood 0.0.30 "*) ;; *) echo "tools/native/build needs blood 0.0.30, not $version" >&2; exit 1 ;; esac
 # The measured speeds use this version. Blood takes 16 or newer, and the CI runners have their own.
 # The targets that build on Linux use this clang. A Mac builds with the clang of Xcode.
 case $target in linux-x64 | windows-x64 | android-arm64)
