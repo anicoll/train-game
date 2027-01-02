@@ -7,7 +7,7 @@
 # - Blood 0.0.23 (downloaded below into the engine .tools/, checksum-verified;
 #   note the TS sim in blood/ uses 0.0.26 — the two coexist deliberately)
 # - clang 23.1.x on PATH (vendored build script accepts patch versions)
-# - wasm-ld reporting "LLD 23.1.7" on PATH
+# - wasm-ld reporting "LLD 23.1.x" on PATH
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 engine="$root/third_party/threeblood"
@@ -28,9 +28,11 @@ if [ ! -d "$engine/.tools/blood-037eb2aa20363c98c916fedfe5dfd4d4d20b1e56" ]; the
     "$engine/tools/web/setup"
 fi
 
-rm -rf dist-threeblood dist
-ENGINE="$engine" "$engine/tools/web/build" "$root/threeblood"
-mv dist dist-threeblood
+rm -rf dist-threeblood .tb-staging
+mkdir -p .tb-staging
+( cd .tb-staging && ENGINE="$engine" "$engine/tools/web/build" "$root/threeblood" )
+mv .tb-staging/dist dist-threeblood
+rm -rf .tb-staging
 echo "built dist-threeblood/:"
 ls -lh dist-threeblood/app.wasm dist-threeblood/index.html
 python3 -c "

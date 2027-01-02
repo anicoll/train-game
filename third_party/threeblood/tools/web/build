@@ -3,9 +3,9 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 blood=${BLOOD:-"$root/.tools/blood"}
 "$blood" --version | grep -F 'blood 0.0.23 (#304e45c1' >/dev/null
-# train-game vendor patch: upstream pins clang 23.1.7 exactly; 23.1.x (verified 23.1.5) accepted here.
+# train-game vendor patch: upstream pins clang/wasm-ld 23.1.7 exactly; 23.1.x (verified 23.1.5) accepted here.
 clang --version | grep -F 'clang version 23.1' >/dev/null
-wasm-ld --version | grep -F 'LLD 23.1.7' >/dev/null
+wasm-ld --version | grep -F 'LLD 23.1' >/dev/null
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p dist
