@@ -36,7 +36,13 @@ saves screenshots to `/tmp/threeblood-shot.png` /
 `/tmp/three-baseline-shot.png`. Needs a WebGPU-capable Chrome; on a
 headless shell without `navigator.gpu` it reports NO-WEBGPU. The
 `.github/workflows/threeblood.yml` workflow runs the same probe on
-a manual dispatch.
+a manual dispatch (with `--strict`, so NO-WEBGPU fails the job).
+
+Caveat: the probe does not yet pin camera or start state — the
+Blood app cycles cameras every 11 s and auto-drives from load,
+while the baseline starts stopped — so treat its output as a
+smoke signal, not an engine frame-cost attribution, until the
+probe drives both sides through the same viewpoint and motion.
 
 ## What this is / is not
 

@@ -3,7 +3,7 @@
 // Serves a built dir headlessly in full Chrome with WebGPU flags,
 // waits for first frames, then measures rAF frame-time median/p90
 // over 8 s at 1280x800 from the start viewpoint (cab, s=0.02).
-// With --baseline <dist> it alternates 3 runs per side (ABAB..) and
+// With --baseline <dist> it runs 3 counterbalanced ABBA pairs and
 // reports medians. The TS baseline also reports renderer.info
 // calls/tris; ThreeBlood exposes no page-side renderer.info, so its
 // side reports frame times + a screenshot only.
@@ -104,7 +104,7 @@ async function sampleThreeblood(browser, port) {
   await page.screenshot({ path: "/tmp/threeblood-shot.png" });
   console.log(`threeblood: readyMs=${readyMs} frames=${perf.frames} medianMs=${perf.medianMs} p90Ms=${perf.p90Ms} fps~${(1000 / perf.medianMs).toFixed(1)} errors=${errors.length}`);
   await page.close();
-  return perf;
+  return { ...perf, errors: errors.length };
 }
 
 async function sampleBaseline(browser, port) {
@@ -129,7 +129,7 @@ async function sampleBaseline(browser, port) {
   await page.screenshot({ path: "/tmp/three-baseline-shot.png" });
   console.log(`baseline: readyMs=${readyMs} frames=${perf.frames} medianMs=${perf.medianMs} p90Ms=${perf.p90Ms} calls=${info.calls} tris=${info.tris} errors=${errors.length}`);
   await page.close();
-  return { ...perf, ...info };
+  return { ...perf, ...info, errors: errors.length };
 }
 
 const browser = await chromium.launch({
@@ -139,19 +139,24 @@ const browser = await chromium.launch({
 const tb = await serve(TB_DIR);
 const runs = BASE_DIR ? 3 : 1;
 const base = BASE_DIR ? await serve(BASE_DIR) : null;
-const tbRuns = [], baseRuns = [];
+const tbRuns = [], baseRuns = [], tbP90Runs = [], baseP90Runs = [];
+let tbErrors = 0, baseErrors = 0;
 for (let i = 0; i < runs; i++) {
-  const b = await sampleThreeblood(browser, tb.port);
-  if (b) tbRuns.push(b.medianMs);
-  if (base) {
+  const doTb = async () => {
+    const b = await sampleThreeblood(browser, tb.port);
+    if (b) { tbRuns.push(b.medianMs); tbP90Runs.push(b.p90Ms); tbErrors += b.errors || 0; }
+  };
+  const doBase = async () => {
+    if (!base) return;
     const r = await sampleBaseline(browser, base.port);
-    if (r) baseRuns.push(r.medianMs);
-  }
+    if (r) { baseRuns.push(r.medianMs); baseP90Runs.push(r.p90Ms); baseErrors += r.errors || 0; }
+  };
+  if (i % 2 === 0) { await doTb(); await doBase(); } else { await doBase(); await doTb(); }
 }
 await browser.close();
 tb.server.close();
 if (base) base.server.close();
 const med = (a) => a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)] : null;
-console.log(JSON.stringify({ threebloodMedianMs: med(tbRuns), baselineMedianMs: med(baseRuns), threebloodRuns: tbRuns, baselineRuns: baseRuns }));
-if (STRICT && (!tbRuns.length || (BASE_DIR && !baseRuns.length))) process.exit(1);
+console.log(JSON.stringify({ threebloodMedianMs: med(tbRuns), baselineMedianMs: med(baseRuns), threebloodP90Ms: med(tbP90Runs), baselineP90Ms: med(baseP90Runs), threebloodRuns: tbRuns, baselineRuns: baseRuns, threebloodP90Runs: tbP90Runs, baselineP90Runs: baseP90Runs, threebloodErrors: tbErrors, baselineErrors: baseErrors }));
+if (STRICT && (!tbRuns.length || (BASE_DIR && !baseRuns.length) || tbErrors > 0 || baseErrors > 0)) process.exit(1);
 console.log("threeblood-perf: done (screenshots /tmp/threeblood-shot.png, /tmp/three-baseline-shot.png)");

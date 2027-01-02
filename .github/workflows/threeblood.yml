@@ -4,7 +4,9 @@ name: ThreeBlood experiment (manual)
 # LLD 23.1.7, which Ubuntu runners do not ship; the LLVM 23.1.7
 # Linux tarball is ~1.1 GB. Promoting this to PR CI is a decision
 # for the repo owner (see threeblood/README.md). The existing
-# blood/perf jobs cover the shipping TS app unchanged.
+# blood/perf jobs cover the shipping TS app unchanged. The probe
+# step runs --strict so a NO-WEBGPU run fails visibly instead of
+# passing green with zero ThreeBlood data.
 
 on:
   workflow_dispatch:
@@ -42,15 +44,14 @@ jobs:
           sh scripts/build-threeblood.sh
       - name: Build baseline app
         run: |
-          export PATH="$PWD/.blood-root/bin:$PATH"
-          mkdir -p .blood-root/bin
           curl -fsSL https://blood-lang.org/install.sh | sh
+          export PATH="$HOME/.blood/bin:$PATH"
           cd blood && blood build trainsim.main --target wasm32-unknown-unknown --emit cdylib -o ../public/sim.wasm
           cd .. && npm run build
       - name: Install Chrome
         run: npx -y @puppeteer/browsers install chrome@stable --path "$HOME/.cache/puppeteer"
-      - name: Frame-cost probe (report-only)
-        run: node scripts/threeblood-perf.mjs --threeblood dist-threeblood --baseline dist
+      - name: "Frame-cost probe (strict: NO-WEBGPU fails)"
+        run: node scripts/threeblood-perf.mjs --threeblood dist-threeblood --baseline dist --strict
       - uses: actions/upload-artifact@v4
         if: always()
         with:
