@@ -1,0 +1,91 @@
+// Port of three r188 PerspectiveCamera. See LICENSE-three.
+namespace three
+
+pub fn PerspectiveCamera.new(fov: f64 = 50.0, aspect: f64 = 1.0, near: f64 = 0.1, far: f64 = 2000.0) -> Object3D {
+    let camera = openNode(CAMERA | PERSPECTIVE)
+    openCamera(camera)
+    camera.setFov(fov)
+    camera.setAspect(aspect)
+    camera.setNear(near)
+    camera.setFar(far)
+    camera.updateProjectionMatrix()
+    camera
+}
+
+pub fn Object3D.isPerspectiveCamera(camera: Object3D) -> bool { hasState(camera, PERSPECTIVE) }
+pub fn Object3D.fov(camera: Object3D) -> f64 { cameraValue(camera, 0) }
+pub fn Object3D.setFov(camera: Object3D, fov: f64) { setCameraValue(camera, 0, fov) }
+pub fn Object3D.aspect(camera: Object3D) -> f64 { cameraValue(camera, 2) }
+pub fn Object3D.setAspect(camera: Object3D, aspect: f64) { setCameraValue(camera, 2, aspect) }
+pub fn Object3D.focus(camera: Object3D) -> f64 { cameraValue(camera, 53) }
+pub fn Object3D.setFocus(camera: Object3D, focus: f64) { setCameraValue(camera, 53, focus) }
+pub fn Object3D.filmGauge(camera: Object3D) -> f64 { cameraValue(camera, 54) }
+pub fn Object3D.setFilmGauge(camera: Object3D, filmGauge: f64) { setCameraValue(camera, 54, filmGauge) }
+pub fn Object3D.filmOffset(camera: Object3D) -> f64 { cameraValue(camera, 55) }
+pub fn Object3D.setFilmOffset(camera: Object3D, filmOffset: f64) { setCameraValue(camera, 55, filmOffset) }
+
+const DEG2RAD: f64 = 0.017453292519943295
+const RAD2DEG: f64 = 57.29577951308232
+
+pub fn Object3D.getFilmWidth(camera: Object3D) -> f64 { camera.filmGauge() * std.f64.min(camera.aspect(), 1.0) }
+pub fn Object3D.getFilmHeight(camera: Object3D) -> f64 { camera.filmGauge() / std.f64.max(camera.aspect(), 1.0) }
+pub fn Object3D.setFocalLength(camera: Object3D, focalLength: f64) {
+    let vExtentSlope = 0.5 * camera.getFilmHeight() / focalLength
+    camera.setFov(RAD2DEG * 2.0 * std.f64.atan(vExtentSlope))
+    camera.updateProjectionMatrix()
+}
+pub fn Object3D.getFocalLength(camera: Object3D) -> f64 {
+    let vExtentSlope = std.f64.tan(DEG2RAD * 0.5 * camera.fov())
+    0.5 * camera.getFilmHeight() / vExtentSlope
+}
+pub fn Object3D.getEffectiveFOV(camera: Object3D) -> f64 {
+    RAD2DEG * 2.0 * std.f64.atan(std.f64.tan(DEG2RAD * 0.5 * camera.fov()) / camera.zoom())
+}
+
+pub fn Object3D.getViewBounds(camera: Object3D, distance: f64, mut minTarget: Vector2, mut maxTarget: Vector2) {
+    let v3 = Vector3.new(-1.0, -1.0, 0.5)
+    let _ = v3.applyMatrix4(camera.projectionMatrixInverse().get())
+    let _ = minTarget.set(v3.x, v3.y)
+    let _ = minTarget.multiplyScalar(-distance / v3.z)
+    let far = Vector3.new(1.0, 1.0, 0.5)
+    let _ = far.applyMatrix4(camera.projectionMatrixInverse().get())
+    let _ = maxTarget.set(far.x, far.y)
+    let _ = maxTarget.multiplyScalar(-distance / far.z)
+}
+pub fn Object3D.getViewSize(camera: Object3D, distance: f64, mut target: Vector2) -> view Vector2 from { target } {
+    let minTarget = Vector2 {}
+    let maxTarget = Vector2 {}
+    camera.getViewBounds(distance, mut minTarget, mut maxTarget)
+    let _ = target.subVectors(maxTarget, minTarget)
+    target
+}
+
+priv fn updatePerspective(camera: Object3D) {
+    let near = camera.near()
+    let top = near * std.f64.tan(DEG2RAD * 0.5 * camera.fov()) / camera.zoom()
+    let height = 2.0 * top
+    let width = camera.aspect() * height
+    let left = -0.5 * width
+    let at = cameraAt(camera)
+    if get64(at+62*8) != 0 && get64(at+63*8) != 0 {
+        let fullWidth = std.web.load<f64>(at+64*8)
+        let fullHeight = std.web.load<f64>(at+65*8)
+        let offsetX = std.web.load<f64>(at+66*8)
+        let offsetY = std.web.load<f64>(at+67*8)
+        let viewWidth = std.web.load<f64>(at+68*8)
+        let viewHeight = std.web.load<f64>(at+69*8)
+        left += offsetX * width / fullWidth
+        top -= offsetY * height / fullHeight
+        width *= viewWidth / fullWidth
+        height *= viewHeight / fullHeight
+    }
+    let skew = camera.filmOffset()
+    if skew != 0.0 { left += near * skew / camera.getFilmWidth() }
+    let projection = camera.projectionMatrix().get()
+    let _ = projection.makePerspective(left, left + width, top, top - height, near, camera.far(),
+        camera.coordinateSystem() ?? WebGLCoordinateSystem, camera.reversedDepth())
+    camera.projectionMatrix().put(projection)
+    let inverse = projection
+    let _ = inverse.invert()
+    camera.projectionMatrixInverse().put(inverse)
+}

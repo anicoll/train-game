@@ -1,0 +1,75 @@
+// r188 examples/jsm/gpgpu/BitonicSort.js. See LICENSE-three.
+namespace three
+
+pub struct BitonicSortOptions { workgroupSize: u32 = 64 }
+pub struct BitonicSort {
+    infoStorage: tsl.Node
+    stepCount: u32
+    currentDispatch: u32 = 0
+    priv steps: Vec<Vec<tsl.Node>>
+}
+
+// Each pair is disjoint. Dispatch boundaries synchronize consecutive swaps.
+priv fn bitonicPass(data: tsl.Node, count: u32, group: u32, span: u32, flip: bool) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let index = tsl.instanceIndex
+        let blockHeight = tsl.uint(span)
+        let blockOffset = index.mul(2u32).div(blockHeight).mul(blockHeight)
+        let halfHeight = blockHeight.div(2u32)
+        let i = index.mod(halfHeight)
+        let j = if flip { blockHeight.sub(i).sub(1u32) } else { i.add(halfHeight) }
+        let a = data.element(blockOffset.add(i))
+        let b = data.element(blockOffset.add(j))
+        let _ = tsl.If(b.lessThan(a)) { =>
+            let before = a.toVar()
+            let _ = a.assign(b)
+            let _ = b.assign(before)
+        }
+    }).call().compute(count / 2, [group])
+}
+
+priv fn advanceSort(info: tsl.Node, algo: u32, span: u32, highest: u32) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let _ = info.element(0u32).assign(algo)
+        let _ = info.element(1u32).assign(span)
+        let _ = info.element(2u32).assign(highest)
+    }).call().compute(1u32).setName("Bitonic Sort / Advance Step")
+}
+
+pub fn BitonicSort.new(dataBuffer: tsl.Node, options: BitonicSortOptions = BitonicSortOptions {}) -> BitonicSort {
+    let count = tsl.storageElementCount(dataBuffer)
+    let group = std.num.min(count / 2, options.workgroupSize)
+    assert count >= 2 && count & (count - 1) == 0
+    assert group > 0 && group & (group - 1) == 0
+    let infoArray: Vec<u32> = [1, 2, 2]
+    let infoStorage = tsl.instancedArray(infoArray, "uint")
+    let steps: Vec<Vec<tsl.Node>> = []
+    let step: Vec<tsl.Node> = []
+    let highest: u32 = 2
+    while highest <= count {
+        let span = highest
+        while span >= 2 {
+            step.push(bitonicPass(dataBuffer, count, group, span, span == highest))
+            if span > group * 2 {
+                let algo = if span / 2 <= group * 2 { 2u32 } else { 4u32 }
+                step.push(advanceSort(infoStorage, algo, span / 2, highest))
+                steps.push(move step)
+                step = []
+            }
+            span /= 2
+        }
+        if highest >= group * 2 {
+            if highest == count { step.push(advanceSort(infoStorage, 1, 2, 2)) }
+            else { step.push(advanceSort(infoStorage, 3, highest * 2, highest * 2)) }
+            steps.push(move step)
+            step = []
+        }
+        highest *= 2
+    }
+    BitonicSort { infoStorage, stepCount: steps.len().to_u32(), steps }
+}
+
+pub fn BitonicSort.computeStep(mut sort: BitonicSort, mut renderer: WebGPURenderer) {
+    renderer.compute(sort.steps[sort.currentDispatch.to_u64()])
+    sort.currentDispatch = (sort.currentDispatch + 1) % sort.stepCount
+}

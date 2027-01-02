@@ -1,0 +1,149 @@
+// The output of the renderer: tone mapping, dithering and QuadMesh. Port of three r188 Renderer.js (_getFrameBufferTarget and
+// _renderOutput) and QuadMesh.js. See ../core/LICENSE-three.
+//
+// The canvas sRGB view can encode an opaque picture directly when it needs no output effects.
+namespace three
+
+// The scene is a quad that covers the target. Its geometry and its camera are the same for all quads, as in r188.
+@derive(Copy) priv struct QuadShare { geometry: BufferGeometry, camera: Object3D }
+priv fn quadShare() -> QuadShare {
+    let at = cacheRef().edit { c => c.quads }
+    if at == 0 {
+        let geometry = BufferGeometry.new()
+        let _ = geometry.setAttribute("position", Float32BufferAttribute.new([-1.0, 3.0, 0.0, -1.0, -1.0, 0.0, 3.0, -1.0, 0.0], 3.0, false))
+        let _ = geometry.setAttribute("uv", Float32BufferAttribute.new([0.0, -1.0, 0.0, 1.0, 2.0, 1.0], 2.0, false))
+        at = std.web.Ref.new(QuadShare { geometry, camera: OrthographicCamera.new(-1.0, 1.0, 1.0, -1.0, 0.0, 1.0) }).id()
+        cacheRef().edit { c => c.quads = at }
+    }
+    std.web.Ref.from_id<QuadShare>(at).edit { q => q }
+}
+pub struct QuadMesh {}
+pub fn QuadMesh.new(material: Option<Material> = .None) -> Object3D {
+    let quad = Mesh.new(quadShare().geometry, material)
+    quad.setFrustumCulled(false)
+    quad
+}
+pub fn Object3D.isQuadMesh(object: Object3D) -> bool {
+    let at = cacheRef().edit { c => c.quads }
+    at != 0 && object.isMesh() && object.geometry() == quadShare().geometry
+}
+// quad.camera of r188.
+priv fn quadMeshCamera() -> Object3D { quadShare().camera }
+priv fn setQuadMeshCamera(value: Object3D) {
+    let at = cacheRef().edit { c => c.quads }
+    if at != 0 { std.web.Ref.from_id<QuadShare>(at).edit { q => q.camera = value } }
+}
+// ponytail: the material keeps the vertex node of the quad. r188 takes it away after each call, which costs a new look here.
+pub fn Object3D.render(quad: Object3D, mut renderer: WebGPURenderer) {
+    let material = quad.material()
+    if material.vertexNode() is .None { material.setVertexNode(.Some(tsl.vec4(tsl.positionGeometry.xy(), tsl.float(0f64), tsl.float(1f64)))) }
+    renderer.render(quad, quadShare().camera)
+}
+pub fn Object3D.renderAsync(quad: Object3D, mut renderer: WebGPURenderer) { quad.render(mut renderer) }
+
+// ---------- the state of the output ----------
+// What a renderOutput() node without arguments reads: the tone mapping, 1 for sRGB and 1 for dithering.
+@derive(Copy, Eq) priv struct OutputState { toneMapping: u32 = 0, srgb: bool = false, dithering: bool = false }
+
+pub fn WebGPURenderer.isOutputTarget(r: WebGPURenderer) -> bool { r.into is .None || r.into == r.outputTarget }
+pub fn WebGPURenderer.currentToneMapping(r: WebGPURenderer) -> u32 { if r.isOutputTarget() { r.toneMapping } else { NoToneMapping } }
+pub fn WebGPURenderer.currentColorSpace(r: WebGPURenderer) -> str { if r.isOutputTarget() { r.outputColorSpace.clone() } else { ColorManagement.workingColorSpace() } }
+pub fn WebGPURenderer.currentDithering(r: WebGPURenderer) -> bool { r.isOutputTarget() && r.dithering }
+pub fn WebGPURenderer.needsFrameBufferTarget(r: WebGPURenderer) -> bool { r.currentToneMapping() != NoToneMapping || r.currentColorSpace() != ColorManagement.workingColorSpace() || r.currentDithering() }
+pub fn WebGPURenderer.currentSamples(r: WebGPURenderer) -> u32 { if r.into is .Some(t) { t.samples() } else if r.needsFrameBufferTarget() { 0 } else { r.samples } }
+pub fn WebGPURenderer.getOutputBufferType(r: WebGPURenderer) -> u32 { r.outputBufferType }
+pub fn WebGPURenderer.setOutputRenderTarget(mut r: WebGPURenderer, renderTarget: Option<RenderTarget>) { r.outputTarget = renderTarget }
+pub fn WebGPURenderer.getOutputRenderTarget(r: WebGPURenderer) -> Option<RenderTarget> { r.outputTarget }
+
+// True when the viewport or the scissor of the canvas leaves a part of the canvas without a draw. r188 puts a picture on the
+// canvas with a quad over the viewport, clipped by the scissor, and the canvas texture of each frame starts clear.
+priv fn WebGPURenderer.partial(r: WebGPURenderer) -> bool {
+    let boxes = canvasBoxes(r.canvas)
+    let size = r.pixels()
+    let w = size[0].to_f64()
+    let h = size[1].to_f64()
+    let ratio = boxes.ratio
+    let v = boxes.view
+    let x = std.f64.floor(v[0]*ratio)
+    let y = std.f64.floor(v[1]*ratio)
+    let vw = std.f64.floor(v[2]*ratio)
+    let vh = std.f64.floor(v[3]*ratio)
+    if x > 0.0 || y > 0.0 || x+vw < w || y+vh < h { return true }
+    if !boxes.cutTest { return false }
+    let c = boxes.cut
+    let cx = std.f64.max(std.f64.floor(c[0]*ratio), 0.0)
+    let cy = std.f64.max(std.f64.floor(c[1]*ratio), 0.0)
+    let cw = std.f64.min(std.f64.floor(c[2]*ratio), std.f64.max(w-cx, 0.0))
+    let ch = std.f64.min(std.f64.floor(c[3]*ratio), std.f64.max(h-cy, 0.0))
+    cx != 0.0 || cy != 0.0 || cw != w || ch != h
+}
+// True when a picture for the output has to go through the half float target.
+fn WebGPURenderer.staged(r: WebGPURenderer, split: bool) -> bool {
+    if !r.isOutputTarget() || r.shading { return false }
+    if r.outputTarget is .Some(_) { r.needsFrameBufferTarget() } else {
+        // Resolve coverage and blend in linear half float before encoding. A partial quad leaves the rest clear.
+        r.toneMapping != NoToneMapping || r.dithering || keepsPictures()
+            || (r.currentColorSpace() != ColorManagement.workingColorSpace() && (r.veiled || r.keepStaging || split || r.partial()))
+    }
+}
+// The half float target, with the size, the viewport and the scissor of the output.
+fn WebGPURenderer.frameBuffer(mut r: WebGPURenderer) -> RenderTarget {
+    let t = r.staging ?? RenderTarget.new(1, 1, RenderTargetOptions { type: .Some(r.outputBufferType), samples: r.samples, minFilter: LinearFilter, magFilter: .Some(LinearFilter) })
+    r.staging = .Some(t)
+    t.setDepthBuffer(r.depth)
+    t.setStencilBuffer(r.stencil)
+    let boxes = canvasBoxes(r.canvas)
+    let view = [boxes.view[0], boxes.view[1], boxes.view[2], boxes.view[3]]
+    let cut = boxes.cut
+    let ratio = boxes.ratio
+    let size = r.pixels()
+    t.setScissorTest(boxes.cutTest)
+    if r.outputTarget is .Some(o) {
+        let v = o.viewport().get()
+        let s = o.scissor().get()
+        view = [v.x, v.y, v.z, v.w]
+        cut = [s.x, s.y, s.z, s.w]
+        ratio = 1.0
+        size = [o.width(), o.height()]
+        t.setScissorTest(o.scissorTest())
+    }
+    t.setSize(size[0], size[1])
+    let _ = t.viewport().set(view[0]*ratio, view[1]*ratio, view[2]*ratio, view[3]*ratio)
+    let _ = t.scissor().set(cut[0]*ratio, cut[1]*ratio, cut[2]*ratio, cut[3]*ratio)
+    t
+}
+// Copies the half float target to the output.
+fn WebGPURenderer.renderOutput(mut r: WebGPURenderer, from: RenderTarget) {
+    let state = OutputState { toneMapping: r.toneMapping, srgb: r.outputColorSpace == SRGBColorSpace, dithering: r.dithering }
+    if r.stagingQuad is .None || r.stagingFor != state {
+        if r.stagingQuad is .Some(old) { old.material().dispose(); old.dispose() }
+        let material = NodeMaterial.new()
+        material.setName("outputColorTransform")
+        material.setFragmentNode(.Some(tsl.renderOutput(tsl.texture(from.texture(), tsl.screenUV()), .Some(r.toneMapping), .Some(r.outputColorSpace.clone()), .Some(r.dithering))))
+        r.stagingQuad = .Some(QuadMesh.new(.Some(material)))
+        r.stagingFor = state
+    }
+    if r.stagingQuad is .Some(quad) {
+        let clears = r.autoClear
+        let space = r.outputColorSpace.clone()
+        let mrt = r.mrt
+        // isOccluded() asks the camera of the app.
+        let viewing = r.viewing
+        // The shader has encoded the color.
+        r.plain = true
+        r.autoClear = false
+        r.mrt = .None
+        quad.render(mut r)
+        r.viewing = viewing
+        r.mrt = mrt
+        r.autoClear = clears
+        r.plain = false
+        r.outputColorSpace = space
+    }
+}
+fn WebGPURenderer.dropOutput(mut r: WebGPURenderer) {
+    if r.staging is .Some(t) { t.dispose() }
+    if r.stagingQuad is .Some(quad) { quad.material().dispose(); quad.dispose() }
+    r.staging = .None
+    r.stagingQuad = .None
+}

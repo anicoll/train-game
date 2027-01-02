@@ -1,0 +1,339 @@
+// The node properties of the r188 node materials: material.colorNode = tsl.vec4(1) and so on. A property is null until
+// the app sets it. As in r188, the material needs needsUpdate = true when the app changes one after the first draw.
+namespace three
+
+const N_COLOR: u32 = 0
+const N_OPACITY: u32 = 1
+const N_ALPHA_TEST: u32 = 2
+const N_MASK: u32 = 3
+const N_NORMAL: u32 = 4
+const N_POSITION: u32 = 5
+const N_VERTEX: u32 = 6
+const N_FRAGMENT: u32 = 7
+const N_OUTPUT: u32 = 8
+const N_AO: u32 = 9
+const N_LIGHT_MAP: u32 = 10
+const N_DEPTH: u32 = 11
+const N_BACKDROP: u32 = 12
+const N_BACKDROP_ALPHA: u32 = 13
+const N_ENV: u32 = 14
+const N_GEOMETRY: u32 = 15
+const N_CAST_SHADOW: u32 = 16
+const N_CAST_SHADOW_POSITION: u32 = 17
+const N_MASK_SHADOW: u32 = 18
+const N_RECEIVED_SHADOW_POSITION: u32 = 19
+const N_EMISSIVE: u32 = 20
+const N_METALNESS: u32 = 21
+const N_ROUGHNESS: u32 = 22
+const N_SHININESS: u32 = 23
+const N_SPECULAR: u32 = 24
+const N_CLEARCOAT: u32 = 25
+const N_CLEARCOAT_ROUGHNESS: u32 = 26
+const N_CLEARCOAT_NORMAL: u32 = 27
+const N_SHEEN: u32 = 28
+const N_SHEEN_ROUGHNESS: u32 = 29
+const N_IRIDESCENCE: u32 = 30
+const N_IRIDESCENCE_IOR: u32 = 31
+const N_IRIDESCENCE_THICKNESS: u32 = 32
+const N_SPECULAR_INTENSITY: u32 = 33
+const N_SPECULAR_COLOR: u32 = 34
+const N_IOR: u32 = 35
+const N_TRANSMISSION: u32 = 36
+const N_THICKNESS: u32 = 37
+const N_ATTENUATION_DISTANCE: u32 = 38
+const N_ATTENUATION_COLOR: u32 = 39
+const N_DISPERSION: u32 = 40
+const N_ANISOTROPY: u32 = 41
+const N_DIFFUSE_ROUGHNESS: u32 = 42
+const N_RETROREFLECTIVITY: u32 = 43
+const N_THICKNESS_COLOR: u32 = 44
+const N_THICKNESS_DISTORTION: u32 = 45
+const N_THICKNESS_AMBIENT: u32 = 46
+const N_THICKNESS_ATTENUATION: u32 = 47
+const N_THICKNESS_POWER: u32 = 48
+const N_THICKNESS_SCALE: u32 = 49
+const N_OFFSET: u32 = 50
+const N_SCATTERING: u32 = 51
+const N_SCATTERING_EMISSIVE: u32 = 52
+const N_SCATTERING_ANISOTROPY: u32 = 53
+const N_ROTATION: u32 = 54
+const N_SCALE: u32 = 55
+const N_SIZE: u32 = 56
+const N_DASH_SCALE: u32 = 57
+const N_DASH_SIZE: u32 = 58
+const N_GAP_SIZE: u32 = 59
+// The places after this one belong to ../render/context.blood.
+const N_CONTEXT: u32 = 60
+const N_RECEIVED_SHADOW: u32 = 61
+const N_MRT: u32 = 62
+const N_LIGHTS: u32 = 63
+// The lighting model of lightsNode, and the one of setupLightingModel.
+const N_LIGHTS_MODEL: u32 = 64
+const N_LIGHTING_MODEL: u32 = 65
+const NODE_COUNT: u32 = 66
+
+fn matNode(material: Material, index: u32) -> tsl.Node {
+    if !matHasExtra(material) { return tsl.NONE }
+    if material.nodeMaterial() is .Some(source) { return matNode(source, index) }
+    matExtra(material).edit { e => if index.to_u64() < e.nodes.len() { e.nodes[index.to_u64()] } else { tsl.NONE } }
+}
+priv fn nodeOf(material: Material, index: u32) -> Option<tsl.Node> {
+    let node = matNode(material, index)
+    if node == tsl.NONE { .None } else { .Some(node) }
+}
+priv fn setNode(material: Material, index: u32, value: Option<tsl.Node>) {
+    let node = value ?? tsl.NONE
+    if node == tsl.NONE && !matHasExtra(material) { return }
+    // The nodes of an instance have no setter in r188.
+    assert !material.isNodeMaterialInstance()
+    matExtra(material).edit { e => {
+        while e.nodes.len() <= index.to_u64() { e.nodes.push(tsl.NONE) }
+        e.nodes[index.to_u64()] = node
+    } }
+    matTouch(material)
+    touchInstances(material)
+}
+// All nodes of a material, for its shader and for copy().
+fn matNodes(material: Material) -> Vec<tsl.Node> {
+    if material.nodeMaterial() is .Some(source) { return matNodes(source) }
+    if matHasExtra(material) { matExtra(material).edit { e => e.nodes.clone() } } else { [] }
+}
+fn copyNodes(material: Material, source: Material) {
+    if material.nodeMaterial() is .Some(mine) {
+        // An instance takes the node material of another instance, and no nodes of a node material.
+        if source.nodeMaterial() is .Some(other) { if other != mine { joinInstance(material, other) } }
+        return
+    }
+    let nodes = matNodes(source)
+    for i: u32 in 0..NODE_COUNT { setNode(material, i, if i.to_u64() < nodes.len() { .Some(nodes[i.to_u64()]) } else { .None }) }
+}
+
+pub fn Material.colorNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_COLOR) }
+pub fn Material.setColorNode(material: Material, colorNode: Option<tsl.Node>) { setNode(material, N_COLOR, colorNode) }
+pub fn Material.opacityNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_OPACITY) }
+pub fn Material.setOpacityNode(material: Material, opacityNode: Option<tsl.Node>) { setNode(material, N_OPACITY, opacityNode) }
+pub fn Material.alphaTestNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_ALPHA_TEST) }
+pub fn Material.setAlphaTestNode(material: Material, alphaTestNode: Option<tsl.Node>) { setNode(material, N_ALPHA_TEST, alphaTestNode) }
+pub fn Material.maskNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_MASK) }
+pub fn Material.setMaskNode(material: Material, maskNode: Option<tsl.Node>) { setNode(material, N_MASK, maskNode) }
+pub fn Material.normalNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_NORMAL) }
+pub fn Material.setNormalNode(material: Material, normalNode: Option<tsl.Node>) { setNode(material, N_NORMAL, normalNode) }
+pub fn Material.positionNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_POSITION) }
+pub fn Material.setPositionNode(material: Material, positionNode: Option<tsl.Node>) { setNode(material, N_POSITION, positionNode) }
+pub fn Material.vertexNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_VERTEX) }
+pub fn Material.setVertexNode(material: Material, vertexNode: Option<tsl.Node>) { setNode(material, N_VERTEX, vertexNode) }
+pub fn Material.fragmentNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_FRAGMENT) }
+pub fn Material.setFragmentNode(material: Material, fragmentNode: Option<tsl.Node>) { setNode(material, N_FRAGMENT, fragmentNode) }
+pub fn Material.outputNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_OUTPUT) }
+pub fn Material.setOutputNode(material: Material, outputNode: Option<tsl.Node>) { setNode(material, N_OUTPUT, outputNode) }
+pub fn Material.aoNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_AO) }
+pub fn Material.setAoNode(material: Material, aoNode: Option<tsl.Node>) { setNode(material, N_AO, aoNode) }
+pub fn Material.lightMapNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_LIGHT_MAP) }
+pub fn Material.setLightMapNode(material: Material, lightMapNode: Option<tsl.Node>) { setNode(material, N_LIGHT_MAP, lightMapNode) }
+pub fn Material.depthNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_DEPTH) }
+pub fn Material.setDepthNode(material: Material, depthNode: Option<tsl.Node>) { setNode(material, N_DEPTH, depthNode) }
+pub fn Material.backdropNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_BACKDROP) }
+pub fn Material.setBackdropNode(material: Material, backdropNode: Option<tsl.Node>) { if backdropNode is .Some(_) { keepPictures() }; setNode(material, N_BACKDROP, backdropNode) }
+pub fn Material.backdropAlphaNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_BACKDROP_ALPHA) }
+pub fn Material.setBackdropAlphaNode(material: Material, backdropAlphaNode: Option<tsl.Node>) { setNode(material, N_BACKDROP_ALPHA, backdropAlphaNode) }
+pub fn Material.envNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_ENV) }
+pub fn Material.setEnvNode(material: Material, envNode: Option<tsl.Node>) {
+    setNode(material, N_ENV, envNode)
+    if envNode is .Some(node) { let _ = openSkies(); let _ = skyNode(node, if modelOf(material) == L_PHYSICAL { SKY_PMREM } else { SKY_CUBE }) }
+}
+pub fn Material.geometryNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_GEOMETRY) }
+pub fn Material.setGeometryNode(material: Material, geometryNode: Option<tsl.Node>) { setNode(material, N_GEOMETRY, geometryNode) }
+pub fn Material.castShadowNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_CAST_SHADOW) }
+pub fn Material.setCastShadowNode(material: Material, castShadowNode: Option<tsl.Node>) { setNode(material, N_CAST_SHADOW, castShadowNode) }
+pub fn Material.castShadowPositionNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_CAST_SHADOW_POSITION) }
+pub fn Material.setCastShadowPositionNode(material: Material, castShadowPositionNode: Option<tsl.Node>) { setNode(material, N_CAST_SHADOW_POSITION, castShadowPositionNode) }
+pub fn Material.maskShadowNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_MASK_SHADOW) }
+pub fn Material.setMaskShadowNode(material: Material, maskShadowNode: Option<tsl.Node>) { setNode(material, N_MASK_SHADOW, maskShadowNode) }
+pub fn Material.receivedShadowPositionNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_RECEIVED_SHADOW_POSITION) }
+pub fn Material.setReceivedShadowPositionNode(material: Material, receivedShadowPositionNode: Option<tsl.Node>) { setNode(material, N_RECEIVED_SHADOW_POSITION, receivedShadowPositionNode) }
+pub fn Material.emissiveNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_EMISSIVE) }
+pub fn Material.setEmissiveNode(material: Material, emissiveNode: Option<tsl.Node>) { setNode(material, N_EMISSIVE, emissiveNode) }
+pub fn Material.metalnessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_METALNESS) }
+pub fn Material.setMetalnessNode(material: Material, metalnessNode: Option<tsl.Node>) { setNode(material, N_METALNESS, metalnessNode) }
+pub fn Material.roughnessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_ROUGHNESS) }
+pub fn Material.setRoughnessNode(material: Material, roughnessNode: Option<tsl.Node>) { setNode(material, N_ROUGHNESS, roughnessNode) }
+pub fn Material.shininessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SHININESS) }
+pub fn Material.setShininessNode(material: Material, shininessNode: Option<tsl.Node>) { setNode(material, N_SHININESS, shininessNode) }
+pub fn Material.specularNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SPECULAR) }
+pub fn Material.setSpecularNode(material: Material, specularNode: Option<tsl.Node>) { setNode(material, N_SPECULAR, specularNode) }
+pub fn Material.clearcoatNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_CLEARCOAT) }
+pub fn Material.setClearcoatNode(material: Material, clearcoatNode: Option<tsl.Node>) { setNode(material, N_CLEARCOAT, clearcoatNode) }
+pub fn Material.clearcoatRoughnessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_CLEARCOAT_ROUGHNESS) }
+pub fn Material.setClearcoatRoughnessNode(material: Material, clearcoatRoughnessNode: Option<tsl.Node>) { setNode(material, N_CLEARCOAT_ROUGHNESS, clearcoatRoughnessNode) }
+pub fn Material.clearcoatNormalNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_CLEARCOAT_NORMAL) }
+pub fn Material.setClearcoatNormalNode(material: Material, clearcoatNormalNode: Option<tsl.Node>) { setNode(material, N_CLEARCOAT_NORMAL, clearcoatNormalNode) }
+pub fn Material.sheenNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SHEEN) }
+pub fn Material.setSheenNode(material: Material, sheenNode: Option<tsl.Node>) { setNode(material, N_SHEEN, sheenNode) }
+pub fn Material.sheenRoughnessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SHEEN_ROUGHNESS) }
+pub fn Material.setSheenRoughnessNode(material: Material, sheenRoughnessNode: Option<tsl.Node>) { setNode(material, N_SHEEN_ROUGHNESS, sheenRoughnessNode) }
+pub fn Material.iridescenceNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_IRIDESCENCE) }
+pub fn Material.setIridescenceNode(material: Material, iridescenceNode: Option<tsl.Node>) { setNode(material, N_IRIDESCENCE, iridescenceNode) }
+pub fn Material.iridescenceIORNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_IRIDESCENCE_IOR) }
+pub fn Material.setIridescenceIORNode(material: Material, iridescenceIORNode: Option<tsl.Node>) { setNode(material, N_IRIDESCENCE_IOR, iridescenceIORNode) }
+pub fn Material.iridescenceThicknessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_IRIDESCENCE_THICKNESS) }
+pub fn Material.setIridescenceThicknessNode(material: Material, iridescenceThicknessNode: Option<tsl.Node>) { setNode(material, N_IRIDESCENCE_THICKNESS, iridescenceThicknessNode) }
+pub fn Material.specularIntensityNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SPECULAR_INTENSITY) }
+pub fn Material.setSpecularIntensityNode(material: Material, specularIntensityNode: Option<tsl.Node>) { setNode(material, N_SPECULAR_INTENSITY, specularIntensityNode) }
+pub fn Material.specularColorNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SPECULAR_COLOR) }
+pub fn Material.setSpecularColorNode(material: Material, specularColorNode: Option<tsl.Node>) { setNode(material, N_SPECULAR_COLOR, specularColorNode) }
+pub fn Material.iorNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_IOR) }
+pub fn Material.setIorNode(material: Material, iorNode: Option<tsl.Node>) { setNode(material, N_IOR, iorNode) }
+pub fn Material.transmissionNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_TRANSMISSION) }
+pub fn Material.setTransmissionNode(material: Material, transmissionNode: Option<tsl.Node>) { if transmissionNode is .Some(_) { openGlass() }; setNode(material, N_TRANSMISSION, transmissionNode) }
+pub fn Material.thicknessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_THICKNESS) }
+pub fn Material.setThicknessNode(material: Material, thicknessNode: Option<tsl.Node>) { setNode(material, N_THICKNESS, thicknessNode) }
+pub fn Material.attenuationDistanceNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_ATTENUATION_DISTANCE) }
+pub fn Material.setAttenuationDistanceNode(material: Material, attenuationDistanceNode: Option<tsl.Node>) { setNode(material, N_ATTENUATION_DISTANCE, attenuationDistanceNode) }
+pub fn Material.attenuationColorNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_ATTENUATION_COLOR) }
+pub fn Material.setAttenuationColorNode(material: Material, attenuationColorNode: Option<tsl.Node>) { setNode(material, N_ATTENUATION_COLOR, attenuationColorNode) }
+pub fn Material.dispersionNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_DISPERSION) }
+pub fn Material.setDispersionNode(material: Material, dispersionNode: Option<tsl.Node>) { setNode(material, N_DISPERSION, dispersionNode) }
+pub fn Material.anisotropyNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_ANISOTROPY) }
+pub fn Material.setAnisotropyNode(material: Material, anisotropyNode: Option<tsl.Node>) { setNode(material, N_ANISOTROPY, anisotropyNode) }
+pub fn Material.diffuseRoughnessNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_DIFFUSE_ROUGHNESS) }
+pub fn Material.setDiffuseRoughnessNode(material: Material, diffuseRoughnessNode: Option<tsl.Node>) { setNode(material, N_DIFFUSE_ROUGHNESS, diffuseRoughnessNode) }
+pub fn Material.retroreflectivityNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_RETROREFLECTIVITY) }
+pub fn Material.setRetroreflectivityNode(material: Material, retroreflectivityNode: Option<tsl.Node>) { setNode(material, N_RETROREFLECTIVITY, retroreflectivityNode) }
+pub fn Material.thicknessColorNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_THICKNESS_COLOR) }
+pub fn Material.setThicknessColorNode(material: Material, thicknessColorNode: Option<tsl.Node>) { setNode(material, N_THICKNESS_COLOR, thicknessColorNode) }
+pub fn Material.thicknessDistortionNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_THICKNESS_DISTORTION) }
+pub fn Material.setThicknessDistortionNode(material: Material, thicknessDistortionNode: Option<tsl.Node>) { setNode(material, N_THICKNESS_DISTORTION, thicknessDistortionNode) }
+pub fn Material.thicknessAmbientNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_THICKNESS_AMBIENT) }
+pub fn Material.setThicknessAmbientNode(material: Material, thicknessAmbientNode: Option<tsl.Node>) { setNode(material, N_THICKNESS_AMBIENT, thicknessAmbientNode) }
+pub fn Material.thicknessAttenuationNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_THICKNESS_ATTENUATION) }
+pub fn Material.setThicknessAttenuationNode(material: Material, thicknessAttenuationNode: Option<tsl.Node>) { setNode(material, N_THICKNESS_ATTENUATION, thicknessAttenuationNode) }
+pub fn Material.thicknessPowerNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_THICKNESS_POWER) }
+pub fn Material.setThicknessPowerNode(material: Material, thicknessPowerNode: Option<tsl.Node>) { setNode(material, N_THICKNESS_POWER, thicknessPowerNode) }
+pub fn Material.thicknessScaleNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_THICKNESS_SCALE) }
+pub fn Material.setThicknessScaleNode(material: Material, thicknessScaleNode: Option<tsl.Node>) { setNode(material, N_THICKNESS_SCALE, thicknessScaleNode) }
+pub fn Material.offsetNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_OFFSET) }
+pub fn Material.setOffsetNode(material: Material, offsetNode: Option<tsl.Node>) { setNode(material, N_OFFSET, offsetNode) }
+// The density at a place in the volume, and the light that the matter there gives: functions of positionRay.
+pub fn Material.scatteringNode(material: Material) -> Option<tsl.FnNode> { tsl.heldBy(matNode(material, N_SCATTERING)) }
+pub fn Material.setScatteringNode(material: Material, scatteringNode: Option<tsl.FnNode>) { setNode(material, N_SCATTERING, if scatteringNode is .Some(f) { .Some(tsl.heldFn(f)) } else { .None }) }
+pub fn Material.scatteringEmissiveNode(material: Material) -> Option<tsl.FnNode> { tsl.heldBy(matNode(material, N_SCATTERING_EMISSIVE)) }
+pub fn Material.setScatteringEmissiveNode(material: Material, scatteringEmissiveNode: Option<tsl.FnNode>) { setNode(material, N_SCATTERING_EMISSIVE, if scatteringEmissiveNode is .Some(f) { .Some(tsl.heldFn(f)) } else { .None }) }
+pub fn Material.scatteringAnisotropyNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SCATTERING_ANISOTROPY) }
+pub fn Material.setScatteringAnisotropyNode(material: Material, scatteringAnisotropyNode: Option<tsl.Node>) { setNode(material, N_SCATTERING_ANISOTROPY, scatteringAnisotropyNode) }
+pub fn Material.rotationNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_ROTATION) }
+pub fn Material.setRotationNode(material: Material, rotationNode: Option<tsl.Node>) { setNode(material, N_ROTATION, rotationNode) }
+pub fn Material.scaleNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SCALE) }
+pub fn Material.setScaleNode(material: Material, scaleNode: Option<tsl.Node>) { setNode(material, N_SCALE, scaleNode) }
+pub fn Material.sizeNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_SIZE) }
+pub fn Material.setSizeNode(material: Material, sizeNode: Option<tsl.Node>) { setNode(material, N_SIZE, sizeNode) }
+pub fn Material.dashScaleNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_DASH_SCALE) }
+pub fn Material.setDashScaleNode(material: Material, dashScaleNode: Option<tsl.Node>) { setNode(material, N_DASH_SCALE, dashScaleNode) }
+pub fn Material.dashSizeNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_DASH_SIZE) }
+pub fn Material.setDashSizeNode(material: Material, dashSizeNode: Option<tsl.Node>) { setNode(material, N_DASH_SIZE, dashSizeNode) }
+// A function of the shadow of a light, which returns the shadow that the material shows.
+pub fn Material.receivedShadowNode(material: Material) -> Option<tsl.FnNode> { tsl.heldBy(matNode(material, N_RECEIVED_SHADOW)) }
+pub fn Material.setReceivedShadowNode(material: Material, receivedShadowNode: Option<tsl.FnNode>) {
+    setNode(material, N_RECEIVED_SHADOW, if receivedShadowNode is .Some(f) { .Some(tsl.heldFn(f)) } else { .None })
+}
+pub fn Material.mrtNode(material: Material) -> Option<MRTNode> {
+    let id = tsl.standsFor(matNode(material, N_MRT))
+    if id == 0 { .None } else { .Some(MRTNode { at: id }) }
+}
+pub fn Material.setMrtNode(material: Material, mrtNode: Option<MRTNode>) { setNode(material, N_MRT, if mrtNode is .Some(m) { .Some(tsl.standIn(m.at)) } else { .None }) }
+pub fn Material.lightsNode(material: Material) -> Option<LightsNode> {
+    let id = tsl.standsFor(matNode(material, N_LIGHTS))
+    if id == 0 { .None } else { .Some(LightsNode { id, model: tsl.standsFor(matNode(material, N_LIGHTS_MODEL)) }) }
+}
+pub fn Material.setLightsNode(material: Material, lightsNode: Option<LightsNode>) {
+    setNode(material, N_LIGHTS, if lightsNode is .Some(l) { .Some(tsl.standIn(l.id)) } else { .None })
+    setNode(material, N_LIGHTS_MODEL, if lightsNode is .Some(l) && l.model != 0 { .Some(tsl.standIn(l.model)) } else { .None })
+}
+// r188: `material.setupLightingModel = () => model`. The function runs once, when it is set.
+pub fn Material.setSetupLightingModel(material: Material, setupLightingModel: () -> LightingModel) { setNode(material, N_LIGHTING_MODEL, .Some(tsl.standIn(setupLightingModel().id))) }
+pub fn Material.setupLightingModel(material: Material) -> Option<LightingModel> {
+    let id = tsl.standsFor(matNode(material, N_LIGHTING_MODEL))
+    if id == 0 { .None } else { .Some(LightingModel { id }) }
+}
+// The model that lights a material in place of its own, or 0.
+fn modelIn(nodes: Vec<tsl.Node>) -> LightingModel {
+    let at = nodes.len()
+    let first = if at > N_LIGHTS_MODEL.to_u64() { tsl.standsFor(nodes[N_LIGHTS_MODEL.to_u64()]) } else { 0 }
+    LightingModel { id: if first != 0 || at <= N_LIGHTING_MODEL.to_u64() { first } else { tsl.standsFor(nodes[N_LIGHTING_MODEL.to_u64()]) } }
+}
+pub fn Material.contextNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_CONTEXT) }
+pub fn Material.setContextNode(material: Material, contextNode: Option<tsl.Node>) { setNode(material, N_CONTEXT, contextNode) }
+pub fn Material.gapSizeNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_GAP_SIZE) }
+pub fn Material.setGapSizeNode(material: Material, gapSizeNode: Option<tsl.Node>) { setNode(material, N_GAP_SIZE, gapSizeNode) }
+// r188: the old name of colorNode.
+pub fn Material.lineColorNode(material: Material) -> Option<tsl.Node> { nodeOf(material, N_COLOR) }
+pub fn Material.setLineColorNode(material: Material, lineColorNode: Option<tsl.Node>) { setNode(material, N_COLOR, lineColorNode) }
+
+// The nodes of setValues(). As in r188, only a node material has these properties.
+fn setNodeValues(material: Material, values: MaterialParameters) {
+    if values.lights is .Some(lights) { material.setLights(lights) }
+    if values.colorNode is .Some(node) { material.setColorNode(node) }
+    if values.opacityNode is .Some(node) { material.setOpacityNode(node) }
+    if values.alphaTestNode is .Some(node) { material.setAlphaTestNode(node) }
+    if values.maskNode is .Some(node) { material.setMaskNode(node) }
+    if values.normalNode is .Some(node) { material.setNormalNode(node) }
+    if values.positionNode is .Some(node) { material.setPositionNode(node) }
+    if values.vertexNode is .Some(node) { material.setVertexNode(node) }
+    if values.fragmentNode is .Some(node) { material.setFragmentNode(node) }
+    if values.outputNode is .Some(node) { material.setOutputNode(node) }
+    if values.aoNode is .Some(node) { material.setAoNode(node) }
+    if values.lightMapNode is .Some(node) { material.setLightMapNode(node) }
+    if values.depthNode is .Some(node) { material.setDepthNode(node) }
+    if values.backdropNode is .Some(node) { material.setBackdropNode(node) }
+    if values.backdropAlphaNode is .Some(node) { material.setBackdropAlphaNode(node) }
+    if values.envNode is .Some(node) { material.setEnvNode(node) }
+    if values.contextNode is .Some(node) { material.setContextNode(node) }
+    if values.receivedShadowNode is .Some(node) { material.setReceivedShadowNode(node) }
+    if values.mrtNode is .Some(node) { material.setMrtNode(node) }
+    if values.lightsNode is .Some(node) { material.setLightsNode(node) }
+    if values.geometryNode is .Some(node) { material.setGeometryNode(node) }
+    if values.castShadowNode is .Some(node) { material.setCastShadowNode(node) }
+    if values.castShadowPositionNode is .Some(node) { material.setCastShadowPositionNode(node) }
+    if values.maskShadowNode is .Some(node) { material.setMaskShadowNode(node) }
+    if values.receivedShadowPositionNode is .Some(node) { material.setReceivedShadowPositionNode(node) }
+    if values.emissiveNode is .Some(node) { material.setEmissiveNode(node) }
+    if values.metalnessNode is .Some(node) { material.setMetalnessNode(node) }
+    if values.roughnessNode is .Some(node) { material.setRoughnessNode(node) }
+    if values.shininessNode is .Some(node) { material.setShininessNode(node) }
+    if values.specularNode is .Some(node) { material.setSpecularNode(node) }
+    if values.clearcoatNode is .Some(node) { material.setClearcoatNode(node) }
+    if values.clearcoatRoughnessNode is .Some(node) { material.setClearcoatRoughnessNode(node) }
+    if values.clearcoatNormalNode is .Some(node) { material.setClearcoatNormalNode(node) }
+    if values.sheenNode is .Some(node) { material.setSheenNode(node) }
+    if values.sheenRoughnessNode is .Some(node) { material.setSheenRoughnessNode(node) }
+    if values.iridescenceNode is .Some(node) { material.setIridescenceNode(node) }
+    if values.iridescenceIORNode is .Some(node) { material.setIridescenceIORNode(node) }
+    if values.iridescenceThicknessNode is .Some(node) { material.setIridescenceThicknessNode(node) }
+    if values.specularIntensityNode is .Some(node) { material.setSpecularIntensityNode(node) }
+    if values.specularColorNode is .Some(node) { material.setSpecularColorNode(node) }
+    if values.iorNode is .Some(node) { material.setIorNode(node) }
+    if values.transmissionNode is .Some(node) { material.setTransmissionNode(node) }
+    if values.thicknessNode is .Some(node) { material.setThicknessNode(node) }
+    if values.attenuationDistanceNode is .Some(node) { material.setAttenuationDistanceNode(node) }
+    if values.attenuationColorNode is .Some(node) { material.setAttenuationColorNode(node) }
+    if values.dispersionNode is .Some(node) { material.setDispersionNode(node) }
+    if values.anisotropyNode is .Some(node) { material.setAnisotropyNode(node) }
+    if values.diffuseRoughnessNode is .Some(node) { material.setDiffuseRoughnessNode(node) }
+    if values.retroreflectivityNode is .Some(node) { material.setRetroreflectivityNode(node) }
+    if values.thicknessColorNode is .Some(node) { material.setThicknessColorNode(node) }
+    if values.thicknessDistortionNode is .Some(node) { material.setThicknessDistortionNode(node) }
+    if values.thicknessAmbientNode is .Some(node) { material.setThicknessAmbientNode(node) }
+    if values.thicknessAttenuationNode is .Some(node) { material.setThicknessAttenuationNode(node) }
+    if values.thicknessPowerNode is .Some(node) { material.setThicknessPowerNode(node) }
+    if values.thicknessScaleNode is .Some(node) { material.setThicknessScaleNode(node) }
+    if values.offsetNode is .Some(node) { material.setOffsetNode(node) }
+    if values.scatteringNode is .Some(node) { material.setScatteringNode(node) }
+    if values.scatteringEmissiveNode is .Some(node) { material.setScatteringEmissiveNode(node) }
+    if values.scatteringAnisotropyNode is .Some(node) { material.setScatteringAnisotropyNode(node) }
+    if values.rotationNode is .Some(node) { material.setRotationNode(node) }
+    if values.scaleNode is .Some(node) { material.setScaleNode(node) }
+    if values.sizeNode is .Some(node) { material.setSizeNode(node) }
+    if values.dashScaleNode is .Some(node) { material.setDashScaleNode(node) }
+    if values.dashSizeNode is .Some(node) { material.setDashSizeNode(node) }
+    if values.gapSizeNode is .Some(node) { material.setGapSizeNode(node) }
+    if values.lineColorNode is .Some(node) { material.setLineColorNode(node) }
+}

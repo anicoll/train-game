@@ -1,0 +1,43 @@
+// Port of three r188 LineCurve and LineCurve3. See LICENSE-three.
+namespace three
+
+pub struct LineCurve { v1: Vector3, v2: Vector3, isLineCurve: bool }
+
+pub fn LineCurve.new(v1: Vector2 = Vector2 {}, v2: Vector2 = Vector2 {}) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "LineCurve"
+        d.kind = CURVE_KIND_LINE
+        d.v1 = Vector3.new(v1.x, v1.y, 0.0)
+        d.v2 = Vector3.new(v2.x, v2.y, 0.0)
+        d.isLineCurve = true
+    }}
+    c
+}
+
+pub struct LineCurve3 { v1: Vector3, v2: Vector3, isLineCurve3: bool }
+
+pub fn LineCurve3.new(v1: Vector3 = Vector3 {}, v2: Vector3 = Vector3 {}) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "LineCurve3"
+        d.kind = CURVE_KIND_LINE3
+        d.v1 = v1
+        d.v2 = v2
+        d.isLineCurve3 = true
+    }}
+    c
+}
+
+priv fn linePoint(d: view CurveData, t: f64, mut target: Vector3) -> Vector3 {
+    let threeD = d.kind == CURVE_KIND_LINE3
+    if t == 1.0 {
+        if threeD { target.set(d.v2.x, d.v2.y, d.v2.z) } else { target.set(d.v2.x, d.v2.y, 0.0) }
+    } else {
+        let x = (d.v2.x - d.v1.x) * t + d.v1.x
+        let y = (d.v2.y - d.v1.y) * t + d.v1.y
+        let z = if threeD { (d.v2.z - d.v1.z) * t + d.v1.z } else { 0.0 }
+        target.set(x, y, z)
+    }
+    target
+}

@@ -1,0 +1,60 @@
+// loadAsync of the loaders that read one file. r188 gives a Promise. Blood gives a request, and the app calls take() in
+// animate(), because a stored function of Blood cannot use the variables around it.
+namespace three
+
+priv struct FileAnswer { request: u64 = 0, bytes: Option<Vec<u8>> = .None, error: str = "" }
+
+@derive(Copy) pub struct LoaderRequest<T> { priv id: u64, priv loader: Loader, priv parse: fn(Loader, move Vec<u8>) -> T }
+
+// The result, one time. .None before the file arrives, after an error, and after the app took it.
+pub fn LoaderRequest.take<T>(request: LoaderRequest<T>) -> Option<T> {
+    let found: Option<Vec<u8>> = gltfStore().edit { s =>
+        for i: u64 in 0..s.files.len() {
+            if s.files[i].request == request.id && s.files[i].bytes is .Some(_) {
+                let answer = s.files.try_remove(i) ?? return .None
+                return answer.bytes
+            }
+        }
+        .None
+    }
+    let bytes = found ?? return .None
+    let parse = request.parse
+    .Some(parse(request.loader, move bytes))
+}
+// The reason of a failed load, or an empty text.
+pub fn LoaderRequest.error<T>(request: LoaderRequest<T>) -> str {
+    gltfStore().edit { s =>
+        for answer in s.files { if answer.request == request.id { return answer.error.clone() } }
+        ""
+    }
+}
+
+priv fn openFile<T>(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()>, parse: fn(Loader, move Vec<u8>) -> T) -> LoaderRequest<T> {
+    let id = gltfStore().edit { s => { s.requests += 1; s.requests } }
+    requestFile(l, url, LoadRequest { request: id, onProgress })
+    LoaderRequest { id, loader: l, parse }
+}
+priv fn answerFile(id: u64, bytes: Vec<u8>) { gltfStore().edit { s => s.files.push(FileAnswer { request: id, bytes: .Some(bytes.clone()) }) } }
+priv fn failFile(id: u64, error: str) { gltfStore().edit { s => s.files.push(FileAnswer { request: id, error: error.clone() }) } }
+
+priv fn jsonFile(bytes: Vec<u8>) -> std.json.Value { try { std.json.Value.parse(std.text.from_utf8_lossy(bytes))? } catch { _ => std.json.Value.Null } }
+priv fn fileBytes(l: Loader, move bytes: Vec<u8>) -> Vec<u8> { let _ = l; bytes }
+priv fn fontFile(l: Loader, move bytes: Vec<u8>) -> Font { FontLoader.parse(l, jsonFile(bytes)) }
+priv fn objFile(l: Loader, move bytes: Vec<u8>) -> Object3D { OBJLoader.parse(l, std.text.from_utf8_lossy(bytes)) }
+priv fn objectFile(l: Loader, move bytes: Vec<u8>) -> Object3D { ObjectLoader.parse(l, jsonFile(bytes)) }
+priv fn plyFile(l: Loader, move bytes: Vec<u8>) -> BufferGeometry { PLYLoader.parse(l, move bytes) }
+priv fn geometryFile(l: Loader, move bytes: Vec<u8>) -> BufferGeometry { BufferGeometryLoader.parse(l, jsonFile(bytes)) }
+
+pub fn FileLoader.loadAsync(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()> = .None) -> LoaderRequest<Vec<u8>> { openFile(l, url, onProgress, fileBytes) }
+pub fn FontLoader.loadAsync(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()> = .None) -> LoaderRequest<Font> { openFile(l, url, onProgress, fontFile) }
+pub fn OBJLoader.loadAsync(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()> = .None) -> LoaderRequest<Object3D> { openFile(l, url, onProgress, objFile) }
+pub fn PLYLoader.loadAsync(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()> = .None) -> LoaderRequest<BufferGeometry> { openFile(l, url, onProgress, plyFile) }
+pub fn BufferGeometryLoader.loadAsync(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()> = .None) -> LoaderRequest<BufferGeometry> { openFile(l, url, onProgress, geometryFile) }
+// The pictures of the object come from the folder of the file, as in r188.
+pub fn ObjectLoader.loadAsync(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()> = .None) -> LoaderRequest<Object3D> {
+    if l.resourcePath().len == 0 { let _ = l.setResourcePath(if l.path().len == 0 { LoaderUtils.extractUrlBase(url).clone() } else { l.path() }) }
+    openFile(l, url, onProgress, objectFile)
+}
+// A file that decode() refuses gives an empty texture, as image files do.
+priv fn ktx2File(l: Loader, move bytes: Vec<u8>) -> Texture { match try l.decode(bytes.view_of()) { .Ok(texture) => texture, .Err(_) => Texture {} } }
+pub fn KTX2Loader.loadAsync(l: Loader, url: str, onProgress: Option<fn(str, u64, u64) -> ()> = .None) -> LoaderRequest<Texture> { openFile(l, url, onProgress, ktx2File) }

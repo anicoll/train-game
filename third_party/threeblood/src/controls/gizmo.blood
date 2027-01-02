@@ -1,0 +1,904 @@
+// Port of the r188 TransformControlsGizmo and TransformControlsPlane classes and the helper
+// update of TransformControlsRoot (examples/jsm/controls/TransformControls.js). See LICENSE-three.
+// PRD-017 part b.
+namespace three
+
+// ---------- node links ----------
+// A TransformControls node (root, gizmo or plane) is a HELPER node with its record in extra.helper.
+// H_TC of that record holds the controls cell (root) or the address of its data cell (gizmo, plane).
+priv fn tcRecord(o: Object3D) -> u64 { hdata(o) }
+priv fn tcDataAt(o: Object3D) -> u64 { get64(tcRecord(o) + H_TC) }
+
+// ---------- gizmo data ----------
+priv const TC_HANDLE_MAX: u64 = 72
+priv const TC_MAT_COUNT: u64 = 12
+priv const M_INVISIBLE: u64 = 0
+priv const M_HELPER: u64 = 1
+priv const M_RED: u64 = 2
+priv const M_GREEN: u64 = 3
+priv const M_BLUE: u64 = 4
+priv const M_RED_T: u64 = 5
+priv const M_GREEN_T: u64 = 6
+priv const M_BLUE_T: u64 = 7
+priv const M_WHITE_T: u64 = 8
+priv const M_YELLOW_T: u64 = 9
+priv const M_YELLOW: u64 = 10
+priv const M_GRAY: u64 = 11
+
+// Handle names, so the update never reads or copies a Text of an Object3D name.
+priv const N_NONE: u8 = 0
+priv const N_X: u8 = 1
+priv const N_Y: u8 = 2
+priv const N_Z: u8 = 3
+priv const N_XY: u8 = 4
+priv const N_YZ: u8 = 5
+priv const N_XZ: u8 = 6
+priv const N_XYZ: u8 = 7
+priv const N_E: u8 = 8
+priv const N_XYZE: u8 = 9
+priv const N_START: u8 = 10
+priv const N_END: u8 = 11
+priv const N_DELTA: u8 = 12
+priv const N_AXIS: u8 = 13
+
+@derive(Copy) priv struct TcHandle { node: Object3D, mat: u8, name: u8, helper: bool }
+
+priv struct GizmoData {
+    controls: u64
+    groups: [Object3D; 9]
+    handles: [TcHandle; 72]
+    starts: [u32; 9]
+    counts: [u32; 9]
+    materials: [Material; 12]
+    colorCache: [Color; 12]
+    opacityCache: [f64; 12]
+    hasColor: u32
+}
+
+// The maps of the three groups, as r188's this.gizmo, this.picker and this.helper objects.
+pub struct TransformControlsGizmoMaps { pub translate: Object3D, pub rotate: Object3D, pub scale: Object3D }
+
+priv fn tcNameText(name: u8) -> str {
+    if name == N_X { return "X" }
+    if name == N_Y { return "Y" }
+    if name == N_Z { return "Z" }
+    if name == N_XY { return "XY" }
+    if name == N_YZ { return "YZ" }
+    if name == N_XZ { return "XZ" }
+    if name == N_XYZ { return "XYZ" }
+    if name == N_E { return "E" }
+    if name == N_XYZE { return "XYZE" }
+    if name == N_START { return "START" }
+    if name == N_END { return "END" }
+    if name == N_DELTA { return "DELTA" }
+    if name == N_AXIS { return "AXIS" }
+    ""
+}
+
+// ---------- materials and geometries ----------
+priv fn tcBasicMaterial() -> Material {
+    MeshBasicMaterial.new(.{ depthTest: .Some(false), depthWrite: .Some(false), fog: .Some(false), toneMapped: .Some(false), transparent: .Some(true) })
+}
+priv fn tcLineMaterial() -> Material {
+    LineBasicMaterial.new(.{ depthTest: .Some(false), depthWrite: .Some(false), fog: .Some(false), toneMapped: .Some(false), transparent: .Some(true) })
+}
+priv fn tcColorHex(material: Material, hex: u32) { material.color().setHex(hex) }
+
+priv fn tcCircleGeometry(radius: f64, arc: f64) -> BufferGeometry {
+    let g = TorusGeometry.new(radius, 0.0075, 3.0, 64.0, arc * std.f64.PI * 2.0)
+    let _ = g.rotateY(std.f64.PI / 2.0)
+    let _ = g.rotateX(std.f64.PI / 2.0)
+    g
+}
+priv fn tcTwoPointGeometry(x: f64, y: f64, z: f64) -> BufferGeometry {
+    let g = BufferGeometry.new()
+    let values: Vec<f32> = Vec.new()
+    values.push(0.0f32); values.push(0.0f32); values.push(0.0f32)
+    values.push(x.to_f32()); values.push(y.to_f32()); values.push(z.to_f32())
+    let _ = g.setAttribute("position", Float32BufferAttribute.new(move values, 3.0, false))
+    g
+}
+
+priv fn tcAddHandle(mut metas: Vec<TcHandle>, group: Object3D, isLine: bool, geometry: BufferGeometry, material: Material, matIndex: u8, helper: bool, name: u8, px: f64, py: f64, pz: f64, rx: f64, ry: f64, rz: f64, sx: f64, sy: f64, sz: f64) {
+    let q = Quaternion.new()
+    let _ = q.setFromEuler(Euler.new(rx, ry, rz))
+    let m = Matrix4.new()
+    let _ = m.compose(Vector3.new(px, py, pz), q, Vector3.new(sx, sy, sz))
+    let geo = geometry.duplicate()
+    let _ = geo.applyMatrix4(m)
+    let node = if isLine { Line.new(geo, .Some(material)) } else { Mesh.new(geo, .Some(material)) }
+    node.setName(tcNameText(name))
+    node.setRenderOrder(std.f64.INFINITY)
+    group.add(node)
+    metas.push(TcHandle { node: node, mat: matIndex, name: name, helper: helper })
+}
+
+priv fn tcAddSimple(mut metas: Vec<TcHandle>, group: Object3D, isLine: bool, geometry: BufferGeometry, material: Material, matIndex: u8, helper: bool, name: u8) {
+    tcAddHandle(mut metas, group, isLine, geometry, material, matIndex, helper, name, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+}
+priv fn tcAddRot(mut metas: Vec<TcHandle>, group: Object3D, isLine: bool, geometry: BufferGeometry, material: Material, matIndex: u8, helper: bool, name: u8, px: f64, py: f64, pz: f64, rx: f64, ry: f64, rz: f64) {
+    tcAddHandle(mut metas, group, isLine, geometry, material, matIndex, helper, name, px, py, pz, rx, ry, rz, 1.0, 1.0, 1.0)
+}
+priv fn tcAddPos(mut metas: Vec<TcHandle>, group: Object3D, isLine: bool, geometry: BufferGeometry, material: Material, matIndex: u8, helper: bool, name: u8, px: f64, py: f64, pz: f64) {
+    tcAddHandle(mut metas, group, isLine, geometry, material, matIndex, helper, name, px, py, pz, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+}
+
+// The helper line handles: a line from -1e3 along its axis, scaled to 1e6.
+priv fn tcAddHelperLine(mut metas: Vec<TcHandle>, group: Object3D, lineGeo: BufferGeometry, material: Material, name: u8, px: f64, py: f64, pz: f64, rx: f64, ry: f64, rz: f64, helper: bool) {
+    tcAddHandle(mut metas, group, true, lineGeo, material, M_HELPER.to_u8(), helper, name, px, py, pz, rx, ry, rz, 1e6, 1.0, 1.0)
+}
+
+// ---------- the nine gizmo groups, in r188 setupGizmo order ----------
+// setupGizmo adds the handles of each name in reverse array order.
+priv fn tcBuildGizmoTranslate(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData) {
+    let pi = std.f64.PI
+    let arrow = CylinderGeometry.new(0.0, 0.04, 0.1, 12.0)
+    let _ = arrow.translate(0.0, 0.05, 0.0)
+    let line2 = CylinderGeometry.new(0.0075, 0.0075, 0.5, 3.0)
+    let _ = line2.translate(0.0, 0.25, 0.0)
+    // X: [arrow 0.5, arrow -0.5, line2] reversed
+    tcAddRot(mut metas, group, false, line2, d.materials[M_RED], M_RED.to_u8(), false, N_X, 0.0, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    tcAddRot(mut metas, group, false, arrow, d.materials[M_RED], M_RED.to_u8(), false, N_X, -0.5, 0.0, 0.0, 0.0, 0.0, pi / 2.0)
+    tcAddRot(mut metas, group, false, arrow, d.materials[M_RED], M_RED.to_u8(), false, N_X, 0.5, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    // Y: [arrow 0.5, arrow -0.5, line2] reversed
+    tcAddSimple(mut metas, group, false, line2, d.materials[M_GREEN], M_GREEN.to_u8(), false, N_Y)
+    tcAddRot(mut metas, group, false, arrow, d.materials[M_GREEN], M_GREEN.to_u8(), false, N_Y, 0.0, -0.5, 0.0, pi, 0.0, 0.0)
+    tcAddPos(mut metas, group, false, arrow, d.materials[M_GREEN], M_GREEN.to_u8(), false, N_Y, 0.0, 0.5, 0.0)
+    // Z: [arrow 0.5, arrow -0.5, line2] reversed
+    tcAddRot(mut metas, group, false, line2, d.materials[M_BLUE], M_BLUE.to_u8(), false, N_Z, 0.0, 0.0, 0.0, pi / 2.0, 0.0, 0.0)
+    tcAddRot(mut metas, group, false, arrow, d.materials[M_BLUE], M_BLUE.to_u8(), false, N_Z, 0.0, 0.0, -0.5, -pi / 2.0, 0.0, 0.0)
+    tcAddRot(mut metas, group, false, arrow, d.materials[M_BLUE], M_BLUE.to_u8(), false, N_Z, 0.0, 0.0, 0.5, pi / 2.0, 0.0, 0.0)
+    tcAddSimple(mut metas, group, false, OctahedronGeometry.new(0.1, 0.0), d.materials[M_WHITE_T], M_WHITE_T.to_u8(), false, N_XYZ)
+    tcAddPos(mut metas, group, false, BoxGeometry.new(0.15, 0.15, 0.01), d.materials[M_BLUE_T], M_BLUE_T.to_u8(), false, N_XY, 0.15, 0.15, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.15, 0.15, 0.01), d.materials[M_RED_T], M_RED_T.to_u8(), false, N_YZ, 0.0, 0.15, 0.15, 0.0, pi / 2.0, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.15, 0.15, 0.01), d.materials[M_GREEN_T], M_GREEN_T.to_u8(), false, N_XZ, 0.15, 0.0, 0.15, -pi / 2.0, 0.0, 0.0)
+}
+
+priv fn tcBuildGizmoRotate(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData) {
+    let pi = std.f64.PI
+    tcAddRot(mut metas, group, false, tcCircleGeometry(0.5, 1.0), d.materials[M_GRAY], M_GRAY.to_u8(), false, N_XYZE, 0.0, 0.0, 0.0, 0.0, pi / 2.0, 0.0)
+    tcAddSimple(mut metas, group, false, tcCircleGeometry(0.5, 0.5), d.materials[M_RED], M_RED.to_u8(), false, N_X)
+    tcAddRot(mut metas, group, false, tcCircleGeometry(0.5, 0.5), d.materials[M_GREEN], M_GREEN.to_u8(), false, N_Y, 0.0, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    tcAddRot(mut metas, group, false, tcCircleGeometry(0.5, 0.5), d.materials[M_BLUE], M_BLUE.to_u8(), false, N_Z, 0.0, 0.0, 0.0, 0.0, pi / 2.0, 0.0)
+    tcAddRot(mut metas, group, false, tcCircleGeometry(0.75, 1.0), d.materials[M_YELLOW_T], M_YELLOW_T.to_u8(), false, N_E, 0.0, 0.0, 0.0, 0.0, pi / 2.0, 0.0)
+}
+
+priv fn tcBuildGizmoScale(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData) {
+    let pi = std.f64.PI
+    let handle = BoxGeometry.new(0.08, 0.08, 0.08)
+    let _ = handle.translate(0.0, 0.04, 0.0)
+    let line2 = CylinderGeometry.new(0.0075, 0.0075, 0.5, 3.0)
+    let _ = line2.translate(0.0, 0.25, 0.0)
+    // X reversed: [-0.5, line2, 0.5]
+    tcAddRot(mut metas, group, false, handle, d.materials[M_RED], M_RED.to_u8(), false, N_X, -0.5, 0.0, 0.0, 0.0, 0.0, pi / 2.0)
+    tcAddRot(mut metas, group, false, line2, d.materials[M_RED], M_RED.to_u8(), false, N_X, 0.0, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    tcAddRot(mut metas, group, false, handle, d.materials[M_RED], M_RED.to_u8(), false, N_X, 0.5, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    // Y reversed: [(0,-0.5,0) rot z PI, line2, (0,0.5,0)]
+    tcAddRot(mut metas, group, false, handle, d.materials[M_GREEN], M_GREEN.to_u8(), false, N_Y, 0.0, -0.5, 0.0, 0.0, 0.0, pi)
+    tcAddSimple(mut metas, group, false, line2, d.materials[M_GREEN], M_GREEN.to_u8(), false, N_Y)
+    tcAddPos(mut metas, group, false, handle, d.materials[M_GREEN], M_GREEN.to_u8(), false, N_Y, 0.0, 0.5, 0.0)
+    // Z reversed: [(0,0,-0.5), line2, (0,0,0.5)]
+    tcAddRot(mut metas, group, false, handle, d.materials[M_BLUE], M_BLUE.to_u8(), false, N_Z, 0.0, 0.0, -0.5, -pi / 2.0, 0.0, 0.0)
+    tcAddRot(mut metas, group, false, line2, d.materials[M_BLUE], M_BLUE.to_u8(), false, N_Z, 0.0, 0.0, 0.0, pi / 2.0, 0.0, 0.0)
+    tcAddRot(mut metas, group, false, handle, d.materials[M_BLUE], M_BLUE.to_u8(), false, N_Z, 0.0, 0.0, 0.5, pi / 2.0, 0.0, 0.0)
+    tcAddPos(mut metas, group, false, BoxGeometry.new(0.15, 0.15, 0.01), d.materials[M_BLUE_T], M_BLUE_T.to_u8(), false, N_XY, 0.15, 0.15, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.15, 0.15, 0.01), d.materials[M_RED_T], M_RED_T.to_u8(), false, N_YZ, 0.0, 0.15, 0.15, 0.0, pi / 2.0, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.15, 0.15, 0.01), d.materials[M_GREEN_T], M_GREEN_T.to_u8(), false, N_XZ, 0.15, 0.0, 0.15, -pi / 2.0, 0.0, 0.0)
+    tcAddSimple(mut metas, group, false, BoxGeometry.new(0.1, 0.1, 0.1), d.materials[M_WHITE_T], M_WHITE_T.to_u8(), false, N_XYZ)
+}
+
+priv fn tcBuildPickerTranslate(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData) {
+    let pi = std.f64.PI
+    // X reversed: [-0.3, 0.3]
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_X, -0.3, 0.0, 0.0, 0.0, 0.0, pi / 2.0)
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_X, 0.3, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    // Y reversed: [(0,-0.3) rot z PI, (0,0.3)]
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Y, 0.0, -0.3, 0.0, 0.0, 0.0, pi)
+    tcAddPos(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Y, 0.0, 0.3, 0.0)
+    // Z reversed: [(0,0,-0.3), (0,0,0.3)]
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Z, 0.0, 0.0, -0.3, -pi / 2.0, 0.0, 0.0)
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Z, 0.0, 0.0, 0.3, pi / 2.0, 0.0, 0.0)
+    tcAddSimple(mut metas, group, false, OctahedronGeometry.new(0.2, 0.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_XYZ)
+    tcAddPos(mut metas, group, false, BoxGeometry.new(0.2, 0.2, 0.01), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_XY, 0.15, 0.15, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.2, 0.2, 0.01), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_YZ, 0.0, 0.15, 0.15, 0.0, pi / 2.0, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.2, 0.2, 0.01), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_XZ, 0.15, 0.0, 0.15, -pi / 2.0, 0.0, 0.0)
+}
+
+priv fn tcBuildPickerRotate(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData) {
+    let pi = std.f64.PI
+    tcAddSimple(mut metas, group, false, SphereGeometry.new(0.25, 10.0, 8.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_XYZE)
+    tcAddRot(mut metas, group, false, TorusGeometry.new(0.5, 0.1, 4.0, 24.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_X, 0.0, 0.0, 0.0, 0.0, -pi / 2.0, -pi / 2.0)
+    tcAddRot(mut metas, group, false, TorusGeometry.new(0.5, 0.1, 4.0, 24.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Y, 0.0, 0.0, 0.0, pi / 2.0, 0.0, 0.0)
+    tcAddRot(mut metas, group, false, TorusGeometry.new(0.5, 0.1, 4.0, 24.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Z, 0.0, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    tcAddSimple(mut metas, group, false, TorusGeometry.new(0.75, 0.1, 2.0, 24.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_E)
+}
+
+priv fn tcBuildPickerScale(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData) {
+    let pi = std.f64.PI
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_X, -0.3, 0.0, 0.0, 0.0, 0.0, pi / 2.0)
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_X, 0.3, 0.0, 0.0, 0.0, 0.0, -pi / 2.0)
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Y, 0.0, -0.3, 0.0, 0.0, 0.0, pi)
+    tcAddPos(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Y, 0.0, 0.3, 0.0)
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Z, 0.0, 0.0, -0.3, -pi / 2.0, 0.0, 0.0)
+    tcAddRot(mut metas, group, false, CylinderGeometry.new(0.2, 0.0, 0.6, 4.0), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_Z, 0.0, 0.0, 0.3, pi / 2.0, 0.0, 0.0)
+    tcAddPos(mut metas, group, false, BoxGeometry.new(0.2, 0.2, 0.01), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_XY, 0.15, 0.15, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.2, 0.2, 0.01), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_YZ, 0.0, 0.15, 0.15, 0.0, pi / 2.0, 0.0)
+    tcAddRot(mut metas, group, false, BoxGeometry.new(0.2, 0.2, 0.01), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_XZ, 0.15, 0.0, 0.15, -pi / 2.0, 0.0, 0.0)
+    tcAddPos(mut metas, group, false, BoxGeometry.new(0.2, 0.2, 0.2), d.materials[M_INVISIBLE], M_INVISIBLE.to_u8(), false, N_XYZ, 0.0, 0.0, 0.0)
+}
+
+priv fn tcBuildHelperTranslate(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData, lineGeo: BufferGeometry) {
+    let pi = std.f64.PI
+    let material = d.materials[M_HELPER]
+    tcAddSimple(mut metas, group, false, OctahedronGeometry.new(0.01, 2.0), material, M_HELPER.to_u8(), true, N_START)
+    tcAddSimple(mut metas, group, false, OctahedronGeometry.new(0.01, 2.0), material, M_HELPER.to_u8(), true, N_END)
+    tcAddSimple(mut metas, group, true, tcTwoPointGeometry(1.0, 1.0, 1.0), material, M_HELPER.to_u8(), true, N_DELTA)
+    tcAddHelperLine(mut metas, group, lineGeo, material, N_X, -1e3, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+    tcAddHelperLine(mut metas, group, lineGeo, material, N_Y, 0.0, -1e3, 0.0, 0.0, 0.0, pi / 2.0, true)
+    tcAddHelperLine(mut metas, group, lineGeo, material, N_Z, 0.0, 0.0, -1e3, 0.0, -pi / 2.0, 0.0, true)
+}
+
+priv fn tcBuildHelperRotate(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData, lineGeo: BufferGeometry) {
+    tcAddHelperLine(mut metas, group, lineGeo, d.materials[M_HELPER], N_AXIS, -1e3, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+}
+
+priv fn tcBuildHelperScale(mut metas: Vec<TcHandle>, group: Object3D, d: GizmoData, lineGeo: BufferGeometry) {
+    let pi = std.f64.PI
+    let material = d.materials[M_HELPER]
+    tcAddHelperLine(mut metas, group, lineGeo, material, N_X, -1e3, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+    tcAddHelperLine(mut metas, group, lineGeo, material, N_Y, 0.0, -1e3, 0.0, 0.0, 0.0, pi / 2.0, true)
+    tcAddHelperLine(mut metas, group, lineGeo, material, N_Z, 0.0, 0.0, -1e3, 0.0, -pi / 2.0, 0.0, true)
+}
+
+pub fn TransformControlsGizmo.new() -> Object3D {
+    let g = helperOpen(HK_TC_GIZMO)
+    g.setType("TransformControlsGizmo")
+    let dataAt = std.web.cells<GizmoData>(1)
+    put64(tcRecord(g) + H_TC, dataAt)
+
+    let blankMat = Material.none()
+    let blankHandle = TcHandle { node: Object3D {}, mat: 0u8, name: 0u8, helper: false }
+    let materials: [Material; 12] = [blankMat; 12]
+    let base = tcBasicMaterial()
+    materials[M_INVISIBLE] = tcBasicMaterial()
+    materials[M_INVISIBLE].setOpacity(0.15)
+    materials[M_HELPER] = tcLineMaterial()
+    materials[M_HELPER].setOpacity(0.5)
+    materials[M_RED] = base.duplicate()
+    tcColorHex(materials[M_RED], 0xff0000)
+    materials[M_GREEN] = base.duplicate()
+    tcColorHex(materials[M_GREEN], 0x00ff00)
+    materials[M_BLUE] = base.duplicate()
+    tcColorHex(materials[M_BLUE], 0x0000ff)
+    materials[M_RED_T] = base.duplicate()
+    tcColorHex(materials[M_RED_T], 0xff0000)
+    materials[M_RED_T].setOpacity(0.5)
+    materials[M_GREEN_T] = base.duplicate()
+    tcColorHex(materials[M_GREEN_T], 0x00ff00)
+    materials[M_GREEN_T].setOpacity(0.5)
+    materials[M_BLUE_T] = base.duplicate()
+    tcColorHex(materials[M_BLUE_T], 0x0000ff)
+    materials[M_BLUE_T].setOpacity(0.5)
+    materials[M_WHITE_T] = base.duplicate()
+    materials[M_WHITE_T].setOpacity(0.25)
+    materials[M_YELLOW_T] = base.duplicate()
+    tcColorHex(materials[M_YELLOW_T], 0xffff00)
+    materials[M_YELLOW_T].setOpacity(0.25)
+    materials[M_YELLOW] = base.duplicate()
+    tcColorHex(materials[M_YELLOW], 0xffff00)
+    materials[M_GRAY] = base.duplicate()
+    tcColorHex(materials[M_GRAY], 0x787878)
+
+    let groups: [Object3D; 9] = [Object3D {}; 9]
+    let i: u64 = 0
+    while i < 9 {
+        groups[i] = Object3D.new()
+        i += 1
+    }
+
+    let zeroColor = Color {}
+    let d = GizmoData {
+        controls: 0u64,
+        groups: groups,
+        handles: [blankHandle; 72],
+        starts: [0u32; 9],
+        counts: [0u32; 9],
+        materials: materials,
+        colorCache: [zeroColor; 12],
+        opacityCache: [0.0; 12],
+        hasColor: 0u32,
+    }
+    let data = d
+    // Geodesic templates shared by several handles, as r188 keeps one arrowGeometry and one lineGeometry2.
+    let lineGeo = tcTwoPointGeometry(1.0, 0.0, 0.0)
+    let metas: Vec<TcHandle> = Vec.with_capacity<TcHandle>(TC_HANDLE_MAX)
+
+    data.starts[0] = metas.len().to_u32()
+    tcBuildGizmoTranslate(mut metas, groups[0], data)
+    data.counts[0] = metas.len().to_u32() - data.starts[0]
+    data.starts[1] = metas.len().to_u32()
+    tcBuildGizmoRotate(mut metas, groups[1], data)
+    data.counts[1] = metas.len().to_u32() - data.starts[1]
+    data.starts[2] = metas.len().to_u32()
+    tcBuildGizmoScale(mut metas, groups[2], data)
+    data.counts[2] = metas.len().to_u32() - data.starts[2]
+    data.starts[3] = metas.len().to_u32()
+    tcBuildPickerTranslate(mut metas, groups[3], data)
+    data.counts[3] = metas.len().to_u32() - data.starts[3]
+    data.starts[4] = metas.len().to_u32()
+    tcBuildPickerRotate(mut metas, groups[4], data)
+    data.counts[4] = metas.len().to_u32() - data.starts[4]
+    data.starts[5] = metas.len().to_u32()
+    tcBuildPickerScale(mut metas, groups[5], data)
+    data.counts[5] = metas.len().to_u32() - data.starts[5]
+    data.starts[6] = metas.len().to_u32()
+    tcBuildHelperTranslate(mut metas, groups[6], data, lineGeo)
+    data.counts[6] = metas.len().to_u32() - data.starts[6]
+    data.starts[7] = metas.len().to_u32()
+    tcBuildHelperRotate(mut metas, groups[7], data, lineGeo)
+    data.counts[7] = metas.len().to_u32() - data.starts[7]
+    data.starts[8] = metas.len().to_u32()
+    tcBuildHelperScale(mut metas, groups[8], data, lineGeo)
+    data.counts[8] = metas.len().to_u32() - data.starts[8]
+
+    let n = metas.len()
+    assert n <= TC_HANDLE_MAX
+    for k: u64 in 0..n { data.handles[k] = metas[k] }
+
+    let j: u64 = 0
+    while j < 9 {
+        g.add(groups[j])
+        if j >= 3 && j <= 5 { groups[j].setVisible(false) }
+        j += 1
+    }
+    std.web.store<GizmoData>(dataAt, data)
+    g
+}
+
+// ---------- gizmo property accessors ----------
+priv fn tcGizmoData(g: Object3D) -> GizmoData { std.web.load<GizmoData>(tcDataAt(g)) }
+
+pub fn TransformControlsGizmo.isTransformControlsGizmo(g: Object3D) -> bool { hkind(g) == HK_TC_GIZMO }
+pub fn Object3D.isTransformControlsGizmo(g: Object3D) -> bool { TransformControlsGizmo.isTransformControlsGizmo(g) }
+pub fn TransformControlsGizmo.gizmo(g: Object3D) -> TransformControlsGizmoMaps {
+    let d = tcGizmoData(g)
+    TransformControlsGizmoMaps { translate: d.groups[0], rotate: d.groups[1], scale: d.groups[2] }
+}
+pub fn TransformControlsGizmo.picker(g: Object3D) -> TransformControlsGizmoMaps {
+    let d = tcGizmoData(g)
+    TransformControlsGizmoMaps { translate: d.groups[3], rotate: d.groups[4], scale: d.groups[5] }
+}
+pub fn TransformControlsGizmo.helper(g: Object3D) -> TransformControlsGizmoMaps {
+    let d = tcGizmoData(g)
+    TransformControlsGizmoMaps { translate: d.groups[6], rotate: d.groups[7], scale: d.groups[8] }
+}
+pub fn Object3D.gizmo(g: Object3D) -> TransformControlsGizmoMaps { TransformControlsGizmo.gizmo(g) }
+pub fn Object3D.picker(g: Object3D) -> TransformControlsGizmoMaps { TransformControlsGizmo.picker(g) }
+pub fn Object3D.helper(g: Object3D) -> TransformControlsGizmoMaps { TransformControlsGizmo.helper(g) }
+
+// Links the gizmo to its TransformControls cell and the plane to its own data cell.
+priv fn tcGizmoBind(g: Object3D, controlsAt: u64) {
+    let at = tcDataAt(g)
+    let d = std.web.load<GizmoData>(at)
+    d.controls = controlsAt
+    std.web.store<GizmoData>(at, d)
+}
+
+// ---------- setColors ----------
+priv fn tcRecolor(mut d: GizmoData, index: u64, input: ColorInput) {
+    let material = d.materials[index]
+    material.color().setInput(input)
+    if d.hasColor & (1u32 << index.to_u32()) != 0u32 { d.colorCache[index] = material.color().get() }
+}
+priv fn tcGizmoSetColors(g: Object3D, xAxis: ColorInput, yAxis: ColorInput, zAxis: ColorInput, active: ColorInput) {
+    let at = tcDataAt(g)
+    let d = std.web.load<GizmoData>(at)
+    tcRecolor(mut d, M_RED, xAxis)
+    tcRecolor(mut d, M_GREEN, yAxis)
+    tcRecolor(mut d, M_BLUE, zAxis)
+    tcRecolor(mut d, M_YELLOW, active)
+    tcRecolor(mut d, M_RED_T, xAxis)
+    tcRecolor(mut d, M_GREEN_T, yAxis)
+    tcRecolor(mut d, M_BLUE_T, zAxis)
+    tcRecolor(mut d, M_YELLOW_T, active)
+    std.web.store<GizmoData>(at, d)
+}
+
+// ---------- gizmo update (TransformControlsGizmo.updateMatrixWorld) ----------
+priv fn tcNameHasX(n: u8) -> bool { n == N_X || n == N_XY || n == N_XZ || n == N_XYZ || n == N_XYZE }
+priv fn tcNameHasY(n: u8) -> bool { n == N_Y || n == N_XY || n == N_YZ || n == N_XYZ || n == N_XYZE }
+priv fn tcNameHasZ(n: u8) -> bool { n == N_Z || n == N_YZ || n == N_XZ || n == N_XYZ || n == N_XYZE }
+priv fn tcNameHasE(n: u8) -> bool { n == N_E || n == N_XYZE }
+priv fn tcNameHasXY(n: u8) -> bool { n == N_XY || n == N_XYZ || n == N_XYZE }
+priv fn tcNameHasYZ(n: u8) -> bool { n == N_YZ || n == N_XYZ || n == N_XYZE }
+priv fn tcNameHasXZ(n: u8) -> bool { n == N_XZ }
+priv fn tcNameSingle(n: u8) -> bool { n == N_X || n == N_Y || n == N_Z || n == N_E }
+priv fn tcNameByte(n: u8) -> u8 {
+    if n == N_X { return 88u8 }
+    if n == N_Y { return 89u8 }
+    if n == N_Z { return 90u8 }
+    69u8
+}
+priv fn tcNameActive(n: u8, axis: Text32) -> bool {
+    if ctlTextEquals(axis, tcNameText(n)) { return true }
+    tcNameSingle(n) && ctlTextHas(axis, tcNameByte(n))
+}
+
+priv fn tcGizmoHide(mut handle: Object3D) {
+    handle.setVisible(false)
+    handle.scale().put(Vector3.new(1e-10, 1e-10, 1e-10))
+}
+
+// The shared world and camera vectors of r188's module scope, computed on the stack.
+priv fn tcGizmoProcessGroup(s: TransformState, mut d: GizmoData, groupIndex: u64, q: Quaternion, modeIndex: u64, axisEnabled: bool) {
+    let start = d.starts[groupIndex].to_u64()
+    let count = d.counts[groupIndex].to_u64()
+    let eye = s.eye
+    let i: u64 = 0
+    while i < count {
+        let meta = d.handles[start + i]
+        let handle = meta.node
+        let name = meta.name
+        handle.setVisible(true)
+        handle.quaternion().put(Quaternion {})
+        handle.position().put(s.worldPosition)
+        let factor: f64 = if s.camera.isOrthographicCamera() {
+            (s.camera.top() - s.camera.bottom()) / s.camera.zoom()
+        } else {
+            s.worldPosition.distanceTo(s.cameraPosition) * std.f64.min(1.9 * std.f64.tan(std.f64.PI * s.camera.fov() / 360.0) / s.camera.zoom(), 7.0)
+        }
+        let sc = factor * s.size / 4.0
+        handle.scale().put(Vector3.new(sc, sc, sc))
+        if meta.helper {
+            let visible = false
+            if name == N_AXIS {
+                visible = s.hasAxis
+                if s.hasAxis {
+                    if ctlTextEquals(s.axis, "X") {
+                        handle.quaternion().put(q)
+                        let align = Vector3.new(1.0, 0.0, 0.0)
+                        let _ = align.applyQuaternion(q)
+                        if std.f64.abs(align.dot(eye)) > 0.9 { visible = false }
+                    } else if ctlTextEquals(s.axis, "Y") {
+                        let tq = Quaternion.new()
+                        let _ = tq.setFromEuler(Euler.new(0.0, 0.0, std.f64.PI / 2.0))
+                        let hq = q
+                        let _ = hq.multiply(tq)
+                        handle.quaternion().put(hq)
+                        let align = Vector3.new(0.0, 1.0, 0.0)
+                        let _ = align.applyQuaternion(q)
+                        if std.f64.abs(align.dot(eye)) > 0.9 { visible = false }
+                    } else if ctlTextEquals(s.axis, "Z") {
+                        let tq = Quaternion.new()
+                        let _ = tq.setFromEuler(Euler.new(0.0, std.f64.PI / 2.0, 0.0))
+                        let hq = q
+                        let _ = hq.multiply(tq)
+                        handle.quaternion().put(hq)
+                        let align = Vector3.new(0.0, 0.0, 1.0)
+                        let _ = align.applyQuaternion(q)
+                        if std.f64.abs(align.dot(eye)) > 0.9 { visible = false }
+                    } else if ctlTextEquals(s.axis, "XYZE") {
+                        let tq = Quaternion.new()
+                        let _ = tq.setFromEuler(Euler.new(0.0, std.f64.PI / 2.0, 0.0))
+                        let look = Matrix4.new()
+                        let _ = look.lookAt(Vector3 {}, s.rotationAxis, Vector3.new(0.0, 1.0, 0.0))
+                        let hq = Quaternion.new()
+                        let _ = hq.setFromRotationMatrix(look)
+                        let _ = hq.multiply(tq)
+                        handle.quaternion().put(hq)
+                        visible = s.dragging
+                    } else if ctlTextEquals(s.axis, "E") {
+                        visible = false
+                    }
+                }
+            } else if name == N_START {
+                handle.position().put(s.worldPositionStart)
+                visible = s.dragging
+            } else if name == N_END {
+                handle.position().put(s.worldPosition)
+                visible = s.dragging
+            } else if name == N_DELTA {
+                handle.position().put(s.worldPositionStart)
+                handle.quaternion().put(s.worldQuaternionStart)
+                let tv = Vector3.new(1e-10, 1e-10, 1e-10)
+                let _ = tv.add(s.worldPositionStart)
+                let _ = tv.sub(s.worldPosition)
+                let _ = tv.multiplyScalar(-1.0)
+                let inv = s.worldQuaternionStart
+                let _ = inv.invert()
+                let _ = tv.applyQuaternion(inv)
+                handle.scale().put(tv)
+                visible = s.dragging
+            } else {
+                handle.quaternion().put(q)
+                if s.dragging { handle.position().put(s.worldPositionStart) } else { handle.position().put(s.worldPosition) }
+                if s.hasAxis { visible = ctlTextHas(s.axis, tcNameByte(name)) }
+            }
+            handle.setVisible(visible)
+        } else {
+            handle.quaternion().put(q)
+            if modeIndex == 0u64 || modeIndex == 2u64 {
+                if name == N_X {
+                    let align = Vector3.new(1.0, 0.0, 0.0)
+                    let _ = align.applyQuaternion(q)
+                    if std.f64.abs(align.dot(eye)) > 0.99 { tcGizmoHide(mut handle) }
+                } else if name == N_Y {
+                    let align = Vector3.new(0.0, 1.0, 0.0)
+                    let _ = align.applyQuaternion(q)
+                    if std.f64.abs(align.dot(eye)) > 0.99 { tcGizmoHide(mut handle) }
+                } else if name == N_Z {
+                    let align = Vector3.new(0.0, 0.0, 1.0)
+                    let _ = align.applyQuaternion(q)
+                    if std.f64.abs(align.dot(eye)) > 0.99 { tcGizmoHide(mut handle) }
+                } else if name == N_XY {
+                    let align = Vector3.new(0.0, 0.0, 1.0)
+                    let _ = align.applyQuaternion(q)
+                    if std.f64.abs(align.dot(eye)) < 0.2 { tcGizmoHide(mut handle) }
+                } else if name == N_YZ {
+                    let align = Vector3.new(1.0, 0.0, 0.0)
+                    let _ = align.applyQuaternion(q)
+                    if std.f64.abs(align.dot(eye)) < 0.2 { tcGizmoHide(mut handle) }
+                } else if name == N_XZ {
+                    let align = Vector3.new(0.0, 1.0, 0.0)
+                    let _ = align.applyQuaternion(q)
+                    if std.f64.abs(align.dot(eye)) < 0.2 { tcGizmoHide(mut handle) }
+                }
+            } else {
+                let inv = q
+                let _ = inv.invert()
+                let align = eye
+                let _ = align.applyQuaternion(inv)
+                if name == N_E || name == N_XYZE {
+                    let look = Matrix4.new()
+                    let _ = look.lookAt(eye, Vector3 {}, Vector3.new(0.0, 1.0, 0.0))
+                    let hq = Quaternion.new()
+                    let _ = hq.setFromRotationMatrix(look)
+                    handle.quaternion().put(hq)
+                }
+                if name == N_X {
+                    let tq = Quaternion.new()
+                    let _ = tq.setFromAxisAngle(Vector3.new(1.0, 0.0, 0.0), std.f64.atan2(-align.y, align.z))
+                    let hq = q
+                    let _ = hq.multiply(tq)
+                    handle.quaternion().put(hq)
+                } else if name == N_Y {
+                    let tq = Quaternion.new()
+                    let _ = tq.setFromAxisAngle(Vector3.new(0.0, 1.0, 0.0), std.f64.atan2(align.x, align.z))
+                    let hq = q
+                    let _ = hq.multiply(tq)
+                    handle.quaternion().put(hq)
+                } else if name == N_Z {
+                    let tq = Quaternion.new()
+                    let _ = tq.setFromAxisAngle(Vector3.new(0.0, 0.0, 1.0), std.f64.atan2(align.y, align.x))
+                    let hq = q
+                    let _ = hq.multiply(tq)
+                    handle.quaternion().put(hq)
+                }
+            }
+            let visible = handle.visible()
+            if tcNameHasX(name) && !s.showX { visible = false }
+            if tcNameHasY(name) && !s.showY { visible = false }
+            if tcNameHasZ(name) && !s.showZ { visible = false }
+            if tcNameHasE(name) && !(s.showX && s.showY && s.showZ) { visible = false }
+            if tcNameHasXY(name) && !s.showXY { visible = false }
+            if tcNameHasYZ(name) && !s.showYZ { visible = false }
+            if tcNameHasXZ(name) && !s.showXZ { visible = false }
+            if name == N_E && !s.showE { visible = false }
+            if name == N_XYZE && !s.showXYZE { visible = false }
+            handle.setVisible(visible)
+
+            // highlight selected axis
+            let index = meta.mat.to_u64()
+            let material = d.materials[index]
+            let bit = 1u32 << index.to_u32()
+            if d.hasColor & bit == 0u32 {
+                d.hasColor = d.hasColor | bit
+                d.colorCache[index] = material.color().get()
+                d.opacityCache[index] = material.opacity()
+            }
+            material.color().put(d.colorCache[index])
+            material.setOpacity(d.opacityCache[index])
+            if axisEnabled && s.hasAxis && tcNameActive(name, s.axis) {
+                material.color().put(d.materials[M_YELLOW].color().get())
+                material.setOpacity(1.0)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn tcGizmoUpdate(g: Object3D) {
+    let at = tcDataAt(g)
+    let d = std.web.load<GizmoData>(at)
+    if d.controls == 0u64 { return }
+    let s = tcGet(tcFrom(d.controls))
+    let modeIndex: u64 = if ctlTextEquals(s.mode, "rotate") { 1u64 } else if ctlTextEquals(s.mode, "scale") { 2u64 } else { 0u64 }
+    let space = if modeIndex == 2u64 { "local" } else if ctlTextEquals(s.space, "local") { "local" } else { "world" }
+    let q = if space == "local" { s.worldQuaternion } else { Quaternion {} }
+
+    let k: u64 = 0
+    while k < 3u64 {
+        d.groups[k].setVisible(k == modeIndex)
+        d.groups[6u64 + k].setVisible(k == modeIndex)
+        k += 1u64
+    }
+    tcGizmoProcessGroup(s, mut d, 3u64 + modeIndex, q, modeIndex, s.enabled)
+    tcGizmoProcessGroup(s, mut d, modeIndex, q, modeIndex, s.enabled)
+    tcGizmoProcessGroup(s, mut d, 6u64 + modeIndex, q, modeIndex, s.enabled)
+    std.web.store<GizmoData>(at, d)
+}
+
+priv fn tcGizmoPickerGroup(g: Object3D, modeIndex: u64) -> Object3D {
+    let d = tcGizmoData(g)
+    d.groups[3u64 + modeIndex]
+}
+
+// ---------- TransformControlsPlane ----------
+// A plane has its own mode, space, axis, eye, worldPosition and worldQuaternion, as r188 gives
+// them by assigning the TransformControls properties onto this object. A plane bound to a
+// controls reads them from that controls so the two agree before the next matrix pass.
+@derive(Copy) priv struct PlaneData {
+    controls: u64 = 0u64
+    mode: Text32 = Text32 {}
+    space: Text32 = Text32 {}
+    hasAxis: bool = false
+    axis: Text32 = Text32 {}
+    eye: Vector3 = Vector3 {}
+    worldPosition: Vector3 = Vector3 {}
+    worldQuaternion: Quaternion = Quaternion {}
+    cameraQuaternion: Quaternion = Quaternion {}
+}
+
+pub fn TransformControlsPlane.new() -> Object3D {
+    let geometry = PlaneGeometry.new(100000.0, 100000.0, 2.0, 2.0)
+    let material = MeshBasicMaterial.new(.{ visible: .Some(false), wireframe: .Some(true), side: .Some(DoubleSide), transparent: .Some(true), opacity: .Some(0.1), toneMapped: .Some(false) })
+    let p = Mesh.new(geometry, .Some(material))
+    p.setType("TransformControlsPlane")
+    let h = helperAttach(p, HK_TC_PLANE)
+    let dataAt = std.web.cells<PlaneData>(1)
+    std.web.store<PlaneData>(dataAt, PlaneData {})
+    put64(h + H_TC, dataAt)
+    p
+}
+
+priv fn tcPlaneData(p: Object3D) -> PlaneData { std.web.load<PlaneData>(tcDataAt(p)) }
+priv fn tcPlaneControls(p: Object3D) -> u64 { tcPlaneData(p).controls }
+priv fn tcPlaneBind(p: Object3D, controlsAt: u64) {
+    let d = tcPlaneData(p)
+    d.controls = controlsAt
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+
+pub fn TransformControlsPlane.isTransformControlsPlane(p: Object3D) -> bool { hkind(p) == HK_TC_PLANE }
+pub fn Object3D.isTransformControlsPlane(p: Object3D) -> bool { TransformControlsPlane.isTransformControlsPlane(p) }
+pub fn TransformControlsPlane.mode(p: Object3D) -> str {
+    let d = tcPlaneData(p)
+    if d.controls != 0u64 { return ctlTextStr(tcGet(tcFrom(d.controls)).mode) }
+    ctlTextStr(d.mode)
+}
+pub fn Object3D.mode(p: Object3D) -> str { TransformControlsPlane.mode(p) }
+pub fn TransformControlsPlane.setMode(p: Object3D, mode: str) {
+    let d = tcPlaneData(p)
+    d.mode = ctlText(mode)
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+pub fn Object3D.setMode(p: Object3D, mode: str) { TransformControlsPlane.setMode(p, mode) }
+pub fn TransformControlsPlane.space(p: Object3D) -> str {
+    let d = tcPlaneData(p)
+    if d.controls != 0u64 { return ctlTextStr(tcGet(tcFrom(d.controls)).space) }
+    ctlTextStr(d.space)
+}
+pub fn Object3D.space(p: Object3D) -> str { TransformControlsPlane.space(p) }
+pub fn TransformControlsPlane.setSpace(p: Object3D, space: str) {
+    let d = tcPlaneData(p)
+    d.space = ctlText(space)
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+pub fn Object3D.setSpace(p: Object3D, space: str) { TransformControlsPlane.setSpace(p, space) }
+pub fn TransformControlsPlane.axis(p: Object3D) -> Option<str> {
+    let d = tcPlaneData(p)
+    let has = if d.controls != 0u64 { tcGet(tcFrom(d.controls)).hasAxis } else { d.hasAxis }
+    if !has { return .None }
+    let text = if d.controls != 0u64 { tcGet(tcFrom(d.controls)).axis } else { d.axis }
+    .Some(ctlTextStr(text))
+}
+pub fn Object3D.axis(p: Object3D) -> Option<str> { TransformControlsPlane.axis(p) }
+pub fn TransformControlsPlane.setAxis(p: Object3D, value: Option<str>) {
+    let d = tcPlaneData(p)
+    if value is .Some(text) {
+        d.hasAxis = true
+        d.axis = ctlText(text)
+    } else {
+        d.hasAxis = false
+        d.axis = Text32 {}
+    }
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+pub fn Object3D.setAxis(p: Object3D, value: Option<str>) { TransformControlsPlane.setAxis(p, value) }
+pub fn TransformControlsPlane.eye(p: Object3D) -> Vector3 {
+    let d = tcPlaneData(p)
+    if d.controls != 0u64 { return tcGet(tcFrom(d.controls)).eye }
+    d.eye
+}
+pub fn Object3D.eye(p: Object3D) -> Vector3 { TransformControlsPlane.eye(p) }
+pub fn TransformControlsPlane.setEye(p: Object3D, value: Vector3) {
+    let d = tcPlaneData(p)
+    d.eye = value
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+pub fn Object3D.setEye(p: Object3D, value: Vector3) { TransformControlsPlane.setEye(p, value) }
+pub fn TransformControlsPlane.worldPosition(p: Object3D) -> Vector3 {
+    let d = tcPlaneData(p)
+    if d.controls != 0u64 { return tcGet(tcFrom(d.controls)).worldPosition }
+    d.worldPosition
+}
+pub fn Object3D.worldPosition(p: Object3D) -> Vector3 { TransformControlsPlane.worldPosition(p) }
+pub fn TransformControlsPlane.setWorldPosition(p: Object3D, value: Vector3) {
+    let d = tcPlaneData(p)
+    d.worldPosition = value
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+pub fn Object3D.setWorldPosition(p: Object3D, value: Vector3) { TransformControlsPlane.setWorldPosition(p, value) }
+pub fn TransformControlsPlane.worldQuaternion(p: Object3D) -> Quaternion {
+    let d = tcPlaneData(p)
+    if d.controls != 0u64 { return tcGet(tcFrom(d.controls)).worldQuaternion }
+    d.worldQuaternion
+}
+pub fn Object3D.worldQuaternion(p: Object3D) -> Quaternion { TransformControlsPlane.worldQuaternion(p) }
+pub fn TransformControlsPlane.setWorldQuaternion(p: Object3D, value: Quaternion) {
+    let d = tcPlaneData(p)
+    d.worldQuaternion = value
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+pub fn Object3D.setWorldQuaternion(p: Object3D, value: Quaternion) { TransformControlsPlane.setWorldQuaternion(p, value) }
+pub fn TransformControlsPlane.cameraQuaternion(p: Object3D) -> Quaternion {
+    let d = tcPlaneData(p)
+    if d.controls != 0u64 { return tcGet(tcFrom(d.controls)).cameraQuaternion }
+    d.cameraQuaternion
+}
+pub fn Object3D.cameraQuaternion(p: Object3D) -> Quaternion { TransformControlsPlane.cameraQuaternion(p) }
+pub fn TransformControlsPlane.setCameraQuaternion(p: Object3D, value: Quaternion) {
+    let d = tcPlaneData(p)
+    d.cameraQuaternion = value
+    std.web.store<PlaneData>(tcDataAt(p), d)
+}
+pub fn Object3D.setCameraQuaternion(p: Object3D, value: Quaternion) { TransformControlsPlane.setCameraQuaternion(p, value) }
+
+priv fn tcPlaneBeforeMatrixWorld(p: Object3D) {
+    let d = tcPlaneData(p)
+    if d.controls != 0u64 {
+        let s = tcGet(tcFrom(d.controls))
+        d.mode = s.mode
+        d.space = s.space
+        d.hasAxis = s.hasAxis
+        d.axis = s.axis
+        d.eye = s.eye
+        d.worldPosition = s.worldPosition
+        d.worldQuaternion = s.worldQuaternion
+        d.cameraQuaternion = s.cameraQuaternion
+        std.web.store<PlaneData>(tcDataAt(p), d.clone())
+    }
+    p.position().put(d.worldPosition)
+    let local = ctlTextEquals(d.mode, "scale") || ctlTextEquals(d.space, "local")
+    let rot = if local { d.worldQuaternion } else { Quaternion {} }
+    let v1 = Vector3.new(1.0, 0.0, 0.0)
+    let _ = v1.applyQuaternion(rot)
+    let v2 = Vector3.new(0.0, 1.0, 0.0)
+    let _ = v2.applyQuaternion(rot)
+    let v3 = Vector3.new(0.0, 0.0, 1.0)
+    let _ = v3.applyQuaternion(rot)
+    let align = v2
+    let dir = ctlPlaneDir()
+    let translateOrScale = ctlTextEquals(d.mode, "translate") || ctlTextEquals(d.mode, "scale")
+    if translateOrScale {
+        if d.hasAxis {
+            if ctlTextEquals(d.axis, "X") {
+                align = d.eye
+                let _ = align.cross(v1)
+                dir = v1
+                let _ = dir.cross(align)
+            } else if ctlTextEquals(d.axis, "Y") {
+                align = d.eye
+                let _ = align.cross(v2)
+                dir = v2
+                let _ = dir.cross(align)
+            } else if ctlTextEquals(d.axis, "Z") {
+                align = d.eye
+                let _ = align.cross(v3)
+                dir = v3
+                let _ = dir.cross(align)
+            } else if ctlTextEquals(d.axis, "XY") {
+                dir = v3
+            } else if ctlTextEquals(d.axis, "YZ") {
+                dir = v1
+            } else if ctlTextEquals(d.axis, "XZ") {
+                align = v3
+                dir = v2
+            } else if ctlTextEquals(d.axis, "XYZ") || ctlTextEquals(d.axis, "E") {
+                dir = Vector3 {}
+            }
+        }
+    } else {
+        dir = Vector3 {}
+    }
+    ctlSetPlaneDir(dir)
+    if dir.length() == 0.0 {
+        p.quaternion().put(d.cameraQuaternion)
+    } else {
+        let look = Matrix4.new()
+        let _ = look.lookAt(Vector3 {}, dir, align)
+        let q = Quaternion.new()
+        let _ = q.setFromRotationMatrix(look)
+        p.quaternion().put(q)
+    }
+}
+
+// ---------- TransformControlsRoot.updateMatrixWorld first half ----------
+priv fn tcRootBeforeMatrixWorld(o: Object3D) {
+    let cell = tcDataAt(o)
+    if cell == 0u64 { return }
+    let c = tcFrom(cell)
+    let init = tcGet(c)
+    let _ = tcSyncWorld(c, mut init)
+    if parentOf(o) is .Some(parent) {
+        let m = parent.matrixWorld().get()
+        let _ = m.invert()
+        let pos = Vector3 {}
+        let q = Quaternion {}
+        let sc = Vector3 {}
+        let _ = m.decompose(mut pos, mut q, mut sc)
+        o.position().put(pos)
+        o.quaternion().put(q)
+        o.scale().put(sc)
+    }
+}
+
+// r188 TransformControlsRoot.dispose: dispose the geometry and material of every child.
+priv fn tcDisposeBelow(o: Object3D) {
+    if o.isMesh() || o.isLine() { drawableEnd(o) }
+    for child in o.children() { tcDisposeBelow(child) }
+}
+priv fn tcRootDispose(o: Object3D) {
+    for child in o.children() { tcDisposeBelow(child) }
+}
+
+// ---------- wiring for TransformControls.new / dispose / pointerHover ----------
+priv fn tcNodesCreate(c: TransformControls, at: u64) {
+    let root = helperOpen(HK_TC_ROOT)
+    put64(tcRecord(root) + H_TC, at)
+    let gizmo = TransformControlsGizmo.new()
+    tcGizmoBind(gizmo, at)
+    root.add(gizmo)
+    let plane = TransformControlsPlane.new()
+    tcPlaneBind(plane, at)
+    root.add(plane)
+    root.setVisible(false)
+    let s = tcGet(c)
+    s.root = root
+    s.gizmo = gizmo
+    s.plane = plane
+    std.web.store<TransformState>(at, s)
+}
+
+priv fn tcHover(c: TransformControls, pointer: Option<Pointer>) {
+    let s = tcGet(c)
+    if s.object is .None || s.dragging { return }
+    if pointer is .Some(p) { tcSetRay(c, s, p.x, p.y) }
+    let rs = std.web.load<Raycaster>(ctlRayAt())
+    let modeIndex: u64 = if ctlTextEquals(s.mode, "rotate") { 1u64 } else if ctlTextEquals(s.mode, "scale") { 2u64 } else { 0u64 }
+    let picker = tcGizmoPickerGroup(s.gizmo, modeIndex)
+    let hits = rs.intersectObject(picker, true)
+    let count = hits.len()
+    let i: u64 = 0
+    let found = false
+    let name = ""
+    while i < count && !found {
+        let object = hits[i].object
+        if object.visible() {
+            name = object.name()
+            found = true
+        }
+        i += 1u64
+    }
+    if found { c.setAxis(.Some(name)) } else { c.setAxis(.None) }
+}

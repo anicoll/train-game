@@ -1,0 +1,69 @@
+// The motion of a surface since the frame before: r188 src/nodes/accessors/VelocityNode.js.
+// ../render/velocity.blood keeps the matrices, from the first call of a function of this file on.
+namespace tsl
+
+// Storage buffers that the renderer fills: a matrix for each object row, and three rows for each bone.
+const PAST_WORLDS: u32 = 0xfffffffe
+const PAST_BONES: u32 = 0xfffffffd
+// The modelViewMatrix of each object row, for highpModelViewMatrix.
+const VIEW_WORLDS: u32 = 0xfffffffc
+// The lowest storage key of a buffer that the renderer fills.
+const RENDERER_STORAGE: u32 = 0xfffffffa
+@derive(Copy) struct PastNodes { projection: Node, lastProjection: Node, lastView: Node, velocity: Node = NONE, velocityViewZ: Node = NONE }
+
+priv fn pastNodes() -> PastNodes {
+    edit { g =>
+        if g.past is .Some(known) { return known }
+        let made = PastNodes { projection: g.uniform(scene.m4identity(), RENDER), lastProjection: g.uniform(scene.m4identity(), RENDER), lastView: g.uniform(scene.m4identity(), RENDER) }
+        g.past = .Some(made)
+        made
+    }
+}
+fn preciseModelView() -> Node {
+    let known = edit { g => g.precise }
+    if known != NONE { return known }
+    let made = storageRow(MAT4, VIEW_WORLDS).element(objectId())
+    edit { g => g.precise = made }
+    made
+}
+fn preciseContext() -> Node {
+    let known = edit { g => g.preciseContext }
+    if known != NONE { return known }
+    let made = overrideNode(modelViewMatrix, preciseModelView())
+    edit { g => g.preciseContext = made }
+    made
+}
+priv fn pastWorld() -> Node { storageRow(MAT4, PAST_WORLDS).element(objectId()) }
+// The bones hold world space. The row of a skinned mesh has the place of its first bone in place of a matrix.
+priv fn boneLine(first: Node, line: u32, point: Node) -> Node { storageRow(VEC4, PAST_BONES).element(first.add(uint(line))).dot(point) }
+fn pastPose(point: Node) -> Node {
+    let _ = pastNodes()
+    let joints = edit { g => { let a = g.name("skin_joints"); g.push(Row { op: .Builtin, a, type: with_component(VEC4, component(UINT)) }) } }
+    let weights = edit { g => { let a = g.name("skin_weights"); g.push(Row { op: .Builtin, a, type: VEC4 }) } }
+    let first = uint(pastWorld().element(uint(0u32)).x())
+    let sum = vec3(0f64)
+    for k: u32 in 0..4 {
+        let at = first.add(joints.element(uint(k))).mul(uint(3u32))
+        sum = sum.add(vec3(boneLine(at, 0, point), boneLine(at, 1, point), boneLine(at, 2, point)).mul(weights.element(uint(k))))
+    }
+    sum
+}
+priv fn pastModelView(p: PastNodes) -> Node { p.lastView.mul(whenMap(SKINNED_MESH, 0, mat4(vec4(1f64, scene.n(0.0), scene.n(0.0), scene.n(0.0)), vec4(0f64, scene.n(1.0), scene.n(0.0), scene.n(0.0)), vec4(0f64, scene.n(0.0), scene.n(1.0), scene.n(0.0)), vec4(0f64, scene.n(0.0), scene.n(0.0), scene.n(1.0))), pastWorld())) }
+
+pub fn velocity() -> Node {
+    let p = pastNodes()
+    if p.velocity != NONE { return p.velocity }
+    let now = p.projection.mul(modelViewMatrix).mul(vec4(positionLocal, scene.n(1.0)))
+    let before = p.lastProjection.mul(pastModelView(p)).mul(vec4(scene.positionPrevious(), scene.n(1.0)))
+    p.velocity = now.xy().div(now.w()).sub(before.xy().div(before.w()))
+    edit { g => g.past = .Some(p) }
+    p.velocity
+}
+pub fn velocityViewZ() -> Node {
+    let p = pastNodes()
+    if p.velocityViewZ != NONE { return p.velocityViewZ }
+    let now = modelViewMatrix.mul(vec4(positionLocal, scene.n(1.0))).z()
+    p.velocityViewZ = now.sub(pastModelView(p).mul(vec4(scene.positionPrevious(), scene.n(1.0))).z()).toVarying()
+    edit { g => g.past = .Some(p) }
+    p.velocityViewZ
+}

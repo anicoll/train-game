@@ -1,0 +1,584 @@
+namespace host
+
+// The window: its surface, the calls 90 to 99 of src/gpu/window.blood with their answers in the frame input, the event
+// loop and the measure mode. host/web/gpu/screen.js is the same for the browser.
+
+// ---------- pointer, cursor and window calls ----------
+
+struct Screen {
+    window: u64
+    // The pointer mode that the app asked for: 0 free, 1 confined, 2 locked.
+    mode: u32
+    visible: bool
+    blurred: bool
+    cursor: u64
+    // The app asked for window records. The words of the last one.
+    reporting: bool
+    reported: Vec<u32>
+    // The limit of the frames in a second, the period of an app that wants each second vsync, and the time of the next frame.
+    rate: i32
+    alternate: f64
+    next: f64
+    // The vsync count that the app asked for, or -1.
+    sync: i64
+}
+
+fn Screen.new(window: u64) -> Screen {
+    Screen { window, mode: 0, visible: true, blurred: false, cursor: 0, reporting: false, reported: [], rate: 0, alternate: 0.0, next: 0.0, sync: -1 }
+}
+
+fn Screen.run(mut screen: Screen, code: u32, args: Vec<u32>, mut inbox: Inbox, mut input: Input) needs { Sdl, std.sys.Stdio } {
+    let count = args.len()
+    let a = if count > 0 { args[0] } else { 0 }
+    let b = if count > 1 { args[1] } else { 0 }
+    if code == 90 {
+        screen.mode = a
+        screen.grab(mut inbox, mut input)
+    }
+    if code == 91 {
+        screen.visible = a != 0
+        screen.show(if screen.mode == 2 { 2 } else { 0 })
+    }
+    if code == 92 && count >= 4 { screen.picture(args) }
+    if code == 93 {
+        // The app gives pixels, and SDL takes window units.
+        let density = Sdl.getWindowPixelDensity(screen.window).to_f64()
+        let _ = Sdl.setWindowSize(screen.window, std.num.max((a.to_f64() / density).to_i32(), 1), std.num.max((b.to_f64() / density).to_i32(), 1))
+    }
+    if code == 94 { let _ = Sdl.setWindowFullscreen(screen.window, a != 0) }
+    if code == 95 { let _ = Sdl.setWindowPosition(screen.window, std.web.load<i32>(std.web.address(args.view_of())), std.web.load<i32>(std.web.address(args.view_of()) + 4)) }
+    if code == 96 { openAddress(textOf(std.web.address(args.view_of()) + 4, a.to_u64())) }
+    if code == 97 {
+        screen.reporting = true
+        screen.reported.clear()
+        screen.changed(mut inbox)
+        screen.safeArea(mut inbox)
+    }
+    if code == 98 {
+        screen.rate = std.web.load<i32>(std.web.address(args.view_of()))
+        screen.next = 0.0
+    }
+    if code == 99 {
+        screen.sync = a.to_i64()
+        if (screen.alternate > 0.0) != (a == 2) {
+            screen.alternate = if a == 2 { screen.alternatePeriod() } else { 0.0 }
+            screen.next = 0.0
+        }
+    }
+    keep(args)
+}
+
+// wgpu has FIFO but no swap interval of two. The period of two refreshes of the monitor paces the frames.
+fn Screen.alternatePeriod(screen: Screen) -> f64 needs { Sdl } {
+    let mode = Sdl.getCurrentDisplayMode(Sdl.getDisplayForWindow(screen.window))
+    let rate = if mode == 0 { 0 } else { refresh(mode) }
+    2000000.0 / (if rate > 0 { rate } else { 60000 }).to_f64()
+}
+
+// SDL_DisplayMode: w at 8, h at 12, pixel_density at 16, refresh_rate at 20, its numerator at 24 and its denominator at 28.
+fn refresh(mode: u64) -> u32 {
+    let top = std.web.load<i32>(mode + 24).to_f64()
+    let bottom = std.web.load<i32>(mode + 28).to_f64()
+    if bottom > 0.0 { (top * 1000.0 / bottom).to_u32() } else { (std.web.load<f32>(mode + 20).to_f64() * 1000.0).to_u32() }
+}
+fn pixels(mode: u64, at: u64) -> u32 { (std.web.load<i32>(mode + at).to_f64() * std.web.load<f32>(mode + 16).to_f64()).to_u32() }
+
+fn Screen.picture(mut screen: Screen, args: Vec<u32>) needs { Sdl, std.sys.Stdio } {
+    let width = args[0]
+    let height = args[1]
+    let old = screen.cursor
+    screen.cursor = 0
+    if width == 0 || height == 0 { let _ = Sdl.setCursor(Sdl.getDefaultCursor()) } else {
+        if args.len() < 4 + width.to_u64() * height.to_u64() { return log("threeblood-host: invalid cursor picture") }
+        // SDL_PIXELFORMAT_ABGR8888: the bytes are red, green, blue and alpha.
+        let surface = Sdl.createSurfaceFrom(width.to_i32(), height.to_i32(), 0x16762004, args[4..], width.to_i32() * 4)
+        screen.cursor = Sdl.createColorCursor(surface, std.num.min(args[2], width - 1).to_i32(), std.num.min(args[3], height - 1).to_i32())
+        Sdl.destroySurface(surface)
+        if screen.cursor == 0 { return log("threeblood-host: cursor picture: ${textAt(Sdl.getError())}") }
+        let _ = Sdl.setCursor(screen.cursor)
+    }
+    if old != 0 { Sdl.destroyCursor(old) }
+}
+
+// A window without the focus frees the pointer, and takes it again with the focus.
+fn Screen.focus(mut screen: Screen, focused: bool, mut inbox: Inbox, mut input: Input) needs { Sdl, std.sys.Stdio } {
+    screen.blurred = !focused
+    if screen.mode != 0 { screen.grab(mut inbox, mut input) }
+}
+
+fn Screen.show(screen: Screen, mode: u32) needs { Sdl } { let _ = if screen.visible && mode != 2 { Sdl.showCursor() } else { Sdl.hideCursor() } }
+
+// Takes or frees the pointer as the app asked, and tells the app the mode that the window has now.
+fn Screen.grab(mut screen: Screen, mut inbox: Inbox, mut input: Input) needs { Sdl, std.sys.Stdio } {
+    let mode = if screen.blurred { 0 } else { screen.mode }
+    if !(Sdl.setWindowRelativeMouseMode(screen.window, mode == 2) && Sdl.setWindowMouseGrab(screen.window, mode != 0)) {
+        log("threeblood-host: pointer grab: ${textAt(Sdl.getError())}")
+        mode = 0
+    }
+    screen.show(mode)
+    input.pointerMode(mode)
+    inbox.push(26, [mode])
+}
+
+// SDL gives a rectangle in window units. Record 31 gives the four margins in pixels.
+fn Screen.safeArea(screen: Screen, mut inbox: Inbox) needs { Sdl } {
+    if !screen.reporting { return }
+    let rect: Vec<i32> = [0, 0, 0, 0]
+    let width: i32 = 0
+    let height: i32 = 0
+    let words: Vec<u32> = []
+    if Sdl.getWindowSafeArea(screen.window, mut rect[..]) && Sdl.getWindowSize(screen.window, mut width, mut height) {
+        let density = Sdl.getWindowPixelDensity(screen.window).to_f64()
+        for inset in [rect[0], rect[1], width - rect[0] - rect[2], height - rect[1] - rect[3]] {
+            words.push((std.num.max(inset, 0).to_f64() * density + 0.5).to_u32())
+        }
+    } else { words = [0, 0, 0, 0] }
+    inbox.push(31, words.view_of())
+}
+
+// Sends record 29 when the window or its monitor changed, after the app asked for it.
+fn Screen.changed(mut screen: Screen, mut inbox: Inbox) needs { Sdl } {
+    if screen.alternate > 0.0 { screen.alternate = screen.alternatePeriod() }
+    if !screen.reporting { return }
+    let words = screen.report()
+    if words == screen.reported { return }
+    inbox.push(29, words.view_of())
+    screen.reported = move words
+}
+
+fn pushSigned(mut words: Vec<u32>, value: i32) { words.push((value.to_i64() & 0xffffffff).to_u32()) }
+
+// x, y, width, height, full screen, scale x 1000, then the monitor: width, height, refresh rate in mHz, mode count and each mode.
+fn Screen.report(screen: Screen) -> Vec<u32> needs { Sdl } {
+    let x: i32 = 0
+    let y: i32 = 0
+    let width: i32 = 0
+    let height: i32 = 0
+    let _ = Sdl.getWindowPosition(screen.window, mut x, mut y)
+    let _ = Sdl.getWindowSizeInPixels(screen.window, mut width, mut height)
+    let words: Vec<u32> = []
+    for value in [x, y, width, height] { pushSigned(mut words, value) }
+    words.push(if Sdl.getWindowFlags(screen.window) & WINDOW_FULLSCREEN != 0 { 1 } else { 0 })
+    words.push((Sdl.getWindowDisplayScale(screen.window).to_f64() * 1000.0 + 0.5).to_u32())
+    let display = Sdl.getDisplayForWindow(screen.window)
+    let mode = if display == 0 { 0 } else { Sdl.getDesktopDisplayMode(display) }
+    words.push(if mode == 0 { 0 } else { pixels(mode, 8) })
+    words.push(if mode == 0 { 0 } else { pixels(mode, 12) })
+    words.push(if mode == 0 { 0 } else { refresh(mode) })
+    let count: i32 = 0
+    let list = if display == 0 { 0 } else { Sdl.getFullscreenDisplayModes(display, mut count) }
+    let modes: Vec<(u32, u32, u32)> = []
+    if list != 0 { for i: u64 in 0..count.to_u64() {
+        let one = std.web.load<u64>(list + i * 8)
+        modes.push((pixels(one, 8), pixels(one, 12), refresh(one)))
+    } }
+    Sdl.free(list)
+    modes.sort()
+    modes.dedup()
+    words.push(modes.len().to_u32())
+    for one in modes {
+        words.push(one.0)
+        words.push(one.1)
+        words.push(one.2)
+    }
+    pushText(mut words, textAt(if display == 0 { 0 } else { Sdl.getDisplayName(display) }))
+    words
+}
+
+// The milliseconds to wait, when targetFrameRate does not allow a frame now. 0 when the frame can start.
+fn Screen.wait(mut screen: Screen, time: f64) -> f64 {
+    let period = std.num.max(if screen.rate > 0 { 1000.0 / screen.rate.to_f64() } else { 0.0 }, screen.alternate)
+    if period == 0.0 { return 0.0 }
+    if screen.next == 0.0 { screen.next = time }
+    if time < screen.next { return screen.next - time }
+    screen.next = std.num.max(screen.next + period, time)
+    0.0
+}
+
+// A system opener also runs local files, so only these addresses reach it.
+fn openAddress(address: str) needs { Sdl, std.sys.Stdio } {
+    let small = address.lower()
+    if !(small.starts_with("http://") || small.starts_with("https://") || small.starts_with("mailto:")) {
+        return log("threeblood-host: openURL takes http, https and mailto, not $address")
+    }
+    if !Sdl.openURL(cText(address).view_of()) { log("threeblood-host: openURL: ${textAt(Sdl.getError())}") }
+}
+
+// ---------- surface ----------
+
+const SURFACE_LOST: str = "the surface was lost"
+
+@repr(C) @derive(Copy) struct ConfigurationExtras { chain: wgpu.ChainedStruct, latency: u32 }
+
+struct Surface {
+    handle: u64
+    format: u32
+    // The same format with the other encoding: the canvas has a view with sRGB and one without.
+    pair: u32
+    width: u32
+    height: u32
+    pace: u32
+    modes: Vec<u32>
+    alpha: u32
+    usage: u64
+    // A window texture can have the view of the pair. Without it, each frame draws in its own texture and copies that to
+    // the window texture in shown.
+    views: bool
+    shown: u64
+}
+
+// The surface of an SDL window. Each system gives its own handle.
+fn openSurface(instance: u64, window: u64) -> u64 needs { wgpu.Gpu, Sdl } {
+    let properties = Sdl.getWindowProperties(window)
+    let win32 = Sdl.getPointerProperty(properties, c"SDL.window.win32.hwnd", 0)
+    let wayland = Sdl.getPointerProperty(properties, c"SDL.window.wayland.surface", 0)
+    let x11 = Sdl.getPointerProperty(properties, c"SDL.window.x11.display", 0)
+    let android = Sdl.getPointerProperty(properties, c"SDL.window.android.window", 0)
+    // The chained struct: next, the kind, then one or two handles.
+    let chain: Vec<u64> = if win32 != 0 { [0, wgpu.SType.SurfaceSourceWindowsHWND.to_u64(), Sdl.getPointerProperty(properties, c"SDL.window.win32.instance", 0), win32] }
+        else { if wayland != 0 { [0, wgpu.SType.SurfaceSourceWaylandSurface.to_u64(), Sdl.getPointerProperty(properties, c"SDL.window.wayland.display", 0), wayland] }
+        else { if x11 != 0 { [0, wgpu.SType.SurfaceSourceXlibWindow.to_u64(), x11, Sdl.getNumberProperty(properties, c"SDL.window.x11.window", 0).to_u64()] }
+        else { if android != 0 { [0, wgpu.SType.SurfaceSourceAndroidNativeWindow.to_u64(), android] }
+        else { [0, wgpu.SType.SurfaceSourceMetalLayer.to_u64(), Sdl.metalGetLayer(Sdl.metalCreateView(window))] } } } }
+    if chain.len() > 2 && chain[2] == 0 { return 0 }
+    let made = wgpu.Gpu.instanceCreateSurface(instance, wgpu.SurfaceDescriptor { nextInChain: std.web.address(chain.view_of()) })
+    keep(chain)
+    made
+}
+
+fn withoutSrgb(format: u32) -> u32 {
+    if format == wgpu.TextureFormat.BGRA8UnormSrgb { return wgpu.TextureFormat.BGRA8Unorm }
+    if format == wgpu.TextureFormat.RGBA8UnormSrgb { wgpu.TextureFormat.RGBA8Unorm } else { format }
+}
+
+fn Surface.open(handle: u64, gpu: Device, width: u32, height: u32, uncapped: bool) -> Result<Surface, str> needs { Vulkan, wgpu.Gpu, Sdl } {
+    let caps = wgpu.SurfaceCapabilities {}
+    let _ = wgpu.Gpu.surfaceGetCapabilities(handle, gpu.adapter, mut caps)
+    if caps.formatCount == 0 { return .Err("surface offers no format") }
+    let format: u32 = 0
+    for i: u64 in 0..caps.formatCount {
+        let one = std.web.load<u32>(caps.formats + i * 4)
+        if format == 0 && (withSrgb(one) != one || withoutSrgb(one) != one) { format = one }
+    }
+    if format == 0 { return .Err("surface offers no sRGB format") }
+    let modes: Vec<u32> = []
+    for i: u64 in 0..caps.presentModeCount { modes.push(std.web.load<u32>(caps.presentModes + i * 4)) }
+    if uncapped && !modes.contains(wgpu.PresentMode.Immediate) { return .Err("surface does not support PresentMode::Immediate") }
+    let surface = Surface {
+        handle, format, pair: if withSrgb(format) != format { withSrgb(format) } else { withoutSrgb(format) }, width, height, pace: 0, modes: move modes,
+        alpha: if caps.alphaModeCount > 0 { std.web.load<u32>(caps.alphaModes) } else { wgpu.CompositeAlphaMode.Auto },
+        usage: wgpu.TextureUsage.RenderAttachment | wgpu.TextureUsage.CopyDst | (caps.usages & wgpu.TextureUsage.CopySrc),
+        // Some Vulkan drivers of phones do not have it. The desktop drivers do.
+        views: textAt(Sdl.getPlatform()) != "Android" || vulkanFacts(gpu.info.vendor, gpu.info.device).2, shown: 0,
+    }
+    wgpu.Gpu.surfaceCapabilitiesFreeMembers(move caps)
+    surface.pace = if uncapped { wgpu.PresentMode.Immediate } else { surface.mode([wgpu.PresentMode.FifoRelaxed]) }
+    surface.configure(gpu)
+    .Ok(move surface)
+}
+
+// The first of these modes that the surface has. Each surface has Fifo.
+fn Surface.mode(surface: Surface, wanted: Vec<u32>) -> u32 {
+    for one in wanted { if surface.modes.contains(one) { return one } }
+    wgpu.PresentMode.Fifo
+}
+
+fn Surface.configure(mut surface: Surface, gpu: Device) needs { wgpu.Gpu, Sdl } {
+    // Android takes the window at any time, and wgpu-native ends the program on a configure of a lost one.
+    if textAt(Sdl.getPlatform()) == "Android" {
+        let caps = wgpu.SurfaceCapabilities {}
+        let _ = wgpu.Gpu.surfaceGetCapabilities(surface.handle, gpu.adapter, mut caps)
+        let lost = caps.formatCount == 0
+        wgpu.Gpu.surfaceCapabilitiesFreeMembers(move caps)
+        if lost {
+            surface.close()
+            return
+        }
+    }
+    let formats: Vec<u32> = [surface.pair]
+    let extras: Vec<ConfigurationExtras> = [ConfigurationExtras { chain: wgpu.ChainedStruct { sType: 0x00030008 }, latency: 2 }]
+    wgpu.Gpu.surfaceConfigure(surface.handle, wgpu.SurfaceConfiguration {
+        nextInChain: std.web.address(extras.view_of()), device: gpu.device, format: surface.format, usage: surface.usage, width: surface.width, height: surface.height,
+        viewFormatCount: if surface.views { 1 } else { 0 }, viewFormats: std.web.address(formats.view_of()), alphaMode: surface.alpha, presentMode: surface.pace,
+    })
+    keep(extras)
+    keep(formats)
+}
+
+fn Surface.close(mut surface: Surface) needs { wgpu.Gpu } {
+    if surface.handle == 0 { return }
+    wgpu.Gpu.surfaceUnconfigure(surface.handle)
+    wgpu.Gpu.surfaceRelease(surface.handle)
+    surface.handle = 0
+}
+
+// The canvas of the next frame. Its texture is 0 when the window cannot show one now.
+fn Surface.acquire(mut surface: Surface, gpu: Device) -> Result<Canvas, str> needs { wgpu.Gpu, Sdl } {
+    if surface.handle == 0 { return .Ok(Canvas {}) }
+    let got = wgpu.SurfaceTexture {}
+    wgpu.Gpu.surfaceGetCurrentTexture(surface.handle, mut got)
+    if got.status == wgpu.SurfaceGetCurrentTextureStatus.SuccessOptimal || got.status == wgpu.SurfaceGetCurrentTextureStatus.SuccessSuboptimal {
+        if surface.views { return .Ok(Canvas.of(got.texture, 1, withoutSrgb(surface.format), surface.width, surface.height)) }
+        surface.shown = got.texture
+        // ponytail: a new texture for each frame, so it starts empty as a window texture does. Keep one if a phone shows the cost.
+        return .Ok(Canvas.new(gpu.device, 1, withoutSrgb(surface.format), surface.width, surface.height))
+    }
+    if got.texture != 0 { wgpu.Gpu.textureRelease(got.texture) }
+    if got.status == wgpu.SurfaceGetCurrentTextureStatus.Lost { return .Err(SURFACE_LOST) }
+    if got.status == wgpu.SurfaceGetCurrentTextureStatus.Error { return .Err("surface texture validation error") }
+    if got.status == wgpu.SurfaceGetCurrentTextureStatus.Outdated { surface.configure(gpu) }
+    .Ok(Canvas {})
+}
+
+fn Surface.present(mut surface: Surface, gpu: Device, canvas: Canvas) needs { wgpu.Gpu } {
+    if surface.shown != 0 {
+        let encoder = wgpu.Gpu.deviceCreateCommandEncoder(gpu.device, 0)
+        wgpu.Gpu.commandEncoderCopyTextureToTexture(encoder, wgpu.TexelCopyTextureInfo { texture: canvas.texture, aspect: wgpu.TextureAspect.All },
+            wgpu.TexelCopyTextureInfo { texture: surface.shown, aspect: wgpu.TextureAspect.All },
+            wgpu.Extent3D { width: canvas.width, height: canvas.height, depthOrArrayLayers: 1 })
+        let commands: Vec<u64> = [wgpu.Gpu.commandEncoderFinish(encoder, 0)]
+        wgpu.Gpu.queueSubmit(gpu.queue, 1, std.web.address(commands.view_of()))
+        wgpu.Gpu.commandBufferRelease(commands[0])
+        wgpu.Gpu.commandEncoderRelease(encoder)
+    }
+    let _ = wgpu.Gpu.surfacePresent(surface.handle)
+    canvas.release()
+    if surface.shown != 0 { wgpu.Gpu.textureRelease(surface.shown) }
+    surface.shown = 0
+}
+
+// ---------- measure ----------
+
+// gpu is negative until the GPU has the time.
+@derive(Copy) struct Row { id: u64, frame: f64, cpu: f64, gpu: f64 }
+
+// step: 0 settle, 1 profile, 2 wait for the last GPU times, 3 finished.
+struct Measure { rows: Vec<Row>, step: u32, start: f64, profile: f64, previous: f64, extra: u32 }
+
+fn Measure.add(mut measure: Measure, settings: Settings, row: Row, times: Vec<(u64, f64)>, time: f64) -> Result<(), str> {
+    if measure.step == 0 {
+        if (time - measure.start) / 1000.0 >= settings.settle {
+            measure.step = 1
+            measure.profile = time
+        }
+    } else { if measure.step == 1 {
+        measure.rows.push(Row { frame: time - measure.previous, ..row })
+        if (time - measure.profile) / 1000.0 >= settings.profile { measure.step = 2 }
+    } else {
+        measure.extra += 1
+        let open: u64 = 0
+        for one in measure.rows { if one.gpu < 0.0 { open += 1 } }
+        if measure.rows.len() == 0 { return .Err("profile window recorded no frames") }
+        if open == 0 { measure.step = 3 } else { if measure.extra > 120 { return .Err("$open profile frames had no GPU timestamp after ${measure.extra} extra frames") } }
+    } }
+    // After the push: a fast GPU can answer for this very frame.
+    for one in times {
+        let i = measure.rows.len()
+        while i > 0 {
+            i -= 1
+            if measure.rows[i].id == one.0 {
+                measure.rows[i].gpu = one.1
+                break
+            }
+        }
+    }
+    measure.previous = time
+    .Ok(())
+}
+
+fn Measure.write(measure: Measure, path: str, report: Vec<u32>, gpu: Device, surface: Surface) -> Result<(), str> needs { Sdl, std.sys.Stdio } {
+    let csv: str = "FrameTime,CpuTime,GPUTime\n"
+    for row in measure.rows { csv.push("${row.frame},${row.cpu},${row.gpu}\n") }
+    if writeFile(path, csv) is .Err(why) { return .Err(why.clone()) }
+    let name = gpu.info.name.replace("\"", "'")
+    let built = "\"trees\": ${report[0]}, \"rocks\": ${report[1]}, \"houses\": ${report[2]}, \"props\": ${report[3]}, \"crowd\": ${report[4]}"
+    let meta = "{\"built\": {$built}, \"randomState\": ${report[5]}, \"adapter\": \"$name (${backendTitle(gpu.info.backend)})\", \"viewport\": \"${surface.width}x${surface.height}\"}\n"
+    let metaPath = "${path[..std.text.rfind(path, ".") ?? path.len()]}.meta.json"
+    if writeFile(metaPath, meta) is .Err(why) { return .Err(why.clone()) }
+    log("wrote $path and $metaPath")
+    .Ok(())
+}
+fn backendTitle(name: str) -> str { "${name[..1].upper()}${name[1..]}" }
+
+// ---------- the event loop ----------
+
+struct Host {
+    window: u64
+    exec: Exec
+    surface: Surface
+    app: App
+    screen: Screen
+    input: Input
+    gamepads: Gamepads
+    measure: Measure
+    closed: bool
+    // The app is in the background: it draws nothing. Android also takes the window, so the surface goes and comes back.
+    paused: bool
+}
+
+// The host without its app, and what the start of the app needs.
+fn Host.open(settings: Settings, assets: str) -> Result<(Host, Begin), str> needs { Vulkan, wgpu.Gpu, Wgpu, Sdl, std.Unsafe, std.sys.Stdio } {
+    // SIGTERM and SIGINT stop the program, as in each other program without a handler.
+    let _ = Sdl.setHint(c"SDL_NO_SIGNAL_HANDLERS", c"1")
+    // The loop here waits in the background, after it gave the surface back.
+    let _ = Sdl.setHint(c"SDL_ANDROID_BLOCK_ON_PAUSE", c"0")
+    if !Sdl.init(INIT_VIDEO | INIT_GAMEPAD) { return .Err("window: ${textAt(Sdl.getError())}") }
+    let running = settings.mode == ""
+    let flags = WINDOW_HIGH_PIXEL_DENSITY | (if running { WINDOW_RESIZABLE } else { 0 })
+    let window = Sdl.createWindow(c"threeblood-host", 1280, 720, flags)
+    if window == 0 { return .Err("window: ${textAt(Sdl.getError())}") }
+    let w: i32 = 0
+    let h: i32 = 0
+    let _ = Sdl.getWindowSizeInPixels(window, mut w, mut h)
+    let width = std.num.max(w, 1).to_u32()
+    let height = std.num.max(h, 1).to_u32()
+    let scale = Sdl.getWindowDisplayScale(window).to_f64()
+    let inbox = Inbox.new(settings.logged)
+    let input = Input.new()
+    input.created(width, height, scale, Sdl.getWindowPixelDensity(window).to_f64(), mut inbox)
+    let instance = openInstance()
+    let handle = openSurface(instance, window)
+    if handle == 0 { return .Err("surface: the window has no surface") }
+    let gpu = match Device.open(instance, handle, settings.software) { .Ok(gpu) => gpu, .Err(why) => return .Err(why) }
+    inbox.push(30, adapterRecord(gpu).view_of())
+    if !running && !gpu.timed { return .Err("timestamp queries are not available on this adapter") }
+    let surface = match Surface.open(handle, gpu, width, height, settings.uncapped) { .Ok(surface) => surface, .Err(why) => return .Err(why) }
+    let begin = Begin { features: gpu.features, width, height, time: now(), scale, camera: settings.camera, assets: assets.clone() }
+    let exec = Exec.new(move gpu, move inbox, withoutSrgb(surface.format), assets)
+    if !running { exec.measure() }
+    .Ok((Host {
+        window, exec: move exec, surface: move surface, app: App.none(), screen: Screen.new(window), input: move input, gamepads: Gamepads.new(),
+        measure: Measure { rows: [], step: 0, start: now(), profile: 0.0, previous: now(), extra: 0 }, closed: false, paused: false,
+    }, begin))
+}
+
+fn Host.event(mut host: Host, event: Event) needs { wgpu.Gpu, Sdl, std.Unsafe, std.sys.Stdio } {
+    let kind = event.kind()
+    host.input.event(event, mut host.exec.inbox)
+    if kind == WINDOW_DISPLAY_CHANGED || kind == WINDOW_DISPLAY_SCALE_CHANGED {
+        host.input.scaled(Sdl.getWindowDisplayScale(host.window).to_f64(), Sdl.getWindowPixelDensity(host.window).to_f64(), mut host.exec.inbox)
+    }
+    if kind == QUIT || kind == WINDOW_CLOSE_REQUESTED { host.closed = true }
+    if kind == WILL_ENTER_BACKGROUND {
+        host.paused = true
+        if textAt(Sdl.getPlatform()) == "Android" { host.surface.close() }
+    }
+    if kind == DID_ENTER_FOREGROUND { host.paused = false }
+    if kind == GAMEPAD_ADDED || kind == GAMEPAD_REMOVED { host.gamepads.event(event, mut host.exec.inbox) }
+    if kind == WINDOW_FOCUS_GAINED || kind == WINDOW_FOCUS_LOST { host.screen.focus(kind == WINDOW_FOCUS_GAINED, mut host.exec.inbox, mut host.input) }
+    if kind == WINDOW_PIXEL_SIZE_CHANGED {
+        let width: i32 = 0
+        let height: i32 = 0
+        let _ = Sdl.getWindowSizeInPixels(host.window, mut width, mut height)
+        if width > 0 && height > 0 && (width.to_u32() != host.surface.width || height.to_u32() != host.surface.height) {
+            host.surface.width = width.to_u32()
+            host.surface.height = height.to_u32()
+            if host.surface.handle != 0 { host.surface.configure(host.exec.gpu) }
+            host.app.resize(width.to_f64(), height.to_f64())
+        }
+    }
+    if kind == WINDOW_SAFE_AREA_CHANGED || kind == WINDOW_DISPLAY_SCALE_CHANGED { host.screen.safeArea(mut host.exec.inbox) }
+    if kind == WINDOW_PIXEL_SIZE_CHANGED || kind == WINDOW_MOVED || (kind >= WINDOW_DISPLAY_CHANGED && kind <= WINDOW_LEAVE_FULLSCREEN) { host.screen.changed(mut host.exec.inbox) }
+}
+
+// One frame. The app runs only when its frame has a target: a frame that the app made creates objects and writes data
+// that later frames need, so the host cannot drop it.
+fn Host.tick(mut host: Host, settings: Settings, orders: std.sync.Channel<Order>, answers: std.sync.Channel<Answer>) -> Result<(), str> needs { wgpu.Gpu, Wgpu, SoundLibrary, Sdl, std.Unsafe, std.sys.Stdio } {
+    let time = now()
+    // The app sees the device loss in one more frame. It cannot draw again, so this frame needs no target.
+    if host.exec.inbox.lost {
+        let _ = host.app.frame(orders, answers, mut host.exec, time, false)
+        // The app thread made that frame before the loss.
+        if settings.threaded { let _ = next(answers) }
+        return .Err("the GPU device was lost")
+    }
+    host.gamepads.poll(mut host.exec.inbox)
+    if host.surface.handle == 0 {
+        host.surface.handle = openSurface(host.exec.gpu.instance, host.window)
+        if host.surface.handle != 0 { host.surface.configure(host.exec.gpu) }
+    }
+    let canvas = match host.surface.acquire(host.exec.gpu) {
+        .Ok(canvas) => canvas
+        .Err(why) => {
+            if why != SURFACE_LOST || textAt(Sdl.getPlatform()) != "Android" { return .Err(why) }
+            // Android took the window before its event came.
+            host.surface.close()
+            Canvas {}
+        }
+    }
+    if canvas.texture == 0 {
+        Sdl.delayNS(5000000)
+        return .Ok(())
+    }
+    let begin = now()
+    let why = match host.app.frame(orders, answers, mut host.exec, time, false) {
+        .Err(why) => why
+        .Ok(frame) => {
+            let (width, height) = sizeOf(frame)
+            // The app thread can still give a frame in the size before a resize.
+            let old = settings.threaded && (width != canvas.width || height != canvas.height)
+            host.exec.draw(frame, if width > 0 && height > 0 && !old { canvas } else { Canvas {} })
+        }
+    }
+    let sync = host.screen.sync
+    for call in move std.mem.take(mut host.exec.screen) { host.screen.run(call.0, call.1, mut host.exec.inbox, mut host.input) }
+    // With two threads this is the longer one, without the wait for the other.
+    let cpu = std.num.max(now() - begin - host.app.waited, host.app.cpu)
+    host.surface.present(host.exec.gpu, canvas)
+    // A new mode needs a surface without a texture in use.
+    if host.screen.sync != sync {
+        host.surface.pace = if host.screen.sync == 0 { host.surface.mode([wgpu.PresentMode.Immediate, wgpu.PresentMode.Mailbox]) } else { wgpu.PresentMode.Fifo }
+        host.surface.configure(host.exec.gpu)
+    }
+    if why != "" { return .Err(why) }
+    if settings.mode == "" { return .Ok(()) }
+    let times = host.exec.gpuTimes()
+    host.measure.add(settings, Row { id: host.exec.timer.frame, frame: 0.0, cpu, gpu: -1.0 }, times, now())
+}
+
+fn showWindow(settings: Settings, assets: str) -> Result<(), str> needs { Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, Sdl, std.Unsafe, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    let (host, begin) = match Host.open(settings, assets) { .Ok(made) => made, .Err(why) => return .Err(why) }
+    let orders = std.sync.Channel.new<Order>(1)
+    let answers = std.sync.Channel.new<Answer>(1)
+    let out = newOutput()
+    let result = if settings.threaded {
+        scope {
+            let app = fork { appThread(orders, answers, begin, out) }
+            let done = host.run(settings, orders, answers, begin, out)
+            std.sync.Channel.close(orders)
+            app.join_ok()
+            done
+        }
+    } else { host.run(settings, orders, answers, begin, out) }
+    out.free()
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move answers)
+    host.surface.close()
+    Sdl.quit()
+    result
+}
+
+fn Host.run(mut host: Host, settings: Settings, orders: std.sync.Channel<Order>, answers: std.sync.Channel<Answer>, begin: Begin, out: std.web.Ref<Vec<u32>>) -> Result<(), str>
+    needs { wgpu.Gpu, Wgpu, SoundLibrary, Sdl, std.Unsafe, std.sys.Stdio, std.sys.Random } {
+    host.app = match App.start(orders, answers, begin, out, settings.threaded) { .Ok(app) => app, .Err(why) => return .Err(why) }
+    // The first frame. Each later order comes from a tick.
+    if settings.threaded {
+        host.app.feed(mut host.exec, false)
+        host.app.order(orders, now())
+    }
+    let event = Event.new()
+    let result: Result<(), str> = .Ok(())
+    while !host.closed && host.measure.step < 3 && result is .Ok(_) {
+        while Sdl.pollEvent(mut event.data[..]) { host.event(event) }
+        if host.paused {
+            if Sdl.waitEventTimeout(mut event.data[..], 100) { host.event(event) }
+            continue
+        }
+        let wait = host.screen.wait(now())
+        // SDL waits in whole milliseconds, so the last part is a short sleep.
+        if wait > 1.0 { if Sdl.waitEventTimeout(mut event.data[..], wait.to_i32()) { host.event(event) } } else { if wait > 0.0 { Sdl.delayNS((wait * 1000000.0).to_u64()) } else { result = host.tick(settings, orders, answers) } }
+    }
+    if host.measure.step == 3 { result = host.measure.write(if settings.out == "" { "shots/measure.csv" } else { settings.out.clone() }, host.app.report, host.exec.gpu, host.surface) }
+    host.app.close()
+    result
+}

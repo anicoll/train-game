@@ -1,0 +1,128 @@
+// Port of three r188 examples/jsm/tsl/display/ReprojectedBeautyNode.js. See ../core/LICENSE-three.
+// Reprojects the beauty of the frame before into the picture of this one, for effects that trace it before the beauty
+// pass is drawn. The per-frame state of r188's onFrameUpdate() runs as a feed once for each frame, when the picture
+// first reads the previous color.
+namespace three
+
+priv struct ReprojectedData {
+    beautyPass: PassNode, prePass: PassNode
+    nearFar: tsl.Node, prevNearFar: tsl.Node, projInv: tsl.Node, jitterDelta: tsl.Node, historyValid: tsl.Node
+    colorNode: tsl.Node = tsl.NONE, node: tsl.Node = tsl.NONE, feed: u32 = 0
+    prevW: u32 = 0, prevH: u32 = 0, prevX: f64 = 0.0, prevY: f64 = 0.0, near: f64 = 0.0, far: f64 = 0.0
+}
+@derive(Copy, Eq) pub struct ReprojectedBeautyNode { priv id: u64 }
+priv fn reprojectedData(n: ReprojectedBeautyNode) -> std.web.Ref<ReprojectedData> { std.web.Ref.from_id<ReprojectedData>(n.id) }
+
+pub fn ReprojectedBeautyNode.new(beautyPass: PassNode, prePass: PassNode) -> ReprojectedBeautyNode {
+    let camera = prePass.camera()
+    let n = ReprojectedBeautyNode { id: std.web.Ref.new(ReprojectedData { beautyPass, prePass
+        nearFar: tsl.uniform(Vector2.new(0.0, 0.0)), prevNearFar: tsl.uniform(Vector2.new(0.0, 0.0))
+        projInv: tsl.uniform(camera.projectionMatrixInverse().get()), jitterDelta: tsl.uniform(Vector2.new(0.0, 0.0))
+        historyValid: tsl.uniform(false) }).id() }
+    // The texture of the beauty pass is the texture of this feed, so the update runs before the first draw that reads it.
+    let feed = openFeed(n.id, updateReprojected)
+    let colorNode = feedSlot(feed, beautyPass.getTexture("output")).0
+    reprojectedData(n).edit { d => { d.feed = feed; d.colorNode = colorNode } }
+    let made = tsl.sample({ uvNode => tsl.Fn({ _ => reproject(n.id, uvNode) }).call() })
+    reprojectedData(n).edit { d => d.node = made }
+    n
+}
+pub fn ReprojectedBeautyNode.isReprojectedBeautyNode(n: ReprojectedBeautyNode) -> bool { n.id != 0 }
+pub fn ReprojectedBeautyNode.beautyPass(n: ReprojectedBeautyNode) -> PassNode { reprojectedData(n).edit { d => d.beautyPass } }
+pub fn ReprojectedBeautyNode.prePass(n: ReprojectedBeautyNode) -> PassNode { reprojectedData(n).edit { d => d.prePass } }
+pub fn ReprojectedBeautyNode.outputNode(n: ReprojectedBeautyNode) -> tsl.Node { reprojectedData(n).edit { d => d.node } }
+
+// r188 _updateHistory: one frame later the jitter of the camera, the near and far and the size of the pre-pass.
+priv fn updateReprojected(mut r: WebGPURenderer, id: u64, setup: bool) {
+    let _ = r
+    if setup { return }
+    let n = ReprojectedBeautyNode { id }
+    let prePass = reprojectedData(n).edit { d => d.prePass }
+    let camera = prePass.camera()
+    let target = prePass.renderTarget()
+    let w = target.width()
+    let h = target.height()
+    let e = camera.projectionMatrix().get().elements
+    reprojectedData(n).edit { d =>
+        let valid = d.prevW == w && d.prevH == h
+        d.jitterDelta.setValue(Vector2.new((e[8]-d.prevX)*0.5, (d.prevY-e[9])*0.5))
+        d.prevNearFar.setValue(Vector2.new(d.near, d.far))
+        d.near = camera.near()
+        d.far = camera.far()
+        d.nearFar.setValue(Vector2.new(d.near, d.far))
+        d.projInv.setValue(camera.projectionMatrixInverse().get())
+        d.historyValid.setValue(valid)
+        d.prevW = w
+        d.prevH = h
+        d.prevX = e[8]
+        d.prevY = e[9]
+    }
+}
+
+// The view-space depth the surface at a texel had in the frame before.
+priv fn previousViewZ(depthNode: tsl.Node, velocityNode: tsl.Node, nearFar: tsl.Node, camera: Object3D, position: tsl.Node) -> tsl.Node {
+    tsl.depthToViewZ(depthNode.load(position), nearFar.x(), nearFar.y(), camera).sub(velocityNode.load(position).z())
+}
+priv fn flatter(a: tsl.Node, b: tsl.Node) -> tsl.Node { a.abs().lessThan(b.abs()).select(a, b) }
+
+priv fn reproject(id: u64, uvNode: tsl.Node) -> tsl.Node {
+    let n = ReprojectedBeautyNode { id }
+    let (prePass, nearFar, prevNearFar, projInv, jitterDelta, historyValid, colorNode) = reprojectedData(n).edit { d =>
+        (d.prePass, d.nearFar, d.prevNearFar, d.projInv, d.jitterDelta, d.historyValid, d.colorNode) }
+    let camera = prePass.camera()
+    let velocityNode = prePass.getTextureNode("velocity")
+    let depthNode = prePass.getTextureNode("depth")
+    let previousDepthNode = prePass.getPreviousTextureNode("depth")
+
+    let size = tsl.vec2(tsl.textureSize(velocityNode)).toConst()
+    let texel = tsl.ivec2(uvNode.mul(size)).toConst()
+
+    let velocity = velocityNode.load(texel).toConst()
+    let depth = depthNode.load(texel).toConst()
+    let expectedZ = tsl.depthToViewZ(depth, nearFar.x(), nearFar.y(), camera).sub(velocity.z()).toConst()
+    let historyUV = uvNode.sub(velocity.xy().mul(tsl.vec2(0.5f64, tsl.float(-0.5f64)))).add(jitterDelta).toConst()
+
+    // The depth slope for each pixel, taken from the flatter side so that it does not cross silhouettes.
+    let plusX = previousViewZ(depthNode, velocityNode, nearFar, camera, texel.add(tsl.ivec2(1f64, tsl.float(0f64))))
+    let minusX = previousViewZ(depthNode, velocityNode, nearFar, camera, texel.sub(tsl.ivec2(1f64, tsl.float(0f64))))
+    let plusY = previousViewZ(depthNode, velocityNode, nearFar, camera, texel.add(tsl.ivec2(0f64, tsl.float(1f64))))
+    let minusY = previousViewZ(depthNode, velocityNode, nearFar, camera, texel.sub(tsl.ivec2(0f64, tsl.float(1f64))))
+    let slope = tsl.vec2(flatter(plusX.sub(expectedZ), expectedZ.sub(minusX)), flatter(plusY.sub(expectedZ), expectedZ.sub(minusY))).toConst()
+
+    let pixel = historyUV.mul(size).sub(0.5f64).toConst()
+    let base = pixel.floor()
+    let fraction = pixel.fract()
+    let valid = historyValid.and(tsl.isBackgroundDepth(depth).not()).and(historyUV.greaterThanEqual(0f64).all()).and(historyUV.lessThanEqual(1f64).all()).toConst()
+
+    // A small footprint for a curved surface.
+    let pixelDepth = projInv.element(tsl.int(1f64)).y().abs().mul(expectedZ.abs()).mul(3f64).div(size.y())
+    let tolerance = pixelDepth.max(0.001f64).toConst()
+    let color = tsl.vec3(0f64).toVar()
+    let support = tsl.float(0f64).toVar()
+    for y: u64 in 0..2 {
+        for x: u64 in 0..2 {
+            // Each bilinear tap is checked, so that interpolation cannot pull color across an occlusion edge.
+            let tapUV = base.add(tsl.vec2(x.to_f64(), tsl.float(y.to_f64()))).add(0.5f64).div(size).toConst()
+            let tapDepth = previousDepthNode.sample(tapUV).toConst()
+            let tapViewZ = tsl.depthToViewZ(tapDepth, prevNearFar.x(), prevNearFar.y(), camera)
+            let tapExpectedZ = expectedZ.add(slope.dot(tsl.vec2(x.to_f64(), tsl.float(y.to_f64())).sub(fraction)))
+            let accepted = tsl.isBackgroundDepth(tapDepth).not().and(tapViewZ.sub(tapExpectedZ).abs().lessThanEqual(tolerance))
+            let weightX = if x == 0 { fraction.x().oneMinus() } else { fraction.x() }
+            let weightY = if y == 0 { fraction.y().oneMinus() } else { fraction.y() }
+            let weight = weightX.mul(weightY).mul(accepted).toConst()
+            color.addAssign(colorNode.sample(tapUV).rgb().mul(weight))
+            support.addAssign(weight)
+        }
+    }
+    valid.select(tsl.vec4(color.div(support.max(1e-6f64)), support), tsl.vec4(0f64))
+}
+priv fn dropReprojected(n: ReprojectedBeautyNode) { closeFeed(reprojectedData(n).edit { d => d.feed }) }
+pub fn ReprojectedBeautyNode.dispose(n: ReprojectedBeautyNode) { dropReprojected(n) }
+
+namespace tsl
+
+pub fn reprojectedBeauty(beautyPass: three.PassNode, prePass: three.PassNode) -> three.ReprojectedBeautyNode { three.ReprojectedBeautyNode.new(beautyPass, prePass) }
+impl IntoNode for three.ReprojectedBeautyNode {
+    fn node(v: three.ReprojectedBeautyNode) -> Node { v.outputNode() }
+    fn value(v: three.ReprojectedBeautyNode) -> Value { let _ = v; Value {} }
+}

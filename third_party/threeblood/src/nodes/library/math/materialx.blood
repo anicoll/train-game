@@ -1,0 +1,108 @@
+// MaterialX core and colour functions of r188 nodes/materialx. The public names are in src/tsl/math.blood.
+namespace mathlib
+
+priv fn n(x: f64) -> tsl.Node { tsl.float(x) }
+priv fn i(x: f64) -> tsl.Node { tsl.int(x) }
+
+pub fn rotate2d(input: tsl.Node, amount: tsl.Node) -> tsl.Node {
+    let p = tsl.vec2(input)
+    let a = tsl.float(amount)
+    let rotation = a.mul(n(0.017453292519943295))
+    let sa = tsl.sin(rotation)
+    let ca = tsl.cos(rotation)
+    let x = p.x()
+    let y = p.y()
+    tsl.vec2(tsl.add(tsl.mul(ca, x), tsl.mul(sa, y)), tsl.sub(tsl.mul(ca, y), tsl.mul(sa, x)))
+}
+
+pub fn rotate3d(input: tsl.Node, amount: tsl.Node, axis: tsl.Node) -> tsl.Node {
+    let p = tsl.vec3(input)
+    let a = tsl.float(amount)
+    let ax = tsl.vec3(axis)
+    let normalized = tsl.normalize(ax)
+    let rotation = a.mul(n(0.017453292519943295))
+    let s = tsl.sin(rotation)
+    let c = tsl.cos(rotation)
+    let oc = tsl.sub(n(1.0), c)
+    p.mul(c).add(p.cross(normalized).mul(s)).add(normalized.mul(normalized.dot(p).mul(oc)))
+}
+
+pub fn hsvtorgb(hsv: tsl.Node) -> tsl.Node {
+    let f = tsl.Fn({ p =>
+        let hsv = p[0]
+        let s = hsv.y()
+        let v = hsv.z()
+        let result = tsl.vec3(n(0.0)).toVar()
+        tsl.If(s.lessThan(n(0.0001)), { =>
+            result.assign(tsl.vec3(v, v, v))
+        }).Else({ =>
+            let h = hsv.x().sub(tsl.floor(hsv.x())).mul(n(6.0)).toVar()
+            let hi = tsl.int(tsl.trunc(h))
+            let f = h.sub(tsl.float(hi))
+            let pv = v.mul(tsl.oneMinus(s))
+            let qv = v.mul(tsl.oneMinus(s.mul(f)))
+            let tv = v.mul(tsl.oneMinus(s.mul(tsl.oneMinus(f))))
+            tsl.If(hi.equal(i(0.0)), { =>
+                result.assign(tsl.vec3(v, tv, pv))
+            }).ElseIf(hi.equal(i(1.0)), { =>
+                result.assign(tsl.vec3(qv, v, pv))
+            }).ElseIf(hi.equal(i(2.0)), { =>
+                result.assign(tsl.vec3(pv, v, tv))
+            }).ElseIf(hi.equal(i(3.0)), { =>
+                result.assign(tsl.vec3(pv, qv, v))
+            }).ElseIf(hi.equal(i(4.0)), { =>
+                result.assign(tsl.vec3(tv, pv, v))
+            }).Else({ =>
+                result.assign(tsl.vec3(v, pv, qv))
+            })
+        })
+        result
+    }, tsl.FnLayout { type: "vec3", inputs: [tsl.FnInput { name: "hsv", type: "vec3" }] })
+    f.call(hsv)
+}
+
+pub fn rgbtohsv(input: tsl.Node) -> tsl.Node {
+    let f = tsl.Fn({ p =>
+        let c = tsl.vec3(p[0]).toVar()
+        let r = tsl.float(c.x()).toVar()
+        let g = tsl.float(c.y()).toVar()
+        let b = tsl.float(c.z()).toVar()
+        let mincomp = tsl.float(tsl.min(r, tsl.min(g, b))).toVar()
+        let maxcomp = tsl.float(tsl.max(r, tsl.max(g, b))).toVar()
+        let delta = tsl.float(maxcomp.sub(mincomp)).toVar()
+        let h = tsl.float(n(0.0)).toVar()
+        let s = tsl.float(n(0.0)).toVar()
+        let v = tsl.float(n(0.0)).toVar()
+        v.assign(maxcomp)
+        tsl.If(maxcomp.greaterThan(n(0.0)), { =>
+            s.assign(delta.div(maxcomp))
+        }).Else({ =>
+            s.assign(n(0.0))
+        })
+        tsl.If(s.lessThanEqual(n(0.0)), { =>
+            h.assign(n(0.0))
+        }).Else({ =>
+            tsl.If(r.greaterThanEqual(maxcomp), { =>
+                h.assign(g.sub(b).div(delta))
+            }).ElseIf(g.greaterThanEqual(maxcomp), { =>
+                h.assign(tsl.add(n(2.0), b.sub(r).div(delta)))
+            }).Else({ =>
+                h.assign(tsl.add(n(4.0), r.sub(g).div(delta)))
+            })
+            h.mulAssign(n(1.0 / 6.0))
+            tsl.If(h.lessThan(n(0.0)), { =>
+                h.addAssign(n(1.0))
+            })
+        })
+        tsl.vec3(h, s, v)
+    }, tsl.FnLayout { type: "vec3", inputs: [tsl.FnInput { name: "c", type: "vec3" }] })
+    f.call(input)
+}
+
+pub fn srgb_texture_to_lin_rec709(input: tsl.Node) -> tsl.Node {
+    let color = tsl.vec3(input)
+    let isAbove = color.greaterThan(tsl.vec3(n(0.04045)))
+    let linSeg = color.div(n(12.92))
+    let powSeg = tsl.pow(tsl.max(color.add(tsl.vec3(n(0.055))), tsl.vec3(n(0.0))).div(n(1.055)), tsl.vec3(n(2.4)))
+    tsl.mix(linSeg, powSeg, isAbove)
+}

@@ -1,0 +1,4 @@
+namespace tsl
+
+// r188 mrt({ output, normal: normalView }). The names are the texture names of the render target.
+pub fn mrt(outputNodes: three.MRTOutputs) -> three.MRTNode { three.MRTNode.new(outputNodes) }

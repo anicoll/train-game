@@ -1,0 +1,72 @@
+// State of the add-on loaders of PRD-006. Each loader handle is a three.Loader whose index keys
+// one row of a table behind spare word 58 of the runtime thread block (tests use 50, MathUtils
+// 61 and 62, controls 63).
+namespace three
+
+priv const ADDON_LOADERS_WORD: u64 = 58u64
+
+// MTLLoader.MaterialCreator, of which OBJLoader uses create(name). MTLLoader comes after v1.
+@derive(Copy, Eq) pub struct MaterialCreator { priv at: u64 = 0 }
+
+priv struct MaterialCreatorState {
+    names: Vec<str> = Vec.new()
+    materials: Vec<Material> = Vec.new()
+}
+
+pub fn MaterialCreator.new() -> MaterialCreator {
+    let r = std.web.Ref.new<MaterialCreatorState>(MaterialCreatorState {})
+    MaterialCreator { at: std.web.Ref.id(r) }
+}
+
+priv fn mcState(c: MaterialCreator) -> std.web.Ref<MaterialCreatorState> {
+    std.web.Ref.from_id<MaterialCreatorState>(c.at)
+}
+
+// Adds a material under its name; create() finds it again.
+pub fn MaterialCreator.set(c: MaterialCreator, name: str, material: Material) {
+    mcState(c).edit { s => {
+        s.names.push(name.clone())
+        s.materials.push(material)
+    } }
+}
+
+pub fn MaterialCreator.create(c: MaterialCreator, name: str) -> Option<Material> {
+    mcState(c).edit { s =>
+        let found: Option<Material> = .None
+        for i: u64 in 0..s.names.len() {
+            if s.names[i] == name { found = .Some(s.materials[i]) }
+        }
+        found
+    }
+}
+
+priv struct AddonLoaderState {
+    propertyNameMapping: Map<str, str> = Map.new()
+    customPropertyMapping: Map<str, Vec<str>> = Map.new()
+    materials: Option<MaterialCreator> = .None
+}
+
+priv fn addonLoaderTable() -> std.web.Ref<Vec<AddonLoaderState>> {
+    let at = std.web.spareWord(ADDON_LOADERS_WORD)
+    if at == 0 {
+        let r = std.web.Ref.new<Vec<AddonLoaderState>>(Vec.new())
+        std.web.setSpareWord(ADDON_LOADERS_WORD, std.web.Ref.id(r))
+        return r
+    }
+    std.web.Ref.from_id<Vec<AddonLoaderState>>(at)
+}
+
+priv fn addonEnsure(table: std.web.Ref<Vec<AddonLoaderState>>, index: u32) {
+    let n = table.edit { v => v.len().to_u32() }
+    let i = n
+    while i <= index {
+        table.edit { v => v.push(AddonLoaderState {}) }
+        i += 1u32
+    }
+}
+
+priv fn addonLoaderState(l: Loader) -> AddonLoaderState {
+    let table = addonLoaderTable()
+    addonEnsure(table, l.index)
+    table.edit { v => v[l.index.to_u64()].clone() }
+}

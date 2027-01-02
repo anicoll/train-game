@@ -1,0 +1,121 @@
+// Port of three r188 SphericalHarmonics3. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct SphericalHarmonics3 {
+    coefficients: [Vector3; 9] = [
+        Vector3 {}, Vector3 {}, Vector3 {},
+        Vector3 {}, Vector3 {}, Vector3 {},
+        Vector3 {}, Vector3 {}, Vector3 {}
+    ]
+}
+
+pub fn SphericalHarmonics3.new() -> SphericalHarmonics3 { SphericalHarmonics3 {} }
+
+pub fn SphericalHarmonics3.isSphericalHarmonics3(sh: SphericalHarmonics3) -> bool { let _ = sh; true }
+
+pub fn SphericalHarmonics3.set(mut sh: SphericalHarmonics3, coefficients: [Vector3]) -> view SphericalHarmonics3 from { sh } {
+    for i: u64 in 0..9 {
+        sh.coefficients[i] = coefficients[i]
+    }
+    sh
+}
+
+pub fn SphericalHarmonics3.zero(mut sh: SphericalHarmonics3) -> view SphericalHarmonics3 from { sh } {
+    for i: u64 in 0..9 {
+        let _ = sh.coefficients[i].set(0.0, 0.0, 0.0)
+    }
+    sh
+}
+
+pub fn SphericalHarmonics3.getAt(sh: SphericalHarmonics3, normal: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    let x = normal.x
+    let y = normal.y
+    let z = normal.z
+    let coeff = sh.coefficients
+    let _ = target.set(coeff[0].x, coeff[0].y, coeff[0].z)
+    target.multiplyScalar(0.282095)
+    target.addScaledVector(coeff[1], 0.488603 * y)
+    target.addScaledVector(coeff[2], 0.488603 * z)
+    target.addScaledVector(coeff[3], 0.488603 * x)
+    target.addScaledVector(coeff[4], 1.092548 * (x * y))
+    target.addScaledVector(coeff[5], 1.092548 * (y * z))
+    target.addScaledVector(coeff[6], 0.315392 * (3.0 * z * z - 1.0))
+    target.addScaledVector(coeff[7], 1.092548 * (x * z))
+    target.addScaledVector(coeff[8], 0.546274 * (x * x - y * y))
+    target
+}
+
+pub fn SphericalHarmonics3.getIrradianceAt(sh: SphericalHarmonics3, normal: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    let x = normal.x
+    let y = normal.y
+    let z = normal.z
+    let coeff = sh.coefficients
+    let _ = target.set(coeff[0].x, coeff[0].y, coeff[0].z)
+    target.multiplyScalar(0.886227)
+    target.addScaledVector(coeff[1], 2.0 * 0.511664 * y)
+    target.addScaledVector(coeff[2], 2.0 * 0.511664 * z)
+    target.addScaledVector(coeff[3], 2.0 * 0.511664 * x)
+    target.addScaledVector(coeff[4], 2.0 * 0.429043 * x * y)
+    target.addScaledVector(coeff[5], 2.0 * 0.429043 * y * z)
+    target.addScaledVector(coeff[6], 0.743125 * z * z - 0.247708)
+    target.addScaledVector(coeff[7], 2.0 * 0.429043 * x * z)
+    target.addScaledVector(coeff[8], 0.429043 * (x * x - y * y))
+    target
+}
+
+pub fn SphericalHarmonics3.add(mut sph: SphericalHarmonics3, sh: SphericalHarmonics3) -> view SphericalHarmonics3 from { sph } {
+    for i: u64 in 0..9 { sph.coefficients[i].add(sh.coefficients[i]) }
+    sph
+}
+
+pub fn SphericalHarmonics3.addScaledSH(mut sph: SphericalHarmonics3, sh: SphericalHarmonics3, s: f64) -> view SphericalHarmonics3 from { sph } {
+    for i: u64 in 0..9 { sph.coefficients[i].addScaledVector(sh.coefficients[i], s) }
+    sph
+}
+
+pub fn SphericalHarmonics3.scale(mut sh: SphericalHarmonics3, s: f64) -> view SphericalHarmonics3 from { sh } {
+    for i: u64 in 0..9 { sh.coefficients[i].multiplyScalar(s) }
+    sh
+}
+
+pub fn SphericalHarmonics3.lerp(mut sph: SphericalHarmonics3, sh: SphericalHarmonics3, alpha: f64) -> view SphericalHarmonics3 from { sph } {
+    for i: u64 in 0..9 { sph.coefficients[i].lerp(sh.coefficients[i], alpha) }
+    sph
+}
+
+pub fn SphericalHarmonics3.equals(sph: SphericalHarmonics3, sh: SphericalHarmonics3) -> bool {
+    for i: u64 in 0..9 {
+        if !sph.coefficients[i].equals(sh.coefficients[i]) { return false }
+    }
+    true
+}
+
+pub fn SphericalHarmonics3.fromArray(mut sh: SphericalHarmonics3, array: [f64], offset: u64 = 0) -> view SphericalHarmonics3 from { sh } {
+    for i: u64 in 0..9 {
+        let _ = sh.coefficients[i].fromArray(array, offset + i * 3)
+    }
+    sh
+}
+
+pub fn SphericalHarmonics3.toArray(sh: SphericalHarmonics3, mut array: [f64], offset: u64 = 0) -> [f64] {
+    for i: u64 in 0..9 {
+        let _ = sh.coefficients[i].toArray(mut array, offset + i * 3)
+    }
+    array
+}
+
+pub fn SphericalHarmonics3.getBasisAt(normal: Vector3, mut shBasis: [f64]) {
+    let x = normal.x
+    let y = normal.y
+    let z = normal.z
+    shBasis[0] = 0.282095
+    shBasis[1] = 0.488603 * y
+    shBasis[2] = 0.488603 * z
+    shBasis[3] = 0.488603 * x
+    shBasis[4] = 1.092548 * x * y
+    shBasis[5] = 1.092548 * y * z
+    shBasis[6] = 0.315392 * (3.0 * z * z - 1.0)
+    shBasis[7] = 1.092548 * x * z
+    shBasis[8] = 0.546274 * (x * x - y * y)
+}

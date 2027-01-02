@@ -1,0 +1,83 @@
+#!/bin/bash
+# tools/acl/build [target|pack]   Builds the clip packer for this computer and the decoder of ACL for the target one time, and prints
+#                          their folder. The targets are those of tools/native/build, and linux-x64 is the default.
+# tools/acl/build --wasm   Makes tools/acl/lib/libacl.wasm.a again. It needs WASI_SYSROOT (wasi-sdk 35), for the C++ headers only.
+# A package for users without a C++ compiler puts the two built files in tools/acl/bin. ACL_LINK adds link flags for it.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+target=${1:-linux-x64}
+library=libacl.$target.a
+[[ $target != linux-x64 ]] || library=libacl.a
+if [[ -x $here/bin/pack && ( $target = pack || -f $here/bin/$library ) ]]; then echo "$here/bin"; exit; fi
+mkdir -p "$here/../../.tools"
+tools=$(cd "$here/../../.tools" && pwd -P)
+acl=414689d5cff4286a7898487a46dc5e48005d38da
+out=$tools/acl-$(cat "$here/build" "$here"/*.cpp | $(command -v sha256sum || echo shasum -a 256) | cut -c1-12)
+exec 9> "$tools/acl.lock"
+# macOS has no flock command, but its Perl can lock the same file.
+if command -v flock > /dev/null; then flock 9; else perl -e 'open my $lock, ">&=9" or die $!; flock $lock, 2 or die $!'; fi
+source=$tools/acl-source
+if [[ ! -f $source/ready ]]; then
+    git init -q "$source"
+    git -C "$source" fetch -q --depth=1 https://github.com/nfrechette/acl.git "$acl"
+    git -C "$source" checkout -qf FETCH_HEAD
+    git -C "$source" submodule update -q --init --depth 1 external/rtm
+    touch "$source/ready"
+fi
+[[ $(git -C "$source" rev-parse HEAD) == "$acl" ]]
+flags=(-std=c++17 -O3 -DNDEBUG -ffp-contract=off -fno-exceptions -fno-rtti -Wno-missing-template-arg-list-after-template-kw
+       -I"$source/includes" -I"$source/external/rtm/includes")
+if [[ ${1:-} == --wasm ]]; then
+    emscripten=$tools/emscripten-headers
+    if [[ ! -d $emscripten/system ]]; then
+        git init -q "$emscripten"
+        git -C "$emscripten" sparse-checkout set system/include/compat
+        git -C "$emscripten" fetch -q --depth=1 --filter=blob:none https://github.com/emscripten-core/emscripten.git refs/tags/4.0.10
+        git -C "$emscripten" checkout -qf FETCH_HEAD
+    fi
+    mkdir -p "$tools/acl-wasm"
+    # The headers turn SSE4.1 into Wasm SIMD. Wasm has no floating-point exception flags. With atomics, the same file
+    # links into an app with one shared memory for its workers, and into an app with none.
+    clang++ "${flags[@]}" --target=wasm32-wasip1 --sysroot="$WASI_SYSROOT" -msimd128 -matomics -mbulk-memory -isystem "$emscripten/system/include/compat" \
+        -D__EMSCRIPTEN__ -D__SSE__ -D__SSE2__ -D__SSE3__ -D__SSSE3__ -D__SSE4_1__ -DRTM_ARCH_X64 \
+        '-D_MM_SET_EXCEPTION_STATE(x)=(void)(x)' '-D_MM_SET_EXCEPTION_MASK(x)=(void)(x)' -c "$here/pose.cpp" -o "$tools/acl-wasm/pose.o"
+    llvm-ar rcsD "$here/lib/libacl.wasm.a" "$tools/acl-wasm/pose.o"
+    exit
+fi
+temp=$(mktemp -d)
+trap 'rm -rf "${temp:?}"' EXIT
+mkdir -p "$out"
+# ARM64 always has the vector instructions that ACL uses there.
+if [[ ! -x $out/pack ]]; then
+    # The packer runs on this computer. With the variable of an iOS build, Clang makes an iPhone program.
+    packer=(env -u IPHONEOS_DEPLOYMENT_TARGET clang++ "${flags[@]}" -fexceptions)
+    [[ $(uname -m) != x86_64 ]] || packer+=(-msse4.1)
+    "${packer[@]}" ${ACL_LINK:-} "$here/pack.cpp" -o "$temp/pack"
+    cp "$temp/pack" "$out/pack.new"
+    mv "$out/pack.new" "$out/pack"
+fi
+if [[ $target != pack && ! -f $out/$library ]]; then
+    case $target in
+    linux-x64) compiler=(clang++ -msse4.1 -fPIC) ;;
+    windows-x64)
+        kit=${XWIN_CACHE_DIR:-$HOME/.cache/cargo-xwin}/xwin
+        # The headers want a newer Clang than the CI runner has. This file uses only small parts of them.
+        # The vector functions come from the headers of Clang, so its folder is first.
+        compiler=(clang++ --target=x86_64-pc-windows-msvc -msse4.1 -fms-omit-default-lib -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -D_CRT_USE_BUILTIN_OFFSETOF
+                  -isystem "$(clang++ -print-resource-dir)/include" -isystem "$kit/crt/include" -isystem "$kit/sdk/include/ucrt" -isystem "$kit/sdk/include/shared" -isystem "$kit/sdk/include/um") ;;
+    macos-arm64) compiler=(clang++ -arch arm64 -mmacosx-version-min=15.0) ;;
+    android-arm64)
+        ndk=${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/28.2.13676358}
+        compiler=("$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++" -fPIC) ;;
+    ios-sim-arm64) compiler=(xcrun -sdk iphonesimulator clang++ -target arm64-apple-ios17.4-simulator) ;;
+    ios-arm64) compiler=(xcrun -sdk iphoneos clang++ -target arm64-apple-ios17.4) ;;
+    *) echo "unknown target $target" >&2; exit 2 ;;
+    esac
+    archiver=$(clang++ -print-prog-name=llvm-ar)
+    command -v "$archiver" > /dev/null || archiver=ar
+    "${compiler[@]}" "${flags[@]}" -c "$here/pose.cpp" -o "$temp/pose.o"
+    "$archiver" rcs "$temp/libacl.a" "$temp/pose.o"
+    cp "$temp/libacl.a" "$out/$library.new"
+    mv "$out/$library.new" "$out/$library"
+fi
+echo "$out"

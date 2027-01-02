@@ -1,0 +1,447 @@
+// Statements of r188 StackNode.js, LoopNode.js, VarNode.js, Discard.js and Fn(). See ../../core/LICENSE-three.
+namespace tsl
+
+// ---------- blocks ----------
+priv fn Graph.order(g: Graph, statement: u32) -> u32 {
+    let row = g.rows[statement.to_u64()]
+    if row.op == Op.Declare { row.a } else { statement }
+}
+// Puts a statement at its place in the block. Creation order is program order.
+priv fn Graph.insert(mut g: Graph, block: u32, statement: u32) {
+    let order = g.order(statement)
+    let last = g.rows[block.to_u64()].b
+    if last == 0 { g.rows[block.to_u64()].a = statement }
+    else if g.order(last) < order { g.rows[last.to_u64()].next = statement }
+    else {
+        let before: u32 = 0
+        let at = g.rows[block.to_u64()].a
+        while g.order(at) < order {
+            before = at
+            at = g.rows[at.to_u64()].next
+        }
+        g.rows[statement.to_u64()].next = at
+        if before == 0 { g.rows[block.to_u64()].a = statement } else { g.rows[before.to_u64()].next = statement }
+        return
+    }
+    g.rows[block.to_u64()].b = statement
+}
+priv fn Graph.statement(mut g: Graph, name: str, row: Row) -> Node {
+    if g.block == 0 { return g.fail("TSL: $name has no Fn() around it") }
+    let node = g.push(row)
+    g.insert(g.block, node.id)
+    node
+}
+priv fn statement(name: str, row: Row) -> Node { edit { g => g.statement(name, row) } }
+// Runs `method` and records its statements in a new block.
+priv fn record<R>(method: () -> R from { method }) -> u32 {
+    let (block, before) = edit { g =>
+        let before = g.block
+        let block = g.push(Row { op: .Block }).id
+        g.block = block
+        (block, before)
+    }
+    let _ = method()
+    edit { g => g.block = before }
+    block
+}
+
+// ---------- variables ----------
+pub fn Node.toVar(node: Node, name: str = "") -> Node {
+    edit { g =>
+        let b = g.name(name)
+        let v = g.push(Row { op: .Var, a: node.id, b })
+        if g.block != 0 {
+            let d = g.push(Row { op: .Declare, a: v.id })
+            g.insert(g.block, d.id)
+        }
+        v
+    }
+}
+pub fn Node.toConst(node: Node, name: str = "") -> Node { node.toVar(name) }
+
+// The variable that a swizzle, an element or a member writes to. An expression becomes a variable at the
+// place of its creation, as `let a = vec3(1); a.assign(b)` means in JavaScript.
+priv fn Graph.assignable(mut g: Graph, node: u32) -> bool {
+    let row = g.rows[node.to_u64()]
+    match row.op {
+        .Split | .Element | .Member => g.assignable(row.a)
+        // The vertex stage always holds a varying in a variable.
+        .Var | .Property | .Varying | .Storage | .Workgroup => true
+        .Const | .Operator | .Math | .Rotate | .Join | .Convert | .Select | .Array | .Struct | .Texture | .Compare | .Call | .Flow | .Param | .Overload => {
+            if row.flags & ASSIGNED == 0 {
+                g.rows[node.to_u64()].flags |= ASSIGNED
+                if row.block != 0 && row.op != Op.Param {
+                    let d = g.push(Row { op: .Declare, a: node })
+                    g.insert(row.block, d.id)
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+pub fn Node.assign<V: IntoNode>(node: Node, value: V) -> Node {
+    let b = value.node().id
+    edit { g =>
+        if g.assignable(node.id) { g.statement("assign()", Row { op: .Assign, a: node.id, b }) }
+        else { g.fail("TSL: assign(): the target is an input, not a variable") }
+    }
+    node
+}
+pub fn Node.addAssign<V: IntoNode>(node: Node, b: V) -> Node { node.assign(node.add(b)) }
+pub fn Node.subAssign<V: IntoNode>(node: Node, b: V) -> Node { node.assign(node.sub(b)) }
+pub fn Node.mulAssign<V: IntoNode>(node: Node, b: V) -> Node { node.assign(node.mul(b)) }
+pub fn Node.divAssign<V: IntoNode>(node: Node, b: V) -> Node { node.assign(node.div(b)) }
+
+// ---------- control flow ----------
+@derive(Copy) pub struct Stack { priv last: u32 = 0 }
+pub fn If<C: IntoNode, R>(boolNode: C, method: () -> R from { method }) -> Stack {
+    let a = boolNode.node().id
+    let b = record({ => method() })
+    Stack { last: statement("If()", Row { op: .If, a, b }).id }
+}
+pub fn Stack.ElseIf<C: IntoNode, R>(stack: Stack, boolNode: C, method: () -> R from { method }) -> Stack {
+    let next = Stack {}
+    let block = record({ => next = If(boolNode, { => method() }) })
+    edit { g => if g.rows[stack.last.to_u64()].op == Op.If { g.rows[stack.last.to_u64()].c = block } }
+    next
+}
+pub fn Stack.Else<R>(stack: Stack, method: () -> R from { method }) {
+    let block = record({ => method() })
+    edit { g => if g.rows[stack.last.to_u64()].op == Op.If { g.rows[stack.last.to_u64()].c = block } }
+}
+
+// r188 also builds a Switch from If statements.
+@derive(Copy) pub struct SwitchStack { priv expression: Node = NONE, priv stack: Stack = Stack {}, priv started: bool = false }
+pub fn Switch<E: IntoNode>(expression: E) -> SwitchStack { SwitchStack { expression: expression.node() } }
+pub fn SwitchStack.Case<V: IntoNode, R>(s: SwitchStack, value: V, method: () -> R from { method }) -> SwitchStack {
+    let same = s.expression.equal(value)
+    let stack = if s.started { s.stack.ElseIf(same, { => method() }) } else { If(same, { => method() }) }
+    SwitchStack { stack, started: true, ..s }
+}
+pub fn SwitchStack.Default<R>(s: SwitchStack, method: () -> R from { method }) { s.stack.Else({ => method() }) }
+
+// The object form of a loop: Loop({ start, end, type, condition, update }) in r188.
+pub struct LoopRange {
+    // Without `start` the loop goes up from 0. Without `end` it goes down from start - 1 to 0.
+    start: Node = NONE
+    end: Node = NONE
+    type: str = "int"
+    // "<", "<=", ">", ">=", "==" or "!=". Empty: down when both limits are constants and start is the larger one.
+    condition: str = ""
+    update: Node = NONE
+}
+pub trait IntoLoop { fn range(v: Self) -> LoopRange }
+impl IntoLoop for LoopRange { fn range(v: LoopRange) -> LoopRange { v.clone() } }
+impl IntoLoop for Node { fn range(v: Node) -> LoopRange { LoopRange { end: v } } }
+// Loop(true, ...) runs until Break().
+impl IntoLoop for bool { fn range(v: bool) -> LoopRange { LoopRange { end: v.node() } } }
+impl IntoLoop for i64 { fn range(v: i64) -> LoopRange { LoopRange { end: v.node() } } }
+impl IntoLoop for u64 { fn range(v: u64) -> LoopRange { LoopRange { end: v.node() } } }
+impl IntoLoop for f64 { fn range(v: f64) -> LoopRange { LoopRange { end: v.node() } } }
+
+// A constant limit in the type of the loop. A uniform is no constant, because its value changes after the build.
+// r188 compares the WGSL text as numbers, and the text of a uint such as 7u is not one.
+priv fn limit(node: Node, type: u32) -> Option<f64> {
+    let row = edit { g => g.rows[node.id.to_u64()] }
+    if row.op == Op.Const && type != UINT && (row.flags & WEAK != 0 || row.type == type) { .Some(node.value().data[0]) } else { .None }
+}
+
+priv fn LoopRange.record_range(r: LoopRange, type: u32) -> Node {
+    let start = r.start
+    let end = r.end
+    let down = match limit(start, type) {
+        .Some(first) => match limit(end, type) { .Some(last) => first > last, .None => false }
+        .None => false
+    }
+    let condition = match r.condition {
+        "" => if down { GREATER_EQUAL } else { LESS }
+        "<" => LESS
+        "<=" => LESS_EQUAL
+        ">" => GREATER
+        ">=" => GREATER_EQUAL
+        "==" => EQUAL
+        "!=" => NOT_EQUAL
+        _ => { edit { g => g.fail("TSL: Loop(): \"${r.condition}\" is not a condition") }; LESS }
+    }
+    if start == NONE {
+        start = ZERO
+        condition = LESS
+    } else if end == NONE {
+        start = start.sub(1f64)
+        end = ZERO
+        condition = GREATER_EQUAL
+    }
+    push(Row { op: .Range, type, a: start.id, b: end.id, c: r.update.id, d: condition })
+}
+
+// A count, a bool node (then it is a while loop) or a LoopRange.
+pub fn Loop<I: IntoLoop, R>(i: I, func: Node -> R from { func }) -> Node {
+    let r = i.range()
+    let type = type_from_name(r.type)
+    let range = r.record_range(type)
+    let index = push(Row { op: .LoopIndex, type, a: range.id })
+    let block = record({ => func(index) })
+    edit { g =>
+        let turn = Row { op: .Loop, a: range.id, b: block, c: index.id }
+        if g.block != 0 { return g.statement("Loop()", turn) }
+        // Outside of a Fn the loop is a value, as in r188 LoopNode: it runs where code reads it, and its result is zero.
+        let flow = g.push(Row { op: .Block }).id
+        g.block = flow
+        let _ = g.statement("Loop()", turn)
+        g.block = 0
+        let zero = g.push(Row { op: .Const, type: FLOAT })
+        let b = g.push(Row { op: .Convert, type: VEC4, a: zero.id })
+        g.push(Row { op: .Flow, a: flow, b: b.id })
+    }
+}
+pub fn Break() -> Node { statement("Break()", Row { op: .Break }) }
+pub fn Continue() -> Node { statement("Continue()", Row { op: .Continue }) }
+pub fn Return() -> Node { statement("Return()", Row { op: .Return }) }
+// Runs a node and drops its value, as r188 BypassNode does with its call.
+pub fn runNode(node: Node) { let _ = statement("bypass()", Row { op: .Run, a: node.id }) }
+pub fn Discard(conditional: Node = NONE) -> Node { statement("Discard()", Row { op: .Discard, a: conditional.id }) }
+
+// ---------- functions ----------
+pub struct FnInput { name: str = "", type: str = "" }
+// With inputs or a type, the function becomes one WGSL function. Without them its code goes inline at each call.
+pub struct FnLayout { name: str = "", type: str = "", inputs: Vec<FnInput> = [] }
+@derive(Copy, Eq) pub struct FnNode { priv id: u32 = 0 }
+priv const PARAMETERS: u64 = 8
+
+// Runs `jsFunc` once. Its argument holds one node for each parameter: p[0], p[1] ...
+pub fn Fn<R: IntoNode>(jsFunc: [Node] -> R from { jsFunc }, layout: FnLayout = FnLayout {}) -> FnNode {
+    let whole = layout.type != "" || layout.inputs.len() != 0
+    if layout.inputs.len() > PARAMETERS { edit { g => g.fail("TSL: Fn(): a layout has at most $PARAMETERS inputs") }; return FnNode {} }
+    let (function, before) = edit { g =>
+        let flags = if whole { LAYOUT } else { 0 }
+        let function = g.push(Row { op: .Function, flags, type: type_from_name(layout.type), d: layout.inputs.len().to_u32() }).id
+        for i: u64 in 0..PARAMETERS {
+            let type = if i < layout.inputs.len() { type_from_name(layout.inputs[i].type) } else { 0 }
+            g.push(Row { op: .Param, type, a: i.to_u32(), b: function })
+        }
+        let before = g.block
+        let block = g.push(Row { op: .Block }).id
+        g.rows[function.to_u64()].a = block
+        g.block = block
+        (function, before)
+    }
+    let p = [Node { id: function + i.to_u32() + 1 } for i in 0..PARAMETERS]
+    let value = jsFunc(p).node()
+    edit { g =>
+        g.block = before
+        g.rows[function.to_u64()].b = value.id
+        g.rows[function.to_u64()].c = g.rows.len().to_u32()
+    }
+    FnNode { id: function }
+}
+
+pub fn FnNode.call(f: FnNode, a: Node = NONE, b: Node = NONE, c: Node = NONE, d: Node = NONE, e: Node = NONE, g: Node = NONE, h: Node = NONE, i: Node = NONE) -> Node {
+    let given = [a, b, c, d, e, g, h, i]
+    edit { graph => graph.call(f.id, given) }
+}
+
+priv fn Graph.call(mut g: Graph, function: u32, given: [Node]) -> Node {
+    let f = g.rows[function.to_u64()]
+    if f.op != Op.Function { return g.fail("TSL: call(): the function has a mistake") }
+    if f.flags & LAYOUT != 0 {
+        let b = g.link(given[0..f.d.to_u64()])
+        let call = g.push(Row { op: .Call, type: f.type, a: function, b, c: f.d })
+        if f.type == 0 && g.block != 0 { g.statement("call()", Row { op: .Run, a: call.id }) }
+        return call
+    }
+    // Inline: copy the rows of the body with the arguments in place of the parameters.
+    let low = f.a
+    let high = f.c
+    let shift = g.rows.len().to_u32() - low
+    let assigned: Vec<u32> = []
+    for id: u32 in low..high {
+        let row = g.rows[id.to_u64()]
+        let reads = row.reads()
+        if reads & 16 != 0 {
+            let b = g.links.len().to_u32()
+            for i: u32 in 0..row.c {
+                let to = g.moved(g.links[(row.b + i).to_u64()], function, low, high, shift, given)
+                g.links.push(to)
+            }
+            row.b = b
+        }
+        // A block reads its first and last statement.
+        let is_block = row.op == Op.Block
+        if reads & 1 != 0 || is_block { row.a = g.moved(row.a, function, low, high, shift, given) }
+        if reads & 2 != 0 || is_block { row.b = g.moved(row.b, function, low, high, shift, given) }
+        if reads & 4 != 0 { row.c = g.moved(row.c, function, low, high, shift, given) }
+        if reads & 8 != 0 { row.d = g.moved(row.d, function, low, high, shift, given) }
+        row.next = g.moved(row.next, function, low, high, shift, given)
+        // r188 builds a Fn body with the call's nodes, so textureLoad(readTex) sees a storage texture. Resolve the
+        // source parameter when the call copies its rows: a texture node gives its slot, another parameter waits.
+        if row.op == Op.Texture && row.flags & PARAM_SOURCE != 0 {
+            let source = g.rows[row.next.to_u64()]
+            if source.op == Op.Texture {
+                if row.flags & IMAGE != 0 && (source.a < APP_TEXTURE || !g.textures[(source.a - APP_TEXTURE).to_u64()].isStorageTexture()) {
+                    let _ = g.fail("TSL: storageTexture(): the value is not a storage texture")
+                }
+                row.a = source.a
+                if row.flags & IMAGE == 0 {
+                    if row.b == 0 { row.b = source.b }
+                    if row.c == 0 { row.c = source.c }
+                    if row.d == 0 { row.d = source.d }
+                }
+                row.flags = (row.flags | source.flags & (LOAD | IMAGE | IMAGE_READS | IMAGE_BOTH)) & ~PARAM_SOURCE
+                row.next = 0
+            } else if source.op != Op.Param {
+                let _ = g.fail(if row.flags & IMAGE != 0 { "TSL: storageTexture(): the value is not a storage texture" } else { "TSL: textureLoad(): the value is not a texture" })
+                row.flags = row.flags & ~PARAM_SOURCE
+                row.next = 0
+            }
+        }
+        row.block = g.moved(row.block, function, low, high, shift, given)
+        if row.op == Op.Assign { assigned.push(id + shift) }
+        g.rows.push(row)
+    }
+    // An assigned parameter changes the argument.
+    for id in assigned {
+        if !g.assignable(g.rows[id.to_u64()].a) { return g.fail("TSL: assign(): the argument is an input, not a variable") }
+    }
+    let block = low + shift
+    let value = g.moved(f.b, function, low, high, shift, given)
+    if g.rows[block.to_u64()].a == 0 { return Node { id: value } }
+    let flow = g.push(Row { op: .Flow, a: block, b: value })
+    // As in r188, a call with a result runs where code first reads the result.
+    if value == 0 && g.block != 0 { g.statement("call()", Row { op: .Run, a: flow.id }) }
+    flow
+}
+// The copy of a node. Inputs and functions keep their identity.
+priv fn Graph.moved(mut g: Graph, id: u32, function: u32, low: u32, high: u32, shift: u32, given: [Node]) -> u32 {
+    let row = g.rows[id.to_u64()]
+    if row.op == Op.Param && row.b == function {
+        let to = given[row.a.to_u64()].id
+        return if to == 0 { g.fail("TSL: call(): argument ${row.a} is missing").id } else { to }
+    }
+    if id < low || id >= high || row.op is .Uniform | .UniformArray | .Function { id } else { id + shift }
+}
+
+// ---------- structs ----------
+pub struct StructMember { name: str = "", type: str = "", atomic: bool = false }
+@derive(Copy) pub struct StructTypeNode { priv id: u32 = 0 }
+pub fn StructTypeNode.typeId(s: StructTypeNode) -> u32 { s.id }
+pub fn r#struct(membersLayout: [StructMember], name: str = "") -> StructTypeNode {
+    edit { g =>
+        let names: Vec<u32> = []
+        let types: Vec<u32> = []
+        let atomic: Vec<bool> = []
+        for m in membersLayout {
+            let type = type_from_name(m.type)
+            if type == 0 { g.fail("TSL: struct(): \"${m.type}\" is not a type") }
+            if m.atomic && type != INT && type != UINT { g.fail("TSL: atomic members require int or uint") }
+            atomic.push(m.atomic)
+            names.push(g.name(m.name))
+            types.push(type)
+        }
+        // Two structs with the same members are one type.
+        for i: u64 in 0..g.structs.len() {
+            if g.structs[i].names == names && g.structs[i].types == types && g.structs[i].atomic == atomic { return StructTypeNode { id: i.to_u32() } }
+        }
+        let id = g.structs.len().to_u32()
+        g.structs.push(StructType { names: move names, types: move types, atomic: move atomic })
+        StructTypeNode { id }
+    }
+}
+// One value for each member, in order. A shorter list leaves zeros.
+pub fn StructTypeNode.call(s: StructTypeNode, values: [Node]) -> Node {
+    edit { g =>
+        let b = g.link(values)
+        g.push(Row { op: .Struct, type: STRUCT + s.id, a: s.id, b, c: values.len().to_u32() })
+    }
+}
+
+// CodeNode, FunctionNode and ExpressionNode (r188). Includes are ordinary graph edges.
+pub fn code(code: str, includes: Vec<Node> = [], language: str = "") -> Node {
+    edit { g =>
+        if language != "" && language != "wgsl" { return g.fail("TSL: code(): expected WGSL") }
+        g.raw(code, includes, "", 0, 0)
+    }
+}
+pub fn wgsl(src: str, includes: Vec<Node> = []) -> Node { code(src, includes, "wgsl") }
+priv fn Graph.raw(mut g: Graph, src: str, includes: [Node], name: str, type: u32, count: u32) -> Node {
+    for inc in includes { if g.rows[inc.id.to_u64()].op != Op.Raw { return g.fail("TSL: expected a code include") } }
+    let b = g.link(includes)
+    g.push(Row { op: .Raw, type, flags: count << 8, a: g.name(name), b, c: includes.len().to_u32(), d: g.name(src) })
+}
+
+priv fn nativeType(text: str) -> u32 {
+    let t = std.text.replace(text.trim(), " ", "")
+    if t == "bool" { return BOOL }
+    for i: u32 in 4..29 {
+        let full = wgslType(i)
+        if full == "" { continue }
+        if t == full { return i }
+        let short = std.text.replace(std.text.replace(std.text.replace(full, "<f32>", "f"), "<u32>", "u"), "<i32>", "i")
+        if t == short { return i }
+    }
+    0
+}
+pub fn wgslFn(code: str, includes: Vec<Node> = []) -> Node {
+    edit { g =>
+        let bad = "TSL: wgslFn(): invalid function signature"
+        let header = std.text.split_once(code, "{") ?? return g.fail(bad)
+        let start = std.text.strip_prefix(header.before.trim(), "fn") ?? return g.fail(bad)
+        let name = std.text.split_once(start, "(") ?? return g.fail(bad)
+        let params = std.text.split_once(name.after, ")") ?? return g.fail(bad)
+        let type: u32 = 0
+        if !params.after.trim().is_empty() {
+            let result = std.text.strip_prefix(params.after.trim(), "->") ?? return g.fail(bad)
+            type = nativeType(result)
+            if type == 0 { return g.fail(bad) }
+        }
+        let inputs: Vec<Row> = []
+        for part in std.text.split(params.before, ",") {
+            if part.trim().is_empty() { continue }
+            let pair = std.text.split_once(part, ":") ?? return g.fail(bad)
+            let text = pair.after.trim()
+            let t = if text.starts_with("texture_") { NATIVE_TEXTURE } else if text.starts_with("sampler") { NATIVE_SAMPLER } else { nativeType(text) }
+            if t == 0 || pair.before.trim().is_empty() { return g.fail(bad) }
+            inputs.push(Row { op: .Param, type: t, d: g.name(pair.before.trim()) })
+        }
+        if name.before.trim().is_empty() { return g.fail(bad) }
+        let f = g.raw(code, includes, name.before.trim(), type, inputs.len().to_u32())
+        for input in inputs { g.push(input) }
+        f
+    }
+}
+pub fn Node.call(f: Node, a: Node = NONE, b: Node = NONE, c: Node = NONE, d: Node = NONE, e: Node = NONE, g: Node = NONE, h: Node = NONE, i: Node = NONE) -> Node {
+    let args = [a, b, c, d, e, g, h, i]
+    edit { graph => graph.rawCall(f, args) }
+}
+pub fn Node.callNamed(f: Node, args: Vec<(str, Node)>) -> Node {
+    edit { g =>
+        let values: Vec<Node> = []
+        let row = g.rows[f.id.to_u64()]
+        if row.op != Op.Raw { return g.fail("TSL: expected wgslFn") }
+        for i: u32 in 0..(row.flags >> 8) {
+            let name = g.rows[(f.id + 1 + i).to_u64()].d
+            let value = NONE
+            for arg in args { if arg.0 == g.names[name.to_u64()] { value = arg.1 } }
+            values.push(value)
+        }
+        g.rawCall(f, values)
+    }
+}
+priv fn Graph.rawCall(mut g: Graph, f: Node, args: [Node]) -> Node {
+    let row = g.rows[f.id.to_u64()]
+    let count = row.flags >> 8
+    if row.op != Op.Raw || row.a == 0 || count.to_u64() > args.len() { return g.fail("TSL: invalid wgslFn call") }
+    let b = g.link(args[0..count.to_u64()])
+    let call = g.push(Row { op: .Call, type: row.type, a: f.id, b, c: count })
+    if row.type == 0 && g.block != 0 { g.statement("call()", Row { op: .Run, a: call.id }) }
+    call
+}
+pub fn expression(snipped: str, nodeType: str = "void") -> Node {
+    edit { g =>
+        let type = type_from_name(nodeType)
+        if type == 0 && nodeType != "void" { return g.fail("TSL: expression(): unknown type") }
+        let node = g.push(Row { op: .Snippet, type, d: g.name(snipped) })
+        if type == 0 && g.block != 0 { g.statement("expression()", Row { op: .Run, a: node.id }) }
+        node
+    }
+}

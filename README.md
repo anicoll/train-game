@@ -38,6 +38,21 @@ npm run build      # production build into dist/
 Without a built `sim.wasm` the game falls back to a TypeScript mirror of the
 same physics (the HUD badge in the top-left tells you which core is running).
 
+## ThreeBlood experiment
+
+`threeblood/` contains an experimental Blood-language app that renders the
+same main line with [ThreeBlood](https://github.com/ThreeNativeHQ/threeblood)
+(ahead-of-time Blood/Wasm implementation of the Three.js r188 API, WebGPU in
+the browser) instead of three.js. The shipping game above is unchanged.
+
+```sh
+npm run dev:threeblood   # needs clang 23.1.x + wasm-ld (LLD 23.1.7); see threeblood/README.md
+```
+
+It auto-drives the loop with cycling cab/chase/trackside/orbit cameras.
+Frame-cost A/B probe: `npm run perf:threeblood` after both builds
+(`threeblood/README.md` has the details and the parity gaps).
+
 ## Blood simulation core
 
 The physics and station-scoring rules live in `blood/main.blood` (pinned to

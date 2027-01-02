@@ -1,0 +1,67 @@
+namespace host
+
+// The smallest subgroup and the graphics memory of record 30, and the view formats of a window. wgpu-native does not show
+// them, so this asks Vulkan. The other backends give 0: unknown.
+
+extern service Vulkan {
+    @indirect fn find(call: u64, instance: u64, name: std.ffi.CStr) -> u64
+    @indirect fn create(call: u64, info: u64, allocator: u64, mut instance: u64) -> i32
+    @indirect fn list(call: u64, instance: u64, mut count: u32, devices: u64) -> i32
+    @indirect fn describe(call: u64, device: u64, @ptr mut out: [u64])
+    @indirect fn extensions(call: u64, device: u64, layer: u64, mut count: u32, out: u64) -> i32
+    @indirect fn destroy(call: u64, instance: u64, allocator: u64)
+}
+
+// The smallest subgroup size, the device local memory heaps in MiB, and if a window texture can have a view with another
+// format, of the adapter with these PCI numbers.
+fn vulkanFacts(vendor: u32, device: u32) -> (u32, u32, bool) needs { Sdl, Vulkan } {
+    let library = Sdl.loadObject(c"libvulkan.so.1")
+    if library == 0 { library = Sdl.loadObject(c"libvulkan.so") }
+    if library == 0 { library = Sdl.loadObject(c"vulkan-1.dll") }
+    if library == 0 { return (0, 0, true) }
+    let find = Sdl.loadFunction(library, c"vkGetInstanceProcAddr")
+    // VkApplicationInfo: only the version, 1.1. VkInstanceCreateInfo: the kind 1, then no layer and no extension.
+    let app: Vec<u64> = [0, 0, 0, 0, 0, 0x401000 << 32]
+    let info: Vec<u64> = [1, 0, 0, std.web.address(app.view_of()), 0, 0, 0, 0]
+    let instance: u64 = 0
+    let total: u64 = 0
+    let subgroup: u32 = 0
+    let views = true
+    if find != 0 && Vulkan.create(Vulkan.find(find, 0, c"vkCreateInstance"), std.web.address(info.view_of()), 0, mut instance) == 0 {
+        let count: u32 = 16
+        let devices: Vec<u64> = Vec.filled(16, 0)
+        let _ = Vulkan.list(Vulkan.find(find, instance, c"vkEnumeratePhysicalDevices"), instance, mut count, std.web.address(devices.view_of()))
+        for i: u64 in 0..count.to_u64() {
+            // VkPhysicalDeviceSubgroupSizeControlProperties: the smallest size at 16.
+            let sizes: Vec<u64> = [1000225000, 0, 0, 0]
+            // VkPhysicalDeviceProperties2: at 16 the old struct of 824 bytes, with vendorID at 8 and deviceID at 12.
+            let properties: Vec<u64> = Vec.filled(128, 0)
+            properties[0] = 1000059001
+            properties[1] = std.web.address(sizes.view_of())
+            let describe = Vulkan.find(find, instance, c"vkGetPhysicalDeviceProperties2")
+            if describe == 0 { break }
+            Vulkan.describe(describe, devices[i], mut properties[..])
+            if properties[3] != (vendor.to_u64() | (device.to_u64() << 32)) { continue }
+            subgroup = std.web.load<u32>(std.web.address(sizes.view_of()) + 16)
+            // VkPhysicalDeviceMemoryProperties: the heap count at 260, then for each heap the size and the flags. Bit 1: device local.
+            let memory: Vec<u64> = Vec.filled(65, 0)
+            Vulkan.describe(Vulkan.find(find, instance, c"vkGetPhysicalDeviceMemoryProperties"), devices[i], mut memory[..])
+            for heap: u64 in 0..(memory[32] >> 32) { if memory[34 + heap * 2] & 1 != 0 { total += memory[33 + heap * 2] } }
+            // VkExtensionProperties: 260 bytes, a name and a version.
+            let ask = Vulkan.find(find, instance, c"vkEnumerateDeviceExtensionProperties")
+            let named: u32 = 0
+            let _ = Vulkan.extensions(ask, devices[i], 0, mut named, 0)
+            let list: Vec<u8> = Vec.filled(named.to_u64() * 260, 0u8)
+            let _ = Vulkan.extensions(ask, devices[i], 0, mut named, std.web.address(list.view_of()))
+            views = false
+            for j: u64 in 0..named.to_u64() { if list[j * 260..].starts_with(b"VK_KHR_swapchain_mutable_format\0") { views = true } }
+            break
+        }
+        Vulkan.destroy(Vulkan.find(find, instance, c"vkDestroyInstance"), instance, 0)
+        keep(devices)
+    }
+    keep(info)
+    keep(app)
+    Sdl.unloadObject(library)
+    (subgroup, (total / 1048576).to_u32(), views)
+}

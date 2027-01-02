@@ -1,0 +1,155 @@
+// Shared buffers of the geometry builders. Port of three r188 BufferGeometry attributes. See LICENSE-three.
+namespace three
+
+// An outline keeps the app's source handle for parameters() and a private retained handle for JSON.
+pub struct EdgesGeometryData {
+    geometry: BufferGeometry
+    held: BufferGeometry
+    thresholdAngle: f64
+}
+
+pub struct WireframeGeometryData {
+    geometry: BufferGeometry
+    held: BufferGeometry
+}
+
+@derive(Copy)
+pub struct ShapeGroup { start: u32, count: u32, materialIndex: u32 }
+
+@derive(Copy)
+priv struct GeoVec { x: f64, y: f64, z: f64 }
+
+// One shape's attributes in r188 order. Values are rounded to f32 like Float32BufferAttribute.
+pub struct ShapeData {
+    positions: Vec<f32>
+    normals: Vec<f32>
+    uvs: Vec<f32>
+    indices: Vec<u32>
+    groups: Vec<ShapeGroup>
+    // bit 0: normal and uv attributes, bit 1: index attribute
+    flags: u32 = 0
+}
+
+pub fn ShapeData.new() -> ShapeData {
+    ShapeData { positions: Vec.new(), normals: Vec.new(), uvs: Vec.new(), indices: Vec.new(), groups: Vec.new() }
+}
+
+// Shape-specific r188 `parameters` values stored on the geometry state.
+pub enum ShapeParameters {
+    Plane(PlaneGeometryParameters)
+    Sphere(SphereGeometryParameters)
+    Circle(CircleGeometryParameters)
+    Ring(RingGeometryParameters)
+    Cylinder(CylinderGeometryParameters)
+    Cone(ConeGeometryParameters)
+    Capsule(CapsuleGeometryParameters)
+    Torus(TorusGeometryParameters)
+    TorusKnot(TorusKnotGeometryParameters)
+    Lathe(LatheGeometryParameters)
+    Polyhedron(PolyhedronGeometryParameters)
+    Tetrahedron(TetrahedronGeometryParameters)
+    Octahedron(OctahedronGeometryParameters)
+    Icosahedron(IcosahedronGeometryParameters)
+    Dodecahedron(DodecahedronGeometryParameters)
+    Edges(EdgesGeometryData)
+    Wireframe(WireframeGeometryData)
+    Tube(TubeGeometryData)
+    ShapeGeometry(ShapeGeometryData)
+    Extrude(ExtrudeGeometryData)
+}
+
+priv fn shapeWithNormals(mut d: ShapeData) { d.flags = d.flags | 1u32 }
+priv fn shapeWithIndex(mut d: ShapeData) { d.flags = d.flags | 2u32 }
+
+// Turns the raw buffers into a BufferGeometry handle with r188 attributes and groups.
+priv fn shapeToGeometry(move data: ShapeData, typeName: str) -> BufferGeometry {
+    let g = BufferGeometry.new()
+    let _ = g.setAttribute("position", Float32BufferAttribute.new(data.positions, 3.0, false))
+    if data.flags & 1u32 != 0u32 {
+        let _ = g.setAttribute("normal", Float32BufferAttribute.new(data.normals, 3.0, false))
+        let _ = g.setAttribute("uv", Float32BufferAttribute.new(data.uvs, 2.0, false))
+    }
+    if data.flags & 2u32 != 0u32 {
+        let _ = g.setIndex(data.indices)
+    }
+    for grp in data.groups {
+        g.addGroup(grp.start.to_f64(), grp.count.to_f64(), grp.materialIndex.to_f64())
+    }
+    geomEdit(g) { s => s.typeName = typeName.clone() }
+    g
+}
+
+priv fn shapeVertex(mut out: ShapeData, x: f64, y: f64, z: f64) {
+    out.positions.push(x.to_f32())
+    out.positions.push(y.to_f32())
+    out.positions.push(z.to_f32())
+}
+
+priv fn shapeNormal(mut out: ShapeData, x: f64, y: f64, z: f64) {
+    out.normals.push(x.to_f32())
+    out.normals.push(y.to_f32())
+    out.normals.push(z.to_f32())
+}
+
+priv fn shapeUV(mut out: ShapeData, u: f64, v: f64) {
+    out.uvs.push(u.to_f32())
+    out.uvs.push(v.to_f32())
+}
+
+priv fn shapeTriangle(mut out: ShapeData, a: u32, b: u32, c: u32) {
+    out.indices.push(a)
+    out.indices.push(b)
+    out.indices.push(c)
+}
+
+priv fn shapeGroup(mut out: ShapeData, start: u32, count: u32, materialIndex: u32) {
+    out.groups.push(ShapeGroup { start, count, materialIndex })
+}
+
+priv fn shapeVertexCount(out: ShapeData) -> u32 {
+    (out.positions.len() / 3).to_u32()
+}
+
+// Vector3.normalize from r188: divide by the length, or by 1 when it is zero.
+priv fn unit(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let len = std.f64.sqrt(x * x + y * y + z * z)
+    if len > 0.0 {
+        let s = 1.0 / len
+        (x * s, y * s, z * s)
+    } else {
+        (x, y, z)
+    }
+}
+
+
+// r188 ShapeUtils.triangulateShape pops a duplicated last point from the arrays it is given.
+priv fn dropDupEndPoint(mut points: Vec<Vector2>) {
+    let l = points.len()
+    if l > 2 && points[l - 1].equals(points[0]) {
+        let _ = points.pop() ?? Vector2 {}
+    }
+}
+
+// Copies the position, index and groups of an existing geometry into builder buffers.
+priv fn shapeFromGeometry(g: BufferGeometry) -> ShapeData {
+    let data = ShapeData.new()
+    if g.getAttribute("position") is .Some(attr) {
+        let count = attr.count().to_u64()
+        for i in 0..count {
+            let at = i.to_f64()
+            data.positions.push(attr.getX(at).to_f32())
+            data.positions.push(attr.getY(at).to_f32())
+            data.positions.push(attr.getZ(at).to_f32())
+        }
+    }
+    if g.getIndex() is .Some(index) {
+        let count = index.count().to_u64()
+        for i in 0..count {
+            data.indices.push(index.getX(i.to_f64()).to_u32())
+        }
+    }
+    for grp in g.groups() {
+        data.groups.push(ShapeGroup { start: grp.start.to_u32(), count: grp.count.to_u32(), materialIndex: grp.materialIndex.to_u32() })
+    }
+    data
+}

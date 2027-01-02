@@ -1,0 +1,307 @@
+// Names of r188 three/tsl that read textures, attributes and objects. The files of r188 are above each part.
+namespace tsl
+
+// ---------- TextureNode.js, CubeTextureNode.js ----------
+// Reads one texel. The coordinates are whole numbers, and nothing filters.
+pub fn textureLoad<T: IntoNode>(value: T, uvNode: Node = NONE, levelNode: Node = NONE, biasNode: Node = NONE) -> Node {
+    // TextureNode.generateSnippet gives bias precedence over the unfiltered load.
+    if biasNode != NONE { return texture(value, uvNode, NONE, biasNode) }
+    let source = value.node()
+    edit { g =>
+        let row = g.rows[source.id.to_u64()]
+        if row.op == Op.Param {
+            return g.push(Row { op: .Texture, flags: LOAD | PARAM_SOURCE, b: uvNode.id, c: levelNode.id, next: source.id })
+        }
+        if row.op != Op.Texture { return g.fail("TSL: textureLoad(): the value is not a texture") }
+        g.push(Row { op: .Texture, flags: LOAD | row.flags, a: row.a, b: if uvNode == NONE { row.b } else { uvNode.id }, c: if levelNode == NONE { row.c } else { levelNode.id } })
+    }
+}
+// ---------- StorageTextureNode.js ----------
+pub fn storageTexture<T: IntoNode>(value: T, uvNode: Node = NONE, storeNode: Node = NONE) -> Node {
+    let source = value.node()
+    let at = if uvNode == NONE { uvec3(0f64) } else { uvNode }
+    let node = edit { g =>
+        let row = g.rows[source.id.to_u64()]
+        if row.op == Op.Param {
+            return g.push(Row { op: .Texture, flags: IMAGE | PARAM_SOURCE, b: at.id, d: storeNode.id, next: source.id })
+        }
+        if row.op != Op.Texture || row.a < APP_TEXTURE || !g.textures[(row.a-APP_TEXTURE).to_u64()].isStorageTexture() { return g.fail("TSL: storageTexture(): the value is not a storage texture") }
+        g.push(Row { op: .Texture, flags: IMAGE | row.flags, a: row.a, b: at.id, d: storeNode.id })
+    }
+    if storeNode != NONE && isTextureNode(node) { let _ = statement("textureStore()", Row { op: .Run, a: node.id }) }
+    node
+}
+pub fn storageTexture3D<T: IntoNode>(value: T, uvNode: Node = NONE, storeNode: Node = NONE) -> Node { storageTexture(value, uvNode, storeNode) }
+pub fn textureStore<T: IntoNode>(value: T, uvNode: Node, storeNode: Node = NONE) -> Node { storageTexture(value, uvNode, storeNode) }
+// ---------- Texture3DNode.js ----------
+pub fn texture3D<T: IntoNode>(value: T, uvNode: Node = NONE, levelNode: Node = NONE) -> Node {
+    let source = value.node()
+    let at = if uvNode == NONE { vec3(0.5f64) } else { uvNode }
+    edit { g =>
+        let row = g.rows[source.id.to_u64()]
+        if row.op != Op.Texture || !g.volumeSource(row.a) { return g.fail("TSL: texture3D(): the value is not a 3D texture") }
+        g.push(Row { op: .Texture, a: row.a, b: at.id, c: levelNode.id })
+    }
+}
+pub fn texture3DLoad<T: IntoNode>(value: T, uvNode: Node = NONE, levelNode: Node = NONE) -> Node { textureLoad(texture3D(value), if uvNode == NONE { ivec3(0f64) } else { uvNode }, levelNode) }
+pub fn texture3DLevel<T: IntoNode>(value: T, uvNode: Node, levelNode: Node) -> Node { texture3D(value, uvNode, levelNode) }
+priv fn side(x: f64, y: f64, z: f64) -> Node { vec3(x, float(y), float(z)) }
+priv fn redStep(node: Node, at: Node, x: f64, y: f64, z: f64) -> Node { node.sample(at.sub(side(x, y, z))).level(0f64).r().sub(node.sample(at.add(side(x, y, z))).level(0f64).r()) }
+// The direction in which the red channel falls, for the light on a volume.
+pub fn Node.normal(node: Node, uvNode: Node) -> Node {
+    let near = 0.0001f64
+    let slope = vec3(redStep(node, uvNode, 0.01, 0.0, 0.0), redStep(node, uvNode, 0.0, 0.01, 0.0), redStep(node, uvNode, 0.0, 0.0, 0.01))
+    let far = select(uvNode.x().greaterThan(1.0-near), side(-1.0, 0.0, 0.0), select(uvNode.y().greaterThan(1.0-near), side(0.0, -1.0, 0.0), select(uvNode.z().greaterThan(1.0-near), side(0.0, 0.0, -1.0), slope)))
+    select(uvNode.x().lessThan(near), side(1.0, 0.0, 0.0), select(uvNode.y().lessThan(near), side(0.0, 1.0, 0.0), select(uvNode.z().lessThan(near), side(0.0, 0.0, 1.0), far))).normalize()
+}
+pub fn Node.load<U: IntoNode>(node: Node, uvNode: U) -> Node { textureLoad(node, uvNode.node()) }
+pub fn textureMatrix<T: IntoNode>(value: T) -> Node {
+    let source = value.node()
+    edit { g =>
+        let row = g.rows[source.id.to_u64()]
+        if row.op != Op.Texture || row.a < APP_TEXTURE { return g.fail("TSL: textureMatrix() needs a texture") }
+        let place = row.a-APP_TEXTURE
+        let known = false
+        for p in g.read_matrices { if p == place { known = true } }
+        if !known { g.read_matrices.push(place) }
+        g.matrices[place.to_u64()]
+    }
+}
+pub fn uniformTexture(value: three.Texture) -> Node { texture(value) }
+pub fn cubeTextureBase<T: IntoNode>(value: T, uvNode: Node = NONE, levelNode: Node = NONE, biasNode: Node = NONE) -> Node { cubeTexture(value, uvNode, levelNode, biasNode) }
+pub fn uniformCubeTexture(value: three.Texture) -> Node { cubeTexture(value) }
+
+// ---------- SampleNode.js ----------
+// A node that computes a texel. Effects call its method sample(uv). As in r188, uvNode has no effect.
+pub fn sample<R: IntoNode>(callback: (Node) -> R from { callback }, uvNode: Node = NONE) -> Node {
+    let f = Fn({ p => callback(p[0]).node() })
+    let node = f.call(uv())
+    edit { g => g.samples.push((node, f)) }
+    if uvNode != NONE { edit { g => g.sampleUVs.push((node, uvNode)) } }
+    node
+}
+
+// A function in the place of a node of a material.
+fn heldFn(f: FnNode) -> Node {
+    let known: Option<Node> = edit { g => { for s in g.samples { if s.1 == f { return .Some(s.0) } }; .None } }
+    if known is .Some(node) { return node }
+    edit { g => { let node = g.push(Row { op: .Property, type: FLOAT, a: g.name("function") }); g.samples.push((node, f)); node } }
+}
+fn heldBy(node: Node) -> Option<FnNode> { edit { g => { for s in g.samples { if s.0 == node { return .Some(s.1) } }; .None } } }
+// The same for an object with an id.
+fn standIn(id: u64) -> Node {
+    let known: Option<Node> = edit { g => { for s in g.stands { if s.1 == id { return .Some(s.0) } }; .None } }
+    if known is .Some(node) { return node }
+    edit { g => { let node = g.push(Row { op: .Property, type: FLOAT, a: g.name("object") }); g.stands.push((node, id)); node } }
+}
+fn standsFor(node: Node) -> u64 { edit { g => { for s in g.stands { if s.0 == node { return s.1 } }; 0 } } }
+
+// The color of the instance, in a mesh with instanceColor.
+pub fn instanceColor() -> Node { varying(attribute("instanceColor", "vec3")) }
+// r188 batchColor: the color of a batch is its instance color.
+pub fn batchColor() -> Node { instanceColor() }
+
+// ---------- PropertyNode.js ----------
+// A value that the vertex shader writes and the fragment shader reads. Two with one name are one variable.
+pub fn varyingProperty(type: str, name: str = "", placeholderNode: Node = NONE) -> Node {
+    let t = type_from_name(type)
+    if t == 0 { return edit { g => g.fail("TSL: varyingProperty(): \"$type\" is not a type") } }
+    let known = edit { g =>
+        let word = g.name(name)
+        let found = NONE
+        if name != "" { for p in g.passed { if g.rows[p.id.to_u64()].b == word { found = p } } }
+        found
+    }
+    if known != NONE { return known }
+    let node = (if placeholderNode == NONE { constant(Value { type: t }) } else { placeholderNode }).toVarying(name)
+    edit { g => g.passed.push(node) }
+    node
+}
+
+// ---------- ContextNode.js ----------
+// The generated names stay: these names only help a person who reads the WGSL of r188.
+pub fn setName(node: Node, name: str) -> Node { node.setName(name) }
+pub fn label(node: Node, name: str) -> Node { node.setName(name) }
+
+// ---------- BufferAttributeNode.js ----------
+// The numbers of an attribute, for each vertex or for each instance.
+pub fn bufferAttribute<A: AttributeValue>(array: A, type: str = "", stride: u32 = 0, offset: u32 = 0) -> Node { attributeRow(array, type, stride, offset, vertexIndex) }
+pub fn dynamicBufferAttribute<A: AttributeValue>(array: A, type: str = "", stride: u32 = 0, offset: u32 = 0) -> Node { attributeRow(array, type, stride, offset, vertexIndex) }
+pub fn instancedBufferAttribute<A: AttributeValue>(array: A, type: str = "", stride: u32 = 0, offset: u32 = 0) -> Node { attributeRow(array, type, stride, offset, instanceIndex) }
+pub fn instancedDynamicBufferAttribute<A: AttributeValue>(array: A, type: str = "", stride: u32 = 0, offset: u32 = 0) -> Node { attributeRow(array, type, stride, offset, instanceIndex) }
+// The storage buffer, the numbers of an item, and the words from one item to the next.
+pub trait AttributeValue { fn numbers(v: Self) -> (three.StorageBufferAttribute, u32, u32) }
+impl AttributeValue for three.StorageBufferAttribute {
+    fn numbers(v: Self) -> (three.StorageBufferAttribute, u32, u32) { let n = v.itemSize(); (v, n, if n == 3 { 4 } else { n }) }
+}
+impl AttributeValue for three.BufferAttribute {
+    fn numbers(v: Self) -> (three.StorageBufferAttribute, u32, u32) { let n = v.itemSize().to_u32(); (copyOf(v), n, n) }
+}
+// ponytail: a copy of the numbers, because the pool of the geometries has no room for a free attribute.
+struct AttributeCopy { source: three.BufferAttribute, storage: three.StorageBufferAttribute, version: f64 }
+priv fn numbersOf(a: three.BufferAttribute) -> Vec<f32> {
+    let size = a.itemSize().to_u64()
+    [a.getComponent((i/size).to_f64(), (i % size).to_f64()).to_f32() for i: u64 in 0..a.count().to_u64()*size]
+}
+priv fn copyOf(a: three.BufferAttribute) -> three.StorageBufferAttribute {
+    let known: Option<three.StorageBufferAttribute> = edit { g => { for c in g.copies { if c.source == a { return .Some(c.storage) } }; .None } }
+    if known is .Some(storage) { return storage }
+    let storage = three.StorageBufferAttribute.new(numbersOf(a), 1)
+    edit { g => g.copies.push(AttributeCopy { source: a, storage, version: a.version() }) }
+    storage
+}
+fn refreshCopies() {
+    let count = edit { g => g.copies.len() }
+    for i: u64 in 0..count {
+        let (source, storage, version) = edit { g => (g.copies[i].source, g.copies[i].storage, g.copies[i].version) }
+        if source.isGone() || source.version() == version { continue }
+        storage.set(numbersOf(source))
+        edit { g => g.copies[i].version = source.version() }
+    }
+}
+priv fn numberAt(numbers: Node, first: Node, k: u32) -> Node { numbers.element(first.add(uint(k))) }
+priv fn attributeRow<A: AttributeValue>(array: A, type: str, stride: u32, offset: u32, index: Node) -> Node {
+    let (storage, size, step) = array.numbers()
+    let want = if type == "" { if size == 1 { "float" } else { "vec$size" } } else { type }
+    let numbers = tsl.storage(storage, "float").toReadOnly()
+    let first = index.mul(uint(if stride == 0 { step } else { stride })).add(uint(offset))
+    let length = type_length(type_from_name(want))
+    if length == 0 || length > 4 { return edit { g => g.fail("TSL: bufferAttribute(): \"$want\" is no type of an attribute") } }
+    let whole = if length == 1 { numberAt(numbers, first, 0) } else if length == 2 { vec2(numberAt(numbers, first, 0), numberAt(numbers, first, 1)) } else if length == 3 { vec3(numberAt(numbers, first, 0), numberAt(numbers, first, 1), numberAt(numbers, first, 2)) } else { vec4(numberAt(numbers, first, 0), numberAt(numbers, first, 1), numberAt(numbers, first, 2), numberAt(numbers, first, 3)) }
+    // A vertex attribute, so the fragment shader gets it between the vertices.
+    whole.convert(want).toVarying()
+}
+
+// ---------- RangeNode.js ----------
+// A random number for each instance and each object.
+pub fn range<A: IntoNode, B: IntoNode>(minNode: A, maxNode: B) -> Node {
+    let low = wide(minNode.value())
+    let high = wide(maxNode.value())
+    let length = std.num.max(type_length(minNode.value().type), type_length(maxNode.value().type))
+    let salt = edit { g => { g.ranges += 1; g.ranges-1 } }
+    let seed = objectId().mul(uint(0x9E3779B9u32)).bitXor(uint(std.u32.wrapping_mul(salt, 0x85EBCA6Bu32)))
+    let index = instanceIndex.mul(uint(4u32)).add(seed)
+    let random = vec4(hash(index), hash(index.add(uint(1u32))), hash(index.add(uint(2u32))), hash(index.add(uint(3u32))))
+    let whole = mix(constant(low), constant(high), random)
+    if length == 1 { whole.x() } else if length == 2 { whole.xy() } else if length == 3 { whole.xyz() } else { whole }
+}
+priv fn wide(v: Value) -> Value {
+    let out = Value { type: VEC4, data: v.data }
+    let length = type_length(v.type).to_u64()
+    for i: u64 in length..4 { out.data[i] = if length == 1 { v.data[0] } else { 0.0 } }
+    out
+}
+// Object3D.id in the shader.
+fn objectId() -> Node { edit { g => { let a = g.name("object_id"); g.push(Row { op: .Builtin, a, type: UINT }) } } }
+
+// ---------- SpriteUtils.js ----------
+pub struct BillboardingArgs { position: Node = NONE, horizontal: bool = true, vertical: bool = false, horizontalRotation: bool = false }
+priv fn column(k: u32) -> Node { modelWorldMatrix.element(uint(k)) }
+priv fn columnSize(k: u32) -> Node { length(column(k).xyz()) }
+pub fn billboarding(args: BillboardingArgs = BillboardingArgs {}) -> Node {
+    let zero = float(0f64)
+    let center = if args.position != NONE { args.position } else { positionWorld.sub(modelWorldMatrix.mul(vec4(positionGeometry, zero)).xyz()) }
+    let place = cameraViewMatrix.mul(vec4(center, float(1f64)))
+    let right = cameraViewMatrix.mul(column(0))
+    let up = cameraViewMatrix.mul(column(1))
+    let forward = cameraViewMatrix.mul(column(2))
+    if args.horizontalRotation {
+        let look = cameraPosition.sub(center)
+        let flat = vec3(look.x(), zero, look.z()).normalize()
+        right = vec4(cameraViewMatrix.mul(vec4(vec3(flat.z(), zero, negate(flat.x())), zero)).xyz().mul(columnSize(0)), zero)
+        up = vec4(cameraViewMatrix.element(uint(1u32)).xyz().mul(columnSize(1)), zero)
+        forward = vec4(cameraViewMatrix.mul(vec4(flat, zero)).xyz().mul(columnSize(2)), zero)
+    } else {
+        if args.horizontal { right = vec4(columnSize(0), zero, zero, zero) }
+        if args.vertical { up = vec4(zero, columnSize(1), zero, zero) }
+        forward = vec4(zero, zero, float(1f64), zero)
+    }
+    let p = positionGeometry
+    cameraProjectionMatrix.mul(right.mul(p.x()).add(up.mul(p.y())).add(forward.mul(p.z())).add(place))
+}
+
+// ---------- TriplanarTextures.js ----------
+pub fn triplanarTextures(textureXNode: Node, textureYNode: Node = NONE, textureZNode: Node = NONE, scaleNode: Node = NONE, positionNode: Node = positionLocal, normalNode: Node = normalLocal) -> Node {
+    let scale = if scaleNode == NONE { float(1f64) } else { scaleNode }
+    let share = normalNode.abs().normalize()
+    let bf = share.div(share.dot(vec3(1f64))).toVar()
+    let y = if textureYNode == NONE { textureXNode } else { textureYNode }
+    let z = if textureZNode == NONE { textureXNode } else { textureZNode }
+    texture(textureXNode, positionNode.yz().mul(scale)).mul(bf.x())
+        .add(texture(y, positionNode.zx().mul(scale)).mul(bf.y()), texture(z, positionNode.xy().mul(scale)).mul(bf.z()))
+}
+pub fn triplanarTexture(textureXNode: Node, textureYNode: Node = NONE, textureZNode: Node = NONE, scaleNode: Node = NONE, positionNode: Node = positionLocal, normalNode: Node = normalLocal) -> Node {
+    triplanarTextures(textureXNode, textureYNode, textureZNode, scaleNode, positionNode, normalNode)
+}
+
+// ---------- AccessorsUtils.js, MatcapUV.js ----------
+pub fn bentNormalView() -> Node {
+    let bent = anisotropyB().cross(positionViewDirection()).cross(anisotropyB()).normalize()
+    mix(bent, normalView, pow4(oneMinus(anisotropy().mul(oneMinus(roughness()))))).normalize()
+}
+pub fn matcapUV() -> Node {
+    let view = positionViewDirection()
+    let x = vec3(view.z(), float(0f64), negate(view.x())).normalize()
+    vec2(x.dot(normalView), view.cross(x).dot(normalView)).mul(0.495f64).add(0.5f64)
+}
+
+// ---------- PostProcessingUtils.js, ViewportDepthNode.js ----------
+priv fn near(map: Node, p: Node, x: f64, y: f64) -> Node { textureLoad(map, p.add(ivec2(int(x), int(y)))).x().toVar() }
+priv fn bend(a: Node, b: Node, c: Node) -> Node { a.mul(2f64).sub(b).sub(c).abs().toVar() }
+pub fn getNormalFromDepth(uv: Node, depthTexture: Node, projectionMatrixInverse: Node) -> Node {
+    let size = textureSize(depthTexture)
+    let p = uv.mul(vec2(size)).toIVec2().toVar()
+    let c0 = near(depthTexture, p, 0.0, 0.0)
+    let l1 = near(depthTexture, p, -1.0, 0.0)
+    let r1 = near(depthTexture, p, 1.0, 0.0)
+    let b1 = near(depthTexture, p, 0.0, 1.0)
+    let t1 = near(depthTexture, p, 0.0, -1.0)
+    let dl = bend(l1, near(depthTexture, p, -2.0, 0.0), c0)
+    let dr = bend(r1, near(depthTexture, p, 2.0, 0.0), c0)
+    let db = bend(b1, near(depthTexture, p, 0.0, 2.0), c0)
+    let dt = bend(t1, near(depthTexture, p, 0.0, -2.0), c0)
+    let ce = getViewPosition(uv, c0, projectionMatrixInverse).toVar()
+    let one = vec2(1f64).div(vec2(size)).toVar()
+    let zero = float(0f64)
+    let dpdx = select(dl.lessThan(dr), ce.sub(getViewPosition(uv.sub(vec2(one.x(), zero)), l1, projectionMatrixInverse)), getViewPosition(uv.add(vec2(one.x(), zero)), r1, projectionMatrixInverse).sub(ce))
+    let dpdy = select(db.lessThan(dt), ce.sub(getViewPosition(uv.add(vec2(zero, one.y())), b1, projectionMatrixInverse)), getViewPosition(uv.sub(vec2(zero, one.y())), t1, projectionMatrixInverse).sub(ce))
+    dpdx.cross(dpdy).normalize()
+}
+// The renderer has no logarithmic depth buffer, so the depth is the one of the projection already.
+pub fn projectionDepth<D: IntoNode, N: IntoNode, F: IntoNode>(depth: D, near: N, far: F) -> Node {
+    when(LOGARITHMIC, viewZToPerspectiveDepth(logarithmicDepthToViewZ(depth.node(), near.node(), far.node()), near.node(), far.node()), depth.node())
+}
+
+// ---------- examples/jsm/tsl/math/Bayer.js ----------
+// r188 reads this matrix from a picture. Its numbers are the usual Bayer matrix, so the shader computes them.
+pub fn bayer16<U: IntoNode>(uv: U) -> Node {
+    let at = uvec2(uv.node().toIVec2().bitAnd(ivec2(15f64)))
+    let x = at.x().toVar()
+    let y = uint(15u32).sub(at.y()).toVar()
+    let sum = float(0f64)
+    for i: u32 in 0..4 {
+        let row = y.shiftRight(uint(i)).bitAnd(uint(1u32))
+        let odd = x.shiftRight(uint(i)).bitAnd(uint(1u32)).bitXor(row)
+        sum = sum.add(odd.mul(uint(2u32)).add(row).toFloat().mul((64u32 >> (2*i)).to_f64()))
+    }
+    vec4(vec3(sum.div(255f64)), float(1f64))
+}
+pub fn bayerDither<C: IntoNode>(color: C, steps: Node = NONE) -> Node {
+    let at = screenUV().mul(screenSize())
+    let x = floor(mod(floor(at.x()), 4f64).add(1f64))
+    let y = floor(mod(floor(at.y()), 4f64).add(1f64))
+    let bayer = mod(x.mul(y).mul(17f64), 16f64).div(16f64).sub(0.5f64)
+    color.node().xyz().add(bayer.div(if steps == NONE { float(32f64) } else { steps }))
+}
+
+// UniformGroupNode.js. The renderer chooses the binding from the source of each value.
+pub struct UniformGroup { name: str, shared: bool, order: u32, updateType: str }
+pub fn uniformGroup(name: str, order: u32 = 1, updateType: str = "") -> UniformGroup {
+    UniformGroup { name: name.clone(), shared: false, order, updateType: updateType.clone() }
+}
+pub fn sharedUniformGroup(name: str, order: u32 = 0, updateType: str = "") -> UniformGroup {
+    UniformGroup { name: name.clone(), shared: true, order, updateType: updateType.clone() }
+}
+pub const frameGroup: UniformGroup = UniformGroup { name: "frame", shared: true, order: 0, updateType: "frame" }
+pub const renderGroup: UniformGroup = UniformGroup { name: "render", shared: true, order: 0, updateType: "render" }
+pub const objectGroup: UniformGroup = UniformGroup { name: "object", shared: false, order: 1, updateType: "object" }

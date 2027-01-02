@@ -1,0 +1,49 @@
+namespace tsl
+
+// A type is one number: component (0 float, 1 int, 2 uint, 3 bool) + 4 * shape.
+// Shapes 1 to 4 are scalar and vectors, 5 to 7 are mat2, mat3, mat4. 0 is void.
+// 0x100 + n is struct n. A count in the upper 16 bits makes an array of the lower type.
+pub const FLOAT: u32 = 4
+pub const INT: u32 = 5
+pub const UINT: u32 = 6
+pub const BOOL: u32 = 7
+pub const VEC2: u32 = 8
+pub const VEC3: u32 = 12
+pub const VEC4: u32 = 16
+pub const MAT2: u32 = 20
+pub const MAT3: u32 = 24
+pub const MAT4: u32 = 28
+pub const STRUCT: u32 = 0x100
+// The inputs of a wgslFn that take a texture node: its texture, and its sampler.
+pub const NATIVE_TEXTURE: u32 = 1
+pub const NATIVE_SAMPLER: u32 = 2
+
+pub fn component(t: u32) -> u32 { t & 3 }
+pub fn shape(t: u32) -> u32 { if t < STRUCT { t >> 2 } else { 0 } }
+pub fn is_matrix(t: u32) -> bool { shape(t) > 4 }
+pub fn is_plain(t: u32) -> bool { shape(t) >= 1 && shape(t) <= 4 }
+pub fn is_array(t: u32) -> bool { t >> 16 != 0 }
+pub fn is_struct(t: u32) -> bool { t >> 16 == 0 && t >= STRUCT }
+pub fn vector(comp: u32, len: u32) -> u32 { comp + 4 * len }
+pub fn with_component(t: u32, comp: u32) -> u32 { vector(comp, shape(t)) }
+// Numbers in one value, as r188 getTypeLength counts them.
+pub fn type_length(t: u32) -> u32 {
+    let n = shape(t)
+    if n < 5 { n } else { (n - 3) * (n - 3) }
+}
+
+priv const TYPE_NAMES: [str; 28] = ["float", "int", "uint", "bool", "vec2", "ivec2", "uvec2", "bvec2", "vec3", "ivec3", "uvec3", "bvec3",
+    "vec4", "ivec4", "uvec4", "bvec4", "mat2", "", "", "", "mat3", "", "", "", "mat4", "", "", ""]
+pub fn type_name(t: u32) -> str {
+    if is_array(t) { return "array" }
+    if t >= STRUCT { return "struct" }
+    if t < 4 { return "void" }
+    TYPE_NAMES[(t - 4).to_u64()].clone()
+}
+// 0 when r188 has no such type.
+pub fn type_from_name(name: str) -> u32 {
+    if name == "color" { return VEC3 }
+    if name == "" { return 0 }
+    for i: u64 in 0..28 { if TYPE_NAMES[i] == name { return i.to_u32() + 4 } }
+    0
+}

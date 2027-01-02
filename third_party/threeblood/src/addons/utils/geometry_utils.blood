@@ -1,0 +1,45 @@
+// Port of three r188 examples/jsm/utils/GeometryUtils.js: hilbert3D. See LICENSE-three.
+namespace three
+
+// The 3D Hilbert curve points inside a cube at center with the given size. v0..v7 are the corners of the first cell.
+pub fn hilbert3D(center: Vector3 = Vector3.new(0.0, 0.0, 0.0), size: f64 = 10.0, iterations: f64 = 1.0, v0: u64 = 0, v1: u64 = 1, v2: u64 = 2, v3: u64 = 3, v4: u64 = 4, v5: u64 = 5, v6: u64 = 6, v7: u64 = 7) -> Vec<Vector3> {
+    // Default Vars
+    let half = size / 2.0
+
+    let vec_s: [Vector3; 8] = [
+        Vector3.new(center.x - half, center.y + half, center.z - half),
+        Vector3.new(center.x - half, center.y + half, center.z + half),
+        Vector3.new(center.x - half, center.y - half, center.z + half),
+        Vector3.new(center.x - half, center.y - half, center.z - half),
+        Vector3.new(center.x + half, center.y - half, center.z - half),
+        Vector3.new(center.x + half, center.y - half, center.z + half),
+        Vector3.new(center.x + half, center.y + half, center.z + half),
+        Vector3.new(center.x + half, center.y + half, center.z - half)
+    ]
+
+    let vec: [Vector3; 8] = [
+        vec_s[v0], vec_s[v1], vec_s[v2], vec_s[v3],
+        vec_s[v4], vec_s[v5], vec_s[v6], vec_s[v7]
+    ]
+
+    let out: Vec<Vector3> = Vec.new()
+
+    // Recurse iterations
+    let rest = iterations - 1.0
+
+    if rest >= 0.0 {
+        for p in hilbert3D(vec[0], half, rest, v0, v3, v4, v7, v6, v5, v2, v1) { out.push(p) }
+        for p in hilbert3D(vec[1], half, rest, v0, v7, v6, v1, v2, v5, v4, v3) { out.push(p) }
+        for p in hilbert3D(vec[2], half, rest, v0, v7, v6, v1, v2, v5, v4, v3) { out.push(p) }
+        for p in hilbert3D(vec[3], half, rest, v2, v3, v0, v1, v6, v7, v4, v5) { out.push(p) }
+        for p in hilbert3D(vec[4], half, rest, v2, v3, v0, v1, v6, v7, v4, v5) { out.push(p) }
+        for p in hilbert3D(vec[5], half, rest, v4, v3, v2, v5, v6, v1, v0, v7) { out.push(p) }
+        for p in hilbert3D(vec[6], half, rest, v4, v3, v2, v5, v6, v1, v0, v7) { out.push(p) }
+        for p in hilbert3D(vec[7], half, rest, v6, v5, v2, v1, v0, v3, v4, v7) { out.push(p) }
+    } else {
+        // Return complete Hilbert Curve.
+        for v in vec { out.push(v) }
+    }
+
+    out
+}

@@ -1,0 +1,116 @@
+// Single-threaded Wasm only. The host owns one private pointer until release.
+// A trap invalidates the entire instance. Do not resume or drop a trapped instance.
+namespace std.web
+
+pub fn pin<T>(move state: T) -> u32 needs { std.Unsafe } {
+    let ptr = std.rt.cell_alloc_aligned(std.mem.size_of<T>(), std.mem.align_of<T>())
+    assert ptr > 0 && ptr <= 0xffffffff
+    std.rt.cell_store_at<T>(ptr, move state)
+    ptr.to_u32()
+}
+
+pub fn step<T, R>(ptr: u32, apply: (mut T) -> R from { apply }) -> R needs { std.Unsafe } {
+    assert ptr != 0
+    let state = std.rt.cell_load_at<T>(ptr.to_u64())
+    let result = apply(mut state)
+    std.rt.cell_store_at<T>(ptr.to_u64(), move state)
+    result
+}
+
+pub fn release<T>(ptr: u32) needs { std.Unsafe } {
+    assert ptr != 0
+    let state = std.rt.cell_load_at<T>(ptr.to_u64())
+    std.rt.cell_free(ptr.to_u64())
+}
+
+// The address of a slice. The host reads it before the next engine call. 64 bits, for native hosts.
+pub fn address<T>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr")
+
+// A copy of bytes that the host left at an address with a step of 4.
+pub fn bytes(from: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(count, 0u8)
+    let to = address<u8>(out.view_of())
+    for i: u64 in 0..count / 4 { store<u32>(to + i * 4, load<u32>(from + i * 4)) }
+    for i: u64 in count / 4 * 4..count { store<u8>(to + i, load<u8>(from + i)) }
+    out
+}
+
+priv fn rt_memcpy(to: u64, toOffset: u64, from: u64, fromOffset: u64, count: u64) = @intrinsic("rt_memcpy");
+// Copies count bytes between two places that do not overlap.
+pub fn copy(to: u64, from: u64, count: u64) { if count > 0 { rt_memcpy(to, 0, from, 0, count) } }
+
+// Raw store memory for handle types. An address stays valid until the host drops the app.
+pub fn cells<T>(count: u64) -> u64 {
+    let ptr = std.rt.cell_alloc_aligned(std.mem.size_of<T>() * count, 64)
+    assert ptr != 0
+    ptr
+}
+pub fn drop(ptr: u64) { if ptr != 0 { std.rt.cell_free_aligned(ptr, 64) } }
+@inline(always) pub fn load<T>(ptr: u64) -> T { std.rt.cell_load_at<T>(ptr) }
+@inline(always) pub fn store<T>(ptr: u64, move value: T) { std.rt.cell_store_at<T>(ptr, move value) }
+
+// A write through a handle whose object was freed. The trap code is use_after_free.
+priv fn rt_trap(kind: u8, site: u64) = @intrinsic("rt_trap");
+@cold pub fn stale() { rt_trap(std.rt.TRAP_USE_AFTER_FREE, 0) }
+
+// One root address for each engine store, so constructors need no context argument.
+// Slots: 0 objects, 1 geometry, 2 materials, 3 textures, 4 nodes, 5 gpu, 6 animation, 7 lights, 11 curves, 13 math_utils, 14 color management. 8 to 10, 12 and 15 are free.
+// The table hangs off byte 480 of the thread block. No TLS_* constant of Blood 0.0.23 uses that byte.
+priv fn rt_tls_addr<T>() -> u64 = @intrinsic("rt_tls_addr");
+priv fn rt_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+priv fn rt_store_u64(base: u64, off: u64, value: u64) = @intrinsic("rt_store_u64");
+pub fn root(slot: u64) -> u64 {
+    let table = rt_load_u64(rt_tls_addr<std.rt.RtTls>(), 480)
+    if table == 0 { 0 } else { rt_load_u64(table, slot * 8) }
+}
+pub fn setRoot(slot: u64, ptr: u64) {
+    assert slot < 16
+    let tls = rt_tls_addr<std.rt.RtTls>()
+    let table = rt_load_u64(tls, 480)
+    if table == 0 {
+        table = cells<u64>(16)
+        for i: u64 in 0..16 { rt_store_u64(table, i * 8, 0) }
+        rt_store_u64(tls, 480, table)
+    }
+    rt_store_u64(table, slot * 8, ptr)
+}
+
+// Free RtTls words 44..63 (word 60 holds the root table). Zero-initialized per instance.
+// Inline: an engine reads its state root through this for each component access.
+@inline(always) pub fn spareWord(word: u64) -> u64 {
+    assert word >= 44 && word < 64 && word != 60
+    rt_load_u64(rt_tls_addr<std.rt.RtTls>(), word * 8)
+}
+pub fn setSpareWord(word: u64, value: u64) {
+    assert word >= 44 && word < 64 && word != 60
+    rt_store_u64(rt_tls_addr<std.rt.RtTls>(), word * 8, value)
+}
+
+// Shared mutable value behind a Copy handle, like a JavaScript object reference.
+// It lives until free, so three.js dispose() rules apply. Do not nest edits of one value.
+@derive(Copy) pub struct Ref<T> { priv ptr: u64 = 0 }
+pub fn Ref.new<T>(move value: T) -> Ref<T> {
+    let ptr = std.rt.cell_alloc_aligned(std.mem.size_of<T>(), std.mem.align_of<T>())
+    assert ptr != 0
+    std.rt.cell_store_at<T>(ptr, move value)
+    Ref<T> { ptr }
+}
+pub fn Ref.id<T>(r: Ref<T>) -> u64 { r.ptr }
+// The stored value itself, lent as the one element of a Vec that is not freed. A copy out and back costs three passes
+// over T for each edit.
+priv struct Lent { ptr: u64, len: u64, cap: u64 }
+priv fn lentAddress(v: Lent) -> u64 = @intrinsic("atomic_addr")
+pub fn Ref.edit<T, R>(r: Ref<T>, apply: (mut T) -> R from { apply }) -> R {
+    let header = Lent { ptr: r.ptr, len: 1, cap: 1 }
+    let cell = std.rt.cell_load_at<Vec<T>>(lentAddress(header))
+    let result = apply(mut cell[0])
+    std.rt.cell_store_at<Vec<T>>(lentAddress(header), move cell)
+    result
+}
+pub fn Ref.free<T>(r: Ref<T>) {
+    let value = std.rt.cell_load_at<T>(r.ptr)
+    std.rt.cell_free(r.ptr)
+}
+
+// Native hosts keep the app as a 64-bit handle.
+pub fn Ref.from_id<T>(ptr: u64) -> Ref<T> { Ref<T> { ptr } }

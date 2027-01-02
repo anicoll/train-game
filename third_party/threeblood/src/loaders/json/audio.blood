@@ -1,0 +1,5 @@
+// Port of the r188 AudioLoader constructor (src/loaders/AudioLoader.js). It lives here because
+// this lane owns src/loaders/json/. See ../../core/LICENSE-three.
+namespace three
+
+pub fn AudioLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }

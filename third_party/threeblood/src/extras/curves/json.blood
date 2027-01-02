@@ -1,0 +1,118 @@
+// Port of toJSON and fromJSON of three r188 Curve and its built-in kinds. See LICENSE-three.
+namespace three
+
+priv fn jsonNum(json: std.json.Value, key: str) -> f64 {
+    if std.json.Value.get_view(json, key) is .Some(v) { return v.as_f64() ?? std.f64.NAN }
+    std.f64.NAN
+}
+priv fn jsonFlag(json: std.json.Value, key: str) -> bool {
+    if std.json.Value.get_view(json, key) is .Some(v) { return v.as_bool() ?? false }
+    false
+}
+priv fn jsonPart(point: std.json.Value, i: u64) -> f64 {
+    if std.json.Value.at_view(point, i) is .Some(v) { return v.as_f64() ?? std.f64.NAN }
+    std.f64.NAN
+}
+// A 2D curve keeps 0 in z.
+priv fn jsonPoint(point: std.json.Value, flat: bool) -> Vector3 {
+    Vector3.new(jsonPart(point, 0), jsonPart(point, 1), if flat { 0.0 } else { jsonPart(point, 2) })
+}
+priv fn jsonVector(json: std.json.Value, key: str, flat: bool) -> Vector3 {
+    if std.json.Value.get_view(json, key) is .Some(v) { return jsonPoint(v, flat) }
+    Vector3.new(std.f64.NAN, std.f64.NAN, if flat { 0.0 } else { std.f64.NAN })
+}
+priv fn jsonList(json: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if std.json.Value.get_view(json, key) is .Some(list) {
+        let i: u64 = 0
+        while std.json.Value.at_view(list, i) is .Some(v) { out.push(v.to_owned()); i += 1 }
+    }
+    out
+}
+
+// new Curves[type]() of r188. A type that is not there stops the app, as r188 throws.
+priv fn curveOfJson(json: std.json.Value) -> Curve {
+    let type = ""
+    if std.json.Value.get_view(json, "type") is .Some(v) { type = v.as_str() ?? "" }
+    let c = if type == "ArcCurve" { ArcCurve.new() } else if type == "EllipseCurve" { EllipseCurve.new() }
+        else if type == "LineCurve" { LineCurve.new() } else if type == "LineCurve3" { LineCurve3.new() }
+        else if type == "SplineCurve" { SplineCurve.new() } else if type == "CatmullRomCurve3" { CatmullRomCurve3.new() }
+        else if type == "CubicBezierCurve" { CubicBezierCurve.new() } else if type == "CubicBezierCurve3" { CubicBezierCurve3.new() }
+        else if type == "QuadraticBezierCurve" { QuadraticBezierCurve.new() } else if type == "QuadraticBezierCurve3" { QuadraticBezierCurve3.new() }
+        else { present<Curve>(.None) }
+    c.fromJSON(json)
+}
+
+pub fn Curve.toJSON(c: Curve) -> str {
+    let out = ""
+    pushCurveJson(mut out, c)
+    out
+}
+// Reads what toJSON() wrote for a curve of the same kind.
+pub fn Curve.fromJSON(c: Curve, json: std.json.Value) -> Curve {
+    let kind = editCurve(c) { d => d.kind }
+    let flat = kind == CURVE_KIND_LINE || kind == CURVE_KIND_SPLINE || kind == CURVE_KIND_CUBIC || kind == CURVE_KIND_QUAD
+    let curveType = ""
+    if std.json.Value.get_view(json, "curveType") is .Some(v) { curveType = v.as_str() ?? "" }
+    let points: Vec<Vector3> = []
+    for point in jsonList(json, "points") { points.push(jsonPoint(point, flat)) }
+    editCurve(c) { mut d => {
+        d.arcLengthDivisions = jsonNum(json, "arcLengthDivisions")
+        d.cacheArcLengths = []
+        if kind == CURVE_KIND_ELLIPSE || kind == CURVE_KIND_ARC {
+            d.aX = jsonNum(json, "aX")
+            d.aY = jsonNum(json, "aY")
+            d.xRadius = jsonNum(json, "xRadius")
+            d.yRadius = jsonNum(json, "yRadius")
+            d.aStartAngle = jsonNum(json, "aStartAngle")
+            d.aEndAngle = jsonNum(json, "aEndAngle")
+            d.aClockwise = jsonFlag(json, "aClockwise")
+            d.aRotation = jsonNum(json, "aRotation")
+        } else if kind == CURVE_KIND_SPLINE || kind == CURVE_KIND_CATMULL {
+            d.points = points.clone()
+            if kind == CURVE_KIND_CATMULL {
+                d.closed = jsonFlag(json, "closed")
+                d.curveType = curveType.clone()
+                d.tension = jsonNum(json, "tension")
+            }
+        } else if !isPathKind(d) && kind != CURVE_KIND_CURVE {
+            if kind != CURVE_KIND_LINE && kind != CURVE_KIND_LINE3 { d.v0 = jsonVector(json, "v0", flat) }
+            d.v1 = jsonVector(json, "v1", flat)
+            d.v2 = jsonVector(json, "v2", flat)
+            if kind == CURVE_KIND_CUBIC || kind == CURVE_KIND_CUBIC3 { d.v3 = jsonVector(json, "v3", flat) }
+        }
+    } }
+    if kind == CURVE_KIND_CURVEPATH || kind == CURVE_KIND_PATH {
+        let old = editCurve(c) { mut d => {
+            d.autoClose = jsonFlag(json, "autoClose")
+            d.cacheLengths = []
+            if kind == CURVE_KIND_PATH {
+                let at = jsonVector(json, "currentPoint", true)
+                d.currentPoint = Vector2.new(at.x, at.y)
+            }
+            std.mem.take(mut d.curves)
+        } }
+        releaseCurves(old)
+        for child in jsonList(json, "curves") { appendMade(c, curveOfJson(child)) }
+    }
+    c
+}
+pub fn Path.toJSON(p: Path) -> str { p.curve.toJSON() }
+pub fn Path.fromJSON(p: Path, json: std.json.Value) -> Path { let _ = p.curve.fromJSON(json); p }
+// Shape.toJSON: the fields of its Path, then its uuid and its holes (Path.toJSON records).
+pub fn Shape.toJSON(s: Shape) -> str {
+    let out = ""
+    out.push("{\"metadata\":{\"version\":4.7,\"type\":\"Curve\",\"generator\":\"Curve.toJSON\"}")
+    pushCurveFields(mut out, s.path.curve)
+    pushFieldName(mut out, "uuid")
+    out.push(std.json.encode(Shape.uuid(s)))
+    pushFieldName(mut out, "holes")
+    out.push("[")
+    let holes = Shape.holes(s)
+    for i: u64 in 0..holes.length() {
+        if i > 0 { out.push(",") }
+        pushCurveJson(mut out, holes.at(i).curve)
+    }
+    out.push("]}")
+    out
+}

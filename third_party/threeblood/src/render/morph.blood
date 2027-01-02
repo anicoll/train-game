@@ -1,0 +1,99 @@
+// Morph targets on the GPU, as r188 src/nodes/accessors/Morph.js draws them. See ../core/LICENSE-three.
+// A geometry has one buffer with the values of all its targets. The weights of each drawn mesh are in the buffer of the bones,
+// so an unmorphed mesh pays nothing and a change of a weight writes a few numbers.
+namespace three
+
+const MORPH_POSITION: u32 = 1
+const MORPH_NORMAL: u32 = 2
+const MORPH_COLOR: u32 = 4
+const MORPH_ALPHA: u32 = 8
+
+// The number of targets, the words of one vertex in one target, and the bits above.
+fn morphShape(geometry: BufferGeometry) -> [u32; 3] {
+    let all = geometry.morphAttributes()
+    let count: u64 = 0
+    let bits: u32 = 0
+    let words: u32 = 3
+    let names = ["position", "normal", "color"]
+    for k: u64 in 0..3 {
+        let list = all.get_cloned_str(names[k]) ?? Vec.new()
+        if list.len() == 0 { continue }
+        if count == 0 { count = list.len() }
+        bits |= 1u32 << k.to_u32()
+        if k == 1 { words += 3 }
+        if k == 2 {
+            words += 4
+            if list[0].itemSize() == 4.0 { bits |= MORPH_ALPHA }
+        }
+    }
+    [count.to_u32(), words, bits]
+}
+// The targets one after the other. A vertex has its position, then its normal and its color when the geometry has them.
+fn GpuCache.morphBuffer(mut c: GpuCache, at: u64) -> gpu.Buffer {
+    if c.geometries[at].targets.id != 0 { return c.geometries[at].targets }
+    let geometry = c.geometries[at].geometry
+    let all = geometry.morphAttributes()
+    let shape = c.geometries[at].morph
+    let vertices = vertexCountOf(geometry)
+    let out: Vec<u32> = Vec.filled<u32>(shape[0].to_u64()*vertices*shape[1].to_u64(), 0)
+    let names = ["position", "normal", "color"]
+    let place: u64 = 0
+    for k: u64 in 0..3 {
+        let list = all.get_cloned_str(names[k]) ?? Vec.new()
+        for t: u64 in 0..std.num.min(list.len(), shape[0].to_u64()) {
+            let size = std.num.min(list[t].itemSize().to_u32(), if k == 2 { 4 } else { 3 })
+            for v: u64 in 0..std.num.min(vertices, list[t].count().to_u64()) {
+                let to = (t*vertices+v)*shape[1].to_u64()+place
+                for i: u32 in 0..size { out[to+i.to_u64()] = list[t].getComponent(v.to_f64(), i.to_f64()).to_f32().to_bits() }
+            }
+        }
+        if k == 0 || shape[2] & (1u32 << k.to_u32()) != 0 { place += 3 }
+    }
+    c.geometries[at].targets = c.fill(gpu.BufferUsage.STORAGE, out.view_of())
+    c.geometries[at].targets
+}
+priv fn vertexCountOf(geometry: BufferGeometry) -> u64 { if geometry.getAttribute("position") is .Some(p) { p.count().to_u64() } else { 0 } }
+
+// The weights of a mesh for one render call, in rows of 12 numbers as the bones. It returns the first row. The numbers are the
+// targets, the words and the bits of the shape, and the vertices. Then each instance has the weight of its own shape and of each target.
+fn Frame.weights(mut f: Frame, mesh: Object3D, geometry: BufferGeometry, shape: [u32; 3]) -> u32 {
+    let first = f.bones.len()
+    for n in shape { f.bones.push(n.to_f32()) }
+    f.bones.push(vertexCountOf(geometry).to_f32())
+    let count = shape[0].to_u64()
+    if hasState(mesh, INSTANCED) {
+        let part = partOf(mesh, INSTANCED)
+        let values = get64(part+104)
+        let length = get64(part+112)
+        for i: u64 in 0..mesh.count().to_u64() {
+            for k: u64 in 0..count+1 { f.bones.push(if values != 0 && k < length { std.web.load<f32>(values+(i*length+k)*4) } else if k == 0 { 1.0f32 } else { 0.0f32 }) }
+        }
+    } else {
+        let influences = influencesOf(mesh) ?? Vec.new()
+        let base = 1.0
+        if !geometry.morphTargetsRelative() { for value in influences { base -= value } }
+        f.bones.push(base.to_f32())
+        for k: u64 in 0..count { f.bones.push(if k < influences.len() { influences[k].to_f32() } else { 0.0f32 }) }
+    }
+    while f.bones.len()%12 != 0 { f.bones.push(0.0f32) }
+    (first/12).to_u32()
+}
+// The length of the numbers that weights() wrote at a row.
+fn Frame.weightCount(f: Frame, row: u32, instances: u64) -> u64 { 4+std.num.max(instances, 1)*(f.bones[row.to_u64()*12].to_u64()+1) }
+
+// The group of the rows, the weights and the targets of one geometry.
+fn GpuCache.morphGroup(mut c: GpuCache, at: u64) -> gpu.BindGroup {
+    let g = c.geometries[at].morphs
+    if g.group.id != 0 && g.rows == c.rowBuffer.id && g.bones == c.bones.buffer.id { return g.group }
+    if g.group.id != 0 { g.group.destroy() }
+    let targets = c.morphBuffer(at)
+    let entries = [
+        gpu.BindGroupEntry { binding: 0, resource: c.rowBuffer.id }
+        gpu.BindGroupEntry { binding: 1, resource: c.bones.buffer.id }
+        gpu.BindGroupEntry { binding: 2, resource: targets.id }
+    ]
+    let layout = c.rowsLayout(2)
+    let group = gpu.createBindGroup(layout, entries)
+    c.geometries[at].morphs = MorphGpu { group, rows: c.rowBuffer.id, bones: c.bones.buffer.id }
+    group
+}

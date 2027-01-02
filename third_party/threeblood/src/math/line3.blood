@@ -1,0 +1,111 @@
+// Port of three r188 Line3. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Line3 { start: Vector3 = Vector3 {}, end: Vector3 = Vector3 {} }
+
+pub fn Line3.new(start: Vector3 = Vector3 {}, end: Vector3 = Vector3 {}) -> Line3 { Line3 { start, end } }
+
+pub fn Line3.set(mut l: Line3, start: Vector3, end: Vector3) -> view Line3 from { l } {
+    l.start = start
+    l.end = end
+    l
+}
+
+pub fn Line3.getCenter(l: Line3, mut target: Vector3) -> view Vector3 from { target } {
+    target.addVectors(l.start, l.end)
+    target.multiplyScalar(0.5)
+}
+
+pub fn Line3.delta(l: Line3, mut target: Vector3) -> view Vector3 from { target } {
+    target.subVectors(l.end, l.start)
+}
+
+pub fn Line3.distanceSq(l: Line3) -> f64 { l.start.distanceToSquared(l.end) }
+
+pub fn Line3.distance(l: Line3) -> f64 { l.start.distanceTo(l.end) }
+
+pub fn Line3.at(l: Line3, t: f64, mut target: Vector3) -> view Vector3 from { target } {
+    target.subVectors(l.end, l.start)
+    target.multiplyScalar(t)
+    target.add(l.start)
+}
+
+pub fn Line3.closestPointToPointParameter(l: Line3, point: Vector3, clampToLine: bool = false) -> f64 {
+    let startP = Vector3 { x: point.x - l.start.x, y: point.y - l.start.y, z: point.z - l.start.z }
+    let startEnd = Vector3 { x: l.end.x - l.start.x, y: l.end.y - l.start.y, z: l.end.z - l.start.z }
+    let startEnd2 = startEnd.dot(startEnd)
+    if startEnd2 == 0.0 { return 0.0 }
+    let startEnd_startP = startEnd.dot(startP)
+    let t = startEnd_startP / startEnd2
+    if clampToLine { mathClamp(t, 0.0, 1.0) } else { t }
+}
+
+pub fn Line3.closestPointToPoint(l: Line3, point: Vector3, clampToLine: bool, mut target: Vector3) -> view Vector3 from { target } {
+    let t = l.closestPointToPointParameter(point, clampToLine)
+    target.subVectors(l.end, l.start)
+    target.multiplyScalar(t)
+    target.add(l.start)
+}
+
+pub fn Line3.distanceSqToLine3(l: Line3, line: Line3, mut c1: Vector3, mut c2: Vector3) -> f64 {
+    let EPSILON: f64 = 1e-8 * 1e-8
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    let p1 = l.start
+    let p2 = line.start
+    let q1 = l.end
+    let q2 = line.end
+    let d1 = Vector3 { x: q1.x - p1.x, y: q1.y - p1.y, z: q1.z - p1.z }
+    let d2 = Vector3 { x: q2.x - p2.x, y: q2.y - p2.y, z: q2.z - p2.z }
+    let r = Vector3 { x: p1.x - p2.x, y: p1.y - p2.y, z: p1.z - p2.z }
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    if a <= EPSILON && e <= EPSILON {
+        c1 = p1
+        c2 = p2
+        return c1.distanceToSquared(c2)
+    }
+    if a <= EPSILON {
+        s = 0.0
+        t = mathClamp(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= EPSILON {
+            t = 0.0
+            s = mathClamp(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom != 0.0 {
+                s = mathClamp((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                s = 0.0
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = mathClamp(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = mathClamp((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    c1.set(p1.x, p1.y, p1.z)
+    c1.addScaledVector(d1, s)
+    c2.set(p2.x, p2.y, p2.z)
+    c2.addScaledVector(d2, t)
+    c1.distanceToSquared(c2)
+}
+
+pub fn Line3.applyMatrix4(mut l: Line3, matrix: Matrix4) -> view Line3 from { l } {
+    l.start.applyMatrix4(matrix)
+    l.end.applyMatrix4(matrix)
+    l
+}
+
+pub fn Line3.equals(l: Line3, line: Line3) -> bool {
+    line.start.equals(l.start) && line.end.equals(l.end)
+}

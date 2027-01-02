@@ -1,0 +1,20 @@
+namespace host
+
+test "a record keeps its address and its order" {
+    provide { std.sys.Stdio.Capture } {
+        let inbox = Inbox.new()
+        inbox.push(27, [5])
+        inbox.give(34, [1, 2], [1, 2, 3])
+        let words: Vec<u32> = Vec.filled(9, 0)
+        inbox.feed(mut words[..])
+        assert words[0] == INPUT_MARK && words[1] == 5 && words[2] == 27 && words[3] == 3 && words[4] == 5
+        inbox.feed(mut words[..])
+        assert words[1] == 8 && words[2] == 34 && words[3] == 6 && words[4] == 1
+        assert std.web.load<u8>(words[6].to_u64() | (words[7].to_u64() << 32)) == 1
+        inbox.report(SHADER, 7, "bad")
+        inbox.report(SHADER, 7, "bad")
+        assert inbox.records.len() == 1
+        inbox.fault("In the buffer with '#12' label")
+        assert inbox.records[1].words[2] == 12
+    }
+}

@@ -1,0 +1,662 @@
+namespace host
+
+// Runs the command streams that src/gpu/ writes, with wgpu-native. The stream layout is in src/gpu/stream.blood
+// and the arguments of each code are in src/gpu/commands.blood. host/web/gpu/exec.js is the same for the browser.
+// This file holds no scene, material or light logic.
+
+// The calls that wgpu-native adds to webgpu.h.
+extern service Wgpu {
+    fn devicePoll(device: u64, wait: u32, submission: u64) -> u32 = "wgpuDevicePoll"
+    fn queueGetTimestampPeriod(queue: u64) -> f32 = "wgpuQueueGetTimestampPeriod"
+    @c_symbol("threeblood_adapter") fn onAdapter() -> std.ffi.CFn<fn(u32, u64, move wgpu.StringView, std.ffi.MutPtr<u8>, u64)>
+    @c_symbol("threeblood_scope") fn onScope() -> std.ffi.CFn<fn(u32, u32, move wgpu.StringView, std.ffi.MutPtr<u8>, u64)>
+    @c_symbol("threeblood_error") fn onError() -> std.ffi.CFn<fn(u64, u32, move wgpu.StringView, std.ffi.MutPtr<u8>, u64)>
+    @c_symbol("threeblood_lost") fn onLost() -> std.ffi.CFn<fn(u64, u32, move wgpu.StringView, std.ffi.MutPtr<u8>, u64)>
+    @c_symbol("threeblood_mapped") fn onMapped() -> std.ffi.CFn<fn(u32, move wgpu.StringView, std.ffi.MutPtr<u32>, u64)>
+}
+const TIMESTAMP_INSIDE_ENCODERS: u32 = 0x00030024
+const SUBGROUP: u32 = 0x00030021
+
+// What the callbacks of wgpu bring. The user data of a callback is the address of this object.
+struct Answers {
+    // An adapter or a device, and why there is none.
+    object: u64
+    text: str
+    // The kind and the text of each error outside a scope.
+    faults: Vec<(u32, str)>
+}
+
+fn addressOf<T>(to: std.ffi.CFn<T>) -> u64 { to.raw() }
+
+@c_fn("threeblood_adapter") pub fn gotAdapter(_status: u32, object: u64, move message: wgpu.StringView, to: std.ffi.MutPtr<u8>, _other: u64) {
+    provide { std.Unsafe } {
+        std.web.Ref.from_id<Answers>(to.raw()).edit { answers =>
+            answers.object = object
+            answers.text = viewText(message)
+        }
+    }
+}
+@c_fn("threeblood_scope") pub fn gotScope(_status: u32, kind: u32, move message: wgpu.StringView, to: std.ffi.MutPtr<u8>, _other: u64) {
+    provide { std.Unsafe } {
+        std.web.Ref.from_id<Answers>(to.raw()).edit { answers =>
+            if kind != wgpu.ErrorType.NoError { answers.text = viewText(message) }
+        }
+    }
+}
+@c_fn("threeblood_error") pub fn gotError(_device: u64, _kind: u32, move message: wgpu.StringView, to: std.ffi.MutPtr<u8>, _other: u64) {
+    provide { std.Unsafe } {
+        std.web.Ref.from_id<Answers>(to.raw()).edit { answers => answers.faults.push((VALIDATION, viewText(message))) }
+    }
+}
+@c_fn("threeblood_lost") pub fn gotLost(_device: u64, reason: u32, move message: wgpu.StringView, to: std.ffi.MutPtr<u8>, _other: u64) {
+    provide { std.Unsafe } {
+        let name = if reason == wgpu.DeviceLostReason.Destroyed { "Destroyed" } else { "Unknown" }
+        std.web.Ref.from_id<Answers>(to.raw()).edit { answers => answers.faults.push((LOST, "$name: ${viewText(message)}")) }
+    }
+}
+// The address of the flag is 1 when the data can be read, else 2.
+@c_fn("threeblood_mapped") pub fn gotMap(status: u32, move _message: wgpu.StringView, to: std.ffi.MutPtr<u32>, _other: u64) {
+    std.web.store<u32>(to.raw(), if status == wgpu.MapAsyncStatus.Success { 1 } else { 2 })
+}
+
+fn viewText(text: wgpu.StringView) -> str {
+    if text.length == 0xffffffffffffffff { textAt(text.data) } else { textOf(text.data, text.length) }
+}
+fn viewOf(text: str) -> wgpu.StringView { wgpu.StringView { data: std.web.address<u8>(text), length: text.len() } }
+fn keep<T>(_value: T) {}
+
+// ---------- device ----------
+
+// WGPUInstanceExtras of wgpu.h up to the shader compiler. The rest stays 0.
+@repr(C) @derive(Copy) struct InstanceExtras {
+    chain: wgpu.ChainedStruct, backends: u64, flags: u64, shaderCompiler: u32, gles: u32, fence: u32, path: wgpu.StringView, shaderModel: u32, swapchain: u32,
+    more: u64, moreLoss: u64, display: u64, displayData: u64, displayMore: u64,
+}
+
+// Windows uses Direct3D 12. Its old shader compiler has no subgroups, so the build puts dxcompiler.dll beside the program.
+fn openInstance() -> u64 needs { wgpu.Gpu, Sdl } {
+    if textAt(Sdl.getPlatform()) != "Windows" { return wgpu.Gpu.createInstance(0) }
+    let path = "${textAt(Sdl.getBasePath())}dxcompiler.dll"
+    let extras: Vec<InstanceExtras> = [InstanceExtras {
+        chain: wgpu.ChainedStruct { sType: 0x00030004 }, backends: 8, flags: 0, shaderCompiler: 2, gles: 0, fence: 0, path: viewOf(path), shaderModel: 5, swapchain: 0,
+        more: 0, moreLoss: 0, display: 0, displayData: 0, displayMore: 0,
+    }]
+    let descriptor: Vec<wgpu.InstanceDescriptor> = [wgpu.InstanceDescriptor { nextInChain: std.web.address(extras.view_of()) }]
+    let instance = wgpu.Gpu.createInstance(std.web.address(descriptor.view_of()))
+    keep(descriptor)
+    keep(extras)
+    keep(path)
+    instance
+}
+
+struct Device {
+    instance: u64
+    adapter: u64
+    device: u64
+    queue: u64
+    answers: std.web.Ref<Answers>
+    info: AdapterText
+    // The features of the device, with the bit order of FEATURES in src/render/renderer.blood.
+    features: u32
+    // The device can write a timestamp outside a pass.
+    timed: bool
+}
+struct AdapterText { name: str, vendor: u32, backend: str, driver: str, device: u32, subgroup: u32 }
+
+const FEATURES: [u32; 20] = [
+    wgpu.FeatureName.DepthClipControl, wgpu.FeatureName.Depth32FloatStencil8, wgpu.FeatureName.TextureCompressionBC, wgpu.FeatureName.TextureCompressionBCSliced3D,
+    wgpu.FeatureName.TextureCompressionETC2, wgpu.FeatureName.TextureCompressionASTC, wgpu.FeatureName.TextureCompressionASTCSliced3D, wgpu.FeatureName.TimestampQuery,
+    wgpu.FeatureName.IndirectFirstInstance, wgpu.FeatureName.ShaderF16, wgpu.FeatureName.RG11B10UfloatRenderable, wgpu.FeatureName.BGRA8UnormStorage,
+    wgpu.FeatureName.Float32Filterable, wgpu.FeatureName.Float32Blendable, wgpu.FeatureName.ClipDistances, wgpu.FeatureName.DualSourceBlending, SUBGROUP,
+    wgpu.FeatureName.CoreFeaturesAndLimits, wgpu.FeatureName.TextureFormatsTier1, wgpu.FeatureName.TextureFormatsTier2,
+]
+// Each native device has core-features-and-limits. The native host does not report the two format tiers.
+const CORE: u32 = 17
+const TIMESTAMPS: u32 = 7
+
+fn openAdapter(instance: u64, surface: u64, answers: std.web.Ref<Answers>) -> u64 needs { wgpu.Gpu, Wgpu, std.Unsafe } {
+    let options: Vec<wgpu.RequestAdapterOptions> = [wgpu.RequestAdapterOptions { powerPreference: wgpu.PowerPreference.HighPerformance, compatibleSurface: surface }]
+    let _ = wgpu.Gpu.instanceRequestAdapter(instance, std.web.address(options.view_of()), move wgpu.RequestAdapterCallbackInfo {
+        mode: wgpu.CallbackMode.AllowSpontaneous, callback: addressOf(Wgpu.onAdapter()), userdata1: answers.id(),
+    })
+    keep(options)
+    wgpu.Gpu.instanceProcessEvents(instance)
+    answers.edit { a => std.mem.replace(mut a.object, 0) }
+}
+
+fn Device.open(instance: u64, surface: u64, software: bool) -> Result<Device, str> needs { wgpu.Gpu, Wgpu, std.Unsafe } {
+    let answers = std.web.Ref.new(Answers { object: 0, text: "", faults: [] })
+    let adapter = openAdapter(instance, surface, answers)
+    if adapter == 0 { return .Err("no GPU adapter: ${answers.edit { a => a.text.clone() }}") }
+    let info = wgpu.AdapterInfo {}
+    let _ = wgpu.Gpu.adapterGetInfo(adapter, mut info)
+    let backend = backendName(info.backendType)
+    let name = viewText(info.device)
+    // A test of the window runs on a virtual display, which has no GPU.
+    if info.adapterType == wgpu.AdapterType.CPU && !software { return .Err("refusing the CPU adapter $name ($backend)") }
+    let text = AdapterText { name, vendor: info.vendorID, backend: backend.lower(), driver: std.text.trim("${viewText(info.vendor)} ${viewText(info.description)}"), device: info.deviceID, subgroup: info.subgroupMinSize }
+    wgpu.Gpu.adapterInfoFreeMembers(move info)
+
+    // r188 also asks for all WebGPU features that the adapter has.
+    let timed = wgpu.Gpu.adapterHasFeature(adapter, wgpu.FeatureName.TimestampQuery) != 0 && wgpu.Gpu.adapterHasFeature(adapter, TIMESTAMP_INSIDE_ENCODERS) != 0
+    let wanted: Vec<u32> = []
+    let bits: u32 = 1 << CORE
+    for i: u32 in 0..CORE {
+        if wgpu.Gpu.adapterHasFeature(adapter, FEATURES[i.to_u64()]) != 0 && (i != TIMESTAMPS || timed) {
+            wanted.push(FEATURES[i.to_u64()])
+            bits = bits | (1 << i)
+        }
+    }
+    if timed { wanted.push(TIMESTAMP_INSIDE_ENCODERS) }
+    let descriptor: Vec<wgpu.DeviceDescriptor> = [wgpu.DeviceDescriptor {
+        label: viewOf("threeblood-host"), requiredFeatureCount: wanted.len(), requiredFeatures: std.web.address(wanted.view_of()),
+        deviceLostCallbackInfo: wgpu.DeviceLostCallbackInfo { mode: wgpu.CallbackMode.AllowSpontaneous, callback: addressOf(Wgpu.onLost()), userdata1: answers.id() },
+        uncapturedErrorCallbackInfo: wgpu.UncapturedErrorCallbackInfo { callback: addressOf(Wgpu.onError()), userdata1: answers.id() },
+    }]
+    let _ = wgpu.Gpu.adapterRequestDevice(adapter, std.web.address(descriptor.view_of()), move wgpu.RequestDeviceCallbackInfo {
+        mode: wgpu.CallbackMode.AllowSpontaneous, callback: addressOf(Wgpu.onAdapter()), userdata1: answers.id(),
+    })
+    keep(descriptor)
+    keep(wanted)
+    wgpu.Gpu.instanceProcessEvents(instance)
+    let device = answers.edit { a => std.mem.replace(mut a.object, 0) }
+    if device == 0 { return .Err("device request failed: ${answers.edit { a => a.text.clone() }}") }
+    answers.edit { a => a.text = "" }
+    .Ok(Device { instance, adapter, device, queue: wgpu.Gpu.deviceGetQueue(device), answers, info: text, features: bits, timed })
+}
+
+fn backendName(kind: u32) -> str {
+    if kind == wgpu.BackendType.Vulkan { return "Vulkan" }
+    if kind == wgpu.BackendType.D3D12 { return "Dx12" }
+    if kind == wgpu.BackendType.Metal { return "Metal" }
+    "Gl"
+}
+
+// ---------- arguments ----------
+
+// Why a command did not run. id 0 is the object of the command itself. The text is empty when the command needs an
+// object that failed before, because the app got that error.
+struct Fail { id: u32, text: str }
+
+fn refused(text: str) -> Fail { Fail { id: 0, text: text.clone() } }
+
+struct Words { at: u64, end: u64 }
+@cold fn Words.over(_w: Words) -> Fail { refused("Invalid GPU command") }
+@inline(always) fn Words.u(mut w: Words) -> u32 fails { Fail } {
+    if w.at >= w.end { fail w.over() }
+    w.at += 4
+    std.web.load<u32>(w.at - 4)
+}
+fn Words.i(mut w: Words) -> i32 fails { Fail } {
+    let _ = w.u()?
+    std.web.load<i32>(w.at - 4)
+}
+fn Words.f(mut w: Words) -> f32 fails { Fail } { std.f32.from_bits(w.u()?) }
+fn Words.flag(mut w: Words) -> bool fails { Fail } { w.u()? != 0 }
+fn Words.wide(mut w: Words) -> u64 fails { Fail } { w.u()?.to_u64() }
+fn Words.address(mut w: Words) -> u64 fails { Fail } {
+    let low = w.wide()?
+    low | (w.wide()? << 32)
+}
+fn Words.text(mut w: Words) -> str fails { Fail } {
+    let count = w.wide()?
+    let from = w.at
+    w.at += (count + 3) / 4 * 4
+    if w.at > w.end { fail w.over() }
+    textOf(from, count)
+}
+fn Words.size(mut w: Words) -> wgpu.Extent3D fails { Fail } {
+    let width = w.u()?
+    let height = w.u()?
+    wgpu.Extent3D { width, height, depthOrArrayLayers: w.u()? }
+}
+// 0 in the stream is an absent value.
+fn Words.orAll(mut w: Words) -> u32 fails { Fail } {
+    let value = w.u()?
+    if value == 0 { 0xffffffff } else { value }
+}
+
+// A text value of WebGPU as the generated tables spell it: lower case without dashes.
+fn folded(text: str) -> str { text.replace("-", "").lower() }
+fn known(value: u32, text: str) -> u32 fails { Fail } {
+    if value == 0 { fail refused("$text: unknown value") }
+    value
+}
+// The names of an address mode, a filter and so on. maybe takes an empty text as "not set", which is 0.
+fn Words.value(mut w: Words, parse: fn(str) -> u32) -> u32 fails { Fail } {
+    let text = w.text()?
+    known(parse(folded(text)), text)?
+}
+fn Words.maybe(mut w: Words, parse: fn(str) -> u32) -> u32 fails { Fail } {
+    let text = w.text()?
+    if text == "" { 0 } else { known(parse(folded(text)), text)? }
+}
+
+// ---------- objects ----------
+
+// The kinds of an object are the create codes. FAILED is an object that the GPU refused. Commands that need it do
+// nothing, as pipelines in r188.
+const BUFFER: u32 = 1
+const TEXTURE: u32 = 2
+const VIEW: u32 = 3
+const SAMPLER: u32 = 4
+const LAYOUT: u32 = 5
+const GROUP: u32 = 6
+const MODULE: u32 = 7
+const RENDER: u32 = 8
+const COMPUTE: u32 = 9
+const QUERIES: u32 = 10
+const FAILED: u32 = 11
+// Built-in resource IDs of src/gpu/commands.blood: the view of the DFG lookup texture and its sampler.
+const DFG_VIEW: u32 = 0xfffffffe
+const DFG_SAMPLER: u32 = 0xffffffff
+// Frames that can wait for their GPU time.
+const SLOTS: u64 = 8
+
+// more is the usage of a buffer, and 1 for timestamp queries. A set of timestamps in a device without them has handle 0.
+@derive(Copy) struct Object { kind: u32 = 0, handle: u64 = 0, size: u64 = 0, more: u64 = 0 }
+
+// A target with its two views: the frame, or a canvas that the host makes for an element other than the page canvas.
+@derive(Copy) struct Canvas { id: u32 = 1, texture: u64 = 0, plain: u64 = 0, srgb: u64 = 0, width: u32 = 0, height: u32 = 0 }
+
+// flag is the address of the answer of the map call.
+@derive(Copy) struct Read { id: u32, buffer: u64, size: u64, target: u64, stamps: bool, flag: u64 }
+
+// No pass, a pass that draws to a canvas without a size, a render pass and a compute pass.
+const OUTSIDE: u32 = 0
+const SKIP: u32 = 1
+const DRAWING: u32 = 2
+const COMPUTING: u32 = 3
+
+@derive(Copy) struct TimerSlot { queries: u64, resolve: u64, map: u64, flag: u64, frame: u64, busy: bool }
+// GPU time from the first pass of a frame to its last command, for the measure mode. Without a slot the timer is off.
+struct Timer { slots: Vec<TimerSlot>, frame: u64, started: bool }
+
+struct Exec {
+    gpu: Device
+    inbox: Inbox
+    // The canvas format without sRGB encoding, and with it.
+    format: u32
+    formatSrgb: u32
+    objects: Vec<Object>
+    encoder: u64
+    pass: u32
+    passHandle: u64
+    // One bit for each failed pipeline, group, vertex buffer and index buffer in use. Draws wait until it is 0.
+    broken: u32
+    newReads: Vec<Read>
+    reads: Vec<Read>
+    // Buffers that got timestamps.
+    stamps: Vec<u32>
+    timer: Timer
+    // The canvases of the app other than the canvas of the frame, and the one that useCanvas() selected.
+    canvases: Vec<Canvas>
+    current: Canvas
+    // The app drew something.
+    drew: bool
+    frame: Canvas
+    // The calls of src/gpu/window.blood of this frame, with their words. The window runs them.
+    screen: Vec<(u32, Vec<u32>)>
+    sound: Sound
+    microphones: Microphones
+    assets: Assets
+    dfgView: u64
+    dfgSampler: u64
+}
+
+fn Exec.new(move gpu: Device, move inbox: Inbox, format: u32, assets: str) -> Exec needs { wgpu.Gpu } {
+    let (dfgView, dfgSampler) = dfg(gpu)
+    Exec {
+        gpu: move gpu, inbox: move inbox, format, formatSrgb: withSrgb(format), objects: Vec.filled(4, Object {}), encoder: 0, pass: OUTSIDE, passHandle: 0, broken: 1,
+        newReads: [], reads: [], stamps: [], timer: Timer { slots: [], frame: 0, started: false }, canvases: [], current: Canvas {}, drew: false, frame: Canvas {}, screen: [], sound: Sound.new(), microphones: Microphones.new(), assets: Assets.new(.Some(assets.clone())), dfgView, dfgSampler,
+    }
+}
+
+fn withSrgb(format: u32) -> u32 {
+    if format == wgpu.TextureFormat.BGRA8Unorm { return wgpu.TextureFormat.BGRA8UnormSrgb }
+    if format == wgpu.TextureFormat.RGBA8Unorm { wgpu.TextureFormat.RGBA8UnormSrgb } else { format }
+}
+
+// The DFG lookup texture of r188, shared by the lit materials. tools/native/build makes DFG from host/web/gpu/dfg.bin.
+fn dfg(gpu: Device) -> (u64, u64) needs { wgpu.Gpu } {
+    let size = wgpu.Extent3D { width: 16, height: 16, depthOrArrayLayers: 1 }
+    let texture = wgpu.Gpu.deviceCreateTexture(gpu.device, wgpu.TextureDescriptor {
+        label: viewOf("dfg lut"), usage: wgpu.TextureUsage.TextureBinding | wgpu.TextureUsage.CopyDst, dimension: wgpu.TextureDimension.D2D, size, format: wgpu.TextureFormat.RG16Float,
+    })
+    let data: Vec<u32> = []
+    for word in DFG { data.push(word) }
+    wgpu.Gpu.queueWriteTexture(gpu.queue, wgpu.TexelCopyTextureInfo { texture, aspect: wgpu.TextureAspect.All }, std.web.address(data.view_of()), 1024,
+        wgpu.TexelCopyBufferLayout { bytesPerRow: 64, rowsPerImage: 16 }, size)
+    keep(data)
+    let descriptor: Vec<wgpu.SamplerDescriptor> = [wgpu.SamplerDescriptor {
+        label: viewOf("dfg"), addressModeU: wgpu.AddressMode.ClampToEdge, addressModeV: wgpu.AddressMode.ClampToEdge, addressModeW: wgpu.AddressMode.ClampToEdge,
+        magFilter: wgpu.FilterMode.Linear, minFilter: wgpu.FilterMode.Linear, mipmapFilter: wgpu.MipmapFilterMode.Nearest,
+    }]
+    let sampler = wgpu.Gpu.deviceCreateSampler(gpu.device, std.web.address(descriptor.view_of()))
+    keep(descriptor)
+    (wgpu.Gpu.textureCreateView(texture, 0), sampler)
+}
+
+// Objects that exist now, without the canvas.
+fn Exec.live(exec: Exec) -> u64 {
+    let count: u64 = 0
+    for object in exec.objects { if object.kind != 0 { count += 1 } }
+    count
+}
+
+@cold fn Exec.missing(exec: Exec, id: u32) -> Fail {
+    let failed = id.to_u64() < exec.objects.len() && exec.objects[id.to_u64()].kind == FAILED
+    Fail { id, text: if failed { "" } else { "Unknown GPU object $id" } }
+}
+@inline(always) fn Exec.object(exec: Exec, id: u32, kind: u32) -> Object fails { Fail } {
+    if id.to_u64() >= exec.objects.len() { fail exec.missing(id) }
+    let found = exec.objects[id.to_u64()]
+    if found.kind != kind { fail exec.missing(id) }
+    found
+}
+@inline(always) fn Exec.get(exec: Exec, id: u32, kind: u32) -> u64 fails { Fail } { exec.object(id, kind)?.handle }
+
+// The selected canvas has a texture in this frame.
+fn Exec.showing(exec: Exec) -> bool { exec.current.texture != 0 }
+
+fn Exec.formatOf(exec: Exec, mut w: Words) -> u32 fails { Fail } {
+    let text = w.text()?
+    if text == "" { return 0 }
+    if text == "canvas" { return exec.format }
+    if text == "canvas-srgb" { return exec.formatSrgb }
+    known(wgpu.TextureFormat.parse(folded(text)), text)?
+}
+fn needed(format: u32, message: str) -> u32 fails { Fail } {
+    if format == 0 { fail refused(message) }
+    format
+}
+
+fn Exec.view(exec: Exec, id: u32) -> u64 fails { Fail } {
+    if id == 2 && exec.showing() { return exec.current.plain }
+    if id == 3 && exec.showing() { return exec.current.srgb }
+    exec.get(id, VIEW)?
+}
+
+// ---------- create ----------
+
+fn Exec.pushScope(exec: Exec) needs { wgpu.Gpu } { wgpu.Gpu.devicePushErrorScope(exec.gpu.device, wgpu.ErrorFilter.Validation) }
+// The validation error since pushScope, or an empty text.
+fn Exec.popScope(exec: Exec) -> str needs { wgpu.Gpu, Wgpu, std.Unsafe } {
+    let answers = exec.gpu.answers
+    let _ = wgpu.Gpu.devicePopErrorScope(exec.gpu.device, move wgpu.PopErrorScopeCallbackInfo {
+        mode: wgpu.CallbackMode.AllowSpontaneous, callback: addressOf(Wgpu.onScope()), userdata1: answers.id(),
+    })
+    answers.edit { a => std.mem.replace(mut a.text, "") }
+}
+
+// Errors outside a scope go to the app in the next frame.
+fn Exec.takeFaults(mut exec: Exec) needs { std.Unsafe, std.sys.Stdio } {
+    let faults = exec.gpu.answers.edit { a => if a.faults.len() == 0 { Vec.new<(u32, str)>() } else { std.mem.take(mut a.faults) } }
+    for fault in faults { if fault.0 == LOST { exec.inbox.deviceLost(fault.1) } else { exec.inbox.fault(fault.1) } }
+}
+
+fn Exec.pipelineLayout(exec: Exec, label: str, mut w: Words) -> u64 needs { wgpu.Gpu } fails { Fail } {
+    let layouts: Vec<u64> = []
+    for _ in 0..w.u()? { layouts.push(exec.get(w.u()?, LAYOUT)?) }
+    let made = wgpu.Gpu.deviceCreatePipelineLayout(exec.gpu.device, wgpu.PipelineLayoutDescriptor {
+        label: viewOf(label), bindGroupLayoutCount: layouts.len(), bindGroupLayouts: std.web.address(layouts.view_of()),
+    })
+    keep(layouts)
+    made
+}
+
+fn Exec.create(exec: Exec, code: u32, id: u32, mut w: Words) -> Object needs { wgpu.Gpu } fails { Fail } {
+    let device = exec.gpu.device
+    let name = "#$id"
+    let label = viewOf(name)
+    defer keep(name)
+    if code == BUFFER {
+        let size = w.wide()?
+        let usage = w.wide()?
+        return Object { kind: BUFFER, handle: wgpu.Gpu.deviceCreateBuffer(device, wgpu.BufferDescriptor { label, usage, size }), size, more: usage }
+    }
+    if code == QUERIES {
+        let stamps = w.flag()?
+        let count = w.u()?
+        let descriptor = wgpu.QuerySetDescriptor { label, kind: if stamps { wgpu.QueryType.Timestamp } else { wgpu.QueryType.Occlusion }, count }
+        return Object { kind: QUERIES, handle: if stamps && !exec.gpu.timed { 0 } else { wgpu.Gpu.deviceCreateQuerySet(device, descriptor) }, more: if stamps { 1 } else { 0 } }
+    }
+    if code == TEXTURE {
+        let size = w.size()?
+        let mipLevelCount = w.u()?
+        let sampleCount = w.u()?
+        let usage = w.wide()?
+        let dimension = w.value(wgpu.TextureDimension.parse)?
+        let format = needed(exec.formatOf(mut w)?, "A texture needs a format")?
+        return Object { kind: TEXTURE, handle: wgpu.Gpu.deviceCreateTexture(device, wgpu.TextureDescriptor { label, usage, dimension, size, format, mipLevelCount, sampleCount }) }
+    }
+    if code == VIEW {
+        let texture = exec.get(w.u()?, TEXTURE)?
+        let baseMipLevel = w.u()?
+        let mipLevelCount = w.orAll()?
+        let baseArrayLayer = w.u()?
+        let arrayLayerCount = w.orAll()?
+        let dimension = w.maybe(wgpu.TextureViewDimension.parse)?
+        let format = exec.formatOf(mut w)?
+        let aspect = w.value(wgpu.TextureAspect.parse)?
+        let descriptor: Vec<wgpu.TextureViewDescriptor> = [wgpu.TextureViewDescriptor { label, format, dimension, baseMipLevel, mipLevelCount, baseArrayLayer, arrayLayerCount, aspect }]
+        let handle = wgpu.Gpu.textureCreateView(texture, std.web.address(descriptor.view_of()))
+        keep(descriptor)
+        return Object { kind: VIEW, handle }
+    }
+    if code == SAMPLER {
+        let maxAnisotropy = w.u()?.to_u16()
+        let lodMinClamp = w.f()?
+        let lodMaxClamp = w.f()?
+        let addressModeU = w.value(wgpu.AddressMode.parse)?
+        let addressModeV = w.value(wgpu.AddressMode.parse)?
+        let addressModeW = w.value(wgpu.AddressMode.parse)?
+        let magFilter = w.value(wgpu.FilterMode.parse)?
+        let minFilter = w.value(wgpu.FilterMode.parse)?
+        let mipmapFilter = w.value(wgpu.MipmapFilterMode.parse)?
+        let compare = w.maybe(wgpu.CompareFunction.parse)?
+        let descriptor: Vec<wgpu.SamplerDescriptor> = [wgpu.SamplerDescriptor {
+            label, addressModeU, addressModeV, addressModeW, magFilter, minFilter, mipmapFilter, lodMinClamp, lodMaxClamp, compare, maxAnisotropy,
+        }]
+        let handle = wgpu.Gpu.deviceCreateSampler(device, std.web.address(descriptor.view_of()))
+        keep(descriptor)
+        return Object { kind: SAMPLER, handle }
+    }
+    if code == LAYOUT {
+        let entries: Vec<wgpu.BindGroupLayoutEntry> = []
+        for _ in 0..w.u()? { entries.push(exec.layoutEntry(mut w)?) }
+        let handle = wgpu.Gpu.deviceCreateBindGroupLayout(device, wgpu.BindGroupLayoutDescriptor { label, entryCount: entries.len(), entries: std.web.address(entries.view_of()) })
+        keep(entries)
+        return Object { kind: LAYOUT, handle }
+    }
+    if code == GROUP {
+        let layout = exec.get(w.u()?, LAYOUT)?
+        let entries: Vec<wgpu.BindGroupEntry> = []
+        for _ in 0..w.u()? { entries.push(exec.groupEntry(mut w)?) }
+        let handle = wgpu.Gpu.deviceCreateBindGroup(device, wgpu.BindGroupDescriptor { label, layout, entryCount: entries.len(), entries: std.web.address(entries.view_of()) })
+        keep(entries)
+        return Object { kind: GROUP, handle }
+    }
+    if code == MODULE {
+        // ponytail: naga has the subgroup functions but refuses the directive. Remove this when it reads it.
+        let source = w.text()?.replace("enable subgroups;", "")
+        let chain: Vec<wgpu.ShaderSourceWGSL> = [wgpu.ShaderSourceWGSL { chain: wgpu.ChainedStruct { sType: wgpu.SType.ShaderSourceWGSL }, code: viewOf(source) }]
+        let handle = wgpu.Gpu.deviceCreateShaderModule(device, wgpu.ShaderModuleDescriptor { nextInChain: std.web.address(chain.view_of()), label })
+        keep(chain)
+        keep(source)
+        return Object { kind: MODULE, handle }
+    }
+    if code == RENDER { return Object { kind: RENDER, handle: exec.renderPipeline(name, mut w)? } }
+    let module = exec.get(w.u()?, MODULE)?
+    let layout = exec.pipelineLayout(name, mut w)?
+    let handle = wgpu.Gpu.deviceCreateComputePipeline(device, wgpu.ComputePipelineDescriptor { label, layout, compute: wgpu.ComputeState { module } })
+    wgpu.Gpu.pipelineLayoutRelease(layout)
+    Object { kind: COMPUTE, handle }
+}
+
+fn Exec.layoutEntry(exec: Exec, mut w: Words) -> wgpu.BindGroupLayoutEntry fails { Fail } {
+    let entry = wgpu.BindGroupLayoutEntry { binding: w.u()?, visibility: w.wide()? }
+    let kind = w.u()?
+    let multisampled = w.u()?
+    let value = w.text()?
+    let format = exec.formatOf(mut w)?
+    let dimension = w.maybe(wgpu.TextureViewDimension.parse)?
+    let viewDimension = if dimension == 0 { wgpu.TextureViewDimension.D2D } else { dimension }
+    let name = folded(value)
+    if kind == 0 { entry.buffer = wgpu.BufferBindingLayout { kind: known(wgpu.BufferBindingType.parse(name), value)? } }
+    if kind == 1 { entry.sampler = wgpu.SamplerBindingLayout { kind: known(wgpu.SamplerBindingType.parse(name), value)? } }
+    if kind == 2 { entry.texture = wgpu.TextureBindingLayout { sampleType: known(wgpu.TextureSampleType.parse(name), value)?, viewDimension, multisampled } }
+    if kind > 2 {
+        entry.storageTexture = wgpu.StorageTextureBindingLayout {
+            access: known(wgpu.StorageTextureAccess.parse(name), value)?, format: needed(format, "A storage texture needs a format")?, viewDimension,
+        }
+    }
+    entry
+}
+
+fn Exec.groupEntry(exec: Exec, mut w: Words) -> wgpu.BindGroupEntry fails { Fail } {
+    let binding = w.u()?
+    let id = w.u()?
+    let offset = w.wide()?
+    let size = w.wide()?
+    if id == DFG_VIEW { return wgpu.BindGroupEntry { binding, textureView: exec.dfgView } }
+    if id == DFG_SAMPLER { return wgpu.BindGroupEntry { binding, sampler: exec.dfgSampler } }
+    if id.to_u64() >= exec.objects.len() { fail exec.missing(id) }
+    let object = exec.objects[id.to_u64()]
+    if object.kind == BUFFER { return wgpu.BindGroupEntry { binding, buffer: object.handle, offset, size: if size == 0 { 0xffffffffffffffff } else { size } } }
+    if object.kind == VIEW { return wgpu.BindGroupEntry { binding, textureView: object.handle } }
+    if object.kind == SAMPLER { return wgpu.BindGroupEntry { binding, sampler: object.handle } }
+    fail exec.missing(id)
+}
+
+fn Words.blend(mut w: Words) -> wgpu.BlendComponent fails { Fail } {
+    let srcFactor = w.value(wgpu.BlendFactor.parse)?
+    let dstFactor = w.value(wgpu.BlendFactor.parse)?
+    wgpu.BlendComponent { operation: w.value(wgpu.BlendOperation.parse)?, srcFactor, dstFactor }
+}
+
+fn Exec.renderPipeline(exec: Exec, name: str, mut w: Words) -> u64 needs { wgpu.Gpu } fails { Fail } {
+    let layout = exec.pipelineLayout(name, mut w)?
+    defer wgpu.Gpu.pipelineLayoutRelease(layout)
+    let buffers: Vec<wgpu.VertexBufferLayout> = []
+    let attributes: Vec<Vec<wgpu.VertexAttribute>> = []
+    for _ in 0..w.u()? {
+        let arrayStride = w.wide()?
+        buffers.push(wgpu.VertexBufferLayout { stepMode: if w.flag()? { wgpu.VertexStepMode.Instance } else { wgpu.VertexStepMode.Vertex }, arrayStride })
+        attributes.push([])
+    }
+    for _ in 0..w.u()? {
+        let buffer = w.wide()?
+        let shaderLocation = w.u()?
+        let offset = w.wide()?
+        let format = w.value(wgpu.VertexFormat.parse)?
+        if buffer >= attributes.len() { fail refused("Unknown vertex buffer") }
+        attributes[buffer].push(wgpu.VertexAttribute { format, offset, shaderLocation })
+    }
+    for i: u64 in 0..buffers.len() {
+        buffers[i].attributeCount = attributes[i].len()
+        buffers[i].attributes = std.web.address(attributes[i].view_of())
+    }
+    let targets: Vec<wgpu.ColorTargetState> = []
+    let blends: Vec<wgpu.BlendState> = []
+    for _ in 0..w.u()? {
+        let format = needed(exec.formatOf(mut w)?, "A color target needs a format")?
+        let writeMask = w.wide()?
+        let blended = w.flag()?
+        let color = if blended { w.blend()? } else { wgpu.BlendComponent {} }
+        blends.push(wgpu.BlendState { color, alpha: if blended { w.blend()? } else { wgpu.BlendComponent {} } })
+        // 1 marks a target that blends, until the list of blend states has its final address.
+        targets.push(wgpu.ColorTargetState { format, blend: if blended { 1 } else { 0 }, writeMask })
+    }
+    for i: u64 in 0..targets.len() {
+        if targets[i].blend == 1 { targets[i].blend = std.web.address(blends.view_of()) + i * std.mem.size_of<wgpu.BlendState>() }
+    }
+    let vertex = exec.get(w.u()?, MODULE)?
+    let fragmentId = w.u()?
+    let fragment: Vec<wgpu.FragmentState> = []
+    if fragmentId != 0 { fragment.push(wgpu.FragmentState { module: exec.get(fragmentId, MODULE)?, targetCount: targets.len(), targets: std.web.address(targets.view_of()) }) }
+    let topology = w.value(wgpu.PrimitiveTopology.parse)?
+    let stripIndexFormat = w.maybe(wgpu.IndexFormat.parse)?
+    let frontFace = w.value(wgpu.FrontFace.parse)?
+    let cullMode = w.value(wgpu.CullMode.parse)?
+    let count = w.u()?
+    let alphaToCoverageEnabled = w.u()?
+    let depth = exec.formatOf(mut w)?
+    let write = w.flag()?
+    let depthCompare = w.value(wgpu.CompareFunction.parse)?
+    let stencilCompare = w.value(wgpu.CompareFunction.parse)?
+    let failOp = w.value(wgpu.StencilOperation.parse)?
+    let depthFailOp = w.value(wgpu.StencilOperation.parse)?
+    let face = wgpu.StencilFaceState { compare: stencilCompare, failOp, depthFailOp, passOp: w.value(wgpu.StencilOperation.parse)? }
+    let stencilReadMask = w.u()?
+    let stencilWriteMask = w.u()?
+    let depthBias = w.i()?
+    let depthBiasSlopeScale = w.f()?
+    let depthBiasClamp = w.f()?
+    let depthStencil: Vec<wgpu.DepthStencilState> = []
+    if depth != 0 {
+        depthStencil.push(wgpu.DepthStencilState {
+            format: depth, depthWriteEnabled: if write { wgpu.OptionalBool.True } else { wgpu.OptionalBool.False }, depthCompare, stencilFront: face, stencilBack: face,
+            stencilReadMask, stencilWriteMask, depthBias, depthBiasSlopeScale, depthBiasClamp,
+        })
+    }
+    let made = wgpu.Gpu.deviceCreateRenderPipeline(exec.gpu.device, wgpu.RenderPipelineDescriptor {
+        label: viewOf(name), layout, vertex: wgpu.VertexState { module: vertex, bufferCount: buffers.len(), buffers: std.web.address(buffers.view_of()) },
+        primitive: wgpu.PrimitiveState { topology, stripIndexFormat, frontFace, cullMode },
+        depthStencil: if depth != 0 { std.web.address(depthStencil.view_of()) } else { 0 },
+        multisample: wgpu.MultisampleState { count, alphaToCoverageEnabled }, fragment: if fragmentId != 0 { std.web.address(fragment.view_of()) } else { 0 },
+    })
+    keep(buffers)
+    keep(attributes)
+    keep(targets)
+    keep(blends)
+    keep(fragment)
+    keep(depthStencil)
+    made
+}
+
+// The frame that creates a pipeline waits here until it is ready.
+fn Exec.creates(mut exec: Exec, from: u64, count: u64) needs { wgpu.Gpu, Wgpu, std.Unsafe, std.sys.Stdio } fails { Fail } {
+    let at = from
+    let end = from + count * 4
+    while at < end {
+        let head = std.web.load<u32>(at)
+        let code = head & 255
+        let next = at + (head >> 8).to_u64() * 4
+        if code < 1 || code > 10 || next < at + 8 || next > end { fail refused("Invalid create command $code") }
+        let id = std.web.load<u32>(at + 4)
+        let w = Words { at: at + 8, end: next }
+        at = next
+        exec.inbox.forget(id)
+        exec.pushScope()
+        let text: str = ""
+        let object = try { exec.create(code, id, mut w)? } catch { why => {
+            text = why.text.clone()
+            Object { kind: FAILED }
+        } }
+        let error = exec.popScope()
+        if error == "" && object.kind != FAILED && w.at != next { fail refused("Invalid create command $code") }
+        if error != "" {
+            exec.release(object)
+            object = Object { kind: FAILED }
+            text = move error
+        }
+        if text != "" { exec.inbox.report(if code == MODULE { SHADER } else { VALIDATION }, id, text) }
+        while exec.objects.len() <= id.to_u64() { exec.objects.push(Object {}) }
+        exec.objects[id.to_u64()] = object
+    }
+}
+
+fn Exec.release(exec: Exec, object: Object) needs { wgpu.Gpu } {
+    if object.handle == 0 { return }
+    if object.kind == BUFFER { wgpu.Gpu.bufferRelease(object.handle) }
+    if object.kind == TEXTURE { wgpu.Gpu.textureRelease(object.handle) }
+    if object.kind == VIEW { wgpu.Gpu.textureViewRelease(object.handle) }
+    if object.kind == SAMPLER { wgpu.Gpu.samplerRelease(object.handle) }
+    if object.kind == LAYOUT { wgpu.Gpu.bindGroupLayoutRelease(object.handle) }
+    if object.kind == GROUP { wgpu.Gpu.bindGroupRelease(object.handle) }
+    if object.kind == MODULE { wgpu.Gpu.shaderModuleRelease(object.handle) }
+    if object.kind == RENDER { wgpu.Gpu.renderPipelineRelease(object.handle) }
+    if object.kind == COMPUTE { wgpu.Gpu.computePipelineRelease(object.handle) }
+    if object.kind == QUERIES { wgpu.Gpu.querySetRelease(object.handle) }
+}

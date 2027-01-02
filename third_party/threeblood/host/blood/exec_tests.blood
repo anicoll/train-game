@@ -1,0 +1,246 @@
+namespace host
+
+struct ExecTestFailure { why: str }
+
+fn execTestOpen() -> Device needs { wgpu.Gpu, Wgpu, std.Unsafe } fails { ExecTestFailure } {
+    match Device.open(wgpu.Gpu.createInstance(0), 0, false) {
+        .Ok(gpu) => gpu,
+        .Err(why) => fail ExecTestFailure { why: why.clone() },
+    }
+}
+
+// Builds the frame header of src/gpu/stream.blood around the three command streams.
+fn execTestFrame(mut exec: Exec, creates: [u32], commands: [u32], destroys: [u32], canvas: Canvas)
+    needs { wgpu.Gpu, Wgpu, SoundLibrary, Sdl, std.Unsafe, std.sys.Stdio } fails { Fail } {
+    let header: Vec<u32> = Vec.filled(16, 0u32)
+    if creates.len() > 0 {
+        let at = std.web.address(creates)
+        header[7] = (at & 0xffffffff).to_u32()
+        header[8] = (at >> 32).to_u32()
+        header[9] = creates.len().to_u32()
+    }
+    if commands.len() > 0 {
+        let at = std.web.address(commands)
+        header[10] = (at & 0xffffffff).to_u32()
+        header[11] = (at >> 32).to_u32()
+        header[12] = commands.len().to_u32()
+    }
+    if destroys.len() > 0 {
+        let at = std.web.address(destroys)
+        header[13] = (at & 0xffffffff).to_u32()
+        header[14] = (at >> 32).to_u32()
+        header[15] = destroys.len().to_u32()
+    }
+    exec.run(header.view_of(), canvas)?
+    keep(header)
+}
+
+fn execTestPushRead(mut words: Vec<u32>, id: u32, offset: u32, size: u32, to: u64) {
+    words.push((6u32 << 8u32) | 39u32)
+    words.push(id)
+    words.push(offset)
+    words.push(size)
+    words.push((to & 0xffffffffu64).to_u32())
+    words.push((to >> 32).to_u32())
+}
+
+fn execTestRead(id: u32, offset: u32, size: u32, to: u64) -> Vec<u32> {
+    let words: Vec<u32> = []
+    execTestPushRead(mut words, id, offset, size, to)
+    words
+}
+
+test "device loss reaches the app with object zero" {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.sys.Stdio.Capture } {
+        let gpu = execTestOpen()?
+        let inbox = Inbox.new()
+        let exec = Exec.new(move gpu, move inbox, wgpu.TextureFormat.RGBA8Unorm, "")
+        let creates: Vec<u32> = [(4u32 << 8u32) | 1u32, 4, 16, 64]
+        execTestFrame(mut exec, creates.view_of(), [], [], Canvas {})?
+        assert exec.live() == 1
+        wgpu.Gpu.deviceDestroy(exec.gpu.device)
+        // The host callback of the device loss, as wgpu calls it.
+        gotLost(0, wgpu.DeviceLostReason.Destroyed, viewOf("lost"), std.ffi.MutPtr.from_raw<u8>(exec.gpu.answers.id()), 0)
+        exec.takeFaults()
+        assert exec.inbox.lost
+        let out: Vec<u32> = Vec.filled(512, 0u32)
+        exec.inbox.feed(mut out[..])
+        assert out[0] == INPUT_MARK
+        assert out[2] == LOST
+        assert out[4] == 0
+        assert out[5] > 0
+        // Later frames do nothing.
+        let next: Vec<u32> = [(4u32 << 8u32) | 1u32, 5, 16, 64]
+        execTestFrame(mut exec, next.view_of(), [], [], Canvas {})?
+        assert exec.live() == 1
+        keep(creates)
+        keep(next)
+    } }
+}
+
+test "destroy cancels a read and errors name the right object" {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.sys.Stdio.Capture } {
+        let gpu = execTestOpen()?
+        let inbox = Inbox.new()
+        let exec = Exec.new(move gpu, move inbox, wgpu.TextureFormat.RGBA8Unorm, "")
+        let data: Vec<u32> = [7u32, 7u32, 7u32, 7u32]
+        let target: Vec<u32> = [1u32, 1u32, 1u32, 1u32]
+        let from = std.web.address(data.view_of())
+        let to = std.web.address(target.view_of())
+        let commands: Vec<u32> = [
+            (6u32 << 8u32) | 16u32, 4, 0, (from & 0xffffffffu64).to_u32(), (from >> 32).to_u32(), 16,
+            (6u32 << 8u32) | 39u32, 4, 0, 16, (to & 0xffffffffu64).to_u32(), (to >> 32).to_u32(),
+        ]
+        let creates: Vec<u32> = [(4u32 << 8u32) | 1u32, 4, 16, 12]
+        execTestFrame(mut exec, creates.view_of(), commands.view_of(), [], Canvas {})?
+        exec.collect(true)
+        for i: u64 in 0..4 { assert std.web.load<u32>(to + i * 4) == 7u32 }
+        for i: u64 in 0..4 { std.web.store<u32>(to + i * 4, 1u32) }
+        let destroys: Vec<u32> = [4u32]
+        execTestFrame(mut exec, [], commands.view_of(), destroys.view_of(), Canvas {})?
+        exec.collect(true)
+        for i: u64 in 0..4 { assert std.web.load<u32>(to + i * 4) == 1u32 }
+        exec.inbox.fault("an error without a label")
+        let out: Vec<u32> = Vec.filled(64, 0u32)
+        exec.inbox.feed(mut out[..])
+        assert out[2] == READ && out[3] == 3 && out[4] == 4
+        assert out[5] == VALIDATION && out[7] == 0
+        keep(data)
+        keep(target)
+        keep(commands)
+        keep(creates)
+        keep(destroys)
+    } }
+}
+
+fn execTestRefused(mut exec: Exec, commands: Vec<u32>, to: u64)
+    needs { wgpu.Gpu, Wgpu, SoundLibrary, Sdl, std.Unsafe, std.sys.Stdio } fails { Fail } {
+    execTestFrame(mut exec, [], commands.view_of(), [], Canvas {})?
+    exec.collect(true)
+    for i: u64 in 0..4 { assert std.web.load<u32>(to + i * 4) == 1u32 }
+    assert exec.inbox.records.len() == 1
+    assert exec.inbox.records[0].words[0] == VALIDATION
+    exec.inbox.records.clear()
+    exec.inbox.reported.clear()
+    keep(commands)
+}
+
+test "a refused read keeps the data of the app" {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.sys.Stdio.Capture } {
+        let gpu = execTestOpen()?
+        let inbox = Inbox.new()
+        let exec = Exec.new(move gpu, move inbox, wgpu.TextureFormat.RGBA8Unorm, "")
+        let target: Vec<u32> = Vec.filled(4, 1u32)
+        let to = std.web.address(target.view_of())
+        // Buffer 5 has no COPY_SRC.
+        let creates: Vec<u32> = [
+            (4u32 << 8u32) | 1u32, 4, 16, 12,
+            (4u32 << 8u32) | 1u32, 5, 16, 8,
+            (4u32 << 8u32) | 1u32, 6, 16, 12,
+        ]
+        execTestFrame(mut exec, creates.view_of(), [], [], Canvas {})?
+        execTestRefused(mut exec, execTestRead(4, 16, 16, to), to)?
+        execTestRefused(mut exec, execTestRead(5, 0, 16, to), to)?
+        // The copy goes past the end of buffer 6. wgpu-native ends the program on a submit of these commands.
+        let broken = execTestRead(4, 0, 16, to)
+        for word in [(6u32 << 8u32) | 35u32, 6, 16, 4, 0, 16] { broken.push(word) }
+        execTestRefused(mut exec, broken, to)?
+        execTestFrame(mut exec, [], [(6u32 << 8u32) | 35u32, 6, 16, 4, 0, 16], [], Canvas {})?
+        assert exec.inbox.records.len() == 1 && exec.inbox.records[0].words[0] == VALIDATION
+        exec.inbox.records.clear()
+        exec.inbox.reported.clear()
+        let ok: Vec<u32> = execTestRead(4, 0, 16, to)
+        execTestFrame(mut exec, [], ok.view_of(), [], Canvas {})?
+        exec.collect(true)
+        for i: u64 in 0..4 { assert std.web.load<u32>(to + i * 4) == 0u32 }
+        keep(target)
+        keep(creates)
+        keep(ok)
+    } }
+}
+
+test "queries reach the app" {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.sys.Stdio.Capture } {
+        let gpu = execTestOpen()?
+        let inbox = Inbox.new()
+        let exec = Exec.new(move gpu, move inbox, wgpu.TextureFormat.RGBA8Unorm, "")
+        let timed = exec.gpu.timed
+        let target: Vec<u64> = [1u64, 1u64, 1u64]
+        let to = std.web.address(target.view_of())
+        // Two timestamps, one occlusion query, their buffer (QUERY_RESOLVE and COPY_SRC), a texture and its view.
+        let creates: Vec<u32> = [
+            (4u32 << 8u32) | 10u32, 4, 1, 2,
+            (4u32 << 8u32) | 10u32, 5, 0, 1,
+            (4u32 << 8u32) | 1u32, 6, 512, 512 | 4,
+        ]
+        let texture: Vec<u32> = [0u32, 7, 4, 4, 1, 1, 1, 16]
+        pushText(mut texture, "2d")
+        pushText(mut texture, "rgba8unorm")
+        texture[0] = (texture.len().to_u32() << 8) | 2u32
+        for word in texture { creates.push(word) }
+        let view: Vec<u32> = [0u32, 8, 7, 0, 0, 0, 0]
+        pushText(mut view, "")
+        pushText(mut view, "")
+        pushText(mut view, "all")
+        view[0] = (view.len().to_u32() << 8) | 3u32
+        for word in view { creates.push(word) }
+        let commands: Vec<u32> = [
+            (18u32 << 8u32) | 18u32, 0, 0, 0, 0, 0, 0, 1, 8, 0, 0, 0, 0, 0, 0, 5, 4, 0,
+            (2u32 << 8u32) | 66u32, 0, (1u32 << 8u32) | 67u32, (1u32 << 8u32) | 20u32,
+            (6u32 << 8u32) | 68u32, 4, 0, 2, 6, 0,
+            (6u32 << 8u32) | 68u32, 5, 0, 1, 6, 256,
+        ]
+        execTestPushRead(mut commands, 6, 0, 16, to)
+        execTestPushRead(mut commands, 6, 256, 8, to + 16)
+        execTestFrame(mut exec, creates.view_of(), commands.view_of(), [], Canvas {})?
+        exec.collect(true)
+        let begin = std.web.load<u64>(to)
+        let end = std.web.load<u64>(to + 8)
+        let passed = std.web.load<u64>(to + 16)
+        assert passed == 0
+        assert end >= begin && (begin > 0) == timed
+        assert exec.inbox.records.len() == 2
+        assert exec.inbox.records[0].words[0] == READ
+        assert exec.inbox.records[1].words[0] == READ
+        keep(target)
+        keep(creates)
+        keep(texture)
+        keep(view)
+        keep(commands)
+    } }
+}
+
+test "a skipped canvas pass keeps the other work of the frame" {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.sys.Stdio.Capture } {
+        let gpu = execTestOpen()?
+        let inbox = Inbox.new()
+        let exec = Exec.new(move gpu, move inbox, wgpu.TextureFormat.RGBA8Unorm, "")
+        let data: Vec<u32> = [7u32, 7u32, 7u32, 7u32]
+        let target: Vec<u32> = [1u32, 1u32, 1u32, 1u32]
+        let from = std.web.address(data.view_of())
+        let to = std.web.address(target.view_of())
+        let creates: Vec<u32> = [
+            (4u32 << 8u32) | 1u32, 4, 16, 12,
+            (4u32 << 8u32) | 1u32, 5, 16, 12,
+        ]
+        let commands: Vec<u32> = [
+            // A render pass on the canvas while the frame has no canvas texture.
+            (18u32 << 8u32) | 18u32, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            (5u32 << 8u32) | 29u32, 3, 1, 0, 0,
+            (1u32 << 8u32) | 20u32,
+            // A write and a buffer to buffer copy still run.
+            (6u32 << 8u32) | 16u32, 4, 0, (from & 0xffffffffu64).to_u32(), (from >> 32).to_u32(), 16,
+            (6u32 << 8u32) | 35u32, 4, 0, 5, 0, 16,
+        ]
+        execTestPushRead(mut commands, 5, 0, 16, to)
+        execTestFrame(mut exec, creates.view_of(), commands.view_of(), [], Canvas {})?
+        exec.collect(true)
+        for i: u64 in 0..4 { assert std.web.load<u32>(to + i * 4) == 7u32 }
+        assert exec.inbox.records.len() == 1
+        assert exec.inbox.records[0].words[0] == READ
+        keep(data)
+        keep(target)
+        keep(creates)
+        keep(commands)
+    } }
+}

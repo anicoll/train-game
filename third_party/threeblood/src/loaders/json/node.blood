@@ -1,0 +1,175 @@
+// Port of three r188 NodeLoader, NodeMaterialLoader and NodeObjectLoader
+// (src/loaders/nodes/). See ../../core/LICENSE-three.
+//
+// A Blood node is an arena handle (tsl.Node) built by TSL functions, without a uuid,
+// type class or JSON deserialize. The registries of these loaders therefore hold factory
+// functions, and the members that deserialize node JSON (NodeLoader.parse, NodeLoader.parseNodes,
+// NodeObjectLoader.parseNodes) have no meaning here (see api/r188/checked/006c.txt).
+namespace three
+
+// ---------- NodeLoader ----------
+
+pub fn NodeLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }
+
+// A Blood node is an arena handle (tsl.Node). NodeLoader and NodeObjectLoader hold factories per type;
+// NodeMaterialLoader holds node instances per uuid. Loader.nodes picks the map through this trait.
+@derive(Copy)
+pub struct NodeFactory {
+    priv make: fn() -> tsl.Node
+}
+
+pub fn NodeFactory.new(make: fn() -> tsl.Node) -> NodeFactory { NodeFactory { make } }
+
+pub fn NodeFactory.makeNode(f: NodeFactory) -> tsl.Node { let make = f.make; make() }
+
+pub trait LoaderNodes {
+    fn loaderNodes(l: Loader) -> Map<str, Self>
+    fn setLoaderNodes(l: Loader, value: Map<str, Self>) -> Loader
+}
+
+impl LoaderNodes for NodeFactory {
+    fn loaderNodes(l: Loader) -> Map<str, NodeFactory> { jsonState(l).edit { s => s.nodeTypes.clone() } }
+    fn setLoaderNodes(l: Loader, value: Map<str, NodeFactory>) -> Loader {
+        jsonState(l).edit { mut s => s.nodeTypes = value.clone() }
+        l
+    }
+}
+
+impl LoaderNodes for tsl.Node {
+    fn loaderNodes(l: Loader) -> Map<str, tsl.Node> { jsonState(l).edit { s => s.nodeInstances.clone() } }
+    fn setLoaderNodes(l: Loader, value: Map<str, tsl.Node>) -> Loader {
+        jsonState(l).edit { mut s => s.nodeInstances = value.clone() }
+        l
+    }
+}
+
+pub fn Loader.nodes<T: LoaderNodes>(l: Loader) -> Map<str, T> { T.loaderNodes(l) }
+
+// r188 takes a dictionary of node classes; Blood takes NodeFactory values that make a node.
+pub fn Loader.setNodes<T: LoaderNodes>(l: Loader, value: Map<str, T>) -> Loader { T.setLoaderNodes(l, value) }
+
+pub fn Loader.createNodeFromType(l: Loader, type: str) -> tsl.Node {
+    let factory = jsonState(l).edit { s => s.nodeTypes.get_cloned_str(type) }
+    if factory is .Some(make) { return make.makeNode() }
+    // r188 logs an error and returns float(), a constant 0.
+    tsl.float(0.0f64)
+}
+
+// ---------- NodeMaterialLoader ----------
+
+pub fn NodeMaterialLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }
+
+// The node material factories of NodeMaterialLoader and NodeObjectLoader.
+pub fn Loader.nodeMaterials(l: Loader) -> Map<str, fn() -> Material> { jsonState(l).edit { s => s.nodeMaterials.clone() } }
+
+// r188 takes a dictionary of node material classes; Blood takes factories that make one.
+pub fn Loader.setNodeMaterials(l: Loader, value: Map<str, fn() -> Material>) -> Loader {
+    jsonState(l).edit { mut s => s.nodeMaterials = value.clone() }
+    l
+}
+
+pub fn NodeMaterialLoader.parse(l: Loader, json: std.json.Value) -> Material {
+    let type = nodeJsonType(json)
+    let custom = jsonState(l).edit { s => s.nodeMaterials.get_cloned_str(type) }
+    let material = if custom is .Some(make) { make() } else { MaterialLoader.createMaterialFromType(type) }
+    let textures = l.textures()
+    material.fromJSON(json, textures)
+    if std.json.Value.get_view(json, "inputNodes") is .Some(inputNodes) {
+        if inputNodes is .Object { keys, values } {
+            let nodes = jsonState(l).edit { s => s.nodeInstances.clone() }
+            for i: u64 in 0..keys.len() {
+                let property: str = keys.get(i)
+                let value: std.json.Value = values.get(i)
+                if value.as_str() is .Some(uuid) {
+                    if nodes.get_cloned_str(uuid) is .Some(node) {
+                        applyMaterialNode(material, property, node)
+                    }
+                }
+            }
+        }
+    }
+    material
+}
+
+priv fn nodeJsonType(json: std.json.Value) -> str {
+    if std.json.Value.get_view(json, "type") is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+// r188 assigns material[property] = node; Blood's node properties are setters.
+priv fn applyMaterialNode(material: Material, property: str, node: tsl.Node) {
+    let value: Option<tsl.Node> = .Some(node)
+    if property == "colorNode" { material.setColorNode(value) }
+    else if property == "opacityNode" { material.setOpacityNode(value) }
+    else if property == "alphaTestNode" { material.setAlphaTestNode(value) }
+    else if property == "maskNode" { material.setMaskNode(value) }
+    else if property == "normalNode" { material.setNormalNode(value) }
+    else if property == "positionNode" { material.setPositionNode(value) }
+    else if property == "vertexNode" { material.setVertexNode(value) }
+    else if property == "fragmentNode" { material.setFragmentNode(value) }
+    else if property == "outputNode" { material.setOutputNode(value) }
+    else if property == "aoNode" { material.setAoNode(value) }
+    else if property == "lightMapNode" { material.setLightMapNode(value) }
+    else if property == "depthNode" { material.setDepthNode(value) }
+    else if property == "backdropNode" { material.setBackdropNode(value) }
+    else if property == "backdropAlphaNode" { material.setBackdropAlphaNode(value) }
+    else if property == "envNode" { material.setEnvNode(value) }
+    else if property == "geometryNode" { material.setGeometryNode(value) }
+    else if property == "castShadowNode" { material.setCastShadowNode(value) }
+    else if property == "castShadowPositionNode" { material.setCastShadowPositionNode(value) }
+    else if property == "maskShadowNode" { material.setMaskShadowNode(value) }
+    else if property == "receivedShadowPositionNode" { material.setReceivedShadowPositionNode(value) }
+    else if property == "emissiveNode" { material.setEmissiveNode(value) }
+    else if property == "metalnessNode" { material.setMetalnessNode(value) }
+    else if property == "roughnessNode" { material.setRoughnessNode(value) }
+    else if property == "shininessNode" { material.setShininessNode(value) }
+    else if property == "specularNode" { material.setSpecularNode(value) }
+    else if property == "clearcoatNode" { material.setClearcoatNode(value) }
+    else if property == "clearcoatRoughnessNode" { material.setClearcoatRoughnessNode(value) }
+    else if property == "clearcoatNormalNode" { material.setClearcoatNormalNode(value) }
+    else if property == "sheenNode" { material.setSheenNode(value) }
+    else if property == "sheenRoughnessNode" { material.setSheenRoughnessNode(value) }
+    else if property == "iridescenceNode" { material.setIridescenceNode(value) }
+    else if property == "iridescenceIORNode" { material.setIridescenceIORNode(value) }
+    else if property == "iridescenceThicknessNode" { material.setIridescenceThicknessNode(value) }
+    else if property == "specularIntensityNode" { material.setSpecularIntensityNode(value) }
+    else if property == "specularColorNode" { material.setSpecularColorNode(value) }
+    else if property == "iorNode" { material.setIorNode(value) }
+    else if property == "transmissionNode" { material.setTransmissionNode(value) }
+    else if property == "thicknessNode" { material.setThicknessNode(value) }
+    else if property == "attenuationDistanceNode" { material.setAttenuationDistanceNode(value) }
+    else if property == "attenuationColorNode" { material.setAttenuationColorNode(value) }
+    else if property == "dispersionNode" { material.setDispersionNode(value) }
+    else if property == "anisotropyNode" { material.setAnisotropyNode(value) }
+    else if property == "diffuseRoughnessNode" { material.setDiffuseRoughnessNode(value) }
+    else if property == "retroreflectivityNode" { material.setRetroreflectivityNode(value) }
+    else if property == "thicknessColorNode" { material.setThicknessColorNode(value) }
+    else if property == "thicknessDistortionNode" { material.setThicknessDistortionNode(value) }
+    else if property == "thicknessAmbientNode" { material.setThicknessAmbientNode(value) }
+    else if property == "thicknessAttenuationNode" { material.setThicknessAttenuationNode(value) }
+    else if property == "thicknessPowerNode" { material.setThicknessPowerNode(value) }
+    else if property == "thicknessScaleNode" { material.setThicknessScaleNode(value) }
+    else if property == "offsetNode" { material.setOffsetNode(value) }
+    else if property == "scatteringAnisotropyNode" { material.setScatteringAnisotropyNode(value) }
+    else if property == "rotationNode" { material.setRotationNode(value) }
+    else if property == "scaleNode" { material.setScaleNode(value) }
+    else if property == "sizeNode" { material.setSizeNode(value) }
+    else if property == "dashScaleNode" { material.setDashScaleNode(value) }
+    else if property == "dashSizeNode" { material.setDashSizeNode(value) }
+    else if property == "gapSizeNode" { material.setGapSizeNode(value) }
+    else if property == "lineColorNode" { material.setLineColorNode(value) }
+}
+
+// ---------- NodeObjectLoader ----------
+
+pub fn NodeObjectLoader.new(manager: Option<LoadingManager> = .None) -> Loader {
+    let l = newLoader(LOADER_BASE, manager)
+    jsonState(l).edit { mut s => s.nodeObject = true }
+    l
+}
+
+pub fn NodeObjectLoader.parse(l: Loader, json: std.json.Value, onLoad: Option<fn(Object3D) -> ()> = .None) -> Object3D {
+    ObjectLoader.parse(l, json, onLoad)
+}

@@ -1,0 +1,388 @@
+// Port of three r188 Vector4. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Vector4 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, w: f64 = 1.0 }
+
+pub fn Vector4.new(x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, w: f64 = 1.0) -> Vector4 { Vector4 { x, y, z, w } }
+
+pub fn Vector4.width(v: Vector4) -> f64 { v.z }
+pub fn Vector4.setWidth(mut v: Vector4, value: f64) -> view Vector4 from { v } { v.z = value; v }
+pub fn Vector4.height(v: Vector4) -> f64 { v.w }
+pub fn Vector4.setHeight(mut v: Vector4, value: f64) -> view Vector4 from { v } { v.w = value; v }
+
+pub fn Vector4.isVector4(v: Vector4) -> bool { let _ = v; true }
+
+pub fn Vector4.set(mut v: Vector4, x: f64, y: f64, z: f64, w: f64) -> view Vector4 from { v } {
+    v.x = x
+    v.y = y
+    v.z = z
+    v.w = w
+    v
+}
+
+pub fn Vector4.setScalar(mut v: Vector4, scalar: f64) -> view Vector4 from { v } {
+    v.x = scalar
+    v.y = scalar
+    v.z = scalar
+    v.w = scalar
+    v
+}
+
+pub fn Vector4.setX(mut v: Vector4, x: f64) -> view Vector4 from { v } { v.x = x; v }
+pub fn Vector4.setY(mut v: Vector4, y: f64) -> view Vector4 from { v } { v.y = y; v }
+pub fn Vector4.setZ(mut v: Vector4, z: f64) -> view Vector4 from { v } { v.z = z; v }
+pub fn Vector4.setW(mut v: Vector4, w: f64) -> view Vector4 from { v } { v.w = w; v }
+
+pub fn Vector4.setComponent(mut v: Vector4, index: u64, value: f64) -> view Vector4 from { v } {
+    assert index < 4
+    if index == 0 { v.x = value } else if index == 1 { v.y = value } else if index == 2 { v.z = value } else { v.w = value }
+    v
+}
+
+pub fn Vector4.getComponent(v: Vector4, index: u64) -> f64 {
+    assert index < 4
+    if index == 0 { v.x } else if index == 1 { v.y } else if index == 2 { v.z } else { v.w }
+}
+
+pub fn Vector4.add(mut vec: Vector4, v: Vector4) -> view Vector4 from { vec } {
+    vec.x += v.x
+    vec.y += v.y
+    vec.z += v.z
+    vec.w += v.w
+    vec
+}
+
+pub fn Vector4.addScalar(mut v: Vector4, s: f64) -> view Vector4 from { v } {
+    v.x += s
+    v.y += s
+    v.z += s
+    v.w += s
+    v
+}
+
+pub fn Vector4.addVectors(mut v: Vector4, a: Vector4, b: Vector4) -> view Vector4 from { v } {
+    v.x = a.x + b.x
+    v.y = a.y + b.y
+    v.z = a.z + b.z
+    v.w = a.w + b.w
+    v
+}
+
+pub fn Vector4.addScaledVector(mut vec: Vector4, v: Vector4, s: f64) -> view Vector4 from { vec } {
+    vec.x += v.x * s
+    vec.y += v.y * s
+    vec.z += v.z * s
+    vec.w += v.w * s
+    vec
+}
+
+pub fn Vector4.sub(mut vec: Vector4, v: Vector4) -> view Vector4 from { vec } {
+    vec.x -= v.x
+    vec.y -= v.y
+    vec.z -= v.z
+    vec.w -= v.w
+    vec
+}
+
+pub fn Vector4.subScalar(mut v: Vector4, s: f64) -> view Vector4 from { v } {
+    v.x -= s
+    v.y -= s
+    v.z -= s
+    v.w -= s
+    v
+}
+
+pub fn Vector4.subVectors(mut v: Vector4, a: Vector4, b: Vector4) -> view Vector4 from { v } {
+    v.x = a.x - b.x
+    v.y = a.y - b.y
+    v.z = a.z - b.z
+    v.w = a.w - b.w
+    v
+}
+
+pub fn Vector4.multiply(mut vec: Vector4, v: Vector4) -> view Vector4 from { vec } {
+    vec.x *= v.x
+    vec.y *= v.y
+    vec.z *= v.z
+    vec.w *= v.w
+    vec
+}
+
+pub fn Vector4.multiplyScalar(mut v: Vector4, scalar: f64) -> view Vector4 from { v } {
+    v.x *= scalar
+    v.y *= scalar
+    v.z *= scalar
+    v.w *= scalar
+    v
+}
+
+pub fn Vector4.applyMatrix4(mut v: Vector4, m: Matrix4) -> view Vector4 from { v } {
+    let x = v.x
+    let y = v.y
+    let z = v.z
+    let w = v.w
+    let e = m.elements
+    v.x = e[0] * x + e[4] * y + e[8] * z + e[12] * w
+    v.y = e[1] * x + e[5] * y + e[9] * z + e[13] * w
+    v.z = e[2] * x + e[6] * y + e[10] * z + e[14] * w
+    v.w = e[3] * x + e[7] * y + e[11] * z + e[15] * w
+    v
+}
+
+pub fn Vector4.divide(mut vec: Vector4, v: Vector4) -> view Vector4 from { vec } {
+    vec.x /= v.x
+    vec.y /= v.y
+    vec.z /= v.z
+    vec.w /= v.w
+    vec
+}
+
+pub fn Vector4.divideScalar(mut v: Vector4, scalar: f64) -> view Vector4 from { v } {
+    v.multiplyScalar(1.0 / scalar)
+}
+
+pub fn Vector4.setAxisAngleFromQuaternion(mut v: Vector4, q: Quaternion) -> view Vector4 from { v } {
+    let qw = mathClamp(q.w, -1.0, 1.0)
+    v.w = 2.0 * std.f64.acos(qw)
+    let s = std.f64.sqrt(1.0 - qw * qw)
+    if s < 0.0001 {
+        v.x = 1.0
+        v.y = 0.0
+        v.z = 0.0
+    } else {
+        v.x = q.x / s
+        v.y = q.y / s
+        v.z = q.z / s
+    }
+    v
+}
+
+pub fn Vector4.setAxisAngleFromRotationMatrix(mut v: Vector4, m: Matrix4) -> view Vector4 from { v } {
+    let epsilon = 0.01
+    let epsilon2 = 0.1
+    let te = m.elements
+    let m11 = te[0]
+    let m12 = te[4]
+    let m13 = te[8]
+    let m21 = te[1]
+    let m22 = te[5]
+    let m23 = te[9]
+    let m31 = te[2]
+    let m32 = te[6]
+    let m33 = te[10]
+    if std.f64.abs(m12 - m21) < epsilon && std.f64.abs(m13 - m31) < epsilon && std.f64.abs(m23 - m32) < epsilon {
+        if std.f64.abs(m12 + m21) < epsilon2 && std.f64.abs(m13 + m31) < epsilon2
+            && std.f64.abs(m23 + m32) < epsilon2 && std.f64.abs(m11 + m22 + m33 - 3.0) < epsilon2 {
+            return v.set(1.0, 0.0, 0.0, 0.0)
+        }
+        let angle = std.f64.PI
+        let xx = (m11 + 1.0) / 2.0
+        let yy = (m22 + 1.0) / 2.0
+        let zz = (m33 + 1.0) / 2.0
+        let xy = (m12 + m21) / 4.0
+        let xz = (m13 + m31) / 4.0
+        let yz = (m23 + m32) / 4.0
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let z: f64 = 0.0
+        if xx > yy && xx > zz {
+            if xx < epsilon {
+                y = 0.707106781
+                z = 0.707106781
+            } else {
+                x = std.f64.sqrt(xx)
+                y = xy / x
+                z = xz / x
+            }
+        } else if yy > zz {
+            if yy < epsilon {
+                x = 0.707106781
+                z = 0.707106781
+            } else {
+                y = std.f64.sqrt(yy)
+                x = xy / y
+                z = yz / y
+            }
+        } else {
+            if zz < epsilon {
+                x = 0.707106781
+                y = 0.707106781
+            } else {
+                z = std.f64.sqrt(zz)
+                x = xz / z
+                y = yz / z
+            }
+        }
+        return v.set(x, y, z, angle)
+    }
+    let s = std.f64.sqrt((m32 - m23) * (m32 - m23)
+        + (m13 - m31) * (m13 - m31) + (m21 - m12) * (m21 - m12))
+    if std.f64.abs(s) < 0.001 { s = 1.0 }
+    v.x = (m32 - m23) / s
+    v.y = (m13 - m31) / s
+    v.z = (m21 - m12) / s
+    v.w = std.f64.acos((m11 + m22 + m33 - 1.0) / 2.0)
+    v
+}
+
+pub fn Vector4.setFromMatrixPosition(mut v: Vector4, m: Matrix4) -> view Vector4 from { v } {
+    let e = m.elements
+    v.x = e[12]
+    v.y = e[13]
+    v.z = e[14]
+    v.w = e[15]
+    v
+}
+
+pub fn Vector4.min(mut vec: Vector4, v: Vector4) -> view Vector4 from { vec } {
+    vec.x = mathMin(vec.x, v.x)
+    vec.y = mathMin(vec.y, v.y)
+    vec.z = mathMin(vec.z, v.z)
+    vec.w = mathMin(vec.w, v.w)
+    vec
+}
+
+pub fn Vector4.max(mut vec: Vector4, v: Vector4) -> view Vector4 from { vec } {
+    vec.x = mathMax(vec.x, v.x)
+    vec.y = mathMax(vec.y, v.y)
+    vec.z = mathMax(vec.z, v.z)
+    vec.w = mathMax(vec.w, v.w)
+    vec
+}
+
+pub fn Vector4.clamp(mut v: Vector4, min: Vector4, max: Vector4) -> view Vector4 from { v } {
+    v.x = mathClamp(v.x, min.x, max.x)
+    v.y = mathClamp(v.y, min.y, max.y)
+    v.z = mathClamp(v.z, min.z, max.z)
+    v.w = mathClamp(v.w, min.w, max.w)
+    v
+}
+
+pub fn Vector4.clampScalar(mut v: Vector4, minVal: f64, maxVal: f64) -> view Vector4 from { v } {
+    v.x = mathClamp(v.x, minVal, maxVal)
+    v.y = mathClamp(v.y, minVal, maxVal)
+    v.z = mathClamp(v.z, minVal, maxVal)
+    v.w = mathClamp(v.w, minVal, maxVal)
+    v
+}
+
+pub fn Vector4.clampLength(mut v: Vector4, min: f64, max: f64) -> view Vector4 from { v } {
+    let length = v.length()
+    let d = if length != 0.0 && length == length { length } else { 1.0 }
+    v.divideScalar(d)
+    v.multiplyScalar(mathClamp(length, min, max))
+}
+
+pub fn Vector4.floor(mut v: Vector4) -> view Vector4 from { v } {
+    v.x = std.f64.floor(v.x)
+    v.y = std.f64.floor(v.y)
+    v.z = std.f64.floor(v.z)
+    v.w = std.f64.floor(v.w)
+    v
+}
+
+pub fn Vector4.ceil(mut v: Vector4) -> view Vector4 from { v } {
+    v.x = std.f64.ceil(v.x)
+    v.y = std.f64.ceil(v.y)
+    v.z = std.f64.ceil(v.z)
+    v.w = std.f64.ceil(v.w)
+    v
+}
+
+pub fn Vector4.round(mut v: Vector4) -> view Vector4 from { v } {
+    v.x = mathRound(v.x)
+    v.y = mathRound(v.y)
+    v.z = mathRound(v.z)
+    v.w = mathRound(v.w)
+    v
+}
+
+pub fn Vector4.roundToZero(mut v: Vector4) -> view Vector4 from { v } {
+    v.x = mathTrunc(v.x)
+    v.y = mathTrunc(v.y)
+    v.z = mathTrunc(v.z)
+    v.w = mathTrunc(v.w)
+    v
+}
+
+pub fn Vector4.negate(mut v: Vector4) -> view Vector4 from { v } {
+    v.x = -v.x
+    v.y = -v.y
+    v.z = -v.z
+    v.w = -v.w
+    v
+}
+
+pub fn Vector4.dot(vec: Vector4, v: Vector4) -> f64 { vec.x * v.x + vec.y * v.y + vec.z * v.z + vec.w * v.w }
+
+pub fn Vector4.lengthSq(v: Vector4) -> f64 { v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w }
+
+pub fn Vector4.length(v: Vector4) -> f64 { std.f64.sqrt(v.lengthSq()) }
+
+pub fn Vector4.manhattanLength(v: Vector4) -> f64 {
+    std.f64.abs(v.x) + std.f64.abs(v.y) + std.f64.abs(v.z) + std.f64.abs(v.w)
+}
+
+pub fn Vector4.normalize(mut v: Vector4) -> view Vector4 from { v } {
+    let n = v.length()
+    let d = if n != 0.0 && n == n { n } else { 1.0 }
+    v.divideScalar(d)
+}
+
+pub fn Vector4.setLength(mut v: Vector4, length: f64) -> view Vector4 from { v } {
+    v.normalize()
+    v.multiplyScalar(length)
+}
+
+pub fn Vector4.lerp(mut vec: Vector4, v: Vector4, alpha: f64) -> view Vector4 from { vec } {
+    vec.x += (v.x - vec.x) * alpha
+    vec.y += (v.y - vec.y) * alpha
+    vec.z += (v.z - vec.z) * alpha
+    vec.w += (v.w - vec.w) * alpha
+    vec
+}
+
+pub fn Vector4.lerpVectors(mut v: Vector4, v1: Vector4, v2: Vector4, alpha: f64) -> view Vector4 from { v } {
+    v.x = v1.x + (v2.x - v1.x) * alpha
+    v.y = v1.y + (v2.y - v1.y) * alpha
+    v.z = v1.z + (v2.z - v1.z) * alpha
+    v.w = v1.w + (v2.w - v1.w) * alpha
+    v
+}
+
+pub fn Vector4.equals(vec: Vector4, v: Vector4) -> bool {
+    v.x == vec.x && v.y == vec.y && v.z == vec.z && v.w == vec.w
+}
+
+pub fn Vector4.fromArray(mut v: Vector4, array: [f64], offset: u64 = 0) -> view Vector4 from { v } {
+    v.x = array[offset]
+    v.y = array[offset + 1]
+    v.z = array[offset + 2]
+    v.w = array[offset + 3]
+    v
+}
+
+pub fn Vector4.toArray(v: Vector4, mut array: [f64], offset: u64 = 0) -> [f64] {
+    array[offset] = v.x
+    array[offset + 1] = v.y
+    array[offset + 2] = v.z
+    array[offset + 3] = v.w
+    array
+}
+
+pub fn Vector4.fromBufferAttribute<T: BufferAttributeLike>(mut v: Vector4, attribute: T, index: u64) -> view Vector4 from { v } {
+    v.x = attribute.getX(index)
+    v.y = attribute.getY(index)
+    v.z = attribute.getZ(index)
+    v.w = attribute.getW(index)
+    v
+}
+
+pub fn Vector4.random(mut v: Vector4) -> view Vector4 from { v } {
+    v.x = random01()
+    v.y = random01()
+    v.z = random01()
+    v.w = random01()
+    v
+}

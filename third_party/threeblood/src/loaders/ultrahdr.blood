@@ -1,0 +1,193 @@
+// UltraHDRLoader of r188 (examples/jsm/loaders/UltraHDRLoader.js). See ../core/LICENSE-three.
+// The file is a JPEG with a second JPEG behind it, the gain map, which tells how much brighter each pixel is on an HDR screen.
+// The host decodes both JPEGs. r188 also looks for ISO 21496-1 metadata, but at the wrong byte, so only XMP counts there and here.
+namespace three
+
+priv struct GainMetadata {
+    version: str = "", gainMapMin: f64 = 0.0, gainMapMax: f64 = 1.0, gamma: f64 = 1.0, offsetSDR: f64 = 0.0, offsetHDR: f64 = 0.0
+    hdrCapacityMin: f64 = 0.0, hdrCapacityMax: f64 = 1.0
+}
+// One file, while the host decodes its two pictures.
+priv struct UltraLoad {
+    metadata: GainMetadata = GainMetadata {}
+    type: u32 = 0
+    onParse: Option<fn(DataTextureLoaderTexData) -> ()> = .None
+    width: Vec<u32> = [0, 0]
+    height: Vec<u32> = [0, 0]
+    pixels: Vec<Vec<u8>> = [[], []]
+    waits: u32 = 2
+    failed: bool = false
+}
+
+pub fn UltraHDRLoader.new(manager: Option<LoadingManager> = .None) -> Loader { typedLoader(LOADER_ULTRA_HDR, manager) }
+
+// The texels come later, when the host has decoded the pictures.
+pub fn UltraHDRLoader.parse(l: Loader, buffer: [u8], onLoad: fn(DataTextureLoaderTexData) -> ()) fails { LoadError } {
+    parseUltraHDR(l, buffer, LoadRequest {}, .Some(onLoad))?
+}
+
+priv fn ultraTexture(type: u32) -> Texture {
+    let texture = DataTexture.new(.None, 0, 0, RGBAFormat, type, UVMapping, ClampToEdgeWrapping, ClampToEdgeWrapping, LinearFilter, LinearMipmapLinearFilter, 1, LinearSRGBColorSpace)
+    texture.setGenerateMipmaps(true)
+    texture.setFlipY(true)
+    texture
+}
+
+priv fn ultraFailed(message: str) -> LoadError { LoadError.Failed { message: "THREE.UltraHDRLoader: ".concat(message) } }
+
+priv fn parseUltraHDR(l: Loader, b: [u8], req: LoadRequest, onParse: Option<fn(DataTextureLoaderTexData) -> ()>) fails { LoadError } {
+    let metadata = GainMetadata {}
+    // The start and the end of the two pictures.
+    let first = (0u64, 0u64)
+    let second = (0u64, 0u64)
+    let at = 0u64
+    while at + 1u64 < b.len() {
+        let marker = b[at + 1u64].to_u32()
+        if b[at] != 0xffu8 { at += 1u64; continue }
+        if marker < 0xc0 || marker == 0xff || marker >= 0xd0 && marker <= 0xd9 { at += 2u64; continue }
+        if at + 4u64 > b.len() { break }
+        let end = at + 2u64 + word16(b, at + 2u64)
+        if marker == 0xe1 && end <= b.len() { readXMP(b[at..end], mut metadata) }
+        else if marker == 0xe2 && end <= b.len() && end >= at + 86u64 && word32(b, at + 4u64, false) == 0x4d504600 {
+            // The multi-picture format: 60 bytes of tags, then the size and the offset of each picture.
+            let little = word32(b, at + 8u64, false) == 0x49492a00
+            let from = word32(b, at + 66u64, little)
+            first = (from, from + word32(b, at + 62u64, little))
+            let map = word32(b, at + 82u64, little) + at + 8u64
+            second = (map, map + word32(b, at + 78u64, little))
+        }
+        at = end
+    }
+    if metadata.version.len == 0 { fail ultraFailed("Not a valid UltraHDR image") }
+    if first.1 == first.0 || second.1 == second.0 || first.1 > b.len() || second.1 > b.len() { fail ultraFailed("Could not parse UltraHDR images") }
+    let load = std.web.Ref.new(UltraLoad { metadata, type: l.type(), onParse })
+    decodeUltra(l, b[first.0..first.1], req, load, 0)
+    decodeUltra(l, b[second.0..second.1], req, load, 1)
+}
+priv fn word16(b: [u8], at: u64) -> u64 { b[at].to_u64() << 8 | b[at + 1u64].to_u64() }
+priv fn word32(b: [u8], at: u64, little: bool) -> u64 {
+    if little { b[at].to_u64() | b[at + 1u64].to_u64() << 8 | b[at + 2u64].to_u64() << 16 | b[at + 3u64].to_u64() << 24 } else { word16(b, at) << 16 | word16(b, at + 2u64) }
+}
+
+// The gain map numbers of an rdf:Description. The defaults are from the format description of Android.
+priv fn readXMP(b: [u8], mut m: GainMetadata) {
+    let text = ""
+    for i: u64 in 0..b.len() { text.push_scalar(b[i].to_u32()) }
+    if text.contains("<Container:Directory") { return }
+    let from = std.text.find(text, "<rdf:Description") ?? return
+    let to = std.text.find_from(text, ">", from) ?? return
+    let node = text[from..to]
+    m.version = attributeOf(node, "hdrgm:Version").clone()
+    m.gainMapMin = numberOf(node, "hdrgm:GainMapMin", 0.0)
+    m.gainMapMax = numberOf(node, "hdrgm:GainMapMax", 1.0)
+    m.gamma = numberOf(node, "hdrgm:Gamma", 1.0)
+    m.offsetSDR = numberOf(node, "hdrgm:OffsetSDR", 0.0) * 64.0
+    m.offsetHDR = numberOf(node, "hdrgm:OffsetHDR", 0.0) * 64.0
+    m.hdrCapacityMin = numberOf(node, "hdrgm:HDRCapacityMin", 0.0)
+    m.hdrCapacityMax = numberOf(node, "hdrgm:HDRCapacityMax", 1.0)
+}
+priv fn attributeOf(node: str, name: str) -> str {
+    let at = std.text.find(node, name.concat("=")) ?? return ""
+    let from = at + name.len + 2u64
+    if from >= node.len { return "" }
+    let to = std.text.find_from(node, node[from - 1u64..from], from) ?? return ""
+    node[from..to]
+}
+priv fn numberOf(node: str, name: str, other: f64) -> f64 { std.num.parse_f64(attributeOf(node, name).trim()) ?? other }
+
+// ---------- the two pictures ----------
+priv fn decodeUltra(l: Loader, jpeg: [u8], what: LoadRequest, load: std.web.Ref<UltraLoad>, face: u32) {
+    let req = what.clone()
+    req.ticket = nextTicket()
+    req.kind = REQ_IMAGE
+    req.loader = l
+    req.stops = false
+    req.cached = .None
+    req.face = face
+    req.ultra = .Some(load.clone())
+    addPending(req)
+    emitBytes(REQ_DECODE, req.ticket, 0u32, 0u32, jpeg, "")
+}
+priv fn ultraArrived(req: LoadRequest, load: std.web.Ref<UltraLoad>, width: u32, height: u32, bytes: Vec<u8>) {
+    let ready = load.edit { u =>
+        let i = req.face.to_u64()
+        u.width[i] = width
+        u.height[i] = height
+        u.pixels[i] = bytes.clone()
+        u.waits -= 1u32
+        u.waits == 0u32
+    }
+    if !ready { return }
+    if (load.edit { u => u.failed }) { std.web.Ref.free(load); return }
+    let same = load.edit { u => u.width[0].to_u64() * u.height[1].to_u64() == u.width[1].to_u64() * u.height[0].to_u64() }
+    if !same {
+        std.web.Ref.free(load)
+        if req.onError is .Some(report) { report("THREE.UltraHDRLoader Error: Aspect ratio mismatch between SDR and Gainmap images") }
+        return
+    }
+    let data = load.edit { u => applyGainMap(u) }
+    let onParse = load.edit { u => u.onParse }
+    std.web.Ref.free(load)
+    if onParse is .Some(done) { done(data); return }
+    if textureDisposed(req.texture) || generationOf(req.texture) != req.generation { return }
+    req.texture.setImage(loaderImage(data.data.view_of(), data.width, data.height))
+    req.texture.setNeedsUpdate(true)
+    if req.onLoad is .Some(done) { done(req.texture) }
+}
+priv fn ultraStopped(req: LoadRequest, load: std.web.Ref<UltraLoad>, text: str) {
+    let (last, told) = load.edit { u => { let told = u.failed; u.failed = true; u.waits -= 1u32; (u.waits == 0u32, told) } }
+    if last { std.web.Ref.free(load) }
+    if !told { if req.onError is .Some(report) { report(text) } }
+}
+
+// 8 bits of the light of an sRGB value. r188 has the same table for values from 0 to 1023.
+priv fn linearOf(table: Vec<f64>, value: f64) -> f64 {
+    if value < 10.31475 { return value * 0.000303527 }
+    if value < 1024.0 { return table[value.to_u64()] }
+    std.f64.pow(value * 0.003717127 + 0.0521327014, 2.4)
+}
+priv fn applyGainMap(u: UltraLoad) -> DataTextureLoaderTexData {
+    let m = u.metadata.clone()
+    let table: Vec<f64> = [std.f64.pow(i.to_f64() * 0.003717127 + 0.0521327014, 2.4) for i: u64 in 0..1024]
+    // 1.8 and not 2 makes up for the error of the table, as in r188.
+    let boost = std.f64.log2(std.f64.pow(1.8, m.hdrCapacityMax * 0.5))
+    let weight = mathClamp((boost - m.hdrCapacityMin) / (m.hdrCapacityMax - m.hdrCapacityMin), 0.0, 1.0)
+    // The gain map has 8 bits, so 256 factors are all there are.
+    let factors: Vec<f64> = []
+    for i: u64 in 0..256 {
+        let recovery = std.f64.pow(i.to_f64() * 0.00392156862745098, 1.0 / m.gamma)
+        factors.push(std.f64.exp2((m.gainMapMin + (m.gainMapMax - m.gainMapMin) * recovery) * weight))
+    }
+    let w = u.width[0].to_u64()
+    let h = u.height[0].to_u64()
+    let gw = u.width[1].to_u64()
+    let gh = u.height[1].to_u64()
+    let half = u.type == HalfFloatType
+    let data = Vec.with_capacity<u8>(w * h * (if half { 8u64 } else { 16u64 }))
+    let columns: Vec<Between> = [between(x, w, gw) for x: u64 in 0..w]
+    for y: u64 in 0..h {
+        let row = between(y, h, gh)
+        for x: u64 in 0..w {
+            let column = columns[x]
+            for c: u64 in 0..3 {
+                let top = gainAt(u, column, row.low * gw, c)
+                let gain = if row.share == 0.0 { top } else { top + (gainAt(u, column, row.high * gw, c) - top) * row.share }
+                let bright = (u.pixels[0][(y * w + x) * 4u64 + c].to_f64() + m.offsetSDR) * factors[(gain + 0.5).to_u64()] - m.offsetHDR
+                pushTexel(mut data, std.num.max(linearOf(table, bright), 0.0), half)
+            }
+            pushTexel(mut data, 1.0, half)
+        }
+    }
+    DataTextureLoaderTexData { width: u.width[0], height: u.height[0], data, format: RGBAFormat, type: u.type }
+}
+// The two texels of the gain map around a pixel. A canvas of the browser also scales this way.
+@derive(Copy) priv struct Between { low: u64, high: u64, share: f64 }
+priv fn between(i: u64, size: u64, texels: u64) -> Between {
+    let at = mathClamp((i.to_f64() + 0.5) * texels.to_f64() / size.to_f64() - 0.5, 0.0, texels.to_f64() - 1.0)
+    let low = at.to_u64()
+    Between { low, high: std.num.min(low + 1u64, texels - 1u64), share: at - low.to_f64() }
+}
+priv fn gainAt(u: UltraLoad, column: Between, row: u64, c: u64) -> f64 {
+    let a = u.pixels[1][(row + column.low) * 4u64 + c].to_f64()
+    a + (u.pixels[1][(row + column.high) * 4u64 + c].to_f64() - a) * column.share
+}

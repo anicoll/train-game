@@ -1,0 +1,878 @@
+// Port of three r188 TransformControls drag logic and properties (examples/jsm/controls/
+// TransformControls.js). See LICENSE-three. The visible gizmo and the picker plane are in
+// gizmo.blood (TransformControlsGizmo and TransformControlsPlane).
+namespace three
+
+@derive(Copy) pub struct Pointer { pub x: f64 = 0.0, pub y: f64 = 0.0, pub button: i32 = -1i32 }
+pub fn Pointer.new(x: f64 = 0.0, y: f64 = 0.0, button: i32 = -1i32) -> Pointer { Pointer { x, y, button } }
+
+@derive(Copy) priv struct TransformState {
+    camera: Object3D
+    object: Option<Object3D> = .None
+    domElement: Element = Element {}
+    enabled: bool = true
+    listeners: u64 = 0
+    listenerCount: u32 = 0
+    moveListening: bool = false
+    pointerId: u32 = 0u32
+    hasAxis: bool = false
+    axis: Text32 = Text32 {}
+    mode: Text32 = Text32 {}
+    space: Text32 = Text32 {}
+    translationSnap: Option<f64> = .None
+    rotationSnap: Option<f64> = .None
+    scaleSnap: Option<f64> = .None
+    size: f64 = 1.0
+    showX: bool = true
+    showY: bool = true
+    showZ: bool = true
+    showXY: bool = true
+    showYZ: bool = true
+    showXZ: bool = true
+    showXYZE: bool = true
+    showE: bool = true
+    minX: f64 = 0.0
+    maxX: f64 = 0.0
+    minY: f64 = 0.0
+    maxY: f64 = 0.0
+    minZ: f64 = 0.0
+    maxZ: f64 = 0.0
+    dragging: bool = false
+    hasViewport: bool = false
+    viewportAt: u64 = 0
+    worldPosition: Vector3 = Vector3 {}
+    worldPositionStart: Vector3 = Vector3 {}
+    worldQuaternion: Quaternion = Quaternion {}
+    worldQuaternionStart: Quaternion = Quaternion {}
+    cameraPosition: Vector3 = Vector3 {}
+    cameraQuaternion: Quaternion = Quaternion {}
+    pointStart: Vector3 = Vector3 {}
+    pointEnd: Vector3 = Vector3 {}
+    rotationAxis: Vector3 = Vector3 {}
+    rotationAngle: f64 = 0.0
+    eye: Vector3 = Vector3 {}
+    offset: Vector3 = Vector3 {}
+    startNorm: Vector3 = Vector3 {}
+    endNorm: Vector3 = Vector3 {}
+    cameraScale: Vector3 = Vector3 {}
+    parentPosition: Vector3 = Vector3 {}
+    parentQuaternion: Quaternion = Quaternion {}
+    parentQuaternionInv: Quaternion = Quaternion {}
+    parentScale: Vector3 = Vector3 {}
+    worldScaleStart: Vector3 = Vector3 {}
+    worldQuaternionInv: Quaternion = Quaternion {}
+    worldScale: Vector3 = Vector3 {}
+    positionStart: Vector3 = Vector3 {}
+    quaternionStart: Quaternion = Quaternion {}
+    scaleStart: Vector3 = Vector3 {}
+    root: Object3D = Object3D {}
+    gizmo: Object3D = Object3D {}
+    plane: Object3D = Object3D {}
+}
+
+@derive(Copy, Eq) pub struct TransformControls { priv at: u64 }
+priv fn tcFrom(cell: u64) -> TransformControls { TransformControls { at: cell } }
+priv fn tcGet(c: TransformControls) -> TransformState { std.web.load<TransformState>(c.at) }
+priv fn tcPut(c: TransformControls, s: TransformState) { std.web.store<TransformState>(c.at, s) }
+priv fn tcRootOf(c: TransformControls) -> Object3D { tcGet(c).root }
+priv fn tcGizmoOf(c: TransformControls) -> Object3D { tcGet(c).gizmo }
+
+pub fn TransformControls.new(camera: Object3D, domElement: Option<Element> = .None) -> TransformControls {
+    let at = std.web.cells<TransformState>(1)
+    let viewportAt = std.web.cells<Vector4>(1)
+    let c = TransformControls { at }
+    let s = TransformState {
+        camera: camera,
+        mode: ctlText("translate"),
+        space: ctlText("world"),
+        minX: -std.f64.INFINITY,
+        maxX: std.f64.INFINITY,
+        minY: -std.f64.INFINITY,
+        maxY: std.f64.INFINITY,
+        minZ: -std.f64.INFINITY,
+        maxZ: std.f64.INFINITY,
+        viewportAt: viewportAt,
+    }
+    s.listeners = ctlListeners()
+    s.listenerCount = 0
+    tcPut(c, s)
+    tcNodesCreate(c, at)
+    if domElement is .Some(el) { tcConnect(c, el) }
+    c
+}
+
+pub fn TransformControls.getHelper(c: TransformControls) -> Object3D { tcRootOf(c) }
+
+pub fn TransformControls.setColors(c: TransformControls, xAxis: ColorInput, yAxis: ColorInput, zAxis: ColorInput, active: ColorInput) {
+    tcGizmoSetColors(tcGizmoOf(c), xAxis, yAxis, zAxis, active)
+}
+
+priv fn tcFireChanged(s: TransformState, prop: str, value: EventValue) {
+    if s.listenerCount == 0 { return }
+    ctlFire(s.listeners, s.listenerCount, "${prop}-changed", value)
+    ctlFire(s.listeners, s.listenerCount, "change", .None)
+}
+priv fn tcSnapValue(value: Option<f64>) -> EventValue {
+    if value is .Some(number) { return .Number { value: number } }
+    .None
+}
+priv fn tcSameObj(a: Option<Object3D>, b: Option<Object3D>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return x == y }
+        return false
+    }
+    if b is .None { return true }
+    false
+}
+priv fn tcSameSnap(a: Option<f64>, b: Option<f64>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return x == y }
+        return false
+    }
+    if b is .None { return true }
+    false
+}
+
+// ---------- properties ----------
+pub fn TransformControls.camera(c: TransformControls) -> Object3D { tcGet(c).camera }
+pub fn TransformControls.setCamera(c: TransformControls, value: Object3D) {
+    let s = tcGet(c)
+    if s.camera == value { return }
+    s.camera = value
+    tcPut(c, s)
+    tcFireChanged(s, "camera", .Object { value: value })
+}
+pub fn TransformControls.object(c: TransformControls) -> Option<Object3D> { tcGet(c).object }
+pub fn TransformControls.setObject(c: TransformControls, value: Option<Object3D>) {
+    let s = tcGet(c)
+    if tcSameObj(s.object, value) { return }
+    s.object = value
+    tcPut(c, s)
+    if value is .Some(object) { tcFireChanged(s, "object", .Object { value: object }) }
+    else { tcFireChanged(s, "object", .None) }
+}
+pub fn TransformControls.domElement(c: TransformControls) -> Option<Element> {
+    let el = tcGet(c).domElement
+    if el.id == 0 { .None } else { .Some(el) }
+}
+pub fn TransformControls.setDomElement(c: TransformControls, value: Option<Element>) {
+    let s = tcGet(c)
+    if value is .Some(el) { s.domElement = el } else { s.domElement = Element {} }
+    tcPut(c, s)
+}
+pub fn TransformControls.enabled(c: TransformControls) -> bool { tcGet(c).enabled }
+pub fn TransformControls.setEnabled(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.enabled == value { return }
+    s.enabled = value
+    tcPut(c, s)
+    tcFireChanged(s, "enabled", .Flag { value: value })
+}
+pub fn TransformControls.state(c: TransformControls) -> i32 { let _ = c; -1i32 }
+pub fn TransformControls.setState(c: TransformControls, value: i32) { let _ = c; let _ = value }
+pub fn TransformControls.axis(c: TransformControls) -> Option<str> {
+    let s = tcGet(c)
+    if !s.hasAxis { return .None }
+    .Some(ctlTextStr(s.axis))
+}
+pub fn TransformControls.setAxis(c: TransformControls, value: Option<str>) {
+    let s = tcGet(c)
+    if value is .Some(text) {
+        if s.hasAxis && ctlTextEquals(s.axis, text) { return }
+        s.hasAxis = true
+        s.axis = ctlText(text)
+        tcPut(c, s)
+        tcFireChanged(s, "axis", .Text { value: text.clone() })
+        return
+    }
+    if !s.hasAxis { return }
+    s.hasAxis = false
+    s.axis = Text32 {}
+    tcPut(c, s)
+    tcFireChanged(s, "axis", .None)
+}
+pub fn TransformControls.mode(c: TransformControls) -> str { ctlTextStr(tcGet(c).mode) }
+pub fn TransformControls.setMode(c: TransformControls, mode: str) {
+    let s = tcGet(c)
+    if ctlTextEquals(s.mode, mode) { return }
+    s.mode = ctlText(mode)
+    tcPut(c, s)
+    tcFireChanged(s, "mode", .Text { value: mode.clone() })
+}
+pub fn TransformControls.getMode(c: TransformControls) -> str { ctlTextStr(tcGet(c).mode) }
+pub fn TransformControls.translationSnap(c: TransformControls) -> Option<f64> { tcGet(c).translationSnap }
+pub fn TransformControls.setTranslationSnap(c: TransformControls, translationSnap: Option<f64>) {
+    let s = tcGet(c)
+    if tcSameSnap(s.translationSnap, translationSnap) { return }
+    s.translationSnap = translationSnap
+    tcPut(c, s)
+    tcFireChanged(s, "translationSnap", tcSnapValue(translationSnap))
+}
+pub fn TransformControls.rotationSnap(c: TransformControls) -> Option<f64> { tcGet(c).rotationSnap }
+pub fn TransformControls.setRotationSnap(c: TransformControls, rotationSnap: Option<f64>) {
+    let s = tcGet(c)
+    if tcSameSnap(s.rotationSnap, rotationSnap) { return }
+    s.rotationSnap = rotationSnap
+    tcPut(c, s)
+    tcFireChanged(s, "rotationSnap", tcSnapValue(rotationSnap))
+}
+pub fn TransformControls.scaleSnap(c: TransformControls) -> Option<f64> { tcGet(c).scaleSnap }
+pub fn TransformControls.setScaleSnap(c: TransformControls, scaleSnap: Option<f64>) {
+    let s = tcGet(c)
+    if tcSameSnap(s.scaleSnap, scaleSnap) { return }
+    s.scaleSnap = scaleSnap
+    tcPut(c, s)
+    tcFireChanged(s, "scaleSnap", tcSnapValue(scaleSnap))
+}
+pub fn TransformControls.space(c: TransformControls) -> str { ctlTextStr(tcGet(c).space) }
+pub fn TransformControls.setSpace(c: TransformControls, space: str) {
+    let s = tcGet(c)
+    if ctlTextEquals(s.space, space) { return }
+    s.space = ctlText(space)
+    tcPut(c, s)
+    tcFireChanged(s, "space", .Text { value: space.clone() })
+}
+pub fn TransformControls.size(c: TransformControls) -> f64 { tcGet(c).size }
+pub fn TransformControls.setSize(c: TransformControls, size: f64) {
+    let s = tcGet(c)
+    if s.size == size { return }
+    s.size = size
+    tcPut(c, s)
+    tcFireChanged(s, "size", .Number { value: size })
+}
+pub fn TransformControls.dragging(c: TransformControls) -> bool { tcGet(c).dragging }
+pub fn TransformControls.setDragging(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.dragging == value { return }
+    s.dragging = value
+    tcPut(c, s)
+    tcFireChanged(s, "dragging", .Flag { value: value })
+}
+pub fn TransformControls.showX(c: TransformControls) -> bool { tcGet(c).showX }
+pub fn TransformControls.setShowX(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showX == value { return }
+    s.showX = value
+    tcPut(c, s)
+    tcFireChanged(s, "showX", .Flag { value: value })
+}
+pub fn TransformControls.showY(c: TransformControls) -> bool { tcGet(c).showY }
+pub fn TransformControls.setShowY(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showY == value { return }
+    s.showY = value
+    tcPut(c, s)
+    tcFireChanged(s, "showY", .Flag { value: value })
+}
+pub fn TransformControls.showZ(c: TransformControls) -> bool { tcGet(c).showZ }
+pub fn TransformControls.setShowZ(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showZ == value { return }
+    s.showZ = value
+    tcPut(c, s)
+    tcFireChanged(s, "showZ", .Flag { value: value })
+}
+pub fn TransformControls.showXY(c: TransformControls) -> bool { tcGet(c).showXY }
+pub fn TransformControls.setShowXY(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showXY == value { return }
+    s.showXY = value
+    tcPut(c, s)
+    tcFireChanged(s, "showXY", .Flag { value: value })
+}
+pub fn TransformControls.showYZ(c: TransformControls) -> bool { tcGet(c).showYZ }
+pub fn TransformControls.setShowYZ(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showYZ == value { return }
+    s.showYZ = value
+    tcPut(c, s)
+    tcFireChanged(s, "showYZ", .Flag { value: value })
+}
+pub fn TransformControls.showXZ(c: TransformControls) -> bool { tcGet(c).showXZ }
+pub fn TransformControls.setShowXZ(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showXZ == value { return }
+    s.showXZ = value
+    tcPut(c, s)
+    tcFireChanged(s, "showXZ", .Flag { value: value })
+}
+pub fn TransformControls.showXYZE(c: TransformControls) -> bool { tcGet(c).showXYZE }
+pub fn TransformControls.setShowXYZE(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showXYZE == value { return }
+    s.showXYZE = value
+    tcPut(c, s)
+    tcFireChanged(s, "showXYZE", .Flag { value: value })
+}
+pub fn TransformControls.showE(c: TransformControls) -> bool { tcGet(c).showE }
+pub fn TransformControls.setShowE(c: TransformControls, value: bool) {
+    let s = tcGet(c)
+    if s.showE == value { return }
+    s.showE = value
+    tcPut(c, s)
+    tcFireChanged(s, "showE", .Flag { value: value })
+}
+pub fn TransformControls.minX(c: TransformControls) -> f64 { tcGet(c).minX }
+pub fn TransformControls.setMinX(c: TransformControls, value: f64) {
+    let s = tcGet(c)
+    if s.minX == value { return }
+    s.minX = value
+    tcPut(c, s)
+    tcFireChanged(s, "minX", .Number { value: value })
+}
+pub fn TransformControls.minx(c: TransformControls) -> f64 { tcGet(c).minX }
+pub fn TransformControls.setMinx(c: TransformControls, value: f64) { c.setMinX(value) }
+pub fn TransformControls.maxX(c: TransformControls) -> f64 { tcGet(c).maxX }
+pub fn TransformControls.setMaxX(c: TransformControls, value: f64) {
+    let s = tcGet(c)
+    if s.maxX == value { return }
+    s.maxX = value
+    tcPut(c, s)
+    tcFireChanged(s, "maxX", .Number { value: value })
+}
+pub fn TransformControls.minY(c: TransformControls) -> f64 { tcGet(c).minY }
+pub fn TransformControls.setMinY(c: TransformControls, value: f64) {
+    let s = tcGet(c)
+    if s.minY == value { return }
+    s.minY = value
+    tcPut(c, s)
+    tcFireChanged(s, "minY", .Number { value: value })
+}
+pub fn TransformControls.maxY(c: TransformControls) -> f64 { tcGet(c).maxY }
+pub fn TransformControls.setMaxY(c: TransformControls, value: f64) {
+    let s = tcGet(c)
+    if s.maxY == value { return }
+    s.maxY = value
+    tcPut(c, s)
+    tcFireChanged(s, "maxY", .Number { value: value })
+}
+pub fn TransformControls.minZ(c: TransformControls) -> f64 { tcGet(c).minZ }
+pub fn TransformControls.setMinZ(c: TransformControls, value: f64) {
+    let s = tcGet(c)
+    if s.minZ == value { return }
+    s.minZ = value
+    tcPut(c, s)
+    tcFireChanged(s, "minZ", .Number { value: value })
+}
+pub fn TransformControls.maxZ(c: TransformControls) -> f64 { tcGet(c).maxZ }
+pub fn TransformControls.setMaxZ(c: TransformControls, value: f64) {
+    let s = tcGet(c)
+    if s.maxZ == value { return }
+    s.maxZ = value
+    tcPut(c, s)
+    tcFireChanged(s, "maxZ", .Number { value: value })
+}
+pub fn TransformControls.viewport(c: TransformControls) -> Option<Vec4Ref> {
+    let s = tcGet(c)
+    if !s.hasViewport { return .None }
+    .Some(ctlVec4At(s.viewportAt))
+}
+pub fn TransformControls.setViewport(c: TransformControls, value: Option<Vector4>) {
+    let s = tcGet(c)
+    if value is .Some(v) {
+        ctlVec4Write(s.viewportAt, v)
+        s.hasViewport = true
+    } else {
+        s.hasViewport = false
+    }
+    tcPut(c, s)
+}
+
+// ---------- listeners and connection ----------
+pub fn TransformControls.addEventListener(c: TransformControls, type: str, listener: fn(Event) -> ()) {
+    let s = tcGet(c)
+    s.listenerCount = ctlAddListener(s.listeners, s.listenerCount, type, listener)
+    tcPut(c, s)
+}
+pub fn TransformControls.removeEventListener(c: TransformControls, type: str, listener: fn(Event) -> ()) {
+    let s = tcGet(c)
+    s.listenerCount = ctlRemoveListener(s.listeners, s.listenerCount, type, listener)
+    tcPut(c, s)
+}
+pub fn TransformControls.dispatchEvent(c: TransformControls, event: Event) {
+    let s = tcGet(c)
+    ctlFire(s.listeners, s.listenerCount, event.type, event.value)
+}
+pub fn TransformControls.connect(c: TransformControls, element: Element) {
+    if tcGet(c).domElement.id != 0 { c.disconnect() }
+    let s = tcGet(c)
+    s.domElement = element
+    tcPut(c, s)
+    ctlRegister(CTL_TRANSFORM, c.at)
+}
+priv fn tcConnect(c: TransformControls, element: Element) {
+    if tcGet(c).domElement.id != 0 { c.disconnect() }
+    let s = tcGet(c)
+    s.domElement = element
+    tcPut(c, s)
+    ctlRegister(CTL_TRANSFORM, c.at)
+}
+pub fn TransformControls.disconnect(c: TransformControls) {
+    let s = tcGet(c)
+    s.moveListening = false
+    tcPut(c, s)
+    ctlUnregister(c.at)
+}
+pub fn TransformControls.dispose(c: TransformControls) {
+    c.disconnect()
+    tcRootDispose(tcRootOf(c))
+}
+
+// ---------- attachment ----------
+pub fn TransformControls.attach(c: TransformControls, object: Object3D) -> TransformControls {
+    c.setObject(.Some(object))
+    tcRootOf(c).setVisible(true)
+    c
+}
+pub fn TransformControls.detach(c: TransformControls) -> TransformControls {
+    c.setObject(.None)
+    c.setAxis(.None)
+    tcRootOf(c).setVisible(false)
+    c
+}
+pub fn TransformControls.reset(c: TransformControls) {
+    let s = tcGet(c)
+    if !s.enabled { return }
+    if s.dragging {
+        if s.object is .Some(object) {
+            object.position().put(s.positionStart)
+            object.quaternion().put(s.quaternionStart)
+            object.scale().put(s.scaleStart)
+            ctlFire(s.listeners, s.listenerCount, "change", .None)
+            ctlFire(s.listeners, s.listenerCount, "objectChange", .None)
+            s.pointStart = s.pointEnd
+            tcPut(c, s)
+        }
+    }
+}
+pub fn TransformControls.getRaycaster(c: TransformControls) -> Raycaster {
+    let _ = c
+    std.web.load<Raycaster>(ctlRayAt())
+}
+
+// ---------- world cache (TransformControlsRoot.updateMatrixWorld) ----------
+priv fn tcSyncWorld(c: TransformControls, mut s: TransformState) -> TransformState {
+    if s.object is .Some(object) {
+        object.updateMatrixWorld()
+        if object.parent() is .Some(parent) {
+            let pp = Vector3 {}
+            let pq = Quaternion {}
+            let ps = Vector3 {}
+            let _ = parent.matrixWorld().get().decompose(mut pp, mut pq, mut ps)
+            s.parentPosition = pp
+            s.parentQuaternion = pq
+            s.parentScale = ps
+        }
+        let wp = Vector3 {}
+        let wq = Quaternion {}
+        let ws = Vector3 {}
+        let _ = object.matrixWorld().get().decompose(mut wp, mut wq, mut ws)
+        s.worldPosition = wp
+        s.worldQuaternion = wq
+        s.worldScale = ws
+        let pqi = s.parentQuaternion
+        let _ = pqi.invert()
+        s.parentQuaternionInv = pqi
+        let wqi = s.worldQuaternion
+        let _ = wqi.invert()
+        s.worldQuaternionInv = wqi
+    }
+    s.camera.updateMatrixWorld()
+    let cp = Vector3 {}
+    let cq = Quaternion {}
+    let cs = Vector3 {}
+    let _ = s.camera.matrixWorld().get().decompose(mut cp, mut cq, mut cs)
+    s.cameraPosition = cp
+    s.cameraQuaternion = cq
+    s.cameraScale = cs
+    if s.camera.isOrthographicCamera() {
+        let dir = Vector3 {}
+        let _ = s.camera.getWorldDirection(mut dir)
+        let _ = dir.negate()
+        s.eye = dir
+    } else {
+        let e = cp
+        let _ = e.sub(s.worldPosition)
+        let _ = e.normalize()
+        s.eye = e
+    }
+    tcPut(c, s)
+    s
+}
+
+// TransformControlsPlane.updateMatrixWorld, evaluated on demand instead of on a mesh.
+priv fn tcPlaneQuaternion(s: TransformState) -> Quaternion {
+    let identity = Quaternion {}
+    let scaleMode = ctlTextEquals(s.mode, "scale")
+    let local = ctlTextEquals(s.space, "local") || scaleMode
+    let rotation = if local { s.worldQuaternion } else { identity }
+    let v1 = Vector3.new(1.0, 0.0, 0.0)
+    let v2 = Vector3.new(0.0, 1.0, 0.0)
+    let v3 = Vector3.new(0.0, 0.0, 1.0)
+    let _ = v1.applyQuaternion(rotation)
+    let _ = v2.applyQuaternion(rotation)
+    let _ = v3.applyQuaternion(rotation)
+    let align = v2
+    let dir = Vector3 {}
+    if ctlTextEquals(s.mode, "translate") || scaleMode {
+        if s.hasAxis {
+            if ctlTextEquals(s.axis, "X") {
+                align = s.eye
+                let _ = align.cross(v1)
+                dir = v1
+                let _ = dir.cross(align)
+            } else if ctlTextEquals(s.axis, "Y") {
+                align = s.eye
+                let _ = align.cross(v2)
+                dir = v2
+                let _ = dir.cross(align)
+            } else if ctlTextEquals(s.axis, "Z") {
+                align = s.eye
+                let _ = align.cross(v3)
+                dir = v3
+                let _ = dir.cross(align)
+            } else if ctlTextEquals(s.axis, "XY") {
+                dir = v3
+            } else if ctlTextEquals(s.axis, "YZ") {
+                dir = v1
+            } else if ctlTextEquals(s.axis, "XZ") {
+                align = v3
+                dir = v2
+            }
+        }
+    }
+    if dir.length() == 0.0 { return s.cameraQuaternion }
+    let m = Matrix4.new()
+    let _ = m.lookAt(Vector3 {}, dir, align)
+    let q = Quaternion.new()
+    let _ = q.setFromRotationMatrix(m)
+    q
+}
+
+priv fn tcSetRay(c: TransformControls, s: TransformState, px: f64, py: f64) {
+    let _ = c
+    let at = ctlRayAt()
+    let rs = std.web.load<Raycaster>(at)
+    rs.setFromCamera(Vector2.new(px, py), s.camera)
+    std.web.store<Raycaster>(at, rs)
+}
+
+priv fn tcPlaneHit(s: TransformState) -> Option<Vector3> {
+    let q = tcPlaneQuaternion(s)
+    let normal = Vector3.new(0.0, 0.0, 1.0)
+    let _ = normal.applyQuaternion(q)
+    let plane = Plane {}
+    let _ = plane.setFromNormalAndCoplanarPoint(normal, s.worldPosition)
+    let rs = std.web.load<Raycaster>(ctlRayAt())
+    let hit = Vector3 {}
+    let result = Ray.intersectPlane(rs.ray, plane, mut hit)
+    if result is .Some(point) { return .Some(point) }
+    .None
+}
+
+pub fn TransformControls.pointerHover(c: TransformControls, pointer: Option<Pointer>) { tcHover(c, pointer) }
+
+// ---------- pointer interaction ----------
+pub fn TransformControls.pointerDown(c: TransformControls, pointer: Option<Pointer>) {
+    let s0 = tcGet(c)
+    let objectThere = false
+    if s0.object is .Some(o) {
+        let _ = o
+        objectThere = true
+    }
+    if !objectThere || s0.dragging { return }
+    if pointer is .Some(p) {
+        if p.button != 0i32 { return }
+    }
+    if !s0.hasAxis { return }
+    let s = tcSyncWorld(c, mut s0)
+    if pointer is .Some(p) { tcSetRay(c, s, p.x, p.y) }
+    let hit = tcPlaneHit(s)
+    if hit is .Some(planePoint) {
+        if s.object is .Some(object) {
+            object.updateMatrixWorld()
+            if object.parent() is .Some(parent) { parent.updateMatrixWorld() }
+            s.positionStart = object.position().get()
+            s.quaternionStart = object.quaternion().get()
+            s.scaleStart = object.scale().get()
+            let wp = Vector3 {}
+            let wq = Quaternion {}
+            let ws = Vector3 {}
+            let _ = object.matrixWorld().get().decompose(mut wp, mut wq, mut ws)
+            s.worldPositionStart = wp
+            s.worldQuaternionStart = wq
+            s.worldScaleStart = ws
+            let start = planePoint
+            let _ = start.sub(s.worldPositionStart)
+            s.pointStart = start
+        }
+        s.dragging = true
+        tcPut(c, s)
+        tcFireChanged(s, "dragging", .Flag { value: true })
+        ctlFire(s.listeners, s.listenerCount, "mouseDown", .None)
+    }
+}
+
+pub fn TransformControls.pointerMove(c: TransformControls, pointer: Option<Pointer>) {
+    let s0 = tcGet(c)
+    if s0.object is .None || !s0.hasAxis || !s0.dragging { return }
+    if pointer is .Some(p) {
+        if p.button != -1i32 { return }
+    }
+    let s = tcSyncWorld(c, mut s0)
+    if pointer is .Some(p) { tcSetRay(c, s, p.x, p.y) }
+    let hit = tcPlaneHit(s)
+    if hit is .None { return }
+    if hit is .Some(planePoint) {
+        let start = planePoint
+        let _ = start.sub(s.worldPositionStart)
+        s.pointEnd = start
+        let mode = s.mode
+        let space = s.space
+        let effectiveLocal = if ctlTextEquals(mode, "scale") {
+            true
+        } else if ctlTextEquals(s.axis, "E") || ctlTextEquals(s.axis, "XYZE") || ctlTextEquals(s.axis, "XYZ") {
+            false
+        } else {
+            ctlTextEquals(space, "local")
+        }
+        if s.object is .Some(object) {
+            if ctlTextEquals(mode, "translate") {
+                let offset = s.pointEnd
+                let _ = offset.sub(s.pointStart)
+                let localTranslate = effectiveLocal && !ctlTextEquals(s.axis, "XYZ")
+                if localTranslate { let _ = offset.applyQuaternion(s.worldQuaternionInv) }
+                if !ctlTextHas(s.axis, 88u8) { offset.x = 0.0 }
+                if !ctlTextHas(s.axis, 89u8) { offset.y = 0.0 }
+                if !ctlTextHas(s.axis, 90u8) { offset.z = 0.0 }
+                if localTranslate {
+                    let _ = offset.applyQuaternion(s.quaternionStart)
+                    let _ = offset.divide(s.parentScale)
+                } else {
+                    let _ = offset.applyQuaternion(s.parentQuaternionInv)
+                    let _ = offset.divide(s.parentScale)
+                }
+                let _ = offset.add(s.positionStart)
+                object.position().put(offset)
+                if s.translationSnap is .Some(snap) {
+                    if snap != 0.0 {
+                        if effectiveLocal {
+                            let p = object.position().get()
+                            let inv = s.quaternionStart
+                            let _ = inv.invert()
+                            let _ = p.applyQuaternion(inv)
+                            if ctlTextHas(s.axis, 88u8) { p.x = tcRound(p.x / snap) * snap }
+                            if ctlTextHas(s.axis, 89u8) { p.y = tcRound(p.y / snap) * snap }
+                            if ctlTextHas(s.axis, 90u8) { p.z = tcRound(p.z / snap) * snap }
+                            let _ = p.applyQuaternion(s.quaternionStart)
+                            object.position().put(p)
+                        }
+                        if !effectiveLocal {
+                            if object.parent() is .Some(parent) {
+                                let p = Vector3 {}
+                                let _ = object.getWorldPosition(mut p)
+                                if ctlTextHas(s.axis, 88u8) { p.x = tcRound(p.x / snap) * snap }
+                                if ctlTextHas(s.axis, 89u8) { p.y = tcRound(p.y / snap) * snap }
+                                if ctlTextHas(s.axis, 90u8) { p.z = tcRound(p.z / snap) * snap }
+                                let _ = parent.worldToLocal(mut p)
+                                object.position().put(p)
+                            }
+                        }
+                    }
+                }
+                let p = object.position().get()
+                p.x = std.f64.max(s.minX, std.f64.min(s.maxX, p.x))
+                p.y = std.f64.max(s.minY, std.f64.min(s.maxY, p.y))
+                p.z = std.f64.max(s.minZ, std.f64.min(s.maxZ, p.z))
+                object.position().put(p)
+            } else if ctlTextEquals(mode, "scale") {
+                let scale = s.scaleStart
+                if ctlTextContains(s.axis, "XYZ") {
+                    let d = s.pointEnd.length() / s.pointStart.length()
+                    let sign = if s.pointEnd.dot(s.pointStart) < 0.0 { -1.0 } else { 1.0 }
+                    let _ = scale.multiplyScalar(d * sign)
+                } else {
+                    let a = s.pointStart
+                    let b = s.pointEnd
+                    let _ = a.applyQuaternion(s.worldQuaternionInv)
+                    let _ = b.applyQuaternion(s.worldQuaternionInv)
+                    let _ = b.divide(a)
+                    if !ctlTextHas(s.axis, 88u8) { b.x = 1.0 }
+                    if !ctlTextHas(s.axis, 89u8) { b.y = 1.0 }
+                    if !ctlTextHas(s.axis, 90u8) { b.z = 1.0 }
+                    let _ = scale.multiply(b)
+                }
+                if s.scaleSnap is .Some(snap) {
+                    if snap != 0.0 && snap == snap {
+                        if ctlTextHas(s.axis, 88u8) { scale.x = tcSnapOr(scale.x, snap) }
+                        if ctlTextHas(s.axis, 89u8) { scale.y = tcSnapOr(scale.y, snap) }
+                        if ctlTextHas(s.axis, 90u8) { scale.z = tcSnapOr(scale.z, snap) }
+                    }
+                }
+                object.scale().put(scale)
+            } else if ctlTextEquals(mode, "rotate") {
+                let offset = s.pointEnd
+                let _ = offset.sub(s.pointStart)
+                s.offset = offset
+                let camPos = Vector3 {}
+                let _ = camPos.setFromMatrixPosition(s.camera.matrixWorld().get())
+                let rotationSpeed = 20.0 / s.worldPosition.distanceTo(camPos)
+                let inPlane = false
+                if ctlTextEquals(s.axis, "XYZE") {
+                    let axis = s.offset
+                    let _ = axis.cross(s.eye)
+                    let _ = axis.normalize()
+                    s.rotationAxis = axis
+                    let tmp = axis
+                    let _ = tmp.cross(s.eye)
+                    s.rotationAngle = s.offset.dot(tmp) * rotationSpeed
+                } else if ctlTextEquals(s.axis, "X") || ctlTextEquals(s.axis, "Y") || ctlTextEquals(s.axis, "Z") {
+                    let axis = if ctlTextEquals(s.axis, "X") { Vector3.new(1.0, 0.0, 0.0) } else if ctlTextEquals(s.axis, "Y") { Vector3.new(0.0, 1.0, 0.0) } else { Vector3.new(0.0, 0.0, 1.0) }
+                    s.rotationAxis = axis
+                    let tmp = axis
+                    if effectiveLocal {
+                        let _ = tmp.applyQuaternion(s.worldQuaternion)
+                    }
+                    let _ = tmp.cross(s.eye)
+                    if tmp.length() == 0.0 {
+                        inPlane = true
+                    } else {
+                        let _ = tmp.normalize()
+                        s.rotationAngle = s.offset.dot(tmp) * rotationSpeed
+                    }
+                }
+                if ctlTextEquals(s.axis, "E") || inPlane {
+                    s.rotationAxis = s.eye
+                    s.rotationAngle = s.pointEnd.angleTo(s.pointStart)
+                    let sn = s.pointStart
+                    let _ = sn.normalize()
+                    s.startNorm = sn
+                    let en = s.pointEnd
+                    let _ = en.normalize()
+                    s.endNorm = en
+                    let cross = s.endNorm
+                    let _ = cross.cross(s.startNorm)
+                    let sign = if cross.dot(s.eye) < 0.0 { 1.0 } else { -1.0 }
+                    s.rotationAngle *= sign
+                }
+                if s.rotationSnap is .Some(snap) {
+                    if snap != 0.0 && snap == snap {
+                        s.rotationAngle = tcRound(s.rotationAngle / snap) * snap
+                    }
+                }
+                let localRotate = effectiveLocal && !ctlTextEquals(s.axis, "E") && !ctlTextEquals(s.axis, "XYZE") && !ctlTextEquals(s.axis, "XYZ")
+                if localRotate {
+                    let q = s.quaternionStart
+                    let dq = Quaternion.new()
+                    let _ = dq.setFromAxisAngle(s.rotationAxis, s.rotationAngle)
+                    let _ = q.multiply(dq)
+                    let _ = q.normalize()
+                    object.quaternion().put(q)
+                } else {
+                    let axis = s.rotationAxis
+                    let _ = axis.applyQuaternion(s.parentQuaternionInv)
+                    let q = Quaternion.new()
+                    let _ = q.setFromAxisAngle(axis, s.rotationAngle)
+                    let _ = q.multiply(s.quaternionStart)
+                    let _ = q.normalize()
+                    object.quaternion().put(q)
+                }
+            }
+        }
+        tcPut(c, s)
+        ctlFire(s.listeners, s.listenerCount, "change", .None)
+        ctlFire(s.listeners, s.listenerCount, "objectChange", .None)
+    }
+}
+
+pub fn TransformControls.pointerUp(c: TransformControls, pointer: Option<Pointer>) {
+    if pointer is .Some(p) {
+        if p.button != 0i32 { return }
+    }
+    let s = tcGet(c)
+    if s.dragging && s.hasAxis {
+        if s.listenerCount != 0 {
+            ctlFire(s.listeners, s.listenerCount, "mouseUp", .None)
+        }
+    }
+    let s2 = tcGet(c)
+    if s2.dragging {
+        let s3 = tcGet(c)
+        s3.dragging = false
+        tcPut(c, s3)
+        tcFireChanged(s3, "dragging", .Flag { value: false })
+    }
+    let s4 = tcGet(c)
+    if s4.hasAxis {
+        let s5 = tcGet(c)
+        s5.hasAxis = false
+        s5.axis = Text32 {}
+        tcPut(c, s5)
+        tcFireChanged(s5, "axis", .None)
+    }
+}
+
+// ---------- host events ----------
+priv fn tcHostPointer(c: TransformControls, p: HostPointer) -> Pointer {
+    let s = tcGet(c)
+    let box = ctlElement(s.domElement)
+    let originX = if s.hasViewport { ctlVec4Read(s.viewportAt).x } else { 0.0 }
+    let originY = if s.hasViewport {
+        let v = ctlVec4Read(s.viewportAt)
+        box.height - v.y - v.w
+    } else {
+        0.0
+    }
+    let regionWidth = if s.hasViewport { ctlVec4Read(s.viewportAt).z } else { box.width }
+    let regionHeight = if s.hasViewport { ctlVec4Read(s.viewportAt).w } else { box.height }
+    Pointer {
+        x: (p.clientX - box.left - originX) / regionWidth * 2.0 - 1.0,
+        y: -(p.clientY - box.top - originY) / regionHeight * 2.0 + 1.0,
+        button: p.button,
+    }
+}
+priv fn tcOnPointerDown(c: TransformControls, p: HostPointer) {
+    let s = tcGet(c)
+    if !s.enabled { return }
+    if !s.moveListening { s.pointerId = p.id }
+    s.moveListening = true
+    tcPut(c, s)
+    // r188 onPointerDown calls pointerHover before pointerDown.
+    c.pointerHover(.Some(tcHostPointer(c, p)))
+    c.pointerDown(.Some(tcHostPointer(c, p)))
+}
+priv fn tcOnPointerHover(c: TransformControls, p: HostPointer) {
+    let s = tcGet(c)
+    if !s.enabled { return }
+    if p.kind == 0u32 || p.kind == 1u32 { c.pointerHover(.Some(tcHostPointer(c, p))) }
+}
+priv fn tcOnPointerMove(c: TransformControls, p: HostPointer) {
+    let s = tcGet(c)
+    if !s.enabled { return }
+    if !s.moveListening { return }
+    c.pointerMove(.Some(tcHostPointer(c, p)))
+}
+priv fn tcOnPointerUp(c: TransformControls, p: HostPointer) {
+    let s = tcGet(c)
+    if !s.enabled { return }
+    s.moveListening = false
+    tcPut(c, s)
+    c.pointerUp(.Some(tcHostPointer(c, p)))
+}
+// r188 has no pointercancel listener here, so there a cancelled drag goes on. This one ends.
+priv fn tcOnPointerCancel(c: TransformControls, p: HostPointer) {
+    let s = tcGet(c)
+    if !s.moveListening || s.pointerId != p.id { return }
+    s.moveListening = false
+    tcPut(c, s)
+    c.pointerUp(.None)
+}
+
+// JS Math.round: a tie goes towards +Infinity, where std.f64.round goes away from zero.
+priv fn tcRound(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+// Math.round(x / snap) * snap || snap
+priv fn tcSnapOr(value: f64, snap: f64) -> f64 {
+    let v = tcRound(value / snap) * snap
+    if v == 0.0 || v != v { return snap }
+    v
+}

@@ -1,0 +1,61 @@
+// Port of three r188 ShapeUtils. See LICENSE-three.
+namespace three
+
+// ShapeUtils is a static namespace in three.js.
+pub struct ShapeUtils {}
+
+pub fn ShapeUtils.new() -> ShapeUtils { ShapeUtils {} }
+
+// Signed area of a 2D contour; negative for a clockwise winding order.
+pub fn ShapeUtils.area(contour: [Vector2]) -> f64 {
+    let n = contour.len()
+    if n == 0 { return 0.0 }
+    let a = 0.0
+    let p = n - 1
+    let q: u64 = 0
+    while q < n {
+        a += contour[p].x * contour[q].y - contour[q].x * contour[p].y
+        p = q
+        q += 1
+    }
+    a * 0.5
+}
+
+pub fn ShapeUtils.isClockWise(pts: [Vector2]) -> bool {
+    ShapeUtils.area(pts) < 0.0
+}
+
+// r188 removes a repeated end point in place; here the length of the same contour without it.
+pub fn shapeContourLen(points: [Vector2]) -> u64 {
+    let l = points.len()
+    if l > 2 && points[l - 1].equals(points[0]) { l - 1 } else { l }
+}
+
+priv fn addContour(mut vertices: Vec<f64>, contour: [Vector2], count: u64) {
+    for i: u64 in 0..count {
+        vertices.push(contour[i].x)
+        vertices.push(contour[i].y)
+    }
+}
+
+pub fn ShapeUtils.triangulateShape(contour: [Vector2], holes: [Vec<Vector2>]) -> Vec<[u32; 3]> {
+    let vertices: Vec<f64> = Vec.new()
+    let holeIndices: Vec<u32> = Vec.new()
+    let faces: Vec<[u32; 3]> = Vec.new()
+    let contourLength = shapeContourLen(contour)
+    addContour(mut vertices, contour, contourLength)
+    let holeIndex = contourLength
+    for i: u64 in 0..holes.len() {
+        let hole = holes[i]
+        let hlen = shapeContourLen(hole)
+        holeIndices.push(holeIndex.to_u32())
+        holeIndex += hlen
+        addContour(mut vertices, hole, hlen)
+    }
+    let triangles = earcutTriangulate(vertices.view_of(), holeIndices.view_of(), 2.0)
+    let count = triangles.len() / 3
+    for i: u64 in 0..count {
+        faces.push([triangles[i * 3], triangles[i * 3 + 1], triangles[i * 3 + 2]])
+    }
+    faces
+}

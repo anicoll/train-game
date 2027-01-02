@@ -1,0 +1,32 @@
+// The r188 sprite material classes: SpriteMaterial and SpriteNodeMaterial.
+namespace three
+
+pub fn SpriteMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_SPRITE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn SpriteNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_SPRITE_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn Material.rotation(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_ROTATION, 8)) }
+pub fn Material.setRotation(material: Material, rotation: f64) { std.web.store<f64>(matCell(material, C_ROTATION, 8), rotation) }
+
+pub fn Material.isSpriteMaterial(material: Material) -> bool {
+    let kind = matKindOf(material)
+    kind == K_SPRITE_MATERIAL || kind == K_SPRITE_NODE_MATERIAL || kind == K_POINTS_NODE_MATERIAL
+}
+pub fn Material.isSpriteNodeMaterial(material: Material) -> bool {
+    let kind = matKindOf(material)
+    kind == K_SPRITE_NODE_MATERIAL || kind == K_POINTS_NODE_MATERIAL
+}
+
+priv fn copySpriteExtras(material: Material, source: Material, targetKind: u32, sourceKind: u32) {
+    let rotationTarget = targetKind == K_SPRITE_MATERIAL || targetKind == K_SPRITE_NODE_MATERIAL || targetKind == K_POINTS_NODE_MATERIAL
+    let rotationSource = sourceKind == K_SPRITE_MATERIAL || sourceKind == K_SPRITE_NODE_MATERIAL || sourceKind == K_POINTS_NODE_MATERIAL
+    if rotationTarget && rotationSource { material.setRotation(source.rotation()) }
+}

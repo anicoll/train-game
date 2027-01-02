@@ -1,0 +1,305 @@
+// The output functions of three/tsl: r188 RenderOutputNode.js, ToneMappingNode.js, ColorSpaceNode.js and the depth functions of
+// ViewportDepthNode.js, and the textures of passes. See ../core/LICENSE-three.
+namespace tsl
+
+// renderer.toneMappingExposure.
+pub fn toneMappingExposure() -> Node { scene.shared(scene.U_EXPOSURE, scene.f(1.0), RENDER) }
+// The tone mapping, sRGB and dithering that a RenderPipeline without outputColorTransform gives its nodes, then 1 for a renderer
+// with a reversed depth buffer.
+pub fn outputMode() -> Node { scene.shared(scene.U_OUTPUT_MODE, scene.v4(0.0, 0.0, 0.0, 0.0), RENDER) }
+
+priv fn toneMapped(mapping: u32, color: Node, exposure: Node) -> Node {
+    match mapping {
+        1 => linearToneMapping(color, exposure)
+        2 => reinhardToneMapping(color, exposure)
+        3 => cineonToneMapping(color, exposure)
+        4 => acesFilmicToneMapping(color, exposure)
+        6 => agxToneMapping(color, exposure)
+        7 => neutralToneMapping(color, exposure)
+        _ => color.xyz()
+    }
+}
+pub fn toneMapping<C: IntoNode>(mapping: u32, exposure: Node, color: C) -> Node {
+    let c = color.node()
+    if mapping == 0 { return c }
+    vec4(toneMapped(mapping, c.xyz(), if exposure == NONE { toneMappingExposure() } else { exposure }), c.w())
+}
+// The color spaces of the renderer have the same primaries, so only the transfer function changes.
+pub fn convertColorSpace<C: IntoNode>(node: C, sourceColorSpace: str, targetColorSpace: str) -> Node {
+    let c = node.node()
+    if sourceColorSpace == targetColorSpace || sourceColorSpace == "" || targetColorSpace == "" { return c }
+    if sourceColorSpace == "srgb" { c = vec4(sRGBTransferEOTF(c.xyz()), c.w()) }
+    if targetColorSpace == "srgb" { c = vec4(sRGBTransferOETF(c.xyz()), c.w()) }
+    c
+}
+pub fn workingToColorSpace<C: IntoNode>(node: C, targetColorSpace: str) -> Node { convertColorSpace(node, three.ColorManagement.workingColorSpace(), targetColorSpace) }
+pub fn colorSpaceToWorking<C: IntoNode>(node: C, sourceColorSpace: str) -> Node { convertColorSpace(node, sourceColorSpace, three.ColorManagement.workingColorSpace()) }
+
+// Dithering can push a color above its alpha, which is no premultiplied color.
+priv fn spread(c: Node) {
+    let d = dither(c).toVar()
+    let _ = c.assign(vec4(d.xyz().min(d.w()), d.w()))
+}
+// Without a value, a part has what the RenderPipeline has.
+pub fn renderOutput<C: IntoNode>(color: C, toneMapping: Option<u32> = .None, outputColorSpace: Option<str> = .None, dithering: Option<bool> = .None) -> Node {
+    let from = color.node()
+    Fn({ _ =>
+        let c = from.toVec4().toVar()
+        c.assign(unpremultiplyAlpha(vec4(c.xyz(), c.w().clamp())))
+        let mode = outputMode()
+        if toneMapping is .Some(mapping) { if mapping != 0 { c.assign(vec4(toneMapped(mapping, c.xyz(), toneMappingExposure()), c.w())) } }
+        else {
+            for mapping: u32 in 1..8 {
+                if mapping == 5 { continue }
+                If(mode.x().equal(mapping), { => c.assign(vec4(toneMapped(mapping, c.xyz(), toneMappingExposure()), c.w())) })
+            }
+        }
+        if outputColorSpace is .Some(space) { c.assign(workingToColorSpace(c, space)) }
+        else { If(mode.y().greaterThan(0.5f64), { => c.assign(vec4(sRGBTransferOETF(c.xyz()), c.w())) }) }
+        c.assign(premultiplyAlpha(c))
+        if dithering is .Some(on) { if on { spread(c) } } else { If(mode.z().greaterThan(0.5f64), { => spread(c) }) }
+        c
+    }).call()
+}
+
+// ---------- the view z of a depth ----------
+priv fn eitherDepth(reversed: Node, plain: Node) -> Node { select(outputMode().w().greaterThan(0.5f64), reversed, plain) }
+pub fn orthographicDepthToViewZ<D: IntoNode, N: IntoNode, F: IntoNode>(depth: D, near: N, far: F) -> Node {
+    let d = depth.node().toFloat()
+    let n = near.node().toFloat()
+    let f = far.node().toFloat()
+    eitherDepth(f.sub(n).mul(d).sub(f), n.sub(f).mul(d).sub(n))
+}
+pub fn perspectiveDepthToViewZ<D: IntoNode, N: IntoNode, F: IntoNode>(depth: D, near: N, far: F) -> Node {
+    let d = depth.node().toFloat()
+    let n = near.node().toFloat()
+    let f = far.node().toFloat()
+    eitherDepth(n.mul(f).div(n.sub(f).mul(d).sub(n)), n.mul(f).div(f.sub(n).mul(d).sub(f)))
+}
+pub fn depthToViewZ<D: IntoNode, N: IntoNode, F: IntoNode>(depth: D, near: N, far: F, camera: three.Object3D) -> Node {
+    if camera.isOrthographicCamera() { orthographicDepthToViewZ(depth, near, far) } else { perspectiveBufferToViewZ(depth.node(), near.node(), far.node()) }
+}
+priv fn perspectiveBufferToViewZ(depth: Node, near: Node, far: Node) -> Node { when(LOGARITHMIC, logarithmicDepthToViewZ(depth, near, far), perspectiveDepthToViewZ(depth, near, far)) }
+
+// ---------- textures of passes ----------
+// A texture node whose texture can change after the shader exists. The number is its place in the list of the graph.
+pub fn textureSlot(value: three.Texture) -> (Node, u32) {
+    let v = Value { type: MAT3 }
+    for i: u64 in 0..3 { v.data[i * 4] = 1.0 }
+    let at = uv()
+    edit { g =>
+        let place = g.textures.len().to_u32()
+        g.textures.push(value)
+        g.matrices.push(g.uniform(v, MATERIAL))
+        let made = g.push(Row { op: .Texture, a: APP_TEXTURE + place, b: at.id })
+        g.plainTextures.push(made)
+        (made, place)
+    }
+}
+pub fn setTextureSlot(place: u32, value: three.Texture) { edit { g => g.textures[place.to_u64()] = value } }
+// The place of the texture of a texture node, and the texture: textureNode.value of r188.
+pub fn textureSlotOf(node: Node) -> u64 { edit { g => (g.rows[node.id.to_u64()].a - APP_TEXTURE).to_u64() } }
+pub fn textureOf(node: Node) -> three.Texture { edit { g => g.textures[(g.rows[node.id.to_u64()].a - APP_TEXTURE).to_u64()] } }
+// The width and the height of a level in texels.
+pub fn textureSize(textureNode: Node, levelNode: Node = NONE) -> Node {
+    edit { g =>
+        let row = g.rows[textureNode.id.to_u64()]
+        if row.op != Op.Texture { return g.fail("TSL: textureSize(): the node is not a texture") }
+        g.push(Row { op: .Texture, type: vector(2, if g.volumeSource(row.a) { 3 } else { 2 }), a: row.a, b: row.b, c: levelNode.id })
+    }
+}
+pub fn isTextureNode(node: Node) -> bool { edit { g => g.rows[node.id.to_u64()].op == Op.Texture } }
+// The same texture at other coordinates: textureNode.sample(uv) of r188.
+pub fn Node.sample<U: IntoNode>(node: Node, uvNode: U) -> Node {
+    let at = uvNode.node()
+    let made: Option<FnNode> = edit { g => { for s in g.samples { if s.0 == node { return .Some(s.1) } }; .None } }
+    if made is .Some(f) { return f.call(at) }
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op == Op.Param { return g.push(Row { op: .Texture, flags: PARAM_SOURCE, b: at.id, next: node.id }) }
+        if row.op != Op.Texture { return g.fail("TSL: sample(): the node is not a texture") }
+        if g.block != 0 && g.screens != 0 && !g.resampled.contains(row.a) { g.resampled.push(row.a) }
+        g.push(Row { op: .Texture, a: row.a, b: at.id, c: row.c, d: row.d })
+    }
+}
+// textureNode.level(node) and textureNode.bias(node) of r188.
+pub fn Node.level<L: IntoNode>(node: Node, levelNode: L) -> Node {
+    let level = levelNode.node()
+    edit { g => { let row = g.rows[node.id.to_u64()]; g.push(Row { op: .Texture, flags: row.flags & PARAM_SOURCE, next: row.next, a: row.a, b: row.b, c: level.id }) } }
+}
+pub fn Node.bias<B: IntoNode>(node: Node, biasNode: B) -> Node {
+    let bias = biasNode.node()
+    edit { g => { let row = g.rows[node.id.to_u64()]; g.push(Row { op: .Texture, a: row.a, b: row.b, d: bias.id }) } }
+}
+// r188 TextureNode.grad: the gradients along x and y select the mip level.
+pub fn Node.grad<X: IntoNode, Y: IntoNode>(node: Node, gradNodeX: X, gradNodeY: Y) -> Node {
+    let (x, y) = (gradNodeX.node().id, gradNodeY.node().id)
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op != Op.Texture { return g.fail("TSL: grad(): the node is not a texture") }
+        g.push(Row { op: .Texture, flags: GRAD, a: row.a, b: row.b, c: x, d: y })
+    }
+}
+// r188 TextureNode.depth: the layer of an array texture.
+pub fn Node.depth<D: IntoNode>(node: Node, depthNode: D) -> Node {
+    let layer = depthNode.node().id
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op != Op.Texture { return g.fail("TSL: depth(): the node is not a texture") }
+        g.push(Row { op: .Compare, flags: LAYER, a: row.a, b: row.b, c: layer })
+    }
+}
+// r188 TextureNode.offset: a texel offset for the coordinates. d holds it while OFFSET is set.
+pub fn Node.offset<O: IntoNode>(node: Node, offsetNode: O) -> Node {
+    let at = offsetNode.node().id
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op != Op.Texture { return g.fail("TSL: offset(): the node is not a texture") }
+        g.push(Row { op: .Texture, flags: row.flags | OFFSET, type: row.type, a: row.a, b: row.b, c: row.c, d: at })
+    }
+}
+// r188 TextureNode.gather: four texels around the coordinates. c is the channel, or the compare value of a depth
+// texture; d keeps the offset.
+pub fn Node.gather(node: Node, gatherNode: Node = NONE) -> Node {
+    let channel = gatherNode.id
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op != Op.Texture { return g.fail("TSL: gather(): the node is not a texture") }
+        let deep = g.depthSource(row.a) != 0
+        let d = if row.flags & OFFSET != 0 { row.d } else { 0u32 }
+        // The channel of a depth texture is its compare value, when compare() gave one.
+        let c = if deep { if row.flags & COMPARE != 0 { row.c } else { 0u32 } } else { channel }
+        g.push(Row { op: .Texture, flags: row.flags | GATHER, a: row.a, b: row.b, c, d })
+    }
+}
+// ---------- ReflectorNode.js ----------
+pub fn reflector(parameters: three.ReflectorParameters = three.ReflectorParameters {}) -> Node { three.openReflector(parameters) }
+// The properties and the methods of a reflector() node.
+pub fn Node.target(node: Node) -> three.Object3D { three.reflectorOf(node).target() }
+pub fn Node.reflector(node: Node) -> three.ReflectorBaseNode { three.reflectorOf(node) }
+pub fn Node.getDepthNode(node: Node) -> Node { three.reflectorOf(node).depthNode() }
+pub fn Node.dispose(node: Node) { three.reflectorOf(node).dispose() }
+pub fn Node.uvNode(node: Node) -> Node { uvOf(node) }
+pub fn Node.setUvNode<U: IntoNode>(node: Node, uvNode: U) { let at = uvNode.node(); edit { g => { assert g.rows[node.id.to_u64()].op == Op.Texture; g.rows[node.id.to_u64()].b = at.id } } }
+// uv.flipX() is 1-x, and y as it is.
+pub fn Node.flipX(node: Node) -> Node { vec2(float(1f64).sub(node.x()), node.y()) }
+pub fn Node.flipY(node: Node) -> Node { vec2(node.x(), float(1f64).sub(node.y())) }
+// The coordinates of a texture node.
+pub fn uvOf(node: Node) -> Node {
+    let own: Node = edit { g => { for s in g.sampleUVs { if s.0 == node { return s.1 } }; NONE } }
+    if own != NONE { return own }
+    if heldBy(node) is .Some(_) { return uv() }
+    edit { g => Node { id: g.rows[node.id.to_u64()].b } }
+}
+
+pub fn pass(scene: three.Object3D, camera: three.Object3D, options: three.PassOptions = three.PassOptions {}) -> three.PassNode { three.PassNode.new("color", scene, camera, options) }
+// `color` is a node or a three.Color, and `alpha` makes the outlines transparent.
+pub fn toonOutlinePass(scene: three.Object3D, camera: three.Object3D, color: Node = NONE, thickness: Node = NONE, alpha: Node = NONE) -> three.PassNode {
+    let p = three.PassNode.new("color", scene, camera)
+    three.openOutlines(p, if color == NONE { vec3(0f64) } else { color }, if thickness == NONE { float(0.003f64) } else { thickness }, alpha)
+    p
+}
+pub fn depthPass(scene: three.Object3D, camera: three.Object3D, options: three.PassOptions = three.PassOptions {}) -> three.PassNode { three.PassNode.new("depth", scene, camera, options) }
+pub fn rtt<N: IntoNode>(node: N, width: Option<u32> = .None, height: Option<u32> = .None, options: three.RTTOptions = three.RTTOptions {}) -> three.RTTNode {
+    three.RTTNode.new(.Some(node.node()), width, height, options)
+}
+pub fn convertToTexture<N: IntoNode>(node: N, width: Option<u32> = .None, height: Option<u32> = .None, options: three.RTTOptions = three.RTTOptions {}) -> Node {
+    let n = node.node()
+    if isTextureNode(n) || heldBy(n) is .Some(_) { n } else { rtt(n, width, height, options).hidden() }
+}
+impl IntoNode for three.PassNode {
+    fn node(v: three.PassNode) -> Node { v.outputNode() }
+    fn value(v: three.PassNode) -> Value { let _ = v; Value {} }
+}
+impl IntoNode for three.RTTNode {
+    fn node(v: three.RTTNode) -> Node { v.textureNode() }
+    fn value(v: three.RTTNode) -> Value { let _ = v; Value {} }
+}
+
+// r188 PMREMNode: a map that the renderer filters. Without coordinates it reads those of its environment or background.
+pub fn pmremTexture(value: three.Texture, uvNode: Node = NONE, levelNode: Node = NONE) -> Node { three.pmremNode(value, uvNode, levelNode) }
+
+// ---------- the picture behind an object (r188 ViewportTextureNode.js) ----------
+priv struct ViewportShare { color: Option<three.Texture> = .None, depth: Option<three.Texture> = .None, opaque: Node = NONE, behind: Node = NONE, back: Node = NONE }
+priv fn viewportShare() -> std.web.Ref<ViewportShare> {
+    let at = edit { g => g.screens }
+    if at == 0 {
+        at = std.web.Ref.new(ViewportShare {}).id()
+        edit { g => g.screens = at }
+    }
+    std.web.Ref.from_id<ViewportShare>(at)
+}
+priv fn viewportNode(value: three.Texture, uvNode: Node, levelNode: Node, flags: u32) -> Node {
+    let made = textureSlot(value)
+    three.openScreen(made.1, value, flags)
+    let at = if uvNode == NONE { screenUV() } else { uvNode }
+    edit { g => { let row = g.rows[made.0.id.to_u64()]; g.push(Row { op: .Texture, a: row.a, b: at.id, c: levelNode.id }) } }
+}
+priv fn viewportColor(value: Option<three.Texture>) -> three.Texture {
+    if value is .Some(own) { return own }
+    let t = three.FramebufferTexture.new()
+    t.setMinFilter(three.LinearMipmapLinearFilter)
+    t
+}
+pub fn viewportTexture(uvNode: Node = NONE, levelNode: Node = NONE, framebufferTexture: Option<three.Texture> = .None) -> Node { viewportNode(viewportColor(framebufferTexture), uvNode, levelNode, 0) }
+pub fn viewportMipTexture(uvNode: Node = NONE, levelNode: Node = NONE, framebufferTexture: Option<three.Texture> = .None) -> Node {
+    let t = viewportColor(framebufferTexture)
+    t.setGenerateMipmaps(true)
+    viewportNode(t, uvNode, levelNode, 1)
+}
+// The same texture for each caller, so many objects cost one copy. As in r188, `level` changes nothing: use .level() of the node.
+pub fn viewportOpaqueMipTexture(uv: Node = NONE, level: Node = NONE) -> Node {
+    let known = viewportShare().edit { s => s.opaque }
+    if known == NONE {
+        known = viewportMipTexture()
+        viewportShare().edit { s => s.opaque = known }
+    }
+    let _ = level
+    known.sample(if uv == NONE { screenUV() } else { uv })
+}
+// The picture for the back of a transmissive material: r188 PhysicalLightingModel.js.
+pub fn viewportBackSide() -> Node {
+    let known = viewportShare().edit { s => s.back }
+    if known == NONE {
+        known = viewportMipTexture()
+        viewportShare().edit { s => s.back = known }
+    }
+    known
+}
+// One texture for all nodes. Each node makes its own copy, so it also shows the objects of the nodes before it.
+pub fn viewportSharedTexture(uvNode: Node = NONE, levelNode: Node = NONE) -> Node {
+    let t = viewportShare().edit { s => s.color } ?? three.FramebufferTexture.new()
+    viewportShare().edit { s => s.color = .Some(t) }
+    viewportNode(t, uvNode, levelNode, 4)
+}
+pub fn viewportDepthTexture(uvNode: Node = NONE, levelNode: Node = NONE) -> Node {
+    let t = viewportShare().edit { s => s.depth } ?? three.DepthTexture.new(1, 1)
+    viewportShare().edit { s => s.depth = .Some(t) }
+    viewportNode(t, uvNode, levelNode, 2)
+}
+// ---------- the depth of an object and of the picture (r188 ViewportDepthNode.js) ----------
+pub fn depth() -> Node {
+    let z = positionView.z()
+    when(ORTHOGRAPHIC, viewZToOrthographicDepth(z, cameraNear(), cameraFar()), viewZToPerspectiveDepth(z, cameraNear(), cameraFar()))
+}
+// 0 at the near plane and 1 at the far plane: of the object, or of a value of the depth buffer.
+pub fn linearDepth(valueNode: Node = NONE) -> Node {
+    let z = if valueNode == NONE { positionView.z() } else { when(ORTHOGRAPHIC, orthographicDepthToViewZ(valueNode, cameraNear(), cameraFar()), perspectiveBufferToViewZ(valueNode, cameraNear(), cameraFar())) }
+    viewZToOrthographicDepth(z, cameraNear(), cameraFar())
+}
+// One node for all callers, as in r188.
+pub fn viewportLinearDepth() -> Node {
+    let known = viewportShare().edit { s => s.behind }
+    if known == NONE {
+        known = linearDepth(viewportDepthTexture())
+        viewportShare().edit { s => s.behind = known }
+    }
+    known
+}
+// The coordinates, or those of the screen when the picture there is in front of the object.
+pub fn viewportSafeUV(uv: Node = NONE) -> Node {
+    let at = if uv == NONE { screenUV() } else { uv }
+    select(linearDepth(viewportDepthTexture(at)).sub(linearDepth()).lessThan(0f64), screenUV(), at)
+}
+// A texture that a pass fills, so a node that reads it needs the pass. r188 names the arguments pass and texture, as here.
+pub fn passTexture(pass: three.PassNode, texture: three.Texture) -> Node { three.passTextureNode(pass, texture) }

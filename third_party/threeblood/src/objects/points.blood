@@ -1,0 +1,12 @@
+// Port of three r188 Points. See LICENSE-three. PRD-023 part b.
+namespace three
+
+pub fn Points.new(geometry: BufferGeometry = BufferGeometry {}, material: Option<Material> = .None) -> Object3D {
+    let actual = if geometry.ptr == 0 { BufferGeometry.new() } else { geometry }
+    let object = openNode(POINTS)
+    std.web.store<BufferGeometry>(cell(object, GEOMETRY, 64), actual)
+    std.web.store<Material>(cell(object, MATERIAL, 8), material ?? PointsMaterial.new())
+    object.updateMorphTargets()
+    object
+}
+pub fn Object3D.isPoints(object: Object3D) -> bool { hasState(object, POINTS) }

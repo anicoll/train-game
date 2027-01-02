@@ -1,0 +1,294 @@
+// The decoder of EXT_meshopt_compression for GLTFLoader.setMeshoptDecoder: MeshoptDecoder of three.js r188
+// (examples/jsm/libs/meshopt_decoder.module.js). Format: the glTF extension, codec versions 0 and 1.
+namespace three
+
+@derive(Copy, Eq) pub struct MeshoptModule { pub supported: bool = true }
+pub const MeshoptDecoder: MeshoptModule = MeshoptModule { supported: true }
+
+priv fn meshoptError() -> LoadError { LoadError.Failed { message: "Malformed buffer data" } }
+
+// Writes count items of size bytes into target.
+pub fn MeshoptModule.decodeGltfBuffer(d: MeshoptModule, mut target: Vec<u8>, count: u64, size: u64, source: [u8], mode: str, filter: str = "NONE") fails { LoadError } {
+    let _ = d
+    if target.len() < count * size { fail meshoptError() }
+    if mode == "ATTRIBUTES" { moVertices(mut target, count, size, source)? }
+    else if mode == "TRIANGLES" { moTriangles(mut target, count, size, source)? }
+    else if mode == "INDICES" { moSequence(mut target, count, size, source)? }
+    else { fail meshoptError() }
+    if filter == "OCTAHEDRAL" { moOctahedral(mut target, count, size) }
+    else if filter == "QUATERNION" { moQuaternion(mut target, count) }
+    else if filter == "EXPONENTIAL" { moExponential(mut target, count * size / 4) }
+    else if filter == "COLOR" { moColor(mut target, count, size) }
+}
+
+// ---------- vertices ----------
+
+// 16 bytes with 0, 1, 2, 4 or 8 bits each. A value of all ones says that the byte follows the group.
+priv fn moGroup(source: [u8], from: u64, mut out: Vec<u8>, to: u64, bits: u64) -> u64 {
+    if bits == 0 { for i: u64 in 0..16 { out[to + i] = 0u8 }; return from }
+    if bits == 8 { for i: u64 in 0..16 { out[to + i] = source[from + i] }; return from + 16 }
+    let more = from + bits * 2
+    let each = 8 / bits
+    let ones = (1u32 << bits.to_u32()) - 1u32
+    for i: u64 in 0..16 {
+        let byte = source[from + i / each].to_u32()
+        // Version 1 stores single bits from the lowest one.
+        let shift = if bits == 1 { i % 8 } else { 8 - bits - i % each * bits }
+        let value = (byte >> shift.to_u32()) & ones
+        if value == ones { out[to + i] = source[more]; more += 1 } else { out[to + i] = value.to_u8() }
+    }
+    more
+}
+priv fn moPlane(source: [u8], from: u64, mut out: Vec<u8>, to: u64, size: u64, widths: [u64]) -> u64 fails { LoadError } {
+    let at = from + (size / 16 + 3) / 4
+    if at > source.len() { fail meshoptError() }
+    for group: u64 in 0..size / 16 {
+        // The tail of the file keeps this read inside it.
+        if at + 24 > source.len() { fail meshoptError() }
+        let code = (source[from + group / 4] >> ((group % 4) * 2).to_u8()) & 3u8
+        at = moGroup(source, at, mut out, to + group * 16, widths[code.to_u64()])
+    }
+    at
+}
+@overflow(wrap) priv fn moVertices(mut target: Vec<u8>, count: u64, size: u64, source: [u8]) fails { LoadError } {
+    if size == 0 || size > 256 || size % 4 != 0 || source.len() < 1 + size { fail meshoptError() }
+    let version = source[0] & 15u8
+    if source[0] & 240u8 != 160u8 || version > 1 { fail meshoptError() }
+    let v1 = version == 1
+    let tail = size + (if v1 { size / 4 } else { 0u64 })
+    let pad = std.num.max(tail, if v1 { 24u64 } else { 32u64 })
+    if source.len() < 1 + pad { fail meshoptError() }
+    let last: Vec<u8> = Vec.filled(size, 0u8)
+    for i: u64 in 0..size { last[i] = source[source.len() - tail + i] }
+    let block = std.num.min(8192 / size / 16 * 16, 256u64)
+    let planes: Vec<u8> = Vec.filled(256 * 4 + 16, 0u8)
+    let widths0: [u64; 4] = [0, 2, 4, 8]
+    let widths1: [u64; 4] = [0, 1, 2, 4]
+    let widths2: [u64; 4] = [1, 2, 4, 8]
+    let at: u64 = 1
+    let first: u64 = 0
+    while first < count {
+        let n = std.num.min(block, count - first)
+        let whole = (n + 15) / 16 * 16
+        let control = at
+        if v1 { at += size / 4 }
+        if at > source.len() { fail meshoptError() }
+        for k: u64 in 0..size / 4 {
+            for j: u64 in 0..4 {
+                let kind = if v1 { (source[control + k] >> (j * 2).to_u8()) & 3u8 } else { 0u8 }
+                if kind == 3 {
+                    if at + n > source.len() { fail meshoptError() }
+                    for i: u64 in 0..n { planes[j * n + i] = source[at + i] }
+                    at += n
+                } else if kind == 2 {
+                    for i: u64 in 0..n { planes[j * n + i] = 0u8 }
+                } else {
+                    at = moPlane(source, at, mut planes, j * n, whole, if !v1 { widths0[..] } else if kind == 0 { widths1[..] } else { widths2[..] })?
+                }
+            }
+            // How the values follow each other: bytes or shorts as differences, or words as turned bit changes.
+            let channel = if v1 { source[source.len() - tail + size + k].to_u32() } else { 0u32 }
+            if channel & 3u32 == 3 { fail meshoptError() }
+            let wide: u64 = if channel & 3u32 == 0 { 1u64 } else if channel & 3u32 == 1 { 2u64 } else { 4u64 }
+            let turn = (32u32 - (channel >> 4u32)) & 31u32
+            for part: u64 in 0..4 / wide {
+                let place = k * 4 + part * wide
+                let before = 0u32
+                for b: u64 in 0..wide { before |= last[place + b].to_u32() << (b * 8).to_u32() }
+                for i: u64 in 0..n {
+                    let value = 0u32
+                    for b: u64 in 0..wide { value |= planes[(part * wide + b) * n + i].to_u32() << (b * 8).to_u32() }
+                    if wide == 4 { before = (if turn == 0 { value } else { (value << turn) | (value >> (32u32 - turn)) }) ^ before }
+                    else { before = ((0u32 - (value & 1u32)) ^ (value >> 1u32)) + before }
+                    let to = (first + i) * size + place
+                    for b: u64 in 0..wide { target[to + b] = ((before >> (b * 8).to_u32()) & 255u32).to_u8() }
+                }
+                for b: u64 in 0..wide { last[place + b] = ((before >> (b * 8).to_u32()) & 255u32).to_u8() }
+            }
+        }
+        first += n
+    }
+    if source.len() - at != pad { fail meshoptError() }
+}
+
+// ---------- indices ----------
+
+priv struct MoIndices { at: u64 = 0, last: u32 = 0, next: u32 = 0, edges: Vec<u32> = [], edge: u32 = 0, vertices: Vec<u32> = [], vertex: u32 = 0, to: u64 = 0 }
+priv fn moInteger(source: [u8], mut s: MoIndices) -> u32 fails { LoadError } {
+    let out = 0u32
+    for i: u32 in 0..5 {
+        if s.at >= source.len() { fail meshoptError() }
+        let byte = source[s.at].to_u32()
+        s.at += 1
+        out |= (byte & 127u32) << (i * 7u32)
+        if byte < 128 { break }
+    }
+    out
+}
+@overflow(wrap) priv fn moSigned(value: u32) -> u32 { (value >> 1u32) ^ (0u32 - (value & 1u32)) }
+@overflow(wrap) priv fn moIndex(source: [u8], mut s: MoIndices) -> u32 fails { LoadError } {
+    s.last = s.last + moSigned(moInteger(source, mut s)?)
+    s.last
+}
+priv fn moWrite(mut target: Vec<u8>, at: u64, size: u64, value: u32) {
+    for b: u64 in 0..size { target[at * size + b] = ((value >> (b * 8).to_u32()) & 255u32).to_u8() }
+}
+priv fn moEdge(mut s: MoIndices, a: u32, b: u32) {
+    s.edges[(s.edge * 2u32).to_u64()] = a
+    s.edges[(s.edge * 2u32 + 1u32).to_u64()] = b
+    s.edge = (s.edge + 1u32) & 15u32
+}
+priv fn moVertex(mut s: MoIndices, v: u32, fresh: bool) {
+    s.vertices[s.vertex.to_u64()] = v
+    if fresh { s.vertex = (s.vertex + 1u32) & 15u32 }
+}
+@overflow(wrap) priv fn moRecent(s: MoIndices, back: u32) -> u32 { s.vertices[((s.vertex - back) & 15u32).to_u64()] }
+@overflow(wrap) priv fn moFresh(mut s: MoIndices, code: u32) -> u32 {
+    if code != 0 { return moRecent(s, code) }
+    s.next += 1u32
+    s.next - 1u32
+}
+
+@overflow(wrap) priv fn moTriangles(mut target: Vec<u8>, count: u64, size: u64, source: [u8]) fails { LoadError } {
+    if count % 3 != 0 || size != 2 && size != 4 || source.len() < 17 + count / 3 { fail meshoptError() }
+    let version = source[0] & 15u8
+    if source[0] & 240u8 != 224u8 || version > 1 { fail meshoptError() }
+    let near: u32 = if version == 1 { 13u32 } else { 15u32 }
+    let end = source.len() - 16
+    let s = MoIndices { at: 1 + count / 3, edges: Vec.filled(32, 0xffffffffu32), vertices: Vec.filled(16, 0xffffffffu32) }
+    for i: u64 in 0..count / 3 {
+        if s.at > end { fail meshoptError() }
+        let code = source[1 + i].to_u32()
+        let a = 0u32
+        let b = 0u32
+        let c = 0u32
+        if code < 240 {
+            // An edge that was used before, and one more vertex.
+            let edge = ((s.edge - 1u32 - (code >> 4u32)) & 15u32) * 2u32
+            a = s.edges[edge.to_u64()]
+            b = s.edges[(edge + 1u32).to_u64()]
+            let far = code & 15u32
+            if far < near {
+                c = if far == 0 { moFresh(mut s, 0u32) } else { moRecent(s, far + 1u32) }
+                moVertex(mut s, c, far == 0)
+            } else {
+                if far == 15 { c = moIndex(source, mut s)? } else { s.last = s.last + far - (far ^ 3u32); c = s.last }
+                moVertex(mut s, c, true)
+            }
+        } else {
+            let table = code < 254
+            let pair = source[if table { end + (code & 15u32).to_u64() } else { s.at }].to_u32()
+            if !table { s.at += 1 }
+            let codeA = if code == 255 { 15u32 } else { 0u32 }
+            let codeB = pair >> 4u32
+            let codeC = pair & 15u32
+            if !table && pair == 0 { s.next = 0u32 }
+            if codeA == 0 { a = moFresh(mut s, 0u32) }
+            if table || codeB != 15 { b = moFresh(mut s, codeB) }
+            if table || codeC != 15 { c = moFresh(mut s, codeC) }
+            if codeA == 15 { a = moIndex(source, mut s)? }
+            if !table && codeB == 15 { b = moIndex(source, mut s)? }
+            if !table && codeC == 15 { c = moIndex(source, mut s)? }
+            moVertex(mut s, a, true)
+            moVertex(mut s, b, codeB == 0 || !table && codeB == 15)
+            moVertex(mut s, c, codeC == 0 || !table && codeC == 15)
+            moEdge(mut s, b, a)
+        }
+        moEdge(mut s, c, b)
+        moEdge(mut s, a, c)
+        moWrite(mut target, i * 3, size, a)
+        moWrite(mut target, i * 3 + 1, size, b)
+        moWrite(mut target, i * 3 + 2, size, c)
+    }
+    if s.at != end { fail meshoptError() }
+}
+
+@overflow(wrap) priv fn moSequence(mut target: Vec<u8>, count: u64, size: u64, source: [u8]) fails { LoadError } {
+    if size != 2 && size != 4 || source.len() < 5 + count || source[0] & 240u8 != 208u8 || source[0] & 15u8 > 1u8 { fail meshoptError() }
+    let end = source.len() - 4
+    let s = MoIndices { at: 1 }
+    let bases: [u32; 2] = [0u32, 0u32]
+    for i: u64 in 0..count {
+        if s.at >= end { fail meshoptError() }
+        let value = moInteger(source, mut s)?
+        let base = (value & 1u32).to_u64()
+        bases[base] = bases[base] + moSigned(value >> 1u32)
+        moWrite(mut target, i, size, bases[base])
+    }
+    if s.at != end { fail meshoptError() }
+}
+
+// ---------- filters ----------
+
+priv fn moShort(target: Vec<u8>, at: u64) -> i32 { (target[at].to_u32() | target[at + 1].to_u32() << 8u32).to_u16().to_i16().to_i32() }
+priv fn moGet(target: Vec<u8>, at: u64, wide: bool) -> i32 { if wide { moShort(target, at * 2) } else { target[at].to_i8().to_i32() } }
+priv fn moPut(mut target: Vec<u8>, at: u64, wide: bool, value: i32) {
+    let bits = value.to_u32()
+    if !wide { target[at] = (bits & 255u32).to_u8(); return }
+    target[at * 2] = (bits & 255u32).to_u8()
+    target[at * 2 + 1] = ((bits >> 8u32) & 255u32).to_u8()
+}
+// The SIMD decoder of r188 rounds to the nearest even number: this sum leaves no place for a fraction.
+priv fn moRound(value: f32) -> i32 { ((value + 12582912.0f32) - 12582912.0f32).to_i32() }
+
+priv fn moOctahedral(mut target: Vec<u8>, count: u64, size: u64) {
+    let wide = size == 8
+    let most = if wide { 32767.0f32 } else { 127.0f32 }
+    for i: u64 in 0..count {
+        let x = moGet(target, i * 4, wide).to_f32()
+        let y = moGet(target, i * 4 + 1, wide).to_f32()
+        let z = moGet(target, i * 4 + 2, wide).to_f32() - std.f32.abs(x) - std.f32.abs(y)
+        let fold = if z >= 0.0f32 { 0.0f32 } else { z }
+        x += if x >= 0.0f32 { fold } else { -fold }
+        y += if y >= 0.0f32 { fold } else { -fold }
+        let scale = most / std.f32.sqrt(x * x + (y * y + z * z))
+        moPut(mut target, i * 4, wide, moRound(x * scale))
+        moPut(mut target, i * 4 + 1, wide, moRound(y * scale))
+        moPut(mut target, i * 4 + 2, wide, moRound(z * scale))
+    }
+}
+priv fn moQuaternion(mut target: Vec<u8>, count: u64) {
+    for i: u64 in 0..count {
+        let code = moGet(target, i * 4 + 3, true)
+        let one = (code | 3).to_f32()
+        let scale = f32.from_bits(1186268041u32) / one // 32767 / sqrt(2)
+        let x = moGet(target, i * 4, true).to_f32()
+        let y = moGet(target, i * 4 + 1, true).to_f32()
+        let z = moGet(target, i * 4 + 2, true).to_f32()
+        let left = (one * one + one * one) - (x * x + (y * y + z * z))
+        let w = std.f32.sqrt(if left >= 0.0f32 { left } else { 0.0f32 })
+        let largest = (code & 3).to_u64()
+        moPut(mut target, i * 4 + (largest + 1) % 4, true, moRound(scale * x))
+        moPut(mut target, i * 4 + (largest + 2) % 4, true, moRound(scale * y))
+        moPut(mut target, i * 4 + (largest + 3) % 4, true, moRound(scale * z))
+        moPut(mut target, i * 4 + largest, true, moRound(scale * w))
+    }
+}
+@overflow(wrap) priv fn moExponential(mut target: Vec<u8>, count: u64) {
+    for i: u64 in 0..count {
+        let word = 0u32
+        for b: u64 in 0..4 { word |= target[i * 4 + b].to_u32() << (b * 8).to_u32() }
+        let mantissa = (word << 8u32).to_i32() >> 8
+        let power = f32.from_bits(((word.to_i32() >> 24) + 127).to_u32() << 23u32)
+        let bits = (power * mantissa.to_f32()).to_bits()
+        for b: u64 in 0..4 { target[i * 4 + b] = ((bits >> (b * 8).to_u32()) & 255u32).to_u8() }
+    }
+}
+priv fn moColor(mut target: Vec<u8>, count: u64, size: u64) {
+    let wide = size == 8
+    let most = if wide { 65535.0f32 } else { 255.0f32 }
+    let mask = if wide { 65535 } else { 255 }
+    for i: u64 in 0..count {
+        let y = moGet(target, i * 4, wide) & mask
+        let co = moGet(target, i * 4 + 1, wide)
+        let cg = moGet(target, i * 4 + 2, wide)
+        let alpha = moGet(target, i * 4 + 3, wide) & mask
+        let full = alpha
+        for step in [1i32, 2, 4, 8] { full |= full >> step }
+        let scale = most / full.to_f32()
+        moPut(mut target, i * 4, wide, moRound((y + co - cg).to_f32() * scale))
+        moPut(mut target, i * 4 + 1, wide, moRound((y + cg).to_f32() * scale))
+        moPut(mut target, i * 4 + 2, wide, moRound((y - co - cg).to_f32() * scale))
+        moPut(mut target, i * 4 + 3, wide, moRound(((alpha << 1) & full | alpha & 1).to_f32() * scale))
+    }
+}

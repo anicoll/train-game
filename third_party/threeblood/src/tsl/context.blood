@@ -1,0 +1,234 @@
+// Values that the build of a material reads: r188 ContextNode.js and OverrideContextNode.js. A context has a node of its own, and
+// the renderer, a pass or a material holds it as its contextNode.
+namespace tsl
+
+// r188 takes an object with free names. These are the names that its materials read.
+pub struct ContextValue {
+    ao: Node = NONE, shadow: Node = NONE, shadowLight: Option<three.Object3D> = .None, indirectDiffuse: Node = NONE, indirectSpecular: Node = NONE
+    // Pairs of a node and the node that takes its place.
+    overrideNodes: Vec<(Node, Node)> = []
+    // The place of shadowLight in the light list of the render.
+    place: Node = NONE
+    // r188 DirectRenderPipeline getOutput: the node that every material's output goes through. It reads tsl.output as the
+    // color of the material.
+    output: Node = NONE
+    // The depth that the fog factors of the node read, for example scenePass.getViewZNode(). r188 takes a function that gives it.
+    getViewZ: Node = NONE
+    // What the textures of the node read when they have no value of their own: getUV the coordinates of a texture, for example screenUV,
+    // or the direction of pmremTexture(), and getTextureLevel its roughness. r188 takes functions that give them.
+    getUV: Node = NONE
+    getTextureLevel: Node = NONE
+}
+struct ContextData { node: Node, outer: Node = NONE, inner: Node = NONE, value: ContextValue }
+
+priv fn contextOf(node: Node) -> Option<ContextValue> { edit { g => { for c in g.contexts { if c.node == node { return .Some(c.value.clone()) } }; .None } } }
+fn isContextNode(node: Node) -> bool { contextOf(node) is .Some(_) }
+priv fn contextNode(value: ContextValue, outer: Node = NONE, inner: Node = NONE) -> Node {
+    let v = value.clone()
+    if v.shadow != NONE && v.place == NONE { v.place = edit { g => g.uniform(scalar(FLOAT, -1.0), RENDER) } }
+    edit { g => {
+        let node = g.push(Row { op: .Property, type: FLOAT, a: g.name("context") })
+        g.contexts.push(ContextData { node, outer, inner, value: v.clone() })
+        node
+    } }
+}
+// r188 mergeContext: `inner` wins.
+priv fn ContextValue.under(outer: ContextValue, inner: ContextValue) -> ContextValue {
+    let v = outer.clone()
+    if inner.ao != NONE { v.ao = inner.ao }
+    if inner.shadow != NONE { v.shadow = inner.shadow; v.shadowLight = inner.shadowLight; v.place = inner.place }
+    if inner.indirectDiffuse != NONE { v.indirectDiffuse = inner.indirectDiffuse }
+    if inner.indirectSpecular != NONE { v.indirectSpecular = inner.indirectSpecular }
+    for pair in inner.overrideNodes {
+        v.overrideNodes = [p for p in v.overrideNodes if p.0 != pair.0]
+        v.overrideNodes.push(pair)
+    }
+    if inner.output != NONE { v.output = inner.output }
+    v
+}
+// The context of two holders, for example a renderer and a pass. Equal arguments give one node.
+fn mergedContext(outer: Node, inner: Node) -> Node {
+    if outer == NONE || outer == inner { return inner }
+    if inner == NONE { return outer }
+    let known: Option<Node> = edit { g => { for c in g.contexts { if c.outer == outer && c.inner == inner { return .Some(c.node) } }; .None } }
+    if known is .Some(node) { return node }
+    contextNode(contextValue(outer).under(contextValue(inner)), outer, inner)
+}
+fn contextValue(node: Node) -> ContextValue { contextOf(node) ?? ContextValue {} }
+
+// `node` is another context, which gets these values around it. In an ordinary node the overrides take their places, and the other
+// values have no reader.
+pub fn context(node: Node = NONE, value: ContextValue = ContextValue {}) -> Node {
+    if node == NONE { return contextNode(value) }
+    if contextOf(node) is .Some(inner) { return contextNode(value.under(inner)) }
+    let out = node
+    for pair in value.overrideNodes { if pair.1 != NONE { out = edit { g => Node.at(g.replaced(out.index(), pair.0.index(), pair.1.index(), mut Map.new<u32, u32>())) } } }
+    if value.getViewZ != NONE { out = edit { g => {
+        let at = out.index()
+        for from in g.viewZs { at = g.replaced(at, from.index(), value.getViewZ.index(), mut Map.new<u32, u32>()) }
+        Node.at(at)
+    } } }
+    if value.getUV != NONE { out = edit { g => {
+        let at = out.index()
+        for from in g.plainTextures {
+            let row = g.rows[from.index().to_u64()]
+            row.b = value.getUV.index()
+            row.next = 0
+            let there = g.push(row)
+            at = g.replaced(at, from.index(), there.index(), mut Map.new<u32, u32>())
+        }
+        Node.at(at)
+    } } }
+    if value.getUV != NONE || value.getTextureLevel != NONE {
+        let inputs = three.skyInputs()
+        for pair in [(inputs[0], value.getUV), (inputs[1], value.getTextureLevel)] {
+            if pair.1 != NONE { out = edit { g => Node.at(g.replaced(out.index(), pair.0.index(), pair.1.index(), mut Map.new<u32, u32>())) } }
+        }
+    }
+    // A context node keeps the other values, such as the output node of DirectRenderPipeline.
+    if value.output != NONE { return contextNode(contextValue(out).under(value)) }
+    out
+}
+// r188 DirectRenderPipeline: the node that every material's output goes through, around `node`.
+pub fn outputContext(outputNode: Node, node: Node = NONE) -> Node { context(node, ContextValue { output: outputNode }) }
+// scene.fogNode is a value in the context of the scene. No other node equals this place.
+const FOG_PLACE: u64 = 0xffffffffffffffff
+fn fogContext(node: Node) -> Node { context(NONE, ContextValue { overrideNodes: [(standIn(FOG_PLACE), node)] }) }
+pub fn lights(lights: Vec<three.Object3D> = []) -> three.LightsNode { three.LightsNode.new().setLights(lights) }
+pub fn builtinShadowContext(shadowNode: Node, light: three.Object3D, node: Node = NONE) -> Node { context(node, ContextValue { shadow: shadowNode, shadowLight: .Some(light) }) }
+pub fn builtinAOContext(aoNode: Node, node: Node = NONE) -> Node { context(node, ContextValue { ao: aoNode }) }
+pub fn builtinIndirectDiffuseContext(diffuseNode: Node, node: Node = NONE) -> Node { context(node, ContextValue { indirectDiffuse: diffuseNode }) }
+pub fn builtinIndirectSpecularContext(specularNode: Node, node: Node = NONE) -> Node { context(node, ContextValue { indirectSpecular: specularNode }) }
+// r188 takes a function or a node for each override. Here it is the node.
+pub fn overrideNode(targetNode: Node, callback: Node, flowNode: Node = NONE) -> Node { overrideNodes([(targetNode, callback)], flowNode) }
+pub fn overrideNodes(overrides: Vec<(Node, Node)>, flowNode: Node = NONE) -> Node {
+    let pairs: Vec<(Node, Node)> = []
+    for pair in overrides {
+        // modelViewProjection is a varying of the position that the vertex stage writes.
+        let from = if pair.0 == modelViewProjection() { CLIP } else { pair.0 }
+        // A node can read the one that it replaces. Then it reads a copy.
+        let to = edit { g => {
+            let row = g.rows[from.index().to_u64()]
+            let copy = g.push(row)
+            Node.at(g.replaced(pair.1.index(), from.index(), copy.index(), mut Map.new<u32, u32>()))
+        } }
+        pairs.push((from, to))
+    }
+    context(flowNode, ContextValue { overrideNodes: pairs })
+}
+
+// `node` with the derivative of the coordinates added to them in each texture that it reads.
+fn movedTextures(node: Node, slope: Node -> Node from { slope }) -> Node {
+    let out = node
+    for i: u32 in 1..node.index()+1 {
+        let row = edit { g => g.rows[i.to_u64()] }
+        if row.op != Op.Texture || row.b == 0 { continue }
+        let at = Node.at(row.b)
+        row.b = at.add(slope(at)).index()
+        out = edit { g => { let moved = g.push(row); Node.at(g.replaced(out.index(), i, moved.index(), mut Map.new<u32, u32>())) } }
+    }
+    out
+}
+
+// `id` with `to` in the place of `from`. Only the nodes on the way to `from` are new.
+// ponytail: it does not look into the body of a Fn. Copy the blocks too when an app overrides a node in there.
+priv fn Graph.replaced(mut g: Graph, id: u32, from: u32, to: u32, mut known: Map<u32, u32>) -> u32 {
+    if id == 0 { return 0 }
+    if id == from { return to }
+    if known.get_cloned(id) is .Some(done) { return done }
+    let row = g.rows[id.to_u64()]
+    let reads = row.reads()
+    if row.block != 0 || row.op == Op.Flow || row.op == Op.Var { return id }
+    let made = row
+    if reads & 1 != 0 { made.a = g.replaced(row.a, from, to, mut known) }
+    if reads & 2 != 0 { made.b = g.replaced(row.b, from, to, mut known) }
+    if reads & 4 != 0 { made.c = g.replaced(row.c, from, to, mut known) }
+    if reads & 8 != 0 { made.d = g.replaced(row.d, from, to, mut known) }
+    let changed = made.a != row.a || made.b != row.b || made.c != row.c || made.d != row.d
+    if reads & 16 != 0 {
+        let links: Vec<u32> = []
+        for i: u32 in 0..row.c {
+            let old = g.links[(row.b+i).to_u64()]
+            let now = g.replaced(old, from, to, mut known)
+            if now != old { changed = true }
+            links.push(now)
+        }
+        if changed {
+            made.b = g.links.len().to_u32()
+            for link in links { g.links.push(link) }
+        }
+    }
+    let out = if changed { g.push(made).index() } else { id }
+    known.insert(id, out)
+    out
+}
+// Puts the overrides in the graph for one build. `pairs` has each node and its replacement. restoreRows() takes them out.
+fn overrideRows(pairs: Vec<Node>) -> Vec<(Node, Row)> {
+    let before: Vec<(Node, Row)> = []
+    edit { g => for i: u64 in 0..pairs.len()/2 {
+        let at = pairs[i*2].index().to_u64()
+        before.push((pairs[i*2], g.rows[at]))
+        g.rows[at] = g.rows[pairs[i*2+1].index().to_u64()]
+    } }
+    before
+}
+fn restoreRows(before: Vec<(Node, Row)>) { edit { g => for b in before { g.rows[b.0.index().to_u64()] = b.1 } } }
+// The nodes of the shadows are values in one context around all draws, so the shaders get them as the nodes of a look.
+fn setShadowNode(key: Node, node: Node) {
+    let list: Vec<(Node, Node)> = edit { g => [p for p in g.shadowNodes if p.0 != key] }
+    if node != NONE { list.push((key, node)) }
+    let next = if list.len() == 0 { NONE } else { context(NONE, ContextValue { overrideNodes: list.clone() }) }
+    edit { g => g.shadowNodes = list.clone(); g.shadowContext = next }
+}
+fn shadowContext() -> Node { edit { g => g.shadowContext } }
+
+// The comparison of a depth texture: r188 TextureNode.compare. `node` is texture(depthTexture, uv) in a filterNode, or
+// a texture node of a depth texture, whose gather compares four texels when it has one.
+pub fn Node.compare<C: IntoNode>(node: Node, compareNode: C) -> Node {
+    let d = compareNode.node().id
+    edit { g =>
+        let row = g.rows[node.id.to_u64()]
+        if row.op == Op.Texture {
+            let offset = if row.flags & OFFSET != 0 { row.d } else { 0u32 }
+            return g.push(Row { op: .Texture, flags: row.flags | COMPARE, a: row.a, b: row.b, c: d, d: offset })
+        }
+        if row.op != Op.Compare { return g.fail("TSL: compare(): the node is not a texture() of a shadow map") }
+        row.d = d
+        row.next = 0
+        row.block = 0
+        g.push(row)
+    }
+}
+
+// Tells the shaders where the light of each builtinShadowContext() is, and which lights each lights() has.
+fn placeContexts(lights: Vec<three.Object3D>) {
+    three.refreshLists(lights)
+    let list: Vec<(Node, three.Object3D)> = edit { g => { let all: Vec<(Node, three.Object3D)> = []; for c in g.contexts { if c.value.shadowLight is .Some(light) { all.push((c.value.place, light)) } }; all } }
+    for pair in list {
+        let place = -1.0
+        for i: u64 in 0..lights.len() { if lights[i] == pair.1 { place = i.to_f64() } }
+        pair.0.setValue(place)
+    }
+}
+
+// A default coordinate has its own identity, so an explicit texture(map, uv()) stays intact.
+fn defaultCoordinate(channel: u32) -> Node {
+    match channel {
+        0 => scene.kept(3, default0)
+        1 => scene.kept(4, default1)
+        2 => scene.kept(5, default2)
+        _ => scene.kept(6, default3)
+    }
+}
+priv fn default0() -> Node { uv() }
+priv fn default1() -> Node { uv(1) }
+priv fn default2() -> Node { uv(2) }
+priv fn default3() -> Node { uv(3) }
+pub fn replaceDefaultUV(callback: Node, node: Node = NONE) -> Node {
+    let pairs: Vec<(Node, Node)> = []
+    for channel: u32 in 0..4 { pairs.push((defaultCoordinate(channel), callback)) }
+    context(node, ContextValue { overrideNodes: pairs })
+}
+pub fn replaceDefaultUVWith(callback: Node -> Node from { callback }, node: Node = NONE) -> Node {
+    replaceDefaultUV(callback(node), node)
+}

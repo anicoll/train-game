@@ -1,0 +1,371 @@
+// Port of three r188 Interpolant and the concrete interpolants. See LICENSE-three.
+namespace three
+
+priv const KIND_BASE: u64 = 0
+priv const KIND_DISCRETE: u64 = 1
+priv const KIND_LINEAR: u64 = 2
+priv const KIND_CUBIC: u64 = 3
+priv const KIND_QUATERNION: u64 = 4
+priv const KIND_BEZIER: u64 = 5
+
+@derive(Copy)
+pub struct InterpolantSettings {
+    endingStart: u32 = ZeroCurvatureEnding
+    endingEnd: u32 = ZeroCurvatureEnding
+}
+
+pub struct Interpolant {
+    parameterPositions: Vec<f64> = Vec.new()
+    sampleValues: Vec<f64> = Vec.new()
+    valueSize: u64 = 0
+    resultBuffer: std.sync.Shared<std.sync.Mutex<Vec<f64>>>
+    settings: Option<InterpolantSettings> = .None
+    DefaultSettings_: InterpolantSettings = InterpolantSettings {}
+    inTangents: Vec<f64> = Vec.new()
+    outTangents: Vec<f64> = Vec.new()
+    priv _cachedIndex: u64 = 0
+    priv _kind: u64 = KIND_BASE
+    priv _weightPrev: f64 = -0.0
+    priv _offsetPrev: u64 = 0
+    priv _weightNext: f64 = -0.0
+    priv _offsetNext: u64 = 0
+}
+
+// Marker structs that host the concrete r188 constructors. They build an Interpolant with a
+// kind tag because Blood has no class inheritance.
+pub struct DiscreteInterpolant {}
+pub struct LinearInterpolant {}
+pub struct CubicInterpolant {}
+pub struct QuaternionLinearInterpolant {}
+pub struct BezierInterpolant {}
+
+priv fn copySamples(source: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(source.len())
+    for x in source { out.push(x) }
+    out
+}
+
+pub struct ResultBufferView {
+    priv buf: std.sync.Shared<std.sync.Mutex<Vec<f64>>>
+}
+
+pub fn ResultBufferView.len(buf: ResultBufferView) -> u64 {
+    buf.buf.with_mutex(|mut values: Vec<f64>| -> u64 { values.len() })
+}
+
+pub fn ResultBufferView.get(buf: ResultBufferView, index: u64) -> f64 {
+    buf.buf.with_mutex(|mut values: Vec<f64>| -> f64 {
+        if index < values.len() { values[index] } else { std.f64.NAN }
+    })
+}
+
+pub fn ResultBufferView.release(move buf: ResultBufferView) {
+    std.sync.Shared.release_mutex<Vec<f64>>(move buf.buf)
+}
+
+priv fn ownedResultBuffer(len: u64) -> std.sync.Shared<std.sync.Mutex<Vec<f64>>> {
+    let values = Vec.with_capacity<f64>(len)
+    let i: u64 = 0
+    while i < len {
+        values.push(0.0)
+        i += 1
+    }
+    std.sync.Shared.new_mutex<Vec<f64>>(move values)
+}
+
+priv fn buildInterpolant(parameterPositions: [f64], sampleValues: [f64], sampleSize: u64,
+    move resultBuffer: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>>, kind: u64) -> Interpolant {
+    let result: std.sync.Shared<std.sync.Mutex<Vec<f64>>> = match move resultBuffer {
+        .Some(buffer) => buffer,
+        .None => ownedResultBuffer(sampleSize),
+    }
+    Interpolant {
+        parameterPositions: copySamples(parameterPositions)
+        sampleValues: copySamples(sampleValues)
+        valueSize: sampleSize
+        resultBuffer: result
+        _kind: kind
+    }
+}
+
+pub fn Interpolant.new(parameterPositions: [f64], sampleValues: [f64], sampleSize: u64, move resultBuffer: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    buildInterpolant(parameterPositions, sampleValues, sampleSize, move resultBuffer, KIND_BASE)
+}
+
+pub fn DiscreteInterpolant.new(parameterPositions: [f64], sampleValues: [f64], sampleSize: u64, move resultBuffer: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    buildInterpolant(parameterPositions, sampleValues, sampleSize, move resultBuffer, KIND_DISCRETE)
+}
+
+pub fn LinearInterpolant.new(parameterPositions: [f64], sampleValues: [f64], sampleSize: u64, move resultBuffer: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    buildInterpolant(parameterPositions, sampleValues, sampleSize, move resultBuffer, KIND_LINEAR)
+}
+
+pub fn CubicInterpolant.new(parameterPositions: [f64], sampleValues: [f64], sampleSize: u64, move resultBuffer: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    buildInterpolant(parameterPositions, sampleValues, sampleSize, move resultBuffer, KIND_CUBIC)
+}
+
+pub fn QuaternionLinearInterpolant.new(parameterPositions: [f64], sampleValues: [f64], sampleSize: u64, move resultBuffer: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    buildInterpolant(parameterPositions, sampleValues, sampleSize, move resultBuffer, KIND_QUATERNION)
+}
+
+pub fn BezierInterpolant.new(parameterPositions: [f64], sampleValues: [f64], sampleSize: u64, move resultBuffer: Option<std.sync.Shared<std.sync.Mutex<Vec<f64>>>> = .None) -> Interpolant {
+    buildInterpolant(parameterPositions, sampleValues, sampleSize, move resultBuffer, KIND_BEZIER)
+}
+
+pub fn Interpolant.resultView(it: Interpolant) -> ResultBufferView {
+    ResultBufferView { buf: it.resultBuffer.share() }
+}
+
+pub fn Interpolant.rebindResultBuffer(mut it: Interpolant, move resultBuffer: std.sync.Shared<std.sync.Mutex<Vec<f64>>>) {
+    let old = move it.resultBuffer
+    it.resultBuffer = resultBuffer
+    std.sync.Shared.release_mutex<Vec<f64>>(move old)
+}
+
+pub fn Interpolant.release(move it: Interpolant) {
+    let Interpolant { resultBuffer, .. } = move it
+    std.sync.Shared.release_mutex<Vec<f64>>(move resultBuffer)
+}
+
+priv fn writeSample(it: Interpolant, index: u64) {
+    let stride = it.valueSize
+    let offset = index * stride
+    let samples = it.sampleValues.view_of()
+    it.resultBuffer.with_mutex(|mut result: Vec<f64>| -> () {
+        let i: u64 = 0
+        while i < stride {
+            result[i] = samples[offset + i]
+            i += 1
+        }
+    })
+}
+
+pub fn Interpolant.copySampleValue_(mut it: Interpolant, index: u64) -> ResultBufferView {
+    writeSample(it, index)
+    it.resultView()
+}
+
+pub fn Interpolant.getSettings_(it: Interpolant) -> InterpolantSettings {
+    if it.settings is .Some(s) { return s }
+    it.DefaultSettings_
+}
+
+pub fn Interpolant.intervalChanged_(mut it: Interpolant, i1: u64, t0: f64, t1: f64) {
+    if it._kind == KIND_CUBIC { cubicIntervalChanged(mut it, i1, t0, t1) }
+}
+
+pub fn Interpolant.interpolate_(mut it: Interpolant, i1: u64, t0: f64, t: f64, t1: f64) -> ResultBufferView {
+    let kind = it._kind
+    interpolantInterpolate(mut it, kind, i1, t0, t, t1)
+    it.resultView()
+}
+
+pub fn Interpolant.evaluate(mut it: Interpolant, t: f64) -> ResultBufferView {
+    let kind = it._kind
+    interpolantSeek(mut it, t, kind)
+    it.resultView()
+}
+
+priv fn interpolantSeek(mut it: Interpolant, t: f64, kind: u64) {
+    let n = it.parameterPositions.len()
+    if n == 0 { return }
+    let cached = it._cachedIndex
+    if cached >= 1 && cached < n {
+        let a = it.parameterPositions[cached - 1]
+        let b = it.parameterPositions[cached]
+        if !(t < a) && t < b {
+            interpolantInterpolate(mut it, kind, cached, a, t, b)
+            return
+        }
+    }
+    let first = it.parameterPositions[0]
+    if t < first {
+        it._cachedIndex = 0
+        writeSample(it, 0)
+        return
+    }
+    let last = it.parameterPositions[n - 1]
+    if !(t < last) {
+        it._cachedIndex = n
+        writeSample(it, n - 1)
+        return
+    }
+    let lo: u64 = 1
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t < it.parameterPositions[mid] { hi = mid } else { lo = mid + 1 }
+    }
+    let i1 = lo
+    let t0 = it.parameterPositions[i1 - 1]
+    let t1 = it.parameterPositions[i1]
+    if i1 != cached {
+        it._cachedIndex = i1
+        it.intervalChanged_(i1, t0, t1)
+    }
+    interpolantInterpolate(mut it, kind, i1, t0, t, t1)
+}
+
+priv fn ppAt(it: Interpolant, index: u64) -> f64 {
+    if index < it.parameterPositions.len() { it.parameterPositions[index] } else { std.f64.NAN }
+}
+
+priv fn cubicIntervalChanged(mut it: Interpolant, i1: u64, t0: f64, t1: f64) {
+    let n = it.parameterPositions.len()
+    let settings = it.getSettings_()
+    let hasPrev = i1 >= 2
+    let iPrev: u64 = if hasPrev { i1 - 2 } else { 0 }
+    let tPrev: f64 = if hasPrev { it.parameterPositions[iPrev] } else { std.f64.NAN }
+    let hasNext = i1 + 1 < n
+    let iNext: u64 = if hasNext { i1 + 1 } else { 0 }
+    let tNext: f64 = if hasNext { it.parameterPositions[iNext] } else { std.f64.NAN }
+    if !hasPrev {
+        if settings.endingStart == ZeroSlopeEnding {
+            iPrev = i1
+            tPrev = 2.0 * t0 - t1
+        } else if settings.endingStart == WrapAroundEnding {
+            iPrev = if n >= 2 { n - 2 } else { 0 }
+            tPrev = t0 + ppAt(it, iPrev) - ppAt(it, iPrev + 1)
+        } else {
+            iPrev = i1
+            tPrev = t1
+        }
+    }
+    if !hasNext {
+        if settings.endingEnd == ZeroSlopeEnding {
+            iNext = i1
+            tNext = 2.0 * t1 - t0
+        } else if settings.endingEnd == WrapAroundEnding {
+            iNext = 1
+            tNext = t1 + ppAt(it, 1) - ppAt(it, 0)
+        } else {
+            iNext = i1 - 1
+            tNext = t0
+        }
+    }
+    let halfDt = (t1 - t0) * 0.5
+    let stride = it.valueSize
+    it._weightPrev = halfDt / (t0 - tPrev)
+    it._weightNext = halfDt / (tNext - t1)
+    it._offsetPrev = iPrev * stride
+    it._offsetNext = iNext * stride
+}
+
+priv fn interpolantInterpolate(mut it: Interpolant, kind: u64, i1: u64, t0: f64, t: f64, t1: f64) {
+    let stride = it.valueSize
+    if kind == KIND_CUBIC {
+        let o1 = i1 * stride
+        let o0 = o1 - stride
+        let oP = it._offsetPrev
+        let oN = it._offsetNext
+        let wP = it._weightPrev
+        let wN = it._weightNext
+        let p = (t - t0) / (t1 - t0)
+        let pp = p * p
+        let ppp = pp * p
+        let sP = -wP * ppp + 2.0 * wP * pp - wP * p
+        let s0 = (1.0 + wP) * ppp + (-1.5 - 2.0 * wP) * pp + (-0.5 + wP) * p + 1.0
+        let s1 = (-1.0 - wN) * ppp + (1.5 + wN) * pp + 0.5 * p
+        let sN = wN * ppp - wN * pp
+        let samples = it.sampleValues.view_of()
+        it.resultBuffer.with_mutex(|mut result: Vec<f64>| -> () {
+            let i: u64 = 0
+            while i < stride {
+                result[i] = sP * samples[oP + i] + s0 * samples[o0 + i]
+                    + s1 * samples[o1 + i] + sN * samples[oN + i]
+                i += 1
+            }
+        })
+        return
+    }
+    if kind == KIND_LINEAR || kind == KIND_BEZIER {
+        if kind == KIND_BEZIER && it.inTangents.len() != 0 && it.outTangents.len() != 0 {
+            let offset1 = i1 * stride
+            let offset0 = offset1 - stride
+            let tangentStride = stride * 2
+            let i0 = i1 - 1
+            let samples = it.sampleValues.view_of()
+            let inTangents = it.inTangents.view_of()
+            let outTangents = it.outTangents.view_of()
+            it.resultBuffer.with_mutex(|mut result: Vec<f64>| -> () {
+                let i: u64 = 0
+                while i < stride {
+                    let v0 = samples[offset0 + i]
+                    let v1 = samples[offset1 + i]
+                    let outTangentOffset = i0 * tangentStride + i * 2
+                    let c0x = outTangents[outTangentOffset]
+                    let c0y = outTangents[outTangentOffset + 1]
+                    let inTangentOffset = i1 * tangentStride + i * 2
+                    let c1x = inTangents[inTangentOffset]
+                    let c1y = inTangents[inTangentOffset + 1]
+                    let s = solveBezierParameter(t, t0, c0x, c1x, t1)
+                    result[i] = cubicBezier(s, v0, c0y, c1y, v1)
+                    i += 1
+                }
+            })
+            return
+        }
+        let offset1 = i1 * stride
+        let offset0 = offset1 - stride
+        let weight1 = (t - t0) / (t1 - t0)
+        let weight0 = 1.0 - weight1
+        let samples = it.sampleValues.view_of()
+        it.resultBuffer.with_mutex(|mut result: Vec<f64>| -> () {
+            let i: u64 = 0
+            while i < stride {
+                result[i] = samples[offset0 + i] * weight0 + samples[offset1 + i] * weight1
+                i += 1
+            }
+        })
+        return
+    }
+    if kind == KIND_QUATERNION {
+        let alpha = (t - t0) / (t1 - t0)
+        let offset1 = i1 * stride
+        let samples = it.sampleValues.view_of()
+        it.resultBuffer.with_mutex(|mut result: Vec<f64>| -> () {
+            let offset = offset1
+            let end = offset1 + stride
+            while offset != end {
+                let _ = Quaternion.slerpFlat(mut result.view_of_mut(), 0, samples, offset - stride, samples, offset, alpha)
+                offset += 4
+            }
+        })
+        return
+    }
+    // Discrete and the abstract base copy the previous sample.
+    writeSample(it, i1 - 1)
+}
+
+priv fn cubicBezier(s: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
+    let k = 1.0 - s
+    k * k * k * p0 + 3.0 * k * k * s * p1 + 3.0 * k * s * s * p2 + s * s * s * p3
+}
+
+priv fn cubicBezierSlope(s: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
+    let k = 1.0 - s
+    3.0 * k * k * (p1 - p0) + 6.0 * k * s * (p2 - p1) + 3.0 * s * s * (p3 - p2)
+}
+
+priv fn solveBezierParameter(x: f64, x0: f64, x1: f64, x2: f64, x3: f64) -> f64 {
+    let s: f64 = (x - x0) / (x3 - x0)
+    let i: u64 = 0
+    while i < 8 {
+        let error = cubicBezier(s, x0, x1, x2, x3) - x
+        if std.f64.abs(error) < 1e-10 { return s }
+        let slope = cubicBezierSlope(s, x0, x1, x2, x3)
+        if std.f64.abs(slope) < 1e-10 { break }
+        let next = s - error / slope
+        s = mathMax(0.0, mathMin(1.0, next))
+        i += 1
+    }
+    // r188 returns here. Near a flat end the 8 steps do not reach the root, so halve the interval instead.
+    if s != s || std.f64.abs(cubicBezier(s, x0, x1, x2, x3) - x) < 1e-10 { return s }
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for _: u64 in 0..52 {
+        s = 0.5 * (low + high)
+        if cubicBezier(s, x0, x1, x2, x3) < x { low = s } else { high = s }
+    }
+    s
+}

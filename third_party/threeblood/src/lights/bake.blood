@@ -1,0 +1,1111 @@
+// Ports of three r188 LightProbeGrid.bake/texture and LightProbeGridVoxelBaker. See ../core/LICENSE-three.
+namespace three
+
+// The atlas of a grid has seven sub-volumes stacked along Z, each with one padding slice at both ends.
+priv const ATLAS_PADDING: u32 = 1
+// The probes record has one more cell after its eleven: the RenderTarget of the grid atlas, or 0 before it is made.
+priv const GRID_TARGET: u64 = 88
+
+priv fn gridTarget(grid: Object3D) -> RenderTarget {
+    let at = probesAt(grid)
+    let known = std.web.load<RenderTarget>(at+GRID_TARGET)
+    if RenderTarget.isRenderTarget(known) { return known }
+    let res = grid.resolution().get()
+    let nx = std.f64.max(res.x, 1.0).to_u32()
+    let ny = std.f64.max(res.y, 1.0).to_u32()
+    let nz = std.f64.max(res.z, 1.0).to_u32()
+    let depth = 7u32*(nz+2u32*ATLAS_PADDING)
+    let target = RenderTarget3D.new(nx, ny, depth, RenderTargetOptions {
+        type: .Some(HalfFloatType), format: .Some(RGBAFormat), minFilter: LinearFilter, magFilter: .Some(LinearFilter)
+        generateMipmaps: false, depthBuffer: false
+    })
+    std.web.store<RenderTarget>(at+GRID_TARGET, target)
+    cacheRef().edit { c => c.grids.push(GridLight { at, grid }) }
+    target
+}
+// r188 LightProbeGrid#_ensureTextures: the RGBA half float atlas. The first use makes it, so a grid without a bake has no texture memory.
+pub fn Object3D.texture(grid: Object3D) -> Option<Texture> { .Some(gridTarget(grid).texture()) }
+pub fn Object3D.setTexture(grid: Object3D, value: Option<Texture>) {
+    match value {
+        .Some(texture) => { gridTarget(grid).setTexture(texture) }
+        .None => { releaseGridTarget(probesAt(grid)) }
+    }
+}
+// Called when a grid ends: its atlas stops holding GPU memory. The texture handle stays usable, as in r188.
+priv fn releaseGridTarget(at: u64) {
+    let target = std.web.load<RenderTarget>(at+GRID_TARGET)
+    if RenderTarget.isRenderTarget(target) { target.dispose() }
+    let bounce: Option<Object3D> = .None
+    cacheRef().edit { c =>
+        for g in c.grids { if g.at == at { bounce = g.bounce } }
+        c.grids = [g for g in c.grids if g.at != at]
+    }
+    if bounce is .Some(other) { other.dispose() }
+    put64(at+GRID_TARGET, 0)
+}
+
+// ---------- LightProbeGridVoxelBaker ----------
+pub struct LightProbeGridVoxelBakerOptions {
+    voxelSize: Option<f64> = .None
+    rays: Option<f64> = .None
+    bounces: Option<f64> = .None
+    layersPerFrame: Option<f64> = .None
+    seeds: Option<Vec<Vec<f64>>> = .None
+}
+@derive(Copy, Eq) pub struct VoxelBakerStats { pub voxels: f64, pub probes: f64, pub validProbes: f64, pub triangles: f64 }
+// The RGBA8 voxel buffer of a baker, as a live view: edits go into the baker's voxels.
+@derive(Copy, Eq) pub struct VoxelBytes { priv baker: u64 }
+
+priv const VB_IDLE: u32 = 0
+priv const VB_BAKING: u32 = 1
+priv const VB_DONE: u32 = 2
+
+@derive(Copy, Eq) pub struct LightProbeGridVoxelBaker { priv id: u64 }
+priv struct VoxelBakerData {
+    grid: Object3D
+    voxelSize: f64
+    rays: f64
+    bounces: f64
+    layersPerFrame: f64
+    seeds: Option<Vec<Vec<f64>>> = .None
+    vx: u32
+    vy: u32
+    vz: u32
+    px: u32
+    py: u32
+    pz: u32
+    shAtlasW: u32
+    shAtlasH: u32
+    spacingX: f64
+    spacingY: f64
+    spacingZ: f64
+    pMin: Vector3 = Vector3 {}
+    pMax: Vector3 = Vector3 {}
+    vMin: Vector3 = Vector3 {}
+    voxels: Vec<u8>
+    voxelTexture: Texture
+    emptyEmissive: Texture
+    validRGBA: Vec<u8>
+    validTexture: Texture
+    passes: Option<VoxelPasses> = .None
+    hasEmission: bool = false
+    emissiveTexture: Option<Texture> = .None
+    state: u32 = VB_IDLE
+    pass: u32 = 0
+    layer: u32 = 0
+    stats: VoxelBakerStats = VoxelBakerStats { voxels: 0.0, probes: 0.0, validProbes: 0.0, triangles: 0.0 }
+    disposed: bool = false
+}
+priv fn voxelData(b: LightProbeGridVoxelBaker) -> std.web.Ref<VoxelBakerData> { std.web.Ref.from_id(b.id) }
+priv fn voxelsData(b: VoxelBytes) -> std.web.Ref<VoxelBakerData> { std.web.Ref.from_id(b.baker) }
+
+priv fn makeVoxelTexture(data: [u8], width: u32, height: u32, depth: u32, kind: u32) -> Texture {
+    let tex = Data3DTexture.new(.Some(data), width, height, depth)
+    tex.setFormat(RGBAFormat)
+    tex.setType(kind)
+    tex.setMinFilter(NearestFilter)
+    tex.setMagFilter(NearestFilter)
+    tex.setWrapS(ClampToEdgeWrapping)
+    tex.setWrapT(ClampToEdgeWrapping)
+    tex.setWrapR(ClampToEdgeWrapping)
+    tex.setUnpackAlignment(1)
+    tex
+}
+
+pub fn LightProbeGridVoxelBaker.new(grid: Object3D, options: LightProbeGridVoxelBakerOptions = LightProbeGridVoxelBakerOptions {}) -> LightProbeGridVoxelBaker {
+    grid.updateBoundingBox()
+    let _ = gridTarget(grid)
+    let width = grid.width()
+    let height = grid.height()
+    let depth = grid.depth()
+    let res = grid.resolution().get()
+    let px = res.x.to_u32()
+    let py = res.y.to_u32()
+    let pz = res.z.to_u32()
+    let maxSpan = std.f64.max(std.f64.max(width, height), depth)
+    let voxelSize = options.voxelSize ?? maxSpan/128.0
+    let rays = options.rays ?? 128.0
+    let bounces = options.bounces ?? 2.0
+    let layersPerFrame = options.layersPerFrame ?? 8.0
+    let vx = std.f64.ceil(width/voxelSize).to_u32()+2u32
+    let vy = std.f64.ceil(height/voxelSize).to_u32()+2u32
+    let vz = std.f64.ceil(depth/voxelSize).to_u32()+2u32
+    let voxelCount = vx.to_u64()*vy.to_u64()*vz.to_u64()
+    let totalProbes = px.to_u64()*py.to_u64()*pz.to_u64()
+    let shAtlasW = 7u32*px
+    let shAtlasH = py*pz
+    let spacingX = width/px.to_f64()
+    let spacingY = height/py.to_f64()
+    let spacingZ = depth/pz.to_f64()
+    let voxels = Vec.filled<u8>(voxelCount*4u64, 0u8)
+    let voxelTexture = makeVoxelTexture(voxels.view_of(), vx, vy, vz, UnsignedByteType)
+    let emptyBytes = Vec.filled<u8>(8u64, 0u8)
+    let emptyEmissive = makeVoxelTexture(emptyBytes.view_of(), 1u32, 1u32, 1u32, HalfFloatType)
+    emptyEmissive.setNeedsUpdate(true)
+    let validRGBA = Vec.filled<u8>(totalProbes*4u64, 0u8)
+    let validTexture = DataTexture.new(.Some(validRGBA.view_of()), px, shAtlasH, RGBAFormat, UnsignedByteType)
+    validTexture.setMinFilter(NearestFilter)
+    validTexture.setMagFilter(NearestFilter)
+    validTexture.setWrapS(ClampToEdgeWrapping)
+    validTexture.setWrapT(ClampToEdgeWrapping)
+    validTexture.setGenerateMipmaps(false)
+    validTexture.setUnpackAlignment(1)
+    let data = VoxelBakerData {
+        grid, voxelSize, rays, bounces, layersPerFrame, seeds: options.seeds.clone(), vx, vy, vz, px, py, pz, shAtlasW, shAtlasH
+        spacingX, spacingY, spacingZ, voxels, voxelTexture, emptyEmissive, validRGBA, validTexture
+        stats: VoxelBakerStats { voxels: voxelCount.to_f64(), probes: totalProbes.to_f64(), validProbes: 0.0, triangles: 0.0 }
+    }
+    let b = LightProbeGridVoxelBaker { id: std.web.Ref.new(data).id() }
+    b.updateBounds()
+    b
+}
+
+pub fn LightProbeGridVoxelBaker.grid(b: LightProbeGridVoxelBaker) -> Object3D { voxelData(b).edit { d => d.grid } }
+pub fn LightProbeGridVoxelBaker.voxelSize(b: LightProbeGridVoxelBaker) -> f64 { voxelData(b).edit { d => d.voxelSize } }
+pub fn LightProbeGridVoxelBaker.rays(b: LightProbeGridVoxelBaker) -> f64 { voxelData(b).edit { d => d.rays } }
+pub fn LightProbeGridVoxelBaker.bounces(b: LightProbeGridVoxelBaker) -> f64 { voxelData(b).edit { d => d.bounces } }
+pub fn LightProbeGridVoxelBaker.setBounces(b: LightProbeGridVoxelBaker, bounces: f64) { voxelData(b).edit { d => d.bounces = bounces } }
+pub fn LightProbeGridVoxelBaker.layersPerFrame(b: LightProbeGridVoxelBaker) -> f64 { voxelData(b).edit { d => d.layersPerFrame } }
+pub fn LightProbeGridVoxelBaker.setLayersPerFrame(b: LightProbeGridVoxelBaker, layersPerFrame: f64) {
+    voxelData(b).edit { d => d.layersPerFrame = layersPerFrame }
+}
+pub fn LightProbeGridVoxelBaker.seeds(b: LightProbeGridVoxelBaker) -> Option<Vec<Vec<f64>>> { voxelData(b).edit { d => d.seeds.clone() } }
+pub fn LightProbeGridVoxelBaker.setSeeds(b: LightProbeGridVoxelBaker, seeds: Option<Vec<Vec<f64>>>) {
+    voxelData(b).edit { d => d.seeds = seeds.clone() }
+}
+pub fn LightProbeGridVoxelBaker.voxels(b: LightProbeGridVoxelBaker) -> VoxelBytes { VoxelBytes { baker: b.id } }
+pub fn LightProbeGridVoxelBaker.voxelTexture(b: LightProbeGridVoxelBaker) -> Texture { voxelData(b).edit { d => d.voxelTexture } }
+pub fn LightProbeGridVoxelBaker.state(b: LightProbeGridVoxelBaker) -> str {
+    let state = voxelData(b).edit { d => d.state }
+    if state == VB_IDLE { "idle" } else if state == VB_BAKING { "baking" } else { "done" }
+}
+pub fn LightProbeGridVoxelBaker.stats(b: LightProbeGridVoxelBaker) -> VoxelBakerStats { voxelData(b).edit { d => d.stats } }
+pub fn LightProbeGridVoxelBaker.progress(b: LightProbeGridVoxelBaker) -> f64 {
+    voxelData(b).edit { d =>
+        if d.state == VB_IDLE { return 0.0 }
+        if d.state == VB_DONE { return 1.0 }
+        let layers = d.py.to_f64()
+        let passes = std.f64.max(0.0, std.f64.round(d.bounces))+1.0
+        std.f64.min(1.0, (d.pass.to_f64()*layers+d.layer.to_f64())/(passes*layers))
+    }
+}
+
+pub fn VoxelBytes.length(b: VoxelBytes) -> u64 { voxelsData(b).edit { d => d.voxels.len() } }
+pub fn VoxelBytes.at(b: VoxelBytes, index: u64) -> u8 {
+    voxelsData(b).edit { d => if index < d.voxels.len() { d.voxels[index] } else { 0u8 } }
+}
+pub fn VoxelBytes.setAt(b: VoxelBytes, index: u64, value: f64) {
+    let v = (value.to_u64() & 255u64).to_u8()
+    voxelsData(b).edit { d => if index < d.voxels.len() { d.voxels[index] = v } }
+    // The texture uploads the bytes that the image holds. Keep the image in step with an edit of the array.
+    let tex = voxelsData(b).edit { d => d.voxelTexture }
+    let img = tex.image()
+    if index < img.byteLength() {
+        let bytes = imageBytes(img)
+        bytes.edit { list => if index < list.len() { list[index] = v } }
+    }
+}
+pub fn VoxelBytes.fill(b: VoxelBytes, value: f64) {
+    let v = (value.to_u64() & 255u64).to_u8()
+    voxelsData(b).edit { d => for i: u64 in 0..d.voxels.len() { d.voxels[i] = v } }
+    let tex = voxelsData(b).edit { d => d.voxelTexture }
+    let img = tex.image()
+    let bytes = imageBytes(img)
+    bytes.edit { list => for i: u64 in 0..list.len() { list[i] = v } }
+}
+
+pub fn LightProbeGridVoxelBaker.updateBounds(b: LightProbeGridVoxelBaker) {
+    let grid = b.grid()
+    grid.updateBoundingBox()
+    let box = present(grid.boundingBox())
+    voxelData(b).edit { d =>
+        d.pMin = box.min
+        d.pMax = box.max
+        d.vMin = Vector3 { x: box.min.x-d.voxelSize, y: box.min.y-d.voxelSize, z: box.min.z-d.voxelSize }
+    }
+}
+
+pub fn LightProbeGridVoxelBaker.dispose(b: LightProbeGridVoxelBaker) {
+    let gone = voxelData(b).edit { d => {
+        if d.disposed { return true }
+        d.disposed = true
+        false
+    } }
+    if gone { return }
+    let passes = voxelData(b).edit { d => d.passes }
+    if passes is .Some(p) {
+        for q in [p.trace, p.project, p.dilate[0], p.dilate[1], p.pack] { dropQuad(q) }
+        for t in [p.sky, p.rays, p.sh[0], p.sh[1]] { t.dispose() }
+        p.camera.dispose()
+    }
+    let voxelTexture = voxelData(b).edit { d => d.voxelTexture }
+    let emptyEmissive = voxelData(b).edit { d => d.emptyEmissive }
+    let validTexture = voxelData(b).edit { d => d.validTexture }
+    let emissive = voxelData(b).edit { d => d.emissiveTexture }
+    voxelTexture.dispose()
+    emptyEmissive.dispose()
+    validTexture.dispose()
+    if emissive is .Some(tex) { tex.dispose() }
+}
+
+pub struct LightProbeGridBakeOptions {
+    cubemapSize: u32 = 8
+    near: f64 = 0.1
+    far: f64 = 100.0
+    bounces: u32 = 0
+    start: u32 = 0
+    count: Option<u32> = .None
+    pass: u32 = 0
+}
+
+priv fn probeArea(x: tsl.Node, y: tsl.Node) -> tsl.Node {
+    x.mul(y).div(x.mul(x).add(y.mul(y)).add(1f64).sqrt()).atan()
+}
+priv fn probeBasis(d: tsl.Node, index: tsl.Node) -> tsl.Node {
+    let x = d.x()
+    let y = d.y()
+    let z = d.z()
+    tsl.array([tsl.float(0.282095f64), y.mul(0.488603f64), z.mul(0.488603f64), x.mul(0.488603f64),
+        x.mul(y).mul(1.092548f64), y.mul(z).mul(1.092548f64), z.mul(z).mul(3f64).sub(1f64).mul(0.315392f64),
+        x.mul(z).mul(1.092548f64), x.mul(x).sub(y.mul(y)).mul(0.546274f64)]).element(index)
+}
+priv fn probeQuad(node: tsl.Node) -> Object3D {
+    let material = NodeMaterial.new()
+    material.setFragmentNode(.Some(node))
+    material.setDepthTest(false)
+    material.setDepthWrite(false)
+    material.setBlending(NoBlending)
+    QuadMesh.new(.Some(material))
+}
+priv fn probeForward(face: u32) -> Vector3 {
+    let sign = if face%2 == 0 { 1.0 } else { -1.0 }
+    if face < 2 { Vector3 { x: sign } } else if face < 4 { Vector3 { y: sign } } else { Vector3 { z: sign } }
+}
+priv fn probeUp(face: u32) -> Vector3 {
+    if face == 2 { Vector3 { z: -1.0 } } else if face == 3 { Vector3 { z: 1.0 } } else { Vector3 { y: 1.0 } }
+}
+// As in r188: a batch of probes shares one target for its faces, one row of six for each probe. Each pixel of the
+// projection adds up one block of one face, so the GPU works on the blocks at the same time.
+priv const PROBE_BATCH: u32 = 8
+priv fn faceBlocks(size: u32) -> u32 { if size%4 == 0 { 4 } else { 1 } }
+priv fn projectFaces(texture: Texture, size: u32, first: tsl.Node) -> Object3D {
+    let faces = tsl.texture(texture)
+    let step = 2.0/size.to_f64()
+    let blocks = faceBlocks(size)
+    let rows = size/blocks
+    probeQuad(tsl.Fn({ _ =>
+        let column = tsl.int(tsl.screenCoordinate().x()).toVar()
+        let index = column.div(tsl.int(6*blocks)).toVar()
+        let face = column.div(tsl.int(blocks)).mod(tsl.int(6u32)).toVar()
+        let top = column.mod(tsl.int(blocks)).mul(tsl.int(rows)).toVar()
+        let slot = tsl.int(tsl.screenCoordinate().y()).sub(tsl.int(first)).toVar()
+        let forwards: Vec<tsl.Node> = []
+        let ups: Vec<tsl.Node> = []
+        for i: u32 in 0..6 { forwards.push(tsl.vec3(probeForward(i))); ups.push(tsl.vec3(probeUp(i))) }
+        let f = tsl.array(forwards).element(face).toVar()
+        let u = tsl.array(ups).element(face).toVar()
+        let right = tsl.cross(f, u).toVar()
+        let sum = tsl.vec3(0f64).toVar()
+        tsl.Loop(range(tsl.int(0u32), tsl.int(size))) { i =>
+            tsl.Loop(range(tsl.int(0u32), tsl.int(rows))) { row =>
+                let j = top.add(row)
+                let x = tsl.float(i).mul(step).sub(1f64).toVar()
+                let y = tsl.float(j).mul(step).oneMinus().toVar()
+                let x1 = x.add(step)
+                let y1 = y.sub(step)
+                let solid = probeArea(x, y).sub(probeArea(x, y1)).sub(probeArea(x1, y)).add(probeArea(x1, y1)).abs()
+                let dir = f.add(right.mul(x.add(step*0.5))).add(u.mul(y.sub(step*0.5))).normalize().toVar()
+                let rgb = faces.load(tsl.ivec2(face.mul(tsl.int(size)).add(i), slot.mul(tsl.int(size)).add(j))).xyz()
+                sum.addAssign(rgb.mul(probeBasis(dir, index).mul(solid)))
+            }
+        }
+        tsl.vec4(sum, tsl.float(1f64))
+    }).call())
+}
+priv fn packSH(map: tsl.Node, row: tsl.Node, band: tsl.Node, columns: u32) -> tsl.Node {
+    let c: Vec<tsl.Node> = []
+    for i: u32 in 0..9 {
+        let sum = map.load(tsl.ivec2(tsl.int(i*columns), row)).xyz()
+        for k: u32 in 1..columns { sum = sum.add(map.load(tsl.ivec2(tsl.int(i*columns+k), row)).xyz()) }
+        c.push(sum.toVar())
+    }
+    packedCoefficients(c, tsl.int(band))
+}
+priv fn packedCoefficients(c: Vec<tsl.Node>, band: tsl.Node) -> tsl.Node {
+    tsl.array([tsl.vec4(c[0], c[1].x()), tsl.vec4(c[1].yz(), c[2].xy()), tsl.vec4(c[2].z(), c[3]),
+        tsl.vec4(c[4], c[5].x()), tsl.vec4(c[5].yz(), c[6].xy()), tsl.vec4(c[6].z(), c[7]), tsl.vec4(c[8], tsl.float(0f64))]).element(band)
+}
+pub fn LightProbeGrid.bake(grid: Object3D, mut renderer: WebGPURenderer, scene: Object3D, options: LightProbeGridBakeOptions = LightProbeGridBakeOptions {}) {
+    grid.bake(mut renderer, scene, options)
+}
+pub fn Object3D.bake(grid: Object3D, mut renderer: WebGPURenderer, scene: Object3D, options: LightProbeGridBakeOptions = LightProbeGridBakeOptions {}) {
+    let res = grid.resolution().get()
+    let nx = res.x.to_u32()
+    let nz = res.z.to_u32()
+    let total = nx*nz*res.y.to_u32()
+    let start = options.start
+    assert start <= total
+    let count = options.count ?? (total-start)
+    assert count <= total-start && (options.bounces == 0 || count == total)
+    if count == 0 { return }
+    grid.updateBoundingBox()
+    let atlas = gridTarget(grid)
+    let before = renderer.getRenderTarget()
+    let face = renderer.getActiveCubeFace()
+    let level = renderer.getActiveMipmapLevel()
+    let clear = renderer.autoClear
+    let plain: Option<Color> = if scene.isScene() && scene.background() is .Some(color) { .Some(color.get()) } else { .None }
+    let visible = grid.visible()
+    grid.setVisible(false)
+    let auto = scene.matrixWorldAutoUpdate()
+    if auto { scene.updateMatrixWorld(true); scene.setMatrixWorldAutoUpdate(false) }
+    let shadows: Vec<(LightShadow, bool)> = []
+    scene.traverse { o =>
+        if o.isLight() && o.castShadow() {
+            if heldShadow(lightAt(o)) is .Some(shadow) {
+                shadows.push((shadow, shadow.autoUpdate()))
+                shadow.setAutoUpdate(false)
+                shadow.setNeedsUpdate(true)
+            }
+        }
+    }
+    let n = options.cubemapSize
+    let columns = 6*faceBlocks(n)
+    let faces = RenderTarget.new(n*6, n*PROBE_BATCH, RenderTargetOptions { type: .Some(HalfFloatType), minFilter: NearestFilter, magFilter: .Some(NearestFilter) })
+    let batch = RenderTarget.new(9*columns, total, RenderTargetOptions { type: .Some(FloatType), minFilter: NearestFilter, magFilter: .Some(NearestFilter), depthBuffer: false })
+    let camera = PerspectiveCamera.new(90.0, 1.0, options.near, options.far)
+    let first = tsl.uniform(0f64)
+    let project = projectFaces(faces.texture(), n, first)
+    let band = tsl.uniform(0f64)
+    let slice = tsl.uniform(0f64)
+    let map = tsl.texture(batch.texture())
+    let pack = probeQuad(tsl.Fn({ _ =>
+        let coord = tsl.ivec2(tsl.screenCoordinate())
+        let row = coord.y().mul(tsl.int(nx*nz)).add(tsl.int(slice).mul(tsl.int(nx))).add(coord.x())
+        packSH(map, row, band, columns)
+    }).call())
+    let viewport = atlas.viewport().get()
+    for pass: u32 in options.pass..options.pass+options.bounces+1 {
+        let bounce = bounceLight(grid, mut renderer, pass, start)
+        if bounce is .Some(other) { let _ = scene.add(other) }
+        for k: u32 in start..start+count {
+            let slot = (k-start)%PROBE_BATCH
+            let p = Vector3 {}
+            let _ = grid.getProbePosition((k%nx).to_f64(), (k/nx/nz).to_f64(), (k/nx%nz).to_f64(), mut p)
+            camera.position().put(p)
+            // ponytail: one pass for each face. r188 draws the whole batch in one pass of an ArrayCamera, when that exists here.
+            for f: u32 in 0..6 {
+                camera.up().put(probeUp(f))
+                let target = probeForward(f)
+                camera.lookAt(target.add(p))
+                faces.setViewport(Vector4.new((f*n).to_f64(), (slot*n).to_f64(), n.to_f64(), n.to_f64()))
+                renderer.autoClear = f == 0 && slot == 0
+                // A background color clears all of the target in each render, so the other faces would go.
+                if f == 1 && slot == 0 && plain is .Some(_) { scene.setBackground(.None) }
+                renderer.setRenderTarget(.Some(faces))
+                renderer.render(scene, camera)
+            }
+            if slot+1 != PROBE_BATCH && k+1 != start+count { continue }
+            if plain is .Some(color) { scene.setBackground(.Some(.Color { color })) }
+            renderer.autoClear = false
+            first.setValue((k-slot).to_f64())
+            batch.setViewport(Vector4.new(0.0, (k-slot).to_f64(), (9*columns).to_f64(), (slot+1).to_f64()))
+            renderer.setRenderTarget(.Some(batch))
+            project.render(mut renderer)
+        }
+        if bounce is .Some(other) { let _ = other.removeFromParent() }
+        for z: u32 in 0..nz {
+            slice.setValue(z.to_f64())
+            let i = sliceOffset(start, z, nx, nz)
+            let end = sliceOffset(start+count, z, nx, nz)
+            while i < end {
+                let w = std.num.min(nx-i%nx, end-i)
+                let h = if w == nx { (end-i)/nx } else { 1u32 }
+                atlas.setViewport(Vector4.new((i%nx).to_f64(), (i/nx).to_f64(), w.to_f64(), h.to_f64()))
+                packSlice(mut renderer, atlas, pack, band, z, nz)
+                i += w*h
+            }
+        }
+    }
+    atlas.setViewport(viewport)
+    renderer.setRenderTarget(before, face, level)
+    renderer.autoClear = clear
+    grid.setVisible(visible)
+    scene.setMatrixWorldAutoUpdate(auto)
+    for pair in shadows { pair.0.setAutoUpdate(pair.1) }
+    camera.dispose()
+    dropQuad(project)
+    dropQuad(pack)
+    batch.dispose()
+    faces.dispose()
+}
+
+// The renderer already keys a material by its context. Each visible combination of
+// grids supplies one irradiance expression. Moving a grid only changes uniforms.
+priv const GRID_PLACE: u64 = 0xfffffffffffffffe
+@derive(Copy) struct GridLight {
+    at: u64, grid: Object3D, bounce: Option<Object3D> = .None, pass: u32 = 0
+    low: tsl.Node = tsl.NONE, high: tsl.Node = tsl.NONE, scale: tsl.Node = tsl.NONE
+    previous: tsl.Node = tsl.NONE, value: tsl.Node = tsl.NONE, context: tsl.Node = tsl.NONE
+}
+priv fn inGridScene(grid: Object3D, scene: Object3D, camera: Object3D) -> bool {
+    if grid.layers().mask() & camera.layers().mask() == 0 { return false }
+    let o = grid
+    while o.visible() {
+        if o == scene { return true }
+        if o.parent() is .Some(p) { o = p } else { return false }
+    }
+    false
+}
+fn GpuCache.gridContext(mut c: GpuCache, scene: Object3D, camera: Object3D) -> tsl.Node {
+    let previous = tsl.NONE
+    let context = tsl.NONE
+    for i: u64 in 0..c.grids.len() {
+        let g = c.grids[i]
+        if !inGridScene(g.grid, scene, camera) { continue }
+        let box = gridBox(g.grid)
+        if g.low == tsl.NONE {
+            g.low = tsl.uniform(box.min)
+            g.high = tsl.uniform(box.max)
+            g.scale = tsl.uniform(Vector2 {})
+        }
+        g.low.setValue(box.min)
+        g.high.setValue(box.max)
+        g.scale.setValue(Vector2.new(g.grid.intensity(), g.grid.priority()))
+        if g.value == tsl.NONE || g.previous != previous {
+            let atlas = tsl.texture3D(gridTarget(g.grid).texture())
+            let res = tsl.vec3(g.grid.resolution().get())
+            let prior = previous
+            g.previous = prior
+            g.value = tsl.Fn({ _ =>
+                let size = g.high.sub(g.low).toVar()
+                let spacing = size.div(res).toVar()
+                let bias = tsl.normalWorld.mul(spacing).mul(0.5f64).toVar()
+                let pos = tsl.positionWorld.add(bias.mul(tsl.step(1.5f64, res))).toVar()
+                let margin = spacing.mul(0.01f64)
+                let inside = pos.greaterThanEqual(g.low.sub(margin)).all().and(pos.lessThanEqual(g.high.add(margin)).all())
+                let halfTexel = tsl.vec3(0.5f64).div(res)
+                let uvw = tsl.positionWorld.add(bias).sub(g.low).div(size).clamp(halfTexel, halfTexel.oneMinus()).toVar()
+                let light = gridIrradiance(atlas, res, uvw, tsl.normalWorld).mul(g.scale.x())
+                let other = if prior == tsl.NONE { tsl.vec4(tsl.vec3(0f64), tsl.float(-1e30f64)) } else { prior.toVar() }
+                tsl.select(inside.and(g.scale.y().greaterThanEqual(other.w())), tsl.vec4(light, g.scale.y()), other)
+            }).call()
+            g.context = tsl.context(tsl.NONE, tsl.ContextValue { overrideNodes: [(tsl.standIn(GRID_PLACE), g.value.xyz())] })
+            c.grids[i] = g
+        }
+        previous = g.value
+        context = g.context
+    }
+    context
+}
+
+// Keep one snapshot through all ranges of a bounce, even as the destination changes.
+priv fn bounceLight(grid: Object3D, mut renderer: WebGPURenderer, pass: u32, start: u32) -> Option<Object3D> {
+    let at = probesAt(grid)
+    let index = cacheRef().edit { c => {
+        for i: u64 in 0..c.grids.len() { if c.grids[i].at == at { return i } }
+        c.grids.len()
+    } }
+    let g = cacheRef().edit { c => c.grids[index] }
+    if start == 0 { cacheRef().edit { c => c.grids[index].pass = pass } }
+    if pass == 0 { return .None }
+    assert start == 0 || g.pass == pass
+    let res = grid.resolution().get()
+    if g.bounce is .None {
+        g.bounce = .Some(LightProbeGrid.new(grid.width(), grid.height(), grid.depth(), .Some(res.x), .Some(res.y), .Some(res.z)))
+        cacheRef().edit { c => c.grids[index].bounce = g.bounce }
+    }
+    let other = present(g.bounce)
+    other.position().put(grid.position().get())
+    other.updateBoundingBox()
+    other.setIntensity(grid.intensity())
+    other.setPriority(grid.priority())
+    if start == 0 {
+        let target = gridTarget(other)
+        renderer.initRenderTarget(target)
+        let box = Box3.new(Vector3 {}, Vector3.new(res.x, res.y, 7.0*(res.z+2.0)))
+        renderer.copyTextureToTexture(gridTarget(grid).texture(), target.texture(), .Some(.Deep { box }))
+    }
+    g.bounce
+}
+
+priv fn sliceOffset(i: u32, z: u32, nx: u32, nz: u32) -> u32 {
+    let offset = i%(nx*nz)
+    i/(nx*nz)*nx+std.num.min(nx, std.num.max(offset, z*nx)-z*nx)
+}
+priv fn packSlice(mut renderer: WebGPURenderer, atlas: RenderTarget, pack: Object3D, band: tsl.Node, z: u32, nz: u32) {
+    for t: u32 in 0..7 {
+        band.setValue(t.to_f64())
+        let layer = t*(nz+2)+z+1
+        renderer.setRenderTarget(.Some(atlas), layer)
+        pack.render(mut renderer)
+        if z == 0 { renderer.setRenderTarget(.Some(atlas), layer-1); pack.render(mut renderer) }
+        if z+1 == nz { renderer.setRenderTarget(.Some(atlas), layer+1); pack.render(mut renderer) }
+    }
+}
+
+pub struct VoxelBox { x: f64, y: f64, z: f64, w: f64, h: f64, d: f64, color: Color, emissive: Option<Color> = .None }
+pub struct VoxelizeSceneOptions { minOpacity: f64 = 0.2, exclude: Vec<Object3D> = [] }
+
+priv fn voxelChannel(value: f64) -> u8 { std.f64.round(mathClamp(value, 0.0, 1.0)*255.0).to_u32().to_u8() }
+priv fn voxelRGB(color: Color) -> [u8; 4] {
+    [voxelChannel(std.f64.sqrt(std.f64.max(0.0, color.r))), voxelChannel(std.f64.sqrt(std.f64.max(0.0, color.g))), voxelChannel(std.f64.sqrt(std.f64.max(0.0, color.b))), 255u8]
+}
+priv fn voxelIndex(x: f64, lo: f64, size: f64, n: u32) -> u64 {
+    mathClamp(std.f64.floor((x-lo)/size), 0.0, (n-1).to_f64()).to_u64()
+}
+priv fn VoxelBakerData.indexOf(d: VoxelBakerData, x: f64, y: f64, z: f64) -> u64 {
+    let ix = voxelIndex(x, d.vMin.x, d.voxelSize, d.vx)
+    let iy = voxelIndex(y, d.vMin.y, d.voxelSize, d.vy)
+    let iz = voxelIndex(z, d.vMin.z, d.voxelSize, d.vz)
+    ix+d.vx.to_u64()*(iy+d.vy.to_u64()*iz)
+}
+priv fn visitAir(voxels: [u8], mut mask: Vec<u8>, mut queue: Vec<u64>, index: u64) {
+    if mask[index] == 0 && voxels[index*4+3] == 0 {
+        mask[index] = 1
+        queue.push(index)
+    }
+}
+priv fn VoxelBakerData.air(d: VoxelBakerData) -> Vec<u8> {
+    let seeds = d.seeds ?? []
+    if seeds.len() == 0 { return [] }
+    let mask = Vec.filled<u8>(d.voxels.len()/4, 0u8)
+    let queue: Vec<u64> = []
+    let w = d.vx.to_u64()
+    let h = d.vy.to_u64()
+    for seed in seeds {
+        let i = d.indexOf(seed[0], seed[1], seed[2])
+        visitAir(d.voxels.view_of(), mut mask, mut queue, i)
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let i = queue[head]
+        head += 1
+        let v = d.voxels.view_of()
+        if i%w > 0 { visitAir(v, mut mask, mut queue, i-1) }
+        if i%w+1 < w { visitAir(v, mut mask, mut queue, i+1) }
+        if i/w%h > 0 { visitAir(v, mut mask, mut queue, i-w) }
+        if i/w%h+1 < h { visitAir(v, mut mask, mut queue, i+w) }
+        if i >= w*h { visitAir(v, mut mask, mut queue, i-w*h) }
+        if i+w*h < mask.len() { visitAir(v, mut mask, mut queue, i+w*h) }
+    }
+    mask
+}
+pub fn LightProbeGridVoxelBaker.updateProbeValidity(b: LightProbeGridVoxelBaker) {
+    voxelData(b).edit { d =>
+        let mask = d.air()
+        let valid = 0f64
+        for k: u32 in 0..d.px*d.py*d.pz {
+            let i = d.indexOf(d.pMin.x+((k%d.px).to_f64()+0.5)*d.spacingX,
+                d.pMin.y+((k/d.px/d.pz).to_f64()+0.5)*d.spacingY, d.pMin.z+((k/d.px%d.pz).to_f64()+0.5)*d.spacingZ)
+            let open = if mask.len() > 0 { mask[i] != 0 } else { d.voxels[i*4+3] == 0 }
+            if open { valid += 1.0 }
+            let at = k.to_u64()*4
+            for c: u64 in 0..4 { d.validRGBA[at+c] = if open || c == 3 { 255u8 } else { 0u8 } }
+        }
+        d.stats.validProbes = valid
+        imageBytes(d.validTexture.image()).edit { bytes => bytes = d.validRGBA.clone() }
+        d.validTexture.setNeedsUpdate(true)
+    }
+}
+priv fn voxelRange(x: f64, w: f64, lo: f64, size: f64, n: u32) -> [u64; 2] {
+    [mathClamp(std.f64.floor((x-w*0.5-lo)/size), 0.0, n.to_f64()).to_u64(),
+     mathClamp(std.f64.floor((x+w*0.5-lo)/size)+1.0, 0.0, n.to_f64()).to_u64()]
+}
+priv fn VoxelBakerData.upload(mut d: VoxelBakerData, emitted: Vec<u8>, triangles: f64) {
+    imageBytes(d.voxelTexture.image()).edit { bytes => bytes = d.voxels.clone() }
+    d.voxelTexture.setNeedsUpdate(true)
+    d.stats.triangles = triangles
+    d.hasEmission = emitted.len() > 0
+    if !d.hasEmission { return }
+    if d.emissiveTexture is .None { d.emissiveTexture = .Some(makeVoxelTexture(emitted.view_of(), d.vx, d.vy, d.vz, HalfFloatType)) }
+    let t = present(d.emissiveTexture)
+    imageBytes(t.image()).edit { bytes => bytes = emitted.clone() }
+    t.setNeedsUpdate(true)
+}
+priv fn emitVoxel(mut emitted: Vec<u8>, at: u64, color: Color) {
+    let c = [color.r, color.g, color.b]
+    for j: u64 in 0..3 {
+        let v = DataUtils.toHalfFloat(std.f64.max(0.0, c[j])).to_u32()
+        emitted[(at+j)*2] = (v&255).to_u8()
+        emitted[(at+j)*2+1] = (v>>8).to_u8()
+    }
+}
+pub fn LightProbeGridVoxelBaker.voxelizeBoxes(b: LightProbeGridVoxelBaker, boxes: Vec<VoxelBox>) {
+    b.updateBounds()
+    voxelData(b).edit { d =>
+        for i: u64 in 0..d.voxels.len() { d.voxels[i] = 0 }
+        let emitted: Vec<u8> = []
+        for box in boxes {
+            let rgb = voxelRGB(box.color)
+            let light = box.emissive ?? Color.new(0.0)
+            if emitted.len() == 0 && (light.r > 0.0 || light.g > 0.0 || light.b > 0.0) { emitted = Vec.filled<u8>(d.voxels.len()*2, 0u8) }
+            let x = voxelRange(box.x, box.w, d.vMin.x, d.voxelSize, d.vx)
+            let y = voxelRange(box.y, box.h, d.vMin.y, d.voxelSize, d.vy)
+            let z = voxelRange(box.z, box.d, d.vMin.z, d.voxelSize, d.vz)
+            for iz: u64 in z[0]..z[1] {
+                for iy: u64 in y[0]..y[1] {
+                    for ix: u64 in x[0]..x[1] {
+                        let at = (ix+d.vx.to_u64()*(iy+d.vy.to_u64()*iz))*4
+                        for j: u64 in 0..4 { d.voxels[at+j] = rgb[j] }
+                        if emitted.len() > 0 { emitVoxel(mut emitted, at, light) }
+                    }
+                }
+            }
+        }
+        d.upload(emitted, 0.0)
+    }
+    b.updateProbeValidity()
+}
+
+priv struct VoxelSums {
+    rgb: Vec<u32>, emission: Vec<f32> = [], triangles: f64 = 0.0
+    lo: Vector3, hi: Vector3, size: f64, vx: u64, vy: u64
+}
+priv fn VoxelSums.triangle(mut s: VoxelSums, a: Vector3, b: Vector3, c: Vector3, color: Color, light: Color) {
+    let ab2 = a.distanceToSquared(b)
+    let bc2 = b.distanceToSquared(c)
+    let ca2 = c.distanceToSquared(a)
+    let p = a
+    let q = b
+    let r = c
+    if bc2 >= ab2 && bc2 >= ca2 { p = b; q = c; r = a }
+    else if ca2 >= ab2 && ca2 >= bc2 { p = c; q = a; r = b }
+    let ab = Vector3 {}
+    let ac = Vector3 {}
+    let cross = Vector3 {}
+    let _ = ab.subVectors(q, p)
+    let _ = ac.subVectors(r, p)
+    let _ = cross.crossVectors(ab, ac)
+    let base = if ab.lengthSq() == 0.0 { 1e-9 } else { ab.length() }
+    let step = s.size/3.0
+    let inv = 1.0/s.size
+    let rows = std.f64.max(1.0, std.f64.ceil(cross.length()/base/step)).to_u64()
+    let rgb = [voxelChannel(color.r), voxelChannel(color.g), voxelChannel(color.b)]
+    let emit = [std.f64.max(0.0, light.r), std.f64.max(0.0, light.g), std.f64.max(0.0, light.b)]
+    let bright = emit[0]+emit[1]+emit[2] > 0.0
+    if bright && s.emission.len() == 0 { s.emission = Vec.filled<f32>(s.rgb.len(), 0f32) }
+    s.triangles += 1.0
+    for row: u64 in 0..rows+1 {
+        let v = row.to_f64()/rows.to_f64()
+        let cols = std.f64.max(1.0, std.f64.ceil(base*(1.0-v)/step)).to_u64()
+        for col: u64 in 0..cols+1 {
+            let u = col.to_f64()/cols.to_f64()
+            let x = std.f64.floor((p.x+ac.x*v+ab.x*(1.0-v)*u-s.lo.x)*inv)
+            let y = std.f64.floor((p.y+ac.y*v+ab.y*(1.0-v)*u-s.lo.y)*inv)
+            let z = std.f64.floor((p.z+ac.z*v+ab.z*(1.0-v)*u-s.lo.z)*inv)
+            if x < 0.0 || y < 0.0 || z < 0.0 || x >= s.vx.to_f64() || y >= s.vy.to_f64() || z >= (s.rgb.len()/4/s.vx/s.vy).to_f64() { continue }
+            let at = (x.to_u64()+s.vx*(y.to_u64()+s.vy*z.to_u64()))*4
+            for k: u64 in 0..3 {
+                s.rgb[at+k] += rgb[k].to_u32()
+                if bright { s.emission[at+k] = (s.emission[at+k].to_f64()+emit[k]).to_f32() }
+            }
+            s.rgb[at+3] += 1
+        }
+    }
+}
+priv fn voxelSample(map: Option<Texture>, g: BufferGeometry, ids: [f64; 3], mut color: Color) -> f64 {
+    if map is .None { return 1.0 }
+    let t = present(map)
+    let img = t.image()
+    let width = img.width().to_u64()
+    let height = img.height().to_u64()
+    if width*height == 0 || img.byteLength() != width*height*4 { return 1.0 }
+    let names = ["uv", "uv1", "uv2", "uv3"]
+    if t.channel() >= 4 { return 1.0 }
+    let attr = g.getAttribute(names[t.channel().to_u64()])
+    if attr is .None { return 1.0 }
+    let a = present(attr)
+    let uv = Vector2 {}
+    for i in ids { uv.x += a.getX(i); uv.y += a.getY(i) }
+    let _ = uv.multiplyScalar(1.0/3.0)
+    if t.matrixAutoUpdate() { t.updateMatrix() }
+    let _ = t.transformUv(mut uv)
+    let at = 4u64*(voxelIndex(uv.x*width.to_f64(), 0.0, 1.0, img.width())+width*voxelIndex(uv.y*height.to_f64(), 0.0, 1.0, img.height()))
+    let rgba = imageBytes(img).edit { bytes => [bytes[at], bytes[at+1], bytes[at+2], bytes[at+3]] }
+    let texel = Color.new(rgba[0].to_f64()/255.0, rgba[1].to_f64()/255.0, rgba[2].to_f64()/255.0)
+    if t.colorSpace() == SRGBColorSpace { let _ = texel.convertSRGBToLinear() }
+    let _ = color.multiply(texel)
+    rgba[3].to_f64()/255.0
+}
+priv fn outsideVoxel(a: f64, b: f64, c: f64, lo: f64, hi: f64) -> bool {
+    (a < lo && b < lo && c < lo) || (a > hi && b > hi && c > hi)
+}
+priv fn VoxelSums.mesh(mut s: VoxelSums, mesh: Object3D, world: Matrix4, minOpacity: f64) {
+    let m = mesh.material()
+    let groups = mesh.geometry().groups()
+    if !m.isMaterialList() { s.group(mesh, m, world, minOpacity, 0.0, std.f64.INFINITY); return }
+    if groups.len() == 0 { groups = [GeometryGroup { start: 0.0, count: std.f64.INFINITY, materialIndex: 0.0 }] }
+    for part in groups {
+        let k = part.materialIndex.to_u64()
+        if k < m.length() { s.group(mesh, m.at(k), world, minOpacity, part.start, part.count) }
+    }
+}
+priv fn VoxelSums.group(mut s: VoxelSums, mesh: Object3D, m: Material, world: Matrix4, minOpacity: f64, start: f64, length: f64) {
+    let g = mesh.geometry()
+    if !m.visible() { return }
+    let opacity = if m.transparent() { m.opacity() } else { 1.0 }
+    if opacity < minOpacity { return }
+    let pos = g.getAttribute("position")
+    if pos is .None { return }
+    let attr = present(pos)
+    let index = g.index()
+    let count = if index is .Some(indices) { indices.count() } else { attr.count() }
+    let scale = if m.metalnessMap() is .Some(_) { 1.0 } else { 1.0-m.metalness()*0.7 }
+    let end = std.f64.min(count, start+length)
+    if end < start { return }
+    for i: u64 in 0..(end-start).to_u64()/3 {
+        let ids = [0f64, 0.0, 0.0]
+        let v = [Vector3 {}, Vector3 {}, Vector3 {}]
+        for j: u64 in 0..3 {
+            let k = start+(i*3+j).to_f64()
+            let n = if index is .Some(indices) { indices.getX(k) } else { k }
+            ids[j] = n
+            v[j] = Vector3.new(attr.getX(n), attr.getY(n), attr.getZ(n))
+            let _ = v[j].applyMatrix4(world)
+        }
+        if outsideVoxel(v[0].x,v[1].x,v[2].x,s.lo.x,s.hi.x) || outsideVoxel(v[0].y,v[1].y,v[2].y,s.lo.y,s.hi.y) || outsideVoxel(v[0].z,v[1].z,v[2].z,s.lo.z,s.hi.z) { continue }
+        let color = m.color().get()
+        let alpha = voxelSample(m.map(), g, ids, mut color)
+        if (m.transparent() || m.alphaTest() > 0.0) && opacity*alpha < std.f64.max(m.alphaTest(), minOpacity) { continue }
+        let light = m.emissive().get()
+        if m.isMeshBasicMaterial() { light = color; color = Color.new(0.0) }
+        else {
+            let _ = light.multiplyScalar(m.emissiveIntensity())
+            let _ = voxelSample(m.emissiveMap(), g, ids, mut light)
+            let _ = color.multiplyScalar(scale)
+        }
+        s.triangle(v[0], v[1], v[2], color, light)
+    }
+}
+pub fn LightProbeGridVoxelBaker.voxelizeScene(b: LightProbeGridVoxelBaker, root: Object3D, options: VoxelizeSceneOptions = VoxelizeSceneOptions {}) {
+    b.updateBounds()
+    root.updateMatrixWorld(true)
+    voxelData(b).edit { d =>
+        let hi = Vector3.new(d.vMin.x+d.vx.to_f64()*d.voxelSize, d.vMin.y+d.vy.to_f64()*d.voxelSize, d.vMin.z+d.vz.to_f64()*d.voxelSize)
+        let sums = VoxelSums { rgb: Vec.filled<u32>(d.voxels.len(), 0u32), lo: d.vMin, hi, size: d.voxelSize, vx: d.vx.to_u64(), vy: d.vy.to_u64() }
+        root.traverseVisible { mesh =>
+            if !mesh.isMesh() || mesh.isSkyMesh() { return }
+            for o in options.exclude { if mesh == o { return } }
+            let world = mesh.matrixWorld().get()
+            if mesh.isInstancedMesh() {
+                let matrix = Matrix4.new()
+                for i: u32 in 0..mesh.count() {
+                    let _ = mesh.getMatrixAt(i, mut matrix)
+                    let _ = matrix.premultiply(world)
+                    sums.mesh(mesh, matrix, options.minOpacity)
+                }
+            } else { sums.mesh(mesh, world, options.minOpacity) }
+        }
+        let emitted: Vec<u8> = []
+        if sums.emission.len() > 0 { emitted = Vec.filled<u8>(d.voxels.len()*2, 0u8) }
+        for i: u64 in 0..d.voxels.len()/4 {
+            let a = i*4
+            let n = sums.rgb[a+3].to_f64()
+            if n == 0.0 { for j: u64 in 0..4 { d.voxels[a+j] = 0 }; continue }
+            for j: u64 in 0..3 { d.voxels[a+j] = voxelChannel(std.f64.sqrt(sums.rgb[a+j].to_f64()/(n*255.0))) }
+            d.voxels[a+3] = 255
+            if emitted.len() > 0 { emitVoxel(mut emitted, a, Color.new(sums.emission[a].to_f64()/n, sums.emission[a+1].to_f64()/n, sums.emission[a+2].to_f64()/n)) }
+        }
+        d.upload(emitted, sums.triangles)
+    }
+    b.updateProbeValidity()
+}
+
+// Ray tracing, projection, 26-neighbour dilation and final 3D atlas upload.
+@derive(Copy) priv struct VoxelPasses {
+    trace: Object3D, project: Object3D, dilate: [Object3D; 2], pack: Object3D
+    rays: RenderTarget, sh: [RenderTarget; 2], sky: RenderTarget, camera: Object3D
+    layer: tsl.Node, seed: tsl.Node, slice: tsl.Node, band: tsl.Node
+    sun: tsl.Node, direction: tsl.Node, shadows: tsl.Node, skyPower: tsl.Node
+    lo: tsl.Node, hi: tsl.Node, minVoxel: tsl.Node, emission: u32
+}
+@derive(Copy) priv struct VoxelTrace {
+    vox: tsl.Node, light: tsl.Node, grid: tsl.Node, sky: tsl.Node, dims: tsl.Node, res: tsl.Node, spacing: tsl.Node
+    lo: tsl.Node, hi: tsl.Node, minVoxel: tsl.Node, sun: tsl.Node, direction: tsl.Node, shadows: tsl.Node, skyPower: tsl.Node
+    seed: tsl.Node, size: f64, steps: u32
+}
+priv fn rayDirection(probe: tsl.Node, ray: tsl.Node, seed: tsl.Node, rays: u32) -> tsl.Node {
+    let h1 = tsl.hash(tsl.uint(probe).mul(tsl.uint(7u32)).add(tsl.uint(seed).mul(tsl.uint(7919u32))))
+    let h2 = tsl.hash(tsl.uint(probe).mul(tsl.uint(13u32)).add(tsl.uint(seed).mul(tsl.uint(104729u32))).add(tsl.uint(3u32)))
+    let z = ray.mul(2f64).add(1f64).div(rays.to_f64()).oneMinus().toVar()
+    let radius = z.mul(z).oneMinus().max(0f64).sqrt().toVar()
+    let phi = ray.mul(0.6180339887f64).add(h1).fract().mul(std.f64.PI*2.0).toVar()
+    let y = radius.mul(phi.sin()).toVar()
+    let rot = h2.mul(std.f64.PI*2.0).toVar()
+    tsl.vec3(radius.mul(phi.cos()), y.mul(rot.cos()).sub(z.mul(rot.sin())), y.mul(rot.sin()).add(z.mul(rot.cos()))).toVar()
+}
+priv fn VoxelTrace.sample(v: VoxelTrace, cell: tsl.Node) -> tsl.Node { v.vox.sample(cell.add(0.5f64).div(v.dims)).level(0f64) }
+priv fn safeRay(x: tsl.Node) -> tsl.Node { tsl.select(x.abs().lessThan(1e-6f64), tsl.float(1e-6f64), x) }
+@derive(Copy) priv struct VoxelHit { cell: tsl.Node, albedo: tsl.Node, distance: tsl.Node, normal: tsl.Node }
+priv fn VoxelTrace.march(v: VoxelTrace, origin: tsl.Node, dir: tsl.Node, shadow: bool) -> VoxelHit {
+    let p = origin.sub(v.minVoxel).div(v.size).toVar()
+    let cell = p.floor().toVar()
+    let sd = tsl.vec3(safeRay(dir.x()), safeRay(dir.y()), safeRay(dir.z())).toVar()
+    let sign = sd.sign().toVar()
+    let delta = tsl.float(1f64).div(sd).abs().toVar()
+    let t = cell.add(sign.max(0f64)).sub(p).div(sd).toVar()
+    let hit = tsl.vec4(0f64).toVar()
+    let distance = tsl.float(0f64).toVar()
+    let normal = tsl.vec3(0f64, tsl.float(1f64), tsl.float(0f64)).toVar()
+    tsl.Loop(range(tsl.int(0u32), tsl.int(v.steps))) { _ =>
+        tsl.If(cell.lessThan(tsl.vec3(0f64)).any().or(cell.greaterThanEqual(v.dims).any())) { => let _ = tsl.Break() }
+        let voxel = v.sample(cell).toVar()
+        tsl.If(voxel.w().greaterThan(0.5f64)) { => hit.assign(voxel); let _ = tsl.Break() }
+        let x = t.x().lessThan(t.y()).and(t.x().lessThan(t.z()))
+        let y = x.not().and(t.y().lessThan(t.z()))
+        let mask = tsl.vec3(tsl.select(x, tsl.float(1f64), tsl.float(0f64)), tsl.select(y, tsl.float(1f64), tsl.float(0f64)), tsl.select(x.or(y), tsl.float(0f64), tsl.float(1f64))).toVar()
+        if !shadow {
+            distance.assign(tsl.dot(t, mask).mul(v.size))
+            normal.assign(sign.mul(mask).negate())
+        }
+        cell.addAssign(sign.mul(mask))
+        t.addAssign(delta.mul(mask))
+    }
+    VoxelHit { cell, albedo: hit, distance, normal }
+}
+priv fn VoxelTrace.radiance(v: VoxelTrace, origin: tsl.Node, dir: tsl.Node) -> tsl.Node {
+    let hit = v.march(origin, dir, false)
+    let result = tsl.vec3(0f64).toVar()
+    tsl.If(hit.albedo.w().greaterThan(0.5f64)) { =>
+        let grad: Vec<tsl.Node> = []
+        for i: u32 in 0..3 {
+            let axis = tsl.vec3(probeForward(i*2))
+            grad.push(v.sample(hit.cell.sub(axis)).w().sub(v.sample(hit.cell.add(axis)).w()))
+        }
+        let g = tsl.vec3(grad[0], grad[1], grad[2]).toVar()
+        let normal = tsl.select(g.length().greaterThan(0.5f64).and(tsl.dot(g, hit.normal).greaterThan(0f64)), g.normalize(), hit.normal).toVar()
+        let pos = origin.add(dir.mul(hit.distance)).toVar()
+        let ndl = tsl.dot(normal, v.direction).max(0f64).toVar()
+        let direct = v.sun.mul(ndl).toVar()
+        tsl.If(v.shadows.greaterThan(0.5f64).and(ndl.greaterThan(0f64))) { =>
+            let blocker = v.march(pos.add(normal.mul(v.size*0.75)), v.direction, true)
+            tsl.If(blocker.albedo.w().greaterThan(0.5f64)) { => direct.assign(tsl.vec3(0f64)) }
+        }
+        tsl.If(v.seed.greaterThan(1f64)) { =>
+            let biased = pos.add(normal.mul(v.spacing).mul(0.5f64).mul(tsl.step(1.5f64, v.res)))
+            let half = tsl.vec3(0.5f64).div(v.res)
+            let uvw = biased.sub(v.lo).div(v.hi.sub(v.lo)).clamp(half, half.oneMinus()).toVar()
+            direct.addAssign(gridIrradiance(v.grid, v.res, uvw, normal))
+        }
+        let emitted = v.light.sample(hit.cell.add(0.5f64).div(v.dims)).level(0f64).xyz()
+        result.assign(emitted.add(hit.albedo.xyz().mul(hit.albedo.xyz()).mul(PER_PI).mul(direct)))
+    }.Else { => result.assign(v.sky.sample(dir).level(0f64).xyz().mul(v.skyPower)) }
+    result
+}
+priv fn voxelProjection(map: tsl.Node, valid: tsl.Node, layer: tsl.Node, seed: tsl.Node, px: u32, pz: u32, rays: u32) -> Object3D {
+    probeQuad(tsl.Fn({ _ =>
+        let coord = tsl.ivec2(tsl.screenCoordinate()).toVar()
+        let slot = coord.x().div(tsl.int(px)).toVar()
+        let x = coord.x().sub(slot.mul(tsl.int(px))).toVar()
+        let z = coord.y().sub(tsl.int(layer).mul(tsl.int(pz))).toVar()
+        let sum = tsl.vec4(0f64).toVar()
+        tsl.If(valid.load(tsl.ivec2(x, coord.y())).x().greaterThan(0.5f64)) { =>
+            let local = z.mul(tsl.int(px)).add(x).toVar()
+            let global = tsl.int(layer).mul(tsl.int(px*pz)).add(local).toVar()
+            tsl.Loop(range(tsl.int(0u32), tsl.int(rays))) { i =>
+                let flat = local.mul(tsl.int(rays)).add(i).toVar()
+                let ty = flat.div(tsl.int(512u32)).toVar()
+                let tx = flat.sub(ty.mul(tsl.int(512u32)))
+                let rad = map.load(tsl.ivec2(tx, ty)).xyz().toVar()
+                let d = rayDirection(global, tsl.float(i), seed, rays)
+                let c: Vec<tsl.Node> = []
+                for k: u32 in 0..9 { c.push(rad.mul(probeBasis(d, tsl.int(k)))) }
+                sum.addAssign(packedCoefficients(c, slot))
+            }
+            sum.mulAssign(4.0*std.f64.PI/rays.to_f64())
+            tsl.If(slot.equal(tsl.int(6u32))) { => sum.assign(tsl.vec4(sum.xyz(), tsl.float(1f64))) }
+        }
+        sum
+    }).call())
+}
+priv fn voxelDilation(t: RenderTarget, px: u32, py: u32, pz: u32) -> Object3D {
+    let map = tsl.texture(t.texture())
+    probeQuad(tsl.Fn({ _ =>
+        let coord = tsl.ivec2(tsl.screenCoordinate()).toVar()
+        let slot = coord.x().div(tsl.int(px)).toVar()
+        let x = coord.x().sub(slot.mul(tsl.int(px))).toVar()
+        let y = coord.y().div(tsl.int(pz)).toVar()
+        let z = coord.y().sub(y.mul(tsl.int(pz))).toVar()
+        let result = map.load(coord).toVar()
+        let valid = map.load(tsl.ivec2(x.add(tsl.int(6*px)), coord.y())).w()
+        tsl.If(valid.lessThan(0.5f64)) { =>
+            let sum = tsl.vec4(0f64).toVar()
+            let total = tsl.float(0f64).toVar()
+            let offsets = range(tsl.int(0u32).sub(tsl.int(1u32)), tsl.int(2u32))
+            tsl.Loop(offsets) { dx => tsl.Loop(offsets) { dy => tsl.Loop(offsets) { dz =>
+                let next = tsl.ivec3(x.add(dx), y.add(dy), z.add(dz)).toVar()
+                let dims = tsl.ivec3(tsl.int(px), tsl.int(py), tsl.int(pz))
+                tsl.If(next.greaterThanEqual(tsl.ivec3(0f64)).all().and(next.lessThan(dims).all())) { =>
+                    let sy = next.y().mul(tsl.int(pz)).add(next.z()).toVar()
+                    let ok = map.load(tsl.ivec2(next.x().add(tsl.int(6*px)), sy)).w()
+                    tsl.If(ok.greaterThan(0.5f64)) { =>
+                        let weight = tsl.float(1f64).div(tsl.float(dx).abs().add(tsl.float(dy).abs()).add(tsl.float(dz).abs()).max(1f64)).toVar()
+                        sum.addAssign(map.load(tsl.ivec2(coord.x().add(dx), sy)).mul(weight))
+                        total.addAssign(weight)
+                    }
+                }
+            } } }
+            result.assign(sum.div(total.max(1e-8f64)))
+        }
+        result
+    }).call())
+}
+priv fn voxelRT(width: u32, height: u32) -> RenderTarget {
+    RenderTarget.new(width, height, RenderTargetOptions { type: .Some(HalfFloatType), depthBuffer: false, minFilter: NearestFilter, magFilter: .Some(NearestFilter) })
+}
+priv fn openVoxelPasses(d: VoxelBakerData) -> VoxelPasses {
+    let px = d.px
+    let pz = d.pz
+    let count = d.rays.to_u32()
+    let rays = voxelRT(512, std.num.max(1u32, (px*pz*count+511)/512))
+    let a = voxelRT(d.shAtlasW, d.shAtlasH)
+    let b = voxelRT(d.shAtlasW, d.shAtlasH)
+    let sky = CubeRenderTarget.new(64, RenderTargetOptions { type: .Some(HalfFloatType) })
+    let camera = CubeCamera.new(1.0, 1000000.0, sky)
+    let emission = tsl.textureSlot(d.emptyEmissive)
+    let layer = tsl.uniform(0f64)
+    let valid = tsl.texture(d.validTexture)
+    let v = VoxelTrace {
+        vox: tsl.texture3D(d.voxelTexture), light: tsl.texture3D(emission.0), grid: tsl.texture3D(gridTarget(d.grid).texture()), sky: tsl.cubeTexture(sky.texture())
+        dims: tsl.vec3(Vector3.new(d.vx.to_f64(), d.vy.to_f64(), d.vz.to_f64())), res: tsl.vec3(d.grid.resolution().get())
+        spacing: tsl.vec3(Vector3.new(d.spacingX, d.spacingY, d.spacingZ)), lo: tsl.uniform(d.pMin), hi: tsl.uniform(d.pMax), minVoxel: tsl.uniform(d.vMin)
+        sun: tsl.uniform(Vector3 {}), direction: tsl.uniform(Vector3 {}), shadows: tsl.uniform(0f64), skyPower: tsl.uniform(0f64)
+        seed: tsl.uniform(1f64), size: d.voxelSize, steps: d.vx+d.vy+d.vz
+    }
+    let trace = probeQuad(tsl.Fn({ _ =>
+        let coord = tsl.ivec2(tsl.screenCoordinate())
+        let idx = coord.y().mul(tsl.int(512u32)).add(coord.x()).toVar()
+        let local = idx.div(tsl.int(count)).toVar()
+        let ray = idx.sub(local.mul(tsl.int(count)))
+        let z = local.div(tsl.int(px)).toVar()
+        let x = local.sub(z.mul(tsl.int(px))).toVar()
+        let global = tsl.int(layer).mul(tsl.int(px*pz)).add(local).toVar()
+        let origin = v.lo.add(tsl.vec3(tsl.float(x), layer, tsl.float(z)).add(0.5f64).mul(v.spacing)).toVar()
+        let rad = tsl.vec3(0f64).toVar()
+        tsl.If(local.lessThan(tsl.int(px*pz))) { =>
+            let ok = valid.load(tsl.ivec2(x, tsl.int(layer).mul(tsl.int(pz)).add(z))).x()
+            tsl.If(ok.greaterThan(0.5f64)) { => rad.assign(v.radiance(origin, rayDirection(global, tsl.float(ray), v.seed, count))) }
+        }
+        tsl.vec4(rad, tsl.float(1f64))
+    }).call())
+    let band = tsl.uniform(0f64)
+    let slice = tsl.uniform(0f64)
+    let map = tsl.texture(a.texture())
+    let pack = probeQuad(tsl.Fn({ _ =>
+        let coord = tsl.ivec2(tsl.screenCoordinate())
+        let x = tsl.int(band).mul(tsl.int(px)).add(coord.x())
+        let y = coord.y().mul(tsl.int(pz)).add(tsl.int(slice))
+        let val = map.load(tsl.ivec2(x, y)).toVar()
+        tsl.select(band.equal(6f64), tsl.vec4(val.xyz(), tsl.float(0f64)), val)
+    }).call())
+    VoxelPasses { trace, project: voxelProjection(tsl.texture(rays.texture()), valid, layer, v.seed, px, pz, count),
+        dilate: [voxelDilation(a, px, d.py, pz), voxelDilation(b, px, d.py, pz)], pack, rays, sh: [a, b], sky, camera,
+        layer, seed: v.seed, slice, band, sun: v.sun, direction: v.direction, shadows: v.shadows, skyPower: v.skyPower,
+        lo: v.lo, hi: v.hi, minVoxel: v.minVoxel, emission: emission.1 }
+}
+
+pub fn LightProbeGridVoxelBaker.startBake(b: LightProbeGridVoxelBaker, mut renderer: WebGPURenderer, scene: Object3D) {
+    b.updateBounds()
+    let p = voxelData(b).edit { d => {
+        if d.passes is .None { d.passes = .Some(openVoxelPasses(d)) }
+        let passes = present(d.passes)
+        passes.lo.setValue(d.pMin)
+        passes.hi.setValue(d.pMax)
+        passes.minVoxel.setValue(d.vMin)
+        tsl.setTextureSlot(passes.emission, if d.hasEmission { present(d.emissiveTexture) } else { d.emptyEmissive })
+        d.pass = 0
+        d.layer = 0
+        d.state = VB_BAKING
+        passes
+    } }
+    let sun: Option<Object3D> = .None
+    let sky: Option<Object3D> = .None
+    scene.traverseVisible { o =>
+        if sun is .None && o.isLight() && (o.isDirectionalLight() || o.isSunLight()) { sun = .Some(o) }
+        if sky is .None && o.isSkyMesh() { sky = .Some(o) }
+    }
+    let direction = Vector3 {}
+    let color = Vector3 {}
+    let shadows = 0f64
+    if sun is .Some(light) {
+        let _ = light.getWorldPosition(mut direction)
+        if light.isDirectionalLight() {
+            let target = Vector3 {}
+            let _ = light.target().getWorldPosition(mut target)
+            let _ = direction.sub(target)
+        }
+        let c = light.color().get()
+        color = Vector3.new(c.r, c.g, c.b)
+        let _ = color.multiplyScalar(light.intensity())
+        if light.castShadow() && renderer.shadowMap.enabled { shadows = 1.0 }
+    }
+    if direction.lengthSq() == 0.0 { direction.y = 1.0 }
+    let _ = direction.normalize()
+    p.sun.setValue(color)
+    p.direction.setValue(direction)
+    p.shadows.setValue(shadows)
+    p.skyPower.setValue(0f64)
+    if sky is .Some(mesh) {
+        let disc = mesh.showSunDisc()
+        let saved = disc.value().data[0]
+        disc.setValue(0f64)
+        p.camera.updateCube(mut renderer, mesh)
+        disc.setValue(saved)
+        p.skyPower.setValue(1f64)
+    } else if scene.background() is .Some(_) || scene.backgroundTexture() is .Some(_) || scene.backgroundNode() is .Some(_) {
+        let world = Scene.new()
+        if scene.background() is .Some(bg) { world.setBackground(.Some(.Color { color: bg.get() })) }
+        if scene.backgroundTexture() is .Some(t) { world.setBackground(.Some(.Texture { texture: t })) }
+        world.setBackgroundNode(scene.backgroundNode())
+        world.setBackgroundIntensity(scene.backgroundIntensity())
+        world.backgroundRotation().put(scene.backgroundRotation().get())
+        p.camera.updateCube(mut renderer, world)
+        world.dispose()
+        p.skyPower.setValue(1f64)
+    } else { renderer.initRenderTarget(p.sky) }
+}
+pub fn LightProbeGridVoxelBaker.step(b: LightProbeGridVoxelBaker, mut renderer: WebGPURenderer) {
+    if b.state() != "baking" { return }
+    let before = renderer.getRenderTarget()
+    let face = renderer.getActiveCubeFace()
+    let level = renderer.getActiveMipmapLevel()
+    let clear = renderer.autoClear
+    renderer.autoClear = false
+    voxelData(b).edit { d =>
+        let p = present(d.passes)
+        let atlas = gridTarget(d.grid)
+        renderer.initRenderTarget(atlas)
+        p.seed.setValue((d.pass*131+1).to_f64())
+        let k = 0f64
+        while k < d.layersPerFrame && d.layer < d.py {
+            p.layer.setValue(d.layer.to_f64())
+            renderer.setRenderTarget(.Some(p.rays))
+            p.trace.render(mut renderer)
+            p.sh[0].setViewport(Vector4.new(0.0, (d.layer*d.pz).to_f64(), d.shAtlasW.to_f64(), d.pz.to_f64()))
+            renderer.setRenderTarget(.Some(p.sh[0]))
+            p.project.render(mut renderer)
+            d.layer += 1
+            k += 1.0
+        }
+        if d.layer == d.py {
+            p.sh[0].setViewport(Vector4.new(0.0, 0.0, d.shAtlasW.to_f64(), d.shAtlasH.to_f64()))
+            for i: u64 in 0..12 {
+                renderer.setRenderTarget(.Some(p.sh[1-i%2]))
+                p.dilate[i%2].render(mut renderer)
+            }
+            let viewport = atlas.viewport().get()
+            atlas.setViewport(Vector4.new(0.0, 0.0, d.px.to_f64(), d.py.to_f64()))
+            for z: u32 in 0..d.pz {
+                p.slice.setValue(z.to_f64())
+                packSlice(mut renderer, atlas, p.pack, p.band, z, d.pz)
+            }
+            atlas.setViewport(viewport)
+            d.layer = 0
+            d.pass += 1
+            if d.pass.to_f64() > std.f64.max(0.0, std.f64.round(d.bounces)) { d.state = VB_DONE }
+        }
+    }
+    renderer.setRenderTarget(before, face, level)
+    renderer.autoClear = clear
+}

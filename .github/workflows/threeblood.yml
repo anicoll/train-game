@@ -1,0 +1,62 @@
+name: ThreeBlood experiment (manual)
+
+# Manual only: the ThreeBlood web build needs clang 23.1.x + wasm-ld
+# LLD 23.1.7, which Ubuntu runners do not ship; the LLVM 23.1.7
+# Linux tarball is ~1.1 GB. Promoting this to PR CI is a decision
+# for the repo owner (see threeblood/README.md). The existing
+# blood/perf jobs cover the shipping TS app unchanged. The probe
+# step runs --strict so a NO-WEBGPU run fails visibly instead of
+# passing green with zero ThreeBlood data.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  threeblood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+        env:
+          GIT_DEFAULT_HASH: sha256
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Cache LLVM 23.1.7 toolchain
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: .tools-llvm
+          key: llvm-23.1.7-linux-x64-zst-v1
+      - name: Download LLVM 23.1.7
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .tools-llvm
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-X64.tar.zst -o /tmp/llvm.tar.zst
+          tar --zstd -xf /tmp/llvm.tar.zst -C .tools-llvm --strip-components=1
+      - name: Build ThreeBlood app
+        run: |
+          export PATH="$PWD/.tools-llvm/bin:$PATH"
+          npm ci
+          sh scripts/build-threeblood.sh
+      - name: Build baseline app
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          cd blood && blood build trainsim.main --target wasm32-unknown-unknown --emit cdylib -o ../public/sim.wasm
+          cd .. && npm run build
+      - name: Install Chrome
+        run: npx -y @puppeteer/browsers install chrome@stable --path "$HOME/.cache/puppeteer"
+      - name: "Frame-cost probe (strict: NO-WEBGPU fails)"
+        run: node scripts/threeblood-perf.mjs --threeblood dist-threeblood --baseline dist --strict
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: threeblood-shots
+          path: |
+            /tmp/threeblood-shot.png
+            /tmp/three-baseline-shot.png
+          if-no-files-found: ignore

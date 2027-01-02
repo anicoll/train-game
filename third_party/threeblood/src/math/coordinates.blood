@@ -1,0 +1,34 @@
+// r188 overloads take either a vector or loose coordinates. Blood has one function per name,
+// so a trait-typed first parameter accepts both spellings.
+namespace three
+
+pub trait CoordinateTriple {
+    fn triple(v: Self, y: f64, z: f64) -> (f64, f64, f64) from {}
+}
+
+impl CoordinateTriple for Vector3 {
+    fn triple(v: Vector3, y: f64, z: f64) -> (f64, f64, f64) {
+        let _ = y
+        let _ = z
+        (v.x, v.y, v.z)
+    }
+}
+
+impl CoordinateTriple for f64 {
+    fn triple(v: f64, y: f64, z: f64) -> (f64, f64, f64) { (v, y, z) }
+}
+
+pub trait CoordinatePair {
+    fn pair(v: Self, y: f64) -> (f64, f64) from {}
+}
+
+impl CoordinatePair for Vector2 {
+    fn pair(v: Vector2, y: f64) -> (f64, f64) {
+        let _ = y
+        (v.x, v.y)
+    }
+}
+
+impl CoordinatePair for f64 {
+    fn pair(v: f64, y: f64) -> (f64, f64) { (v, y) }
+}

@@ -1,0 +1,22 @@
+// A color lookup in a 3D texture: r188 examples/jsm/tsl/display/Lut3DNode.js. See ../core/LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Lut3DNode {
+    pub inputNode: tsl.Node
+    pub lutNode: tsl.Node
+    pub size: tsl.Node
+    pub intensityNode: tsl.Node
+    priv output: tsl.Node
+}
+pub fn Lut3DNode.new(inputNode: tsl.Node, lutNode: tsl.Node, size: f64, intensityNode: tsl.Node) -> Lut3DNode {
+    let edge = tsl.uniform(size)
+    let output = tsl.Fn({ _ =>
+        let base = inputNode.toVec4()
+        // The first and the last sample are at the center of the edge texels.
+        let at = tsl.vec3(tsl.float(0.5f64).div(edge)).add(base.rgb().mul(tsl.float(1f64).sub(tsl.float(1f64).div(edge))))
+        tsl.mix(base, tsl.vec4(lutNode.sample(at).level(0f64).rgb(), base.a()), intensityNode)
+    }).call()
+    Lut3DNode { inputNode, lutNode, size: edge, intensityNode, output }
+}
+fn Lut3DNode.outputNode(l: Lut3DNode) -> tsl.Node { l.output }

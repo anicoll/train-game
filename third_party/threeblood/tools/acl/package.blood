@@ -1,0 +1,10 @@
+Package {
+    name: "acllib"
+    src: "."
+    deps: []
+    caps: []
+    ffi: Ffi {
+        symbols: []
+        common: Link { libs: ["acl"], lib_dirs: ["lib"] }
+    }
+}

@@ -1,0 +1,24 @@
+#!/bin/sh
+# tools/workspace <work dir> <app dir> <target>
+# Makes the Blood workspace of a build: std, the packages of this engine, the app in game/ and its entry in tools/entry/.
+# An engine on top of ThreeBlood has its own tools/workspace, and the build uses that one with ENGINE=<its folder>.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$1
+mkdir -p "$work/tools/entry"
+cp -R "$root/src" "$root/vendor" "$root/.tools/blood-037eb2aa20363c98c916fedfe5dfd4d4d20b1e56/std" "$work/"
+cp "$root/tools/runtime/state.blood" "$work/std/threeblood.blood"
+cp -R "$2" "$work/game"
+# The web boundary probe has its own entry and host.
+name=$(grep -m1 -o 'name: "[A-Za-z0-9_]*"' "$2/package.blood")
+name=${name#*\"} name=${name%\"}
+entry=gpu
+[ "$name" != stress ] || entry=stress
+if [ "$3" = wasm ] && grep -qs 'pub fn marker(' "$2"/*.blood; then
+    cp "$root/tools/web/"*.blood "$work/tools/entry/"
+else
+    for file in entry package; do
+        sed "s/GAME/$name/g" "$root/tools/$entry/$file.blood" > "$work/tools/entry/$file.blood"
+    done
+fi
+echo 'Workspace { members: ["std", "src", "game", "tools/entry", "vendor/**"] }' > "$work/workspace.blood"

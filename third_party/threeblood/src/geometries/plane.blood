@@ -1,0 +1,67 @@
+// Port of three r188 PlaneGeometry. See LICENSE-three.
+namespace three
+
+pub struct PlaneGeometryParameters {
+    width: f64
+    height: f64
+    widthSegments: f64
+    heightSegments: f64
+}
+
+pub fn PlaneGeometry.new(width: f64 = 1.0, height: f64 = 1.0, widthSegments: f64 = 1.0, heightSegments: f64 = 1.0) -> BufferGeometry {
+    let width_half = width / 2.0
+    let height_half = height / 2.0
+
+    let gridX = std.f64.floor(widthSegments)
+    let gridY = std.f64.floor(heightSegments)
+    let gridX1 = gridX + 1.0
+    let gridY1 = gridY + 1.0
+
+    let segment_width = width / gridX
+    let segment_height = height / gridY
+
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+
+    let iy: f64 = 0.0
+    while iy < gridY1 {
+        let y = iy * segment_height - height_half
+        let ix: f64 = 0.0
+        while ix < gridX1 {
+            let x = ix * segment_width - width_half
+            shapeVertex(mut out, x, -y, 0.0)
+            shapeNormal(mut out, 0.0, 0.0, 1.0)
+            shapeUV(mut out, ix / gridX, 1.0 - (iy / gridY))
+            ix += 1.0
+        }
+        iy += 1.0
+    }
+
+    let iy2: f64 = 0.0
+    while iy2 < gridY {
+        let ix2: f64 = 0.0
+        while ix2 < gridX {
+            let a = ix2 + gridX1 * iy2
+            let b = ix2 + gridX1 * (iy2 + 1.0)
+            let c = (ix2 + 1.0) + gridX1 * (iy2 + 1.0)
+            let d = (ix2 + 1.0) + gridX1 * iy2
+            shapeTriangle(mut out, a.to_u32(), b.to_u32(), d.to_u32())
+            shapeTriangle(mut out, b.to_u32(), c.to_u32(), d.to_u32())
+            ix2 += 1.0
+        }
+        iy2 += 1.0
+    }
+
+    let g = shapeToGeometry(move out, "PlaneGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Plane(PlaneGeometryParameters { width, height, widthSegments, heightSegments })) }
+    g
+}
+
+pub fn PlaneGeometry.parameters(g: BufferGeometry) -> Option<PlaneGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Plane(v) => .Some(PlaneGeometryParameters { width: v.width, height: v.height, widthSegments: v.widthSegments, heightSegments: v.heightSegments }), _ => .None }, .None => .None } }
+}
+
+pub fn PlaneGeometry.fromJSON(data: PlaneGeometryParameters) -> BufferGeometry {
+    PlaneGeometry.new(data.width, data.height, data.widthSegments, data.heightSegments)
+}

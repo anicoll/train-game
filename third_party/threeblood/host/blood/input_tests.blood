@@ -1,0 +1,379 @@
+namespace host
+
+fn putU32(event: Event, at: u64, value: u32) { std.web.store<u32>(Event.address(event) + at, value) }
+fn putI32(event: Event, at: u64, value: i32) { std.web.store<i32>(Event.address(event) + at, value) }
+fn putU16(event: Event, at: u64, value: u16) { std.web.store<u16>(Event.address(event) + at, value) }
+fn putU64(event: Event, at: u64, value: u64) { std.web.store<u64>(Event.address(event) + at, value) }
+fn putByte(event: Event, at: u64, value: u8) { std.web.store<u8>(Event.address(event) + at, value) }
+fn putF32(event: Event, at: u64, value: f64) { std.web.store<f32>(Event.address(event) + at, value.to_f32()) }
+
+fn frameWords(mut inbox: Inbox) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for record in move std.mem.take(mut inbox.records) {
+        for word in record.words { words.push(word) }
+    }
+    words
+}
+
+fn expectWords(got: Vec<u32>, want: [u32]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < got.len() {
+        assert got[i] == want[i]
+        i += 1
+    }
+}
+
+fn keyEventOf(scancode: u32, modifiers: u16, down: bool, repeat: bool) -> Event {
+    let event = Event.new()
+    putU32(event, 0, if down { KEY_DOWN } else { KEY_UP })
+    putU32(event, 24, scancode)
+    putU16(event, 32, modifiers)
+    putByte(event, 36, if down { 1 } else { 0 })
+    putByte(event, 37, if repeat { 1 } else { 0 })
+    event
+}
+
+fn motionEventOf(which: u32, x: f64, y: f64, xrel: f64, yrel: f64) -> Event {
+    let event = Event.new()
+    putU32(event, 0, MOUSE_MOTION)
+    putU32(event, 20, which)
+    putF32(event, 28, x)
+    putF32(event, 32, y)
+    putF32(event, 36, xrel)
+    putF32(event, 40, yrel)
+    event
+}
+
+fn buttonEventOf(which: u32, button: u8, down: bool, x: f64, y: f64) -> Event {
+    let event = Event.new()
+    putU32(event, 0, if down { MOUSE_BUTTON_DOWN } else { MOUSE_BUTTON_UP })
+    putU32(event, 20, which)
+    putByte(event, 24, button)
+    putByte(event, 25, if down { 1 } else { 0 })
+    putF32(event, 28, x)
+    putF32(event, 32, y)
+    event
+}
+
+fn wheelEventOf(which: u32, x: f64, y: f64, direction: u32, mx: f64, my: f64) -> Event {
+    let event = Event.new()
+    putU32(event, 0, MOUSE_WHEEL)
+    putU32(event, 20, which)
+    putF32(event, 24, x)
+    putF32(event, 28, y)
+    putU32(event, 32, direction)
+    putF32(event, 36, mx)
+    putF32(event, 40, my)
+    event
+}
+
+fn touchEventOf(kind: u32, finger: u64, x: f64, y: f64) -> Event {
+    let event = Event.new()
+    putU32(event, 0, kind)
+    putU64(event, 16, 1)
+    putU64(event, 24, finger)
+    putF32(event, 32, x)
+    putF32(event, 36, y)
+    event
+}
+
+fn focusEventOf(kind: u32) -> Event {
+    let event = Event.new()
+    putU32(event, 0, kind)
+    event
+}
+
+fn resizeEventOf(kind: u32, width: i32, height: i32) -> Event {
+    let event = Event.new()
+    putU32(event, 0, kind)
+    putI32(event, 20, width)
+    putI32(event, 24, height)
+    event
+}
+
+test "key names match the dom" {
+    assert codeName(227) == "MetaLeft"
+    assert codeName(231) == "MetaRight"
+    assert codeName(26) == "KeyW"
+    assert codeName(82) == "ArrowUp"
+    assert codeName(46) == "Equal"
+    assert codeName(58) == "F1"
+    assert codeName(104) == "F13"
+    assert codeName(98) == "Numpad0"
+    assert codeName(100) == "IntlBackslash"
+    provide { Sdl } {
+        assert keyName(Sdl.getKeyFromScancode(224, 0, false)) == "Control"
+        assert keyName(Sdl.getKeyFromScancode(225, 0, false)) == "Shift"
+        assert keyName(Sdl.getKeyFromScancode(226, 0, false)) == "Alt"
+        assert keyName(Sdl.getKeyFromScancode(227, 0, false)) == "Meta"
+        assert keyName(Sdl.getKeyFromScancode(82, 0, false)) == "ArrowUp"
+        assert keyName(Sdl.getKeyFromScancode(44, 0, false)) == " "
+        assert keyName(Sdl.getKeyFromScancode(40, 0, false)) == "Enter"
+        assert keyName(Sdl.getKeyFromScancode(41, 0, false)) == "Escape"
+        assert keyName(Sdl.getKeyFromScancode(43, 0, false)) == "Tab"
+        assert keyName(Sdl.getKeyFromScancode(42, 0, false)) == "Backspace"
+        assert keyName(Sdl.getKeyFromScancode(76, 0, false)) == "Delete"
+        assert keyName(Sdl.getKeyFromScancode(4, 1, false)) == "A"
+        assert keyName(Sdl.getKeyFromScancode(4, 0x2000, false)) == "A"
+    }
+}
+
+test "a key record has text and modifiers" {
+    provide { Sdl } {
+        let input = Input.new()
+        let inbox = Inbox.new()
+        input.event(keyEventOf(4, 2, true, false), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            22, 8,
+            2, 0,
+            4, 0x4179654b,
+            1, 0x41,
+        ])
+    }
+}
+
+// test/controls.mjs reads these lines and gives the records to the controls.
+fn expectFrame(mut inbox: Inbox, wanted: Vec<u32>) needs { std.sys.Stdio } {
+    let words = frameWords(mut inbox)
+    let line: str = "NATIVE_FRAME"
+    for word in words { line.push(" $word") }
+    log(line)
+    expectWords(words, wanted)
+}
+
+test "scripted frames match the canonical records" {
+    provide { Sdl, std.sys.SystemStdio } {
+        let input = Input.new()
+        let inbox = Inbox.new()
+        // Frame 0: element size of a 2x HiDPI window initialized before any event.
+        input.created(1600, 1200, 2.0, 1.0, mut inbox)
+        expectFrame(mut inbox, [
+            16, 15,
+            1,
+            0, 0,
+            0, 0,
+            0, 0x40890000,
+            0, 0x4082c000,
+            0, 0x40890000,
+            0, 0x4082c000,
+        ])
+        // Frame 1: mouse drag in physical pixels of the 2x window.
+        input.event(motionEventOf(1, 800.0, 600.0, 0.0, 0.0), mut inbox)
+        input.event(buttonEventOf(1, 1, true, 800.0, 600.0), mut inbox)
+        input.event(motionEventOf(1, 920.0, 680.0, 0.0, 0.0), mut inbox)
+        input.event(buttonEventOf(1, 1, false, 920.0, 680.0), mut inbox)
+        expectFrame(mut inbox, [
+            18, 14, 1, 0, 0xffffffff, 0,
+            0, 0x40790000, 0, 0x4072c000, 0, 0x40790000, 0, 0x4072c000,
+            17, 14, 1, 0, 0, 0,
+            0, 0x40790000, 0, 0x4072c000, 0, 0x40790000, 0, 0x4072c000,
+            18, 14, 1, 0, 0xffffffff, 0,
+            0, 0x407cc000, 0, 0x40754000, 0, 0x407cc000, 0, 0x40754000,
+            19, 14, 1, 0, 0, 0,
+            0, 0x407cc000, 0, 0x40754000, 0, 0x407cc000, 0, 0x40754000,
+        ])
+        // Frame 2: wheel at CSS 500,250.
+        input.event(motionEventOf(1, 1000.0, 500.0, 0.0, 0.0), mut inbox)
+        input.event(wheelEventOf(1, 0.0, 3.0, 0, 1000.0, 500.0), mut inbox)
+        // 120 lines are the 1920 pixels of the browser script: OrbitControls takes 16 pixels for a line.
+        input.event(wheelEventOf(1, 0.0, 120.0, 0, 1000.0, 500.0), mut inbox)
+        expectFrame(mut inbox, [
+            18, 14, 1, 0, 0xffffffff, 0,
+            0, 0x407f4000, 0, 0x406f4000, 0, 0x407f4000, 0, 0x406f4000,
+            21, 14, 0, 1,
+            0, 0, 0, 0xc0080000, 0, 0,
+            0, 0x407f4000, 0, 0x406f4000,
+            21, 14, 0, 1,
+            0, 0, 0, 0xc05e0000, 0, 0,
+            0, 0x407f4000, 0, 0x406f4000,
+        ])
+        // Frame 3: arrow key down and up.
+        input.event(keyEventOf(82, 0, true, false), mut inbox)
+        input.event(keyEventOf(82, 0, false, false), mut inbox)
+        expectFrame(mut inbox, [
+            22, 10, 0, 0, 7, 0x6f727241, 0x00705577, 7, 0x6f727241, 0x00705577,
+            23, 10, 0, 0, 7, 0x6f727241, 0x00705577, 7, 0x6f727241, 0x00705577,
+        ])
+        // Six empty frames, then two-finger touch.
+        let empty: u64 = 0
+        while empty < 6 {
+            expectFrame(mut inbox, [])
+            empty += 1
+        }
+        input.event(touchEventOf(FINGER_DOWN, 11, 0.375, 0.5), mut inbox)
+        input.event(touchEventOf(FINGER_DOWN, 12, 0.525, 0.5), mut inbox)
+        input.event(touchEventOf(FINGER_MOTION, 12, 0.625, 320.0 / 600.0), mut inbox)
+        input.event(touchEventOf(FINGER_MOTION, 11, 0.35, 280.0 / 600.0), mut inbox)
+        input.event(touchEventOf(FINGER_UP, 12, 0.625, 320.0 / 600.0), mut inbox)
+        input.event(touchEventOf(FINGER_UP, 11, 0.35, 280.0 / 600.0), mut inbox)
+        expectFrame(mut inbox, [
+            17, 14, 11, 2, 0, 0,
+            0, 0x4072c000, 0, 0x4072c000, 0, 0x4072c000, 0, 0x4072c000,
+            17, 14, 12, 2, 0, 0,
+            0xec000000, 0x407a3fff, 0, 0x4072c000, 0xec000000, 0x407a3fff, 0, 0x4072c000,
+            18, 14, 12, 2, 0xffffffff, 0,
+            0, 0x407f4000, 0x11800000, 0x40740000, 0, 0x407f4000, 0x11800000, 0x40740000,
+            18, 14, 11, 2, 0xffffffff, 0,
+            0xfb000000, 0x40717fff, 0x01400000, 0x40718000, 0xfb000000, 0x40717fff, 0x01400000, 0x40718000,
+            19, 14, 12, 2, 0, 0,
+            0, 0x407f4000, 0x11800000, 0x40740000, 0, 0x407f4000, 0x11800000, 0x40740000,
+            19, 14, 11, 2, 0, 0,
+            0xfb000000, 0x40717fff, 0x01400000, 0x40718000, 0xfb000000, 0x40717fff, 0x01400000, 0x40718000,
+        ])
+        let tail: u64 = 0
+        while tail < 8 {
+            expectFrame(mut inbox, [])
+            tail += 1
+        }
+    }
+}
+
+test "the wheel has the signs of the DOM, and a natural scroll direction stays" {
+    provide { Sdl } {
+        let input = Input.new()
+        let inbox = Inbox.new()
+        input.created(800, 600, 1.0, 1.0, mut inbox)
+        let _ = frameWords(mut inbox)
+        input.event(motionEventOf(1, 500.0, 250.0, 0.0, 0.0), mut inbox)
+        let _ = frameWords(mut inbox)
+        input.event(wheelEventOf(1, 0.0, 3.0, 0, 500.0, 250.0), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            21, 14, 0, 1,
+            0, 0, 0, 0xc0080000, 0, 0,
+            0, 0x407f4000, 0, 0x406f4000,
+        ])
+        input.event(wheelEventOf(1, 2.0, 5.0, 1, 500.0, 250.0), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            21, 14, 0, 1,
+            0, 0x40000000, 0, 0xc0140000, 0, 0,
+            0, 0x407f4000, 0, 0x406f4000,
+        ])
+    }
+}
+
+test "blur releases held keys and buttons once" {
+    provide { Sdl } {
+        let input = Input.new()
+        let inbox = Inbox.new()
+        input.created(800, 600, 1.0, 1.0, mut inbox)
+        let _ = frameWords(mut inbox)
+        input.event(motionEventOf(1, 100.0, 200.0, 0.0, 0.0), mut inbox)
+        let _ = frameWords(mut inbox)
+        input.event(keyEventOf(5, 0, true, false), mut inbox)
+        input.event(keyEventOf(4, 0, true, false), mut inbox)
+        input.event(buttonEventOf(1, 1, true, 100.0, 200.0), mut inbox)
+        let _ = frameWords(mut inbox)
+        input.event(focusEventOf(WINDOW_FOCUS_LOST), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            23, 8, 0, 0, 4, 0x4179654b, 1, 0x61,
+            23, 8, 0, 0, 4, 0x4279654b, 1, 0x62,
+            20, 14, 1, 0, 0, 0,
+            0, 0x40590000, 0, 0x40690000, 0, 0x40590000, 0, 0x40690000,
+            27, 3, 0,
+        ])
+        input.event(buttonEventOf(1, 1, false, 100.0, 200.0), mut inbox)
+        expectWords(frameWords(mut inbox), [])
+        input.event(focusEventOf(WINDOW_FOCUS_GAINED), mut inbox)
+        expectWords(frameWords(mut inbox), [27, 3, 1])
+        input.event(focusEventOf(WINDOW_FOCUS_GAINED), mut inbox)
+        expectWords(frameWords(mut inbox), [])
+    }
+}
+
+test "pointer modes and lock motion" {
+    provide { Sdl } {
+        let input = Input.new()
+        let inbox = Inbox.new()
+        input.created(800, 600, 1.0, 1.0, mut inbox)
+        let _ = frameWords(mut inbox)
+        input.pointerMode(2)
+        input.event(motionEventOf(1, 50.0, 60.0, 7.0, -4.0), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            18, 14, 1, 0, 0xffffffff, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            25, 6, 0, 0x401c0000, 0, 0xc0100000,
+        ])
+        input.pointerMode(1)
+        input.event(motionEventOf(1, 100.0, 200.0, 3.0, 4.0), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            18, 14, 1, 0, 0xffffffff, 0,
+            0, 0x40590000, 0, 0x40690000, 0, 0x40590000, 0, 0x40690000,
+            25, 6, 0, 0x40080000, 0, 0x40100000,
+        ])
+        input.pointerMode(0)
+        input.event(motionEventOf(1, 20.0, 30.0, 1.0, 2.0), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            18, 14, 1, 0, 0xffffffff, 0,
+            0, 0x40340000, 0, 0x403e0000, 0, 0x40340000, 0, 0x403e0000,
+        ])
+    }
+}
+
+test "touch cancel and touch mouse events" {
+    provide { Sdl } {
+        let input = Input.new()
+        let inbox = Inbox.new()
+        input.created(200, 100, 1.0, 1.0, mut inbox)
+        let _ = frameWords(mut inbox)
+        input.event(touchEventOf(FINGER_DOWN, 7, 0.5, 0.5), mut inbox)
+        input.event(touchEventOf(FINGER_MOTION, 7, 0.5, 0.5), mut inbox)
+        input.event(touchEventOf(FINGER_CANCELED, 7, 0.5, 0.5), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            17, 14, 7, 2, 0, 0,
+            0, 0x40590000, 0, 0x40490000, 0, 0x40590000, 0, 0x40490000,
+            18, 14, 7, 2, 0xffffffff, 0,
+            0, 0x40590000, 0, 0x40490000, 0, 0x40590000, 0, 0x40490000,
+            20, 14, 7, 2, 0, 0,
+            0, 0x40590000, 0, 0x40490000, 0, 0x40590000, 0, 0x40490000,
+        ])
+        input.event(motionEventOf(0xffffffff, 10.0, 20.0, 0.0, 0.0), mut inbox)
+        input.event(buttonEventOf(0xffffffff, 1, true, 10.0, 20.0), mut inbox)
+        input.event(wheelEventOf(0xffffffff, 0.0, 1.0, 0, 10.0, 20.0), mut inbox)
+        expectWords(frameWords(mut inbox), [])
+    }
+}
+
+test "scale and resize update the element box" {
+    provide { Sdl } {
+        let input = Input.new()
+        let inbox = Inbox.new()
+        input.created(1600, 1200, 2.0, 1.0, mut inbox)
+        expectWords(frameWords(mut inbox), [
+            16, 15, 1, 0, 0, 0, 0,
+            0, 0x40890000, 0, 0x4082c000, 0, 0x40890000, 0, 0x4082c000,
+        ])
+        input.scaled(1.0, 1.0, mut inbox)
+        expectWords(frameWords(mut inbox), [
+            16, 15, 1, 0, 0, 0, 0,
+            0, 0x40990000, 0, 0x4092c000, 0, 0x40990000, 0, 0x4092c000,
+        ])
+        input.scaled(0.0, 0.0, mut inbox)
+        expectWords(frameWords(mut inbox), [])
+        input.scaled(2.0, 1.0, mut inbox)
+        expectWords(frameWords(mut inbox), [
+            16, 15, 1, 0, 0, 0, 0,
+            0, 0x40890000, 0, 0x4082c000, 0, 0x40890000, 0, 0x4082c000,
+        ])
+        input.event(resizeEventOf(WINDOW_PIXEL_SIZE_CHANGED, 2000, 1400), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            16, 15, 1, 0, 0, 0, 0,
+            0, 0x408f4000, 0, 0x4085e000, 0, 0x408f4000, 0, 0x4085e000,
+        ])
+        input.event(resizeEventOf(WINDOW_PIXEL_SIZE_CHANGED, 2000, 1400), mut inbox)
+        expectWords(frameWords(mut inbox), [])
+        let dense = Input.new()
+        dense.created(1600, 1200, 2.0, 2.0, mut inbox)
+        let _ = frameWords(mut inbox)
+        dense.event(motionEventOf(1, 400.0, 300.0, 0.0, 0.0), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            18, 14, 1, 0, 0xffffffff, 0,
+            0, 0x40790000, 0, 0x4072c000, 0, 0x40790000, 0, 0x4072c000,
+        ])
+        dense.event(resizeEventOf(WINDOW_PIXEL_SIZE_CHANGED, 900, 600), mut inbox)
+        expectWords(frameWords(mut inbox), [
+            16, 15, 1, 0, 0, 0, 0,
+            0, 0x407c2000, 0, 0x4072c000, 0, 0x407c2000, 0, 0x4072c000,
+        ])
+    }
+}

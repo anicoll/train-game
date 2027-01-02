@@ -1,0 +1,353 @@
+// The environment and the background of a scene. Ports of three r188 PMREMNode, CubeMapNode, EnvironmentNode and Background.
+// See ../core/LICENSE-three. A map is filtered once, before the first picture that reads it.
+namespace three
+
+// What tsl.textureSource(3) reads: the filtered environment of the scene.
+const SOURCE_SKY: u32 = 3
+// What a texture becomes: a filtered cube, a plain cube or a blurred cube.
+priv const SKY_PMREM: u32 = 1
+priv const SKY_CUBE: u32 = 2
+priv const SKY_BLUR: u32 = 3
+// The rows of the light list for the environment: the rotation, and its intensity in the first row.
+priv const SKY_ROW: u32 = 3
+
+@derive(Copy) priv struct Baked { source: Texture, kind: u32, version: u32 = 0, target: Option<RenderTarget> = .None
+    // The blurriness that the background asks for, and that of the target.
+    blur: f64 = 0.0, blurred: f64 = 0.0 }
+// A texture node that reads a baked texture.
+@derive(Copy) priv struct SkySlot { source: Texture, kind: u32, place: u32, node: tsl.Node }
+// The sphere behind a scene.
+@derive(Copy) priv struct Backdrop { kind: u32, node: tsl.Node, mesh: Object3D, place: u32 }
+priv const BACK_CUBE: u32 = 1
+priv const BACK_FLAT: u32 = 2
+priv const BACK_PMREM: u32 = 3
+priv const BACK_NODE: u32 = 4
+priv const BACK_BLUR: u32 = 5
+priv struct Skies {
+    list: Vec<Baked> = [], slots: Vec<SkySlot> = [], backs: Vec<Backdrop> = []
+    // The nodes of scene.environmentNode, by their number in a pipeline key.
+    nodes: Vec<tsl.Node> = []
+    // A texture node of the app, and the node that reads its filtered map.
+    read: Vec<[tsl.Node; 2]> = []
+    generator: Option<PMREMGenerator> = .None
+    blurs: Option<BackgroundBlurGenerator> = .None
+    // A scene has had an environmentNode.
+    graphs: bool = false
+    meshes: Vec<SkyOwner> = []
+    blank: Texture
+    busy: bool = false
+    // The input of a node without coordinates: r188 passes it in the context.
+    along: tsl.Node, rough: tsl.Node
+    // backgroundRotation, backgroundIntensity and backgroundBlurriness.
+    turn: tsl.Node, strength: tsl.Node, blur: tsl.Node
+}
+priv fn openSkies() -> std.web.Ref<Skies> {
+    let at = tsl.edit { g => g.skies }
+    if at == 0 {
+        at = std.web.Ref.new(Skies { blank: CubeTexture.new(), along: tsl.property("vec3", "skyAlong"), rough: tsl.property("float", "skyRoughness")
+            turn: tsl.edit { g => g.uniform(scene.m4identity(), tsl.RENDER) }, strength: renderUniform(1f64), blur: renderUniform(0f64) }).id()
+        tsl.edit { g => g.skies = at }
+    }
+    std.web.Ref.from_id<Skies>(at)
+}
+fn hasSkyNodes() -> bool { hasSkies() && (openSkies().edit { s => s.graphs }) }
+// The physical materials get another look, so the draws choose again.
+fn useSkyNodes() {
+    if hasSkyNodes() { return }
+    openSkies().edit { s => s.graphs = true }
+    cacheRef().edit { c => c.memos.clear(); c.contextMemos.clear() }
+}
+priv fn hasSkies() -> bool { tsl.edit { g => g.skies != 0 } }
+
+// ---------- baked textures ----------
+priv fn needsBake(source: Texture, kind: u32) -> bool { source != (Texture {}) && (kind == SKY_BLUR || !(if kind == SKY_PMREM { source.isPMREMTexture() } else { source.isCubeTexture() })) }
+fn wantSky(source: Texture, kind: u32) {
+    if !needsBake(source, kind) { return }
+    openSkies().edit { s =>
+        for b in s.list { if b.source == source && b.kind == kind { return } }
+        s.list.push(Baked { source, kind })
+    }
+}
+// The texture that a shader reads for a source. Until the image is there, it is blank as in r188.
+fn skyTexture(source: Texture, kind: u32) -> Texture {
+    if !needsBake(source, kind) { return source }
+    let found: Option<Texture> = openSkies().edit { s =>
+        for b in s.list { if b.source == source && b.kind == kind { return .Some(if b.target is .Some(t) { t.texture() } else { s.blank }) } }
+        .None
+    }
+    if found is .Some(texture) { return texture }
+    // A disposed texture that is in use again.
+    wantSky(source, kind)
+    openSkies().edit { s => s.blank }
+}
+// Texture.dispose() also frees what comes from the texture.
+fn dropSky(source: Texture) {
+    if !hasSkies() { return }
+    let gone: Vec<RenderTarget> = []
+    openSkies().edit { s =>
+        let kept: Vec<Baked> = []
+        for b in s.list { if b.source != source { kept.push(b) } else if b.target is .Some(t) { gone.push(t) } }
+        if kept.len() != s.list.len() { s.list = move kept }
+    }
+    for t in gone { t.dispose() }
+}
+// The next renderer bakes again.
+priv fn dropSkies() {
+    if !hasSkies() { return }
+    let gone: Vec<RenderTarget> = []
+    let generator = openSkies().edit { s =>
+        for i: u64 in 0..s.list.len() {
+            if s.list[i].target is .Some(t) { gone.push(t) }
+            s.list[i].target = .None
+            s.list[i].version = 0
+        }
+        s.generator
+    }
+    for t in gone { t.dispose() }
+    if generator is .Some(g) { g.dispose() }
+    if (openSkies().edit { s => s.blurs }) is .Some(g) { g.dispose() }
+}
+pub fn WebGPURenderer.getPMREMGenerator(r: WebGPURenderer) -> PMREMGenerator {
+    let known = openSkies().edit { s => s.generator }
+    if known is .Some(g) { return g }
+    let made = PMREMGenerator.new(r)
+    openSkies().edit { s => s.generator = .Some(made) }
+    made
+}
+pub fn WebGPURenderer.getBackgroundBlurGenerator(r: WebGPURenderer) -> BackgroundBlurGenerator {
+    let known = openSkies().edit { s => s.blurs }
+    if known is .Some(g) { return g }
+    let made = BackgroundBlurGenerator.new(r)
+    openSkies().edit { s => s.blurs = .Some(made) }
+    made
+}
+// r188 PMREMNode.updateBefore and CubeMapNode.updateBefore, before the passes of a picture.
+priv fn bakeSkies(mut r: WebGPURenderer) {
+    if !hasSkies() || (openSkies().edit { s => { let busy = s.busy; s.busy = true; busy } }) { return }
+    let count = openSkies().edit { s => s.list.len() }
+    for i: u64 in 0..count {
+        let b = openSkies().edit { s => s.list[i] }
+        let version = if b.kind != SKY_CUBE { b.source.pmremVersion()+1 } else { 1 }
+        if b.version == version && b.blurred == b.blur || b.source.image().width() == 0 || b.source.image().height() == 0 { continue }
+        // The empty DataTexture that a loader fills later.
+        if b.source.version() == 0 && b.source.isDataTexture() && b.source.image().byteLength() == 0 { continue }
+        let state = r.takeState()
+        let target = if b.kind == SKY_PMREM { r.getPMREMGenerator().fromTexture(mut r, b.source, b.target) }
+            else if b.kind == SKY_BLUR { r.getBackgroundBlurGenerator().fromTexture(mut r, b.source, b.blur, b.target) }
+            else { CubeRenderTarget.new(b.source.image().height()).fromEquirectangularTexture(mut r, b.source) }
+        r.putState(state)
+        if b.kind == SKY_CUBE { target.texture().setMapping(if b.source.mapping() == EquirectangularRefractionMapping { CubeRefractionMapping } else { CubeReflectionMapping }) }
+        openSkies().edit { s => s.list[i].target = .Some(target); s.list[i].version = version; s.list[i].blurred = b.blur }
+    }
+    let slots = openSkies().edit { s => { s.busy = false; s.slots.clone() } }
+    for slot in slots { tsl.setTextureSlot(slot.place, skyTexture(slot.source, slot.kind)) }
+}
+
+// ---------- nodes ----------
+priv fn skySlot(source: Texture, kind: u32) -> tsl.Node {
+    wantSky(source, kind)
+    let known = openSkies().edit { s => { for slot in s.slots { if slot.source == source && slot.kind == kind { return slot.node } }; tsl.NONE } }
+    if known != tsl.NONE { return known }
+    let made = tsl.textureSlot(if needsBake(source, kind) { openSkies().edit { s => s.blank } } else { source })
+    openSkies().edit { s => s.slots.push(SkySlot { source, kind, place: made.1, node: made.0 }) }
+    made.0
+}
+// A cube texture node with a roughness in place of a mip level.
+priv fn filteredAt(map: tsl.Node, along: tsl.Node, roughness: tsl.Node) -> tsl.Node {
+    let r = roughness.clamp()
+    // The last level of a filtered map has faces of 8 texels.
+    let last = tsl.log2(tsl.float(tsl.textureSize(map).x())).sub(PMREM_LAST.to_f64())
+    map.sample(along).level(last.mul(r).mul(tsl.sub(2f64, r))).xyz()
+}
+// What pmremTexture() reads without coordinates and without a level.
+fn skyInputs() -> [tsl.Node; 2] { openSkies().edit { s => [s.along, s.rough] } }
+fn pmremNode(source: Texture, uvNode: tsl.Node, levelNode: tsl.Node) -> tsl.Node {
+    let input = skyInputs()
+    filteredAt(skySlot(source, SKY_PMREM), if uvNode == tsl.NONE { input[0] } else { tsl.materialEnvRotation().mul(tsl.vec4(uvNode, tsl.float(0f64))).xyz() }, if levelNode == tsl.NONE { input[1] } else { levelNode })
+}
+// A node of the app in place of a map. r188 filters a texture node.
+fn skyNode(node: tsl.Node, kind: u32) -> tsl.Node {
+    if node == tsl.NONE || !tsl.isTextureNode(node) { return node }
+    let source = tsl.textureOf(node)
+    if kind == SKY_CUBE { return skySlot(source, SKY_CUBE) }
+    // pmremTexture() without coordinates.
+    if tsl.uvOf(node) == (openSkies().edit { s => s.along }) { return node }
+    let known = openSkies().edit { s => { for pair in s.read { if pair[0] == node || pair[1] == node { return pair[1] } }; tsl.NONE } }
+    if known != tsl.NONE { return known }
+    let made = pmremNode(source, tsl.NONE, tsl.NONE)
+    openSkies().edit { s => s.read.push([node, made]) }
+    made
+}
+
+// ---------- the light of an environment ----------
+// What a material reads: 0 nothing, 1 the scene, 2 its own map, 3 a node.
+@derive(Copy, std.Default) struct SkyInput { kind: u32 = 0, node: tsl.Node = tsl.NONE, scene: bool = false }
+fn GpuCache.skyInput(c: GpuCache, look: Look, key: u64) -> SkyInput {
+    let own = look.node(N_ENV)
+    if own != tsl.NONE { return SkyInput { kind: 3, node: skyNode(own, SKY_PMREM) } }
+    if look.has(M_ENV_MAP) { return SkyInput { kind: 2 } }
+    let mode = (key >> V_SKY) & SKY_MODES
+    if mode == 0 { SkyInput {} } else if mode == 1 { SkyInput { kind: 1, scene: true } } else { SkyInput { kind: 3, scene: true, node: openSkies().edit { s => s.nodes[mode-2] } } }
+}
+// The light that comes along a direction in the world.
+priv fn skyLight(s: SkyInput, along: tsl.Node, roughness: tsl.Node) -> tsl.Node {
+    let first = lightRow(number(SKY_ROW))
+    let turned = if s.scene { tsl.vec3(first.xyz().dot(along), lightRow(number(SKY_ROW+1)).xyz().dot(along), lightRow(number(SKY_ROW+2)).xyz().dot(along)) }
+        else { tsl.materialEnvRotation().mul(tsl.vec4(along, tsl.float(0f64))).xyz() }
+    let light = if s.kind == 3 {
+        let input = skyInputs()
+        // A block of its own, so that the node runs again for each direction.
+        let light = tsl.vec3(0f64).toVar()
+        tsl.If(tsl.bool(true)) { =>
+            input[0].assign(turned)
+            input[1].assign(roughness)
+            light.assign(s.node.toVec3())
+        }
+        light
+    } else { filteredAt(tsl.textureSource(if s.kind == 1 { SOURCE_SKY } else { tsl.MAP_TEXTURE+M_ENV_MAP }), turned.toVar(), roughness) }
+    light.mul(if s.scene { first.w() } else { tsl.materialEnvIntensity() })
+}
+// r188 BasicLightingModel.finish: the reflection of a material without a physical model.
+priv fn skyFinish(look: Look, light: tsl.Node, normal: tsl.Node) -> tsl.Node {
+    let own = skyNode(look.node(N_ENV), SKY_CUBE)
+    if own == tsl.NONE && !look.has(M_ENV_MAP) { return light }
+    let view = tsl.positionViewDirection()
+    let along = toWorld(if look.flags & LOOK_REFRACTS != 0 { tsl.refract(view.mul(-1f64), normal, tsl.materialRefractionRatio()) } else { reflected(view, normal) })
+    let turned = tsl.materialEnvRotation().mul(tsl.vec4(along, tsl.float(0f64))).xyz()
+    let color = if own == tsl.NONE { tsl.texture(tsl.textureSource(tsl.MAP_TEXTURE+M_ENV_MAP), turned).xyz() } else if tsl.isTextureNode(own) { own.sample(turned).xyz() } else { own.toVec3() }
+    let share = scene.materialSpecularStrength().mul(scene.materialReflectivity())
+    if look.flags & LOOK_ENV_MIX != 0 { tsl.mix(light, color, share) } else if look.flags & LOOK_ENV_ADD != 0 { light.add(color.mul(share)) } else { tsl.mix(light, light.mul(color), share) }
+}
+
+// ---------- the scene ----------
+// r188 turns the direction back, so this is the transposed rotation.
+priv fn turnedBack(rotation: Euler) -> Matrix4 {
+    let m = Matrix4.new()
+    m.makeRotationFromEuler(rotation)
+    let _ = m.transpose()
+    m
+}
+// The number of the environment in a pipeline key.
+fn skyMode(scene: Object3D) -> u64 {
+    if !hasState(scene, SCENE) || !hasSkies() { return 0 }
+    if scene.environmentNode() is .Some(node) {
+        let read = skyNode(node, SKY_PMREM)
+        return openSkies().edit { s =>
+            for i: u64 in 0..s.nodes.len() { if s.nodes[i] == read { return i+2 } }
+            s.nodes.push(read)
+            s.nodes.len()+1
+        }
+    }
+    if scene.environment() is .Some(_) { 1 } else { 0 }
+}
+// The rows of the light list, and the values for materials with a map of their own.
+fn GpuCache.takeSky(mut c: GpuCache, scene: Object3D) -> [f64; 12] {
+    let has = hasState(scene, SCENE)
+    c.sky = SkyState { on: has && (scene.environment() is .Some(_) || scene.environmentNode() is .Some(_)), intensity: if has { scene.environmentIntensity() } else { 1.0 }
+        turn: if has { turnedBack(scene.environmentRotation().get()) } else { Matrix4.new() } }
+    let e = c.sky.turn.elements
+    [e[0], e[4], e[8], c.sky.intensity, e[1], e[5], e[9], 0.0, e[2], e[6], e[10], 0.0]
+}
+fn GpuCache.setSkySource(mut c: GpuCache, scene: Object3D) {
+    if scene.environment() is .Some(source) {
+        let texture = skyTexture(source, SKY_PMREM)
+        let now = Source { view: texture.view(), sampler: texture.sampler(false) }
+        while c.sources.len() <= SOURCE_SKY.to_u64() { c.sources.push(Source {}) }
+        let old = c.sources[SOURCE_SKY.to_u64()]
+        if old.view.id != now.view.id || old.sampler.id != now.sampler.id {
+            c.sources[SOURCE_SKY.to_u64()] = now
+            c.sourced += 1
+        }
+    }
+}
+// r188 MaterialProperties.js, for a material with its own bind group.
+fn GpuCache.setSkyValue(c: GpuCache, material: Material, index: u32) {
+    let own = matMapAt(material, M_ENV_MAP) != (Texture {})
+    if index == scene.U_REFRACTION_RATIO { tsl.materialRefractionRatio().setValue(material.refractionRatio()) }
+    else if index == scene.U_ENV_INTENSITY { tsl.materialEnvIntensity().setValue(if own { material.envMapIntensity() } else { c.sky.intensity }) }
+    else if index == scene.U_ENV_ROTATION { tsl.materialEnvRotation().setValue(if c.sky.on && !own { c.sky.turn } else { turnedBack(material.envMapRotation().get()) }) }
+}
+fn materialSky(material: Material) -> Texture { skyTexture(matMapAt(material, M_ENV_MAP), if modelOf(material) == L_PHYSICAL { SKY_PMREM } else { SKY_CUBE }) }
+
+// ---------- the background ----------
+// r188 Background.js: a sphere around the camera, drawn first. NONE without a texture or a node.
+fn backdropOf(scene: Object3D) -> Option<Object3D> {
+    if !hasState(scene, SCENE) || !hasSkies() { return .None }
+    let node = scene.backgroundNode() ?? tsl.NONE
+    let map = scene.backgroundTexture() ?? Texture {}
+    if node == tsl.NONE && map == (Texture {}) { return .None }
+    let mapping = if map == (Texture {}) { UVMapping } else { map.mapping() }
+    let round = map != (Texture {}) && (map.isCubeTexture() || mapping == EquirectangularReflectionMapping || mapping == EquirectangularRefractionMapping)
+    let blurred = scene.backgroundBlurriness() > 0.0
+    let kind = if node != tsl.NONE { BACK_NODE } else if !round { BACK_FLAT } else if map.isPMREMTexture() { BACK_PMREM } else if blurred { BACK_BLUR } else { BACK_CUBE }
+    let store = openSkies()
+    let rotates = node != tsl.NONE || mapping != UVMapping
+    let nodes = store.edit { s => [s.turn, s.strength, s.blur] }
+    nodes[0].setValue(if rotates { turnedBack(scene.backgroundRotation().get()) } else { Matrix4.new() })
+    nodes[1].setValue(scene.backgroundIntensity())
+    nodes[2].setValue(scene.backgroundBlurriness())
+    let known: Option<Backdrop> = store.edit { s => { for b in s.backs { if b.kind == kind && b.node == node { return .Some(b) } }; .None } }
+    let back = known ?? openBackdrop(kind, node)
+    if known is .None { store.edit { s => s.backs.push(back) } }
+    if kind == BACK_CUBE { wantSky(map, SKY_CUBE) }
+    if kind == BACK_BLUR {
+        wantSky(map, SKY_BLUR)
+        store.edit { s => for i: u64 in 0..s.list.len() { if s.list[i].source == map && s.list[i].kind == SKY_BLUR { s.list[i].blur = scene.backgroundBlurriness() } } }
+    }
+    .Some(back.mesh)
+}
+priv fn openBackdrop(kind: u32, node: tsl.Node) -> Backdrop {
+    let s = openSkies().edit { s => [s.turn, s.strength, s.blur, s.along, s.rough] }
+    let along = s[0].mul(tsl.vec4(tsl.normalWorldGeometry(), tsl.float(0f64))).xyz()
+    let place = 0u32
+    let color = node
+    // r188 Background.js getTextureLevel: a background reads the level of backgroundBlurriness, so 0 and not the level of the derivatives.
+    if kind == BACK_NODE {
+        if tsl.isTextureNode(node) && tsl.textureOf(node).isCubeTexture() { color = tsl.textureLevel(node, along, s[2]) }
+        else { color = tsl.Fn({ _ => s[3].assign(along); s[4].assign(s[2]); node.toVec4() }).call() }
+    } else {
+        let made = tsl.textureSlot(if kind == BACK_FLAT { Texture.new() } else { CubeTexture.new() })
+        place = made.1
+        if kind == BACK_CUBE { color = tsl.textureLevel(made.0, along, s[2]) }
+        else if kind == BACK_BLUR { color = tsl.vec4(cubicAt(made.0, along), tsl.float(1f64)) }
+        else if kind == BACK_PMREM { color = tsl.vec4(filteredAt(made.0, along, s[2]), tsl.float(1f64)) }
+        else {
+            let at = tsl.screenUV()
+            color = tsl.textureLevel(made.0, tsl.edit { g => g.matrices[place.to_u64()] }.mul(tsl.vec3(at.x(), oneMinus(at.y()), tsl.float(1f64))).xy(), s[2])
+        }
+    }
+    let projection = tsl.cameraProjectionMatrix
+    // The sphere must cover the picture of an orthographic camera too.
+    let wide = tsl.positionLocal.mul(tsl.div(1f64, projection.element(number(1)).element(number(1))).mul(3f64))
+    let position = projection.element(number(3)).element(number(3)).equal(1f64).select(wide, tsl.positionLocal)
+    let seen = tsl.modelViewMatrix.mul(tsl.vec4(position, tsl.float(0f64)))
+    let clip = projection.mul(tsl.vec4(seen.xyz(), tsl.float(1f64)))
+    let material = NodeMaterial.new()
+    material.setName("Background.material")
+    material.setSide(BackSide)
+    material.setDepthTest(true)
+    material.setDepthWrite(false)
+    material.setAllowOverride(false)
+    material.setFog(false)
+    material.setLights(false)
+    material.setVertexNode(.Some(tsl.vec4(clip.xy(), clip.w(), clip.w())))
+    material.setColorNode(.Some(color.toVec4().mul(s[1])))
+    let mesh = Mesh.new(SphereGeometry.new(1.0, 32.0, 32.0), .Some(material))
+    mesh.setFrustumCulled(false)
+    mesh.setName("Background.mesh")
+    mesh.updateMatrixWorld()
+    Backdrop { kind, node, mesh, place }
+}
+// After the bake, the sphere reads the texture of this scene.
+priv fn fillBackdrop(scene: Object3D) {
+    if !hasState(scene, SCENE) || !hasSkies() || scene.backgroundNode() is .Some(_) { return }
+    if scene.backgroundTexture() is .Some(map) {
+        let backs = openSkies().edit { s => s.backs.clone() }
+        for b in backs {
+            if b.kind == BACK_FLAT && !map.isCubeTexture() { tsl.setTextureSlot(b.place, map) }
+            else if b.kind == BACK_CUBE { tsl.setTextureSlot(b.place, skyTexture(map, SKY_CUBE)) }
+            else if b.kind == BACK_PMREM && map.isPMREMTexture() { tsl.setTextureSlot(b.place, map) }
+            else if b.kind == BACK_BLUR && scene.backgroundBlurriness() > 0.0 { tsl.setTextureSlot(b.place, skyTexture(map, SKY_BLUR)) }
+        }
+    }
+}

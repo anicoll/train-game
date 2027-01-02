@@ -1,0 +1,1239 @@
+// Rewrites the r188 property syntax of an app to the accessors of the engine.
+namespace lower
+
+// A piece is source text (lo..hi) or new text. Source pieces keep their place for error messages.
+struct Piece { lo: u64 = 0, hi: u64 = 0, text: str = "" }
+// place: the expression names memory, so a method can change it. plain: a second evaluation is free.
+struct Out { pieces: Vec<Piece>, ty: str = "", place: bool = false, plain: bool = false }
+struct Var { name: str, ty: str, renderer: str = "" }
+struct Work { table: Table, src: str, ns: str = "", ret: str = "", vars: Vec<Var>, errors: Vec<(u64, str)>, names: u32 = 0 }
+
+fn text(s: str) -> Piece { Piece { text: s.clone() } }
+fn piece(lo: u64, hi: u64) -> Piece { Piece { lo, hi } }
+fn append(mut to: Vec<Piece>, from: Vec<Piece>) { for p in from { to.push(p.clone()) } }
+fn same(a: str, b: str) -> bool { a == b }
+
+priv fn lo(t: blood.Surface, id: blood.SurfaceExprId) -> u64 { t.exprs[id.index()].span.lo.to_u64() }
+priv fn hi(t: blood.Surface, id: blood.SurfaceExprId) -> u64 { t.exprs[id.index()].span.hi.to_u64() }
+
+fn Work.find(w: Work, name: str) -> Option<str> {
+    let i = w.vars.len()
+    while i > 0 {
+        i -= 1
+        if w.vars[i].name == name { return .Some(w.vars[i].ty.clone()) }
+    }
+    .None
+}
+fn Work.bind(mut w: Work, name: str, ty: str) { w.vars.push(Var { name: name.clone(), ty: ty.clone() }) }
+fn Work.fresh(mut w: Work, name: str) -> str { w.names += 1; "${name}_${w.names}" }
+fn Work.fail(mut w: Work, at: u64, message: str) {
+    for (known, _) in w.errors { if known == at { return } }
+    w.errors.push((at, message.clone()))
+}
+
+// The text of e with new text for its children, in source order.
+struct Splice { lo: u64, hi: u64, pieces: Vec<Piece> }
+fn build(from: u64, to: u64, parts: Vec<Splice>) -> Vec<Piece> {
+    let out: Vec<Piece> = Vec.new()
+    let at = from
+    for p in parts {
+        if p.lo < at { continue }
+        out.push(piece(at, p.lo))
+        append(mut out, p.pieces)
+        at = p.hi
+    }
+    out.push(piece(at, to))
+    out
+}
+priv fn verbatim(t: blood.Surface, id: blood.SurfaceExprId, ty: str) -> Out { Out { pieces: [piece(lo(t, id), hi(t, id))], ty: ty.clone() } }
+
+// a.b.c when a is not a variable, else "".
+fn Work.path(w: Work, t: blood.Surface, id: blood.SurfaceExprId) -> str {
+    match t.exprs[id.index()].kind {
+        .Path { name } => if w.find(name) is .Some(_) { "" } else { name.clone() }
+        .Field { base, name } => {
+            let above = w.path(t, base)
+            if above == "" { "" } else { "$above.$name" }
+        }
+        .Applied { base, .. } => w.path(t, base)
+        _ => ""
+    }
+}
+fn Work.fun(w: Work, path: str) -> Option<Fun> {
+    if w.table.funs.get_cloned("${w.ns}.$path") is .Some(f) { return .Some(f) }
+    w.table.funs.get_cloned(path)
+}
+
+priv fn isInteger(s: str) -> bool {
+    let i: u64 = if s.starts_with("-") { 1 } else { 0 }
+    if i == s.len { return false }
+    // A hexadecimal literal is an integer too, as 0xffdfc1 in tsl.color(0xffdfc1).
+    if s.len > i + 2 && s.byte(i) == '0' && s.byte(i+1) == 'x' {
+        i += 2
+        while i < s.len {
+            let b = s.byte(i)
+            let hex = std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !hex && b != '_' { return false }
+            i += 1
+        }
+        return true
+    }
+    while i < s.len {
+        if !std.text.is_ascii_digit(s.byte(i)) && s.byte(i) != '_' { return false }
+        i += 1
+    }
+    true
+}
+priv fn literalType(s: str) -> str {
+    if s == "true" || s == "false" { return "bool" }
+    if s == "()" { return "()" }
+    if s.starts_with("\"") { return "str" }
+    if isInteger(s) { return "int" }
+    for suffix in ["f64", "f32", "u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8"] { if s.ends_with(suffix) && !s.starts_with("0x") { return suffix.clone() } }
+    if s.starts_with("0x") { "int" } else { "f64" }
+}
+
+priv fn isNumber(ty: str) -> bool {
+    for name in ["f64", "f32", "u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8"] { if ty == name { return true } }
+    false
+}
+// JavaScript has one type for all numbers, so a number changes its type for an r188 parameter or property. The compiler
+// gives a decimal literal the right type itself.
+priv fn Work.number(w: Work, move out: Out, want: str) -> Out {
+    let o = move out
+    if o.ty == "int" {
+        if want != "f64" && want != "f32" || o.pieces.len() != 1 || !sub(w.src, o.pieces[0].lo, o.pieces[0].hi).starts_with("0x") { return o }
+        o.pieces.push(text("u32.to_$want()"))
+        return Out { pieces: move o.pieces, ty: want.clone() }
+    }
+    let pieces: Vec<Piece> = [text("(")]
+    append(mut pieces, o.pieces)
+    pieces.push(text(").to_$want()"))
+    Out { pieces, ty: want.clone() }
+}
+
+// Makes a value fit the type that its place wants.
+fn Work.fit(w: Work, move out: Out, want: str) -> Out {
+    let o = move out
+    if want == "" || o.ty == "" || o.ty == want { return o }
+    if isNumber(want) && (o.ty == "int" || isNumber(o.ty)) { return w.number(move o, want) }
+    let inner = option(want)
+    if inner != "" {
+        // Blood's own .None means not given and stays .None, even inside a nullable field.
+        if o.ty == "none" { return o }
+        // r188 null in a nullable field is .Some(.None); in a plain nullable it is .None.
+        if o.ty == "null" {
+            if option(inner) != "" { return Out { pieces: [text(".Some(.None)")], ty: want.clone() } }
+            return Out { pieces: o.pieces, ty: "none" }
+        }
+        if o.ty == inner {
+            let pieces: Vec<Piece> = [text(".Some(")]
+            append(mut pieces, o.pieces)
+            pieces.push(text(")"))
+            return Out { pieces, ty: want.clone() }
+        }
+        if option(o.ty) != "" { return o }
+        let made = w.fit(move o, inner)
+        let pieces: Vec<Piece> = [text(".Some(")]
+        append(mut pieces, made.pieces)
+        pieces.push(text(")"))
+        return Out { pieces, ty: want.clone() }
+    }
+    // r188 colors: a material parameter takes a hex number, a CSS style string or a Color.
+    if want == "three.ColorInput" {
+        let variant = if o.ty == "int" || o.ty == "u32" { "Hex" } else if o.ty == "str" { "Style" } else { "" }
+        if variant != "" {
+            let pieces: Vec<Piece> = [text(if variant == "Hex" { ".Hex { value: " } else { ".Style { value: " })]
+            append(mut pieces, o.pieces)
+            pieces.push(text("}"))
+            return Out { pieces, ty: want.clone() }
+        }
+        // A number from an expression, as in color: Math.random() * 0xffffff. r188 setHex floors the number.
+        if o.ty == "f64" || o.ty == "f32" {
+            let pieces: Vec<Piece> = [text(".Hex { value: (")]
+            append(mut pieces, o.pieces)
+            pieces.push(text(").to_u32() }"))
+            return Out { pieces, ty: want.clone() }
+        }
+        let value = w.table.valueOf(o.ty)
+        if o.ty == "three.Color" || value == "three.Color" {
+            if value != "" { o.pieces.push(text(".get()")) }
+            let pieces: Vec<Piece> = [text(".Value { color: ")]
+            append(mut pieces, o.pieces)
+            pieces.push(text("}"))
+            return Out { pieces, ty: want.clone() }
+        }
+    }
+    // A texture copy takes a Box2 or a Box3, and a Vector2 or a Vector3.
+    if want == "three.CopyRegion" || want == "three.CopyPosition" {
+        let value = w.table.valueOf(o.ty)
+        let ty = if value != "" { value.clone() } else { o.ty.clone() }
+        let flat = ty == "three.Box2" || ty == "three.Vector2"
+        if flat || ty == "three.Box3" || ty == "three.Vector3" {
+            if value != "" { o.pieces.push(text(".get()")) }
+            let pieces: Vec<Piece> = [text(if flat { ".Flat { " } else { ".Deep { " }), text(if want == "three.CopyRegion" { "box: " } else { "point: " })]
+            append(mut pieces, o.pieces)
+            pieces.push(text("}"))
+            return Out { pieces, ty: want.clone() }
+        }
+    }
+    // scene.background is a Color or a Texture.
+    if want == "three.Background" {
+        let value = w.table.valueOf(o.ty)
+        let ty = if value != "" { value.clone() } else { o.ty.clone() }
+        if ty == "three.Color" || ty == "three.Texture" {
+            if value != "" { o.pieces.push(text(".get()")) }
+            let pieces: Vec<Piece> = [text(if ty == "three.Color" { ".Color { color: " } else { ".Texture { texture: " })]
+            append(mut pieces, o.pieces)
+            pieces.push(text("}"))
+            return Out { pieces, ty: want.clone() }
+        }
+    }
+    // copyFramebufferToTexture takes a Vector2 or a Vector4.
+    if want == "three.CopyRectangle" {
+        let value = w.table.valueOf(o.ty)
+        let ty = if value != "" { value.clone() } else { o.ty.clone() }
+        if ty == "three.Vector2" || ty == "three.Vector4" {
+            if value != "" { o.pieces.push(text(".get()")) }
+            let pieces: Vec<Piece> = [text(if ty == "three.Vector2" { ".Place { point: " } else { ".Region { box: " })]
+            append(mut pieces, o.pieces)
+            pieces.push(text("}"))
+            return Out { pieces, ty: want.clone() }
+        }
+    }
+    // A plain number, or a value such as a Color, in the place of a node.
+    if want == "tsl.Node" && (o.ty == "int" || isNumber(o.ty) || o.ty == "bool") {
+        let pieces: Vec<Piece> = [text("tsl.nodeObject(")]
+        append(mut pieces, o.pieces)
+        pieces.push(text(if o.ty == "int" { "f64)" } else { ")" }))
+        return Out { pieces, ty: want.clone() }
+    }
+    // The r188 node classes, such as RTTNode and SkyNode, are nodes.
+    if want == "tsl.Node" && o.ty.starts_with("three.") && o.ty.ends_with("Node") {
+        let pieces: Vec<Piece> = [text("tsl.nodeObject(")]
+        append(mut pieces, o.pieces)
+        pieces.push(text(")"))
+        return Out { pieces, ty: want.clone() }
+    }
+    // A property that can be null in the place of a value: null is an error there, as in r188.
+    let held = option(o.ty)
+    if held != "" && (held == want || w.table.valueOf(held) == want) {
+        let pieces: Vec<Piece> = [text("three.present(")]
+        append(mut pieces, o.pieces)
+        pieces.push(text(")"))
+        return w.fit(Out { pieces, ty: held }, want)
+    }
+    let value = w.table.valueOf(o.ty)
+    if value != "" && (value == want || want == "*") {
+        o.pieces.push(text(".get()"))
+        return Out { pieces: move o.pieces, ty: value }
+    }
+    o
+}
+fn Work.value(mut w: Work, t: blood.Surface, id: blood.SurfaceExprId, want: str) -> Out {
+    if want == "tsl.Node" && w.path(t, id) == "null" { return Out { pieces: [text("tsl.NONE")], ty: want.clone() } }
+    let inner = option(want)
+    let out = w.emit(t, id, if inner != "" { inner } else { want }, false)
+    w.fit(move out, want)
+}
+// null reads as .None. A value of an r188 property that can be null goes through present.
+fn Work.open(w: Work, move base: Out, name: str) -> Out {
+    let o = move base
+    let inner = option(o.ty)
+    // An effect such as SSRNode is a node in r188, so effect.rgb and effect.mul(2) are those of its node.
+    if inner == "" && o.ty.starts_with("three.") && o.ty.ends_with("Node") && w.table.field(o.ty, name) is .None && !w.table.has(o.ty, name) && w.table.has("tsl.Node", name) {
+        let pieces: Vec<Piece> = [text("tsl.nodeObject(")]
+        append(mut pieces, o.pieces)
+        pieces.push(text(")"))
+        return Out { pieces, ty: "tsl.Node" }
+    }
+    if inner == "" { return o }
+    let list = head(inner) == "Vec" || head(inner) == "Map"
+    if name == "" && !list && !w.table.has(inner, "at") { return o }
+    if name != "" && !(list && (name == "len" || name == "get")) && w.table.field(inner, name) is .None &&
+        !w.table.has(inner, name) && !w.table.has(inner, "duplicate") && w.table.valueOf(inner) == "" { return o }
+    let pieces: Vec<Piece> = [text("three.present(")]
+    append(mut pieces, o.pieces)
+    pieces.push(text(")"))
+    Out { pieces, ty: inner }
+}
+
+fn Work.bindPattern(mut w: Work, t: blood.Surface, id: blood.SurfacePatId, ty: str) {
+    match t.pats[id.index()].kind {
+        .Name { path } => if !path.contains(".") { w.bind(path, ty) }
+        .Variant { path, fields, .. } => {
+            let name = if path.starts_with(".") { sub(path, 1, path.len) } else { path.clone() }
+            let inner = option(ty)
+            for i: u64 in 0..fields.len() {
+                let f = fields[i]
+                let at = if inner != "" { inner.clone() } else {
+                    let shape = w.table.shapes.get_cloned("${head(ty)}.$name") ?? Shape { fields: Vec.new() }
+                    let found = if i < shape.fields.len() && f.name == "" { shape.fields[i].ty.clone() } else { "" }
+                    for entry in shape.fields { if entry.name == f.name { found = entry.ty.clone() } }
+                    found
+                }
+                w.bindPattern(t, f.pat, at)
+            }
+        }
+        .Tuple { items } => {
+            let all = if ty.starts_with("(") { split(ty[1..ty.len-1]) } else { Vec.new<str>() }
+            for i: u64 in 0..items.len() { w.bindPattern(t, items[i], if i < all.len() { all[i] } else { "" }) }
+        }
+        .Or { alts } => for alt in alts { w.bindPattern(t, alt, ty) }
+        _ => {}
+    }
+}
+
+// Reads base.name.
+fn Work.read(w: Work, move base: Out, name: str, between: Vec<Piece>) -> Out {
+    let b = w.open(move base, name)
+    if w.table.field(b.ty, name) is .Some(ty) {
+        append(mut b.pieces, between)
+        return Out { pieces: move b.pieces, ty, place: b.place, plain: b.plain }
+    }
+    append(mut b.pieces, between)
+    if w.table.method(b.ty, name) is .Some(f) {
+        if f.params.len() >= 1 {
+            b.pieces.push(text("()"))
+            return Out { pieces: move b.pieces, ty: f.ret.clone() }
+        }
+    }
+    Out { pieces: move b.pieces, place: b.place }
+}
+
+// Blood makes a new function value at each place that names a function, so removeEventListener does not find
+// the listener. Every use of an app listener reads its one value from the function that main.blood adds.
+fn Work.reference(w: Work, from: u64, to: u64, path: str, ty: str) -> Out {
+    let listener = ty == LISTENER && (w.table.listeners.contains("${w.ns}.$path") || w.table.listeners.contains(path))
+    Out { pieces: if listener { [piece(from, to), text("__listener()")] } else { [piece(from, to)] }, ty: ty.clone(), plain: true }
+}
+
+// The last expression of a block. Blood returns its value. r188 callbacks and statements drop it.
+fn Work.last(mut w: Work, t: blood.Surface, id: blood.SurfaceExprId, want: str, stmt: bool) -> Out {
+    let v = w.emit(t, id, want, stmt)
+    let called = t.exprs[id.index()].kind is .DotCall { .. } || t.exprs[id.index()].kind is .Call { .. }
+    if stmt && called && v.ty != "()" && v.ty != "" {
+        v.pieces = joined([text("let _ = ")], v.pieces)
+        v.ty = "()"
+    }
+    v
+}
+
+fn Work.emit(mut w: Work, t: blood.Surface, id: blood.SurfaceExprId, want: str, stmt: bool) -> Out {
+    let from = lo(t, id)
+    let to = hi(t, id)
+    match t.exprs[id.index()].kind {
+        .Lit { spelling } => {
+            let ty = literalType(spelling)
+            let written = sub(w.src, from, to)
+            if ty == "int" && isInteger(spelling) && (want == "f64" || want == "f32" || want == "*") {
+                // A decimal literal takes .0, a hexadecimal one a u32 suffix first.
+                if spelling.starts_with("0x") {
+                    return Out { pieces: [piece(from, to), text(if want == "*" { "u32.to_f64()" } else { "u32.to_$want()" })], ty: if want == "*" { "f64" } else { want.clone() }, plain: true }
+                }
+                return Out { pieces: [piece(from, to), text(if want == "*" { ".0f64" } else { ".0" })], ty: if want == "*" { "f64" } else { want.clone() }, plain: true }
+            }
+            if (want == "*" || want == "tsl.Node") && ty == "f64" && !written.ends_with("f64") { return Out { pieces: [piece(from, to), text("f64")], ty, plain: true } }
+            Out { pieces: [piece(from, to)], ty: if ty == "f64" && want == "f32" { "f32" } else { ty }, plain: true }
+        }
+        .Path { name } => {
+            if w.find(name) is .Some(ty) { return Out { pieces: [if from == to { text(name) } else { piece(from, to) }], ty, place: true, plain: true } }
+            if name == "null" { return Out { pieces: [text(".None")], ty: "null" } }
+            let known = w.table.values.get_cloned("${w.ns}.$name") ?? functionType(w.fun(name))
+            w.reference(from, to, name, known)
+        }
+        .Field { base, name } => {
+            let path = w.path(t, id)
+            if w.isNodeValue(path) { return Out { pieces: [piece(from, to), text("()")], ty: "tsl.Node" } }
+            if path != "" {
+                let known = w.table.values.get_cloned(path) ?? w.table.values.get_cloned("${w.ns}.$path") ?? functionType(w.fun(path))
+                // A constant struct: CONFIG.camera.fov.
+                if known == "" { if w.fieldOfConstant(t, base, name) is .Some(ty) { known = ty } }
+                // A property of a constant handle: tsl.positionLocal.y.
+                let owner = if known == "" { w.constant(t, base) } else { "" }
+                if owner == "" || w.table.method(owner, name) is .None { return w.reference(from, to, path, known) }
+            }
+            let b = w.emit(t, base, "", false)
+            if want == "three.Background" && name == "background" && b.ty == "three.Object3D" {
+                return w.read(move b, "backgroundValue", [text(".backgroundValue")])
+            }
+            let start = lo(t, base)
+            let out = w.read(move b, name, [piece(hi(t, base), to)])
+            if start > from { out.pieces = joined([piece(from, start)], out.pieces) }
+            out
+        }
+        .Index { base, index } => {
+            let b = w.emit(t, base, "", false)
+            let opened = w.open(move b, "")
+            let i = w.emit(t, index, "", false)
+            let i2 = w.fit(move i, "")
+            // The parser moved an index with a call to a variable. Its own place is empty.
+            let moved = lo(t, index) == hi(t, index)
+            let method = w.table.method(opened.ty, "at")
+            if method is .Some(f) {
+                let pieces: Vec<Piece> = [piece(from, lo(t, base))]
+                append(mut pieces, opened.pieces)
+                append(mut pieces, if moved { [text(".at(")] } else { w.swap(hi(t, base), lo(t, index), "[", ".at(") })
+                append(mut pieces, i2.pieces)
+                append(mut pieces, if moved { [text(")")] } else { w.swap(hi(t, index), to, "]", ")") })
+                return Out { pieces, ty: f.ret.clone() }
+            }
+            let pieces = if moved { joined(joined(opened.pieces, [text("[")]), joined(i2.pieces, [text("]")])) }
+                else { build(from, to, [Splice { lo: lo(t, base), hi: hi(t, base), pieces: opened.pieces.clone() }, Splice { lo: lo(t, index), hi: hi(t, index), pieces: i2.pieces.clone() }]) }
+            Out { pieces, ty: element(opened.ty), place: opened.place, plain: opened.plain && i2.plain }
+        }
+        .Assign { place, value } => w.assign(t, id, place, value)
+        .Binary { op, lhs, rhs } => {
+            let compares = op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+            let logic = op is .And || op is .Or
+            let number = if want == "f64" || want == "f32" { want.clone() } else { "" }
+            let l = w.emit(t, lhs, if compares || logic { "" } else { number }, false)
+            let r = w.emit(t, rhs, if compares || logic { "" } else { number }, false)
+            if (l.ty == "f64" || l.ty == "f32") && r.ty == "int" { r = w.emit(t, rhs, l.ty, false) }
+            else if (r.ty == "f64" || r.ty == "f32") && l.ty == "int" { l = w.emit(t, lhs, r.ty, false) }
+            // JavaScript adds, multiplies and divides integers as floats: in a float slot both sides become floats.
+            if number != "" && !compares && !logic && (op is .Add || op is .Sub || op is .Mul || op is .Div || op is .Rem) {
+                if isNumber(l.ty) && l.ty != number { l = w.number(move l, number.clone()) }
+                if isNumber(r.ty) && r.ty != number { r = w.number(move r, number.clone()) }
+            }
+            // x == null is a test of the variant, because Eq is not known for every type.
+            if (op is .Eq || op is .Ne) && (r.ty == "none" || r.ty == "null") {
+                let pieces = joined([text(if op is .Eq { "(" } else { "!(" })], l.pieces)
+                pieces.push(text(" is .None)"))
+                return Out { pieces, ty: "bool" }
+            }
+            // cube.parent == scene compares a property that can be null with a value.
+            if op is .Eq || op is .Ne {
+                if option(l.ty) != "" && r.ty != "" { r = w.fit(move r, l.ty) } else if option(r.ty) != "" && l.ty != "" { l = w.fit(move l, r.ty) }
+            }
+            let ty = if compares || logic { "bool" } else if l.ty != "int" { l.ty.clone() } else { r.ty.clone() }
+            Out { pieces: build(from, to, [Splice { lo: lo(t, lhs), hi: hi(t, lhs), pieces: l.pieces.clone() }, Splice { lo: lo(t, rhs), hi: hi(t, rhs), pieces: r.pieces.clone() }]), ty }
+        }
+        .Unary { operand, .. } => {
+            let v = w.emit(t, operand, want, false)
+            w.one(from, to, t, operand, move v)
+        }
+        .DotCall { recv, member, args, type_args, member_hi } => w.call(t, id, recv, member, member_hi.to_u64(), args, type_args, want, stmt)
+        .Call { callee, args, .. } => {
+            let path = w.path(t, callee)
+            // Blood puts the synthetic callee after the bound in a..=b. Only b has source text.
+            if path == "std.iter.inclusive_bound" && lo(t, callee) == to && args.len() == 1 {
+                return w.emit(t, args[0].value, want, false)
+            }
+            let c = if path != "" { verbatim(t, callee, functionType(w.fun(path))) } else { w.emit(t, callee, "", false) }
+            let f: Option<Fun> = if path != "" { w.fun(path) } else { .None }
+            if f is .None {
+                let made = Fun { params: Vec.new(), ret: callResult(c.ty), generics: Vec.new() }
+                for ty in callParams(c.ty) { made.params.push(Param { name: "", ty: ty.clone() }) }
+                f = .Some(made)
+            }
+            let known = f ?? Fun { params: Vec.new(), ret: "", generics: Vec.new() }
+            let pieces: Vec<Piece> = [piece(from, lo(t, callee))]
+            append(mut pieces, c.pieces)
+            w.finish(move pieces, t, hi(t, callee), to, known, 0, args, stmt)
+        }
+        .Construct { head: name, fields, update } => {
+            let path = w.path(t, name)
+            let ty = if path == "" || path == "." { want.clone() } else { w.table.resolve(path, w.ns) }
+            let parts: Vec<Splice> = Vec.new()
+            for f in fields {
+                let expected = w.table.field(ty, f.name) ?? ""
+                let v = w.value(t, f.value, expected)
+                if f.shorthand && v.pieces.len() > 1 { v.pieces = joined([text("${f.name}: ")], v.pieces) }
+                parts.push(Splice { lo: lo(t, f.value), hi: hi(t, f.value), pieces: v.pieces.clone() })
+            }
+            if update is .Some(rest) {
+                let v = w.emit(t, rest, ty, false)
+                parts.push(Splice { lo: lo(t, rest), hi: hi(t, rest), pieces: v.pieces.clone() })
+            }
+            let owner = if w.table.names.contains(ty) { ty } else { variantOwner(ty) }
+            Out { pieces: build(from, to, parts), ty: owner }
+        }
+        .List { items } => {
+            let each = element(want)
+            let parts: Vec<Splice> = Vec.new()
+            for item in items {
+                let v = w.value(t, item, each)
+                if each == "" { each = v.ty.clone() }
+                parts.push(Splice { lo: lo(t, item), hi: hi(t, item), pieces: v.pieces.clone() })
+            }
+            Out { pieces: build(from, to, parts), ty: if want != "" && want != "*" { want.clone() } else { "Vec<$each>" } }
+        }
+        .Tuple { items } => {
+            let wants = if want.starts_with("(") { split(want[1..want.len-1]) } else { Vec.new<str>() }
+            let parts: Vec<Splice> = Vec.new()
+            let ty = "("
+            for i: u64 in 0..items.len() {
+                let v = w.value(t, items[i], if i < wants.len() { wants[i] } else { "" })
+                if i != 0 { ty.push(",") }
+                ty.push(v.ty)
+                parts.push(Splice { lo: lo(t, items[i]), hi: hi(t, items[i]), pieces: v.pieces.clone() })
+            }
+            ty.push(")")
+            Out { pieces: build(from, to, parts), ty }
+        }
+        .Let { name, ty, value, body } => {
+            let declared = if ty is .Some(at) { w.table.typeOf(t, at, w.ns) } else { "" }
+            let v = w.value(t, value, declared)
+            // `let x = 0.5` keeps its type open in Blood, also for a function that takes any node.
+            if declared == "" && v.ty == "f64" && t.exprs[value.index()].kind is .Lit { .. } && !sub(w.src, lo(t, value), hi(t, value)).ends_with("f64") { v.pieces.push(text("f64")) }
+            let kept = w.vars.len()
+            w.bind(name, if declared != "" { declared } else { v.ty })
+            // A local PMREMGenerator borrows its renderer only during a draw.
+            if v.ty == "three.PMREMGenerator" {
+                if t.exprs[value.index()].kind is .DotCall { recv, member, args, .. } {
+                    if member == "new" && w.path(t, recv) == v.ty && args.len() == 1 {
+                        if t.exprs[args[0].value.index()].kind is .Path { name: renderer } {
+                            w.vars[kept].renderer = renderer.clone()
+                        }
+                    }
+                }
+            }
+            let rest = w.last(t, body, want, stmt)
+            w.vars.truncate(kept)
+            if name.starts_with("__idx") { return Out { pieces: joined(joined([text("{ let $name = ")], v.pieces), joined([text("; ")], joined(rest.pieces, [text(" }")]))), ty: rest.ty } }
+            Out { pieces: build(from, to, [Splice { lo: lo(t, value), hi: hi(t, value), pieces: v.pieces.clone() }, Splice { lo: lo(t, body), hi: hi(t, body), pieces: rest.pieces.clone() }]), ty: rest.ty }
+        }
+        .LetPat { pat, ty, value, otherwise, body } => {
+            let declared = if ty is .Some(at) { w.table.typeOf(t, at, w.ns) } else { "" }
+            let v = w.value(t, value, declared)
+            let parts: Vec<Splice> = [Splice { lo: lo(t, value), hi: hi(t, value), pieces: v.pieces.clone() }]
+            if otherwise is .Some(other) {
+                let o = w.emit(t, other, "", true)
+                parts.push(Splice { lo: lo(t, other), hi: hi(t, other), pieces: o.pieces.clone() })
+            }
+            let kept = w.vars.len()
+            w.bindPattern(t, pat, if declared != "" { declared } else { v.ty })
+            let rest = w.last(t, body, want, stmt)
+            w.vars.truncate(kept)
+            parts.push(Splice { lo: lo(t, body), hi: hi(t, body), pieces: rest.pieces.clone() })
+            Out { pieces: build(from, to, parts), ty: rest.ty }
+        }
+        .Block { stmts, tail } => {
+            let kept = w.vars.len()
+            let parts: Vec<Splice> = Vec.new()
+            for s in stmts {
+                let v = w.emit(t, s, "", true)
+                parts.push(Splice { lo: lo(t, s), hi: hi(t, s), pieces: v.pieces.clone() })
+            }
+            let ty = "()"
+            if tail is .Some(last) {
+                let v = w.last(t, last, want, stmt)
+                if !stmt { v = w.fit(move v, want) }
+                ty = v.ty.clone()
+                parts.push(Splice { lo: lo(t, last), hi: hi(t, last), pieces: v.pieces.clone() })
+            }
+            w.vars.truncate(kept)
+            Out { pieces: build(from, to, parts), ty }
+        }
+        .If { cond, then_branch, else_branch } => {
+            let kept = w.vars.len()
+            let c = w.emit(t, cond, "", false)
+            let a = w.emit(t, then_branch, want, stmt)
+            w.vars.truncate(kept)
+            let parts: Vec<Splice> = [Splice { lo: lo(t, cond), hi: hi(t, cond), pieces: c.pieces.clone() }, Splice { lo: lo(t, then_branch), hi: hi(t, then_branch), pieces: a.pieces.clone() }]
+            if else_branch is .Some(other) {
+                let b = w.emit(t, other, want, stmt)
+                parts.push(Splice { lo: lo(t, other), hi: hi(t, other), pieces: b.pieces.clone() })
+            }
+            Out { pieces: build(from, to, parts), ty: a.ty }
+        }
+        .Is { value, pat } => {
+            let v = w.emit(t, value, "", false)
+            w.bindPattern(t, pat, v.ty)
+            let out = w.one(from, to, t, value, move v)
+            out.ty = "bool"
+            out
+        }
+        .Match { scrutinee, arms } => {
+            let v = w.emit(t, scrutinee, "", false)
+            let parts: Vec<Splice> = [Splice { lo: lo(t, scrutinee), hi: hi(t, scrutinee), pieces: v.pieces.clone() }]
+            let ty = ""
+            for arm in arms {
+                let kept = w.vars.len()
+                w.bindPattern(t, arm.pat, v.ty)
+                if arm.guard is .Some(g) {
+                    let c = w.emit(t, g, "", false)
+                    parts.push(Splice { lo: lo(t, g), hi: hi(t, g), pieces: c.pieces.clone() })
+                }
+                let b = w.emit(t, arm.body, want, stmt)
+                if !stmt { b = w.fit(move b, want) }
+                if ty == "" { ty = b.ty.clone() }
+                parts.push(Splice { lo: lo(t, arm.body), hi: hi(t, arm.body), pieces: b.pieces.clone() })
+                w.vars.truncate(kept)
+            }
+            Out { pieces: build(from, to, parts), ty }
+        }
+        .For { pat, ty, start, end, body, .. } => {
+            let s = w.emit(t, start, "", false)
+            let parts: Vec<Splice> = [Splice { lo: lo(t, start), hi: hi(t, start), pieces: s.pieces.clone() }]
+            let each = w.table.itemOf(s.ty)
+            if end is .Some(e) {
+                let v = w.emit(t, e, "", false)
+                parts.push(Splice { lo: lo(t, e), hi: hi(t, e), pieces: v.pieces.clone() })
+                each = s.ty.clone()
+            }
+            if ty is .Some(at) { each = w.table.typeOf(t, at, w.ns) }
+            let kept = w.vars.len()
+            w.bindPattern(t, pat, each)
+            let b = w.emit(t, body, "", true)
+            w.vars.truncate(kept)
+            parts.push(Splice { lo: lo(t, body), hi: hi(t, body), pieces: b.pieces.clone() })
+            Out { pieces: build(from, to, parts), ty: "()" }
+        }
+        .While { cond, body } => {
+            let kept = w.vars.len()
+            let c = w.emit(t, cond, "", false)
+            let b = w.emit(t, body, "", true)
+            w.vars.truncate(kept)
+            Out { pieces: build(from, to, [Splice { lo: lo(t, cond), hi: hi(t, cond), pieces: c.pieces.clone() }, Splice { lo: lo(t, body), hi: hi(t, body), pieces: b.pieces.clone() }]), ty: "()" }
+        }
+        .TailLoop { init, body } => {
+            let kept = w.vars.len()
+            let parts: Vec<Splice> = Vec.new()
+            for i in init {
+                let v = w.emit(t, i.value, "", false)
+                parts.push(Splice { lo: lo(t, i.value), hi: hi(t, i.value), pieces: v.pieces.clone() })
+                w.bind(i.name, v.ty)
+            }
+            let b = w.emit(t, body, "", true)
+            w.vars.truncate(kept)
+            parts.push(Splice { lo: lo(t, body), hi: hi(t, body), pieces: b.pieces.clone() })
+            Out { pieces: build(from, to, parts) }
+        }
+        .Closure { params, ret, body } => {
+            let types = callParams(want)
+            let kept = w.vars.len()
+            for i: u64 in 0..params.len() {
+                let ty = if params[i].ty is .Some(at) { w.table.typeOf(t, at, w.ns) } else if i < types.len() { types[i].clone() } else { "" }
+                w.bind(params[i].name, ty)
+            }
+            let result = if ret is .Some(at) { w.table.typeOf(t, at, w.ns) } else { callResult(want) }
+            let before = w.ret.clone()
+            w.ret = result.clone()
+            let b = w.emit(t, body, result, result == "()")
+            w.ret = before
+            w.vars.truncate(kept)
+            let out = w.one(from, to, t, body, move b)
+            out.ty = if want.starts_with("fn(") { want.clone() } else { "" }
+            out
+        }
+        .Provide { items, body } => {
+            let parts: Vec<Splice> = Vec.new()
+            for a in items {
+                if lo(t, a.value) >= hi(t, a.value) { continue }
+                let v = w.emit(t, a.value, "", false)
+                parts.push(Splice { lo: lo(t, a.value), hi: hi(t, a.value), pieces: v.pieces.clone() })
+            }
+            let b = w.emit(t, body, want, stmt)
+            parts.push(Splice { lo: lo(t, body), hi: hi(t, body), pieces: b.pieces.clone() })
+            Out { pieces: build(from, to, parts), ty: b.ty }
+        }
+        .Return { value } => {
+            let .Some(v) = value else { return verbatim(t, id, "()") }
+            let wanted = w.ret.clone()
+            let out = w.value(t, v, wanted)
+            let made = w.one(from, to, t, v, move out)
+            made.ty = "()"
+            made
+        }
+        .Default { operand, fallback } => {
+            let a = w.emit(t, operand, "", false)
+            let inner = option(a.ty)
+            let b = w.value(t, fallback, if inner != "" { inner } else { want })
+            Out { pieces: build(from, to, [Splice { lo: lo(t, operand), hi: hi(t, operand), pieces: a.pieces.clone() }, Splice { lo: lo(t, fallback), hi: hi(t, fallback), pieces: b.pieces.clone() }]),
+                ty: if inner != "" { inner } else if a.ty != "" { a.ty.clone() } else { b.ty.clone() } }
+        }
+        .Propagate { operand } => { let v = w.emit(t, operand, want, false); w.one(from, to, t, operand, move v) }
+        .Move { value } => { let v = w.emit(t, value, want, false); w.one(from, to, t, value, move v) }
+        .Fail { value } => { let v = w.emit(t, value, "", false); let o = w.one(from, to, t, value, move v); o.ty = "()"; o }
+        .Assert { cond } => { let v = w.emit(t, cond, "", false); let o = w.one(from, to, t, cond, move v); o.ty = "()"; o }
+        .Break { value } => {
+            let .Some(v) = value else { return verbatim(t, id, "()") }
+            let out = w.emit(t, v, want, false)
+            w.one(from, to, t, v, move out)
+        }
+        .Defer { action, body } => {
+            let a = w.emit(t, action, "", true)
+            let b = w.emit(t, body, want, stmt)
+            Out { pieces: build(from, to, [Splice { lo: lo(t, action), hi: hi(t, action), pieces: a.pieces.clone() }, Splice { lo: lo(t, body), hi: hi(t, body), pieces: b.pieces.clone() }]), ty: b.ty }
+        }
+        .Repeat { value, .. } => {
+            let v = w.value(t, value, element(want))
+            let ty = v.ty.clone()
+            let out = w.one(from, to, t, value, move v)
+            out.ty = if want != "" { want.clone() } else { "Vec<$ty>" }
+            out
+        }
+        .ByteSlice { base, .. } => { let v = w.emit(t, base, "", false); w.one(from, to, t, base, move v) }
+        .Try { body, arms, .. } => {
+            let b = w.emit(t, body, want, stmt)
+            let ty = b.ty.clone()
+            let parts: Vec<Splice> = [Splice { lo: lo(t, body), hi: hi(t, body), pieces: b.pieces.clone() }]
+            for arm in arms {
+                let v = w.emit(t, arm.body, want, stmt)
+                parts.push(Splice { lo: lo(t, arm.body), hi: hi(t, arm.body), pieces: v.pieces.clone() })
+            }
+            Out { pieces: build(from, to, parts), ty }
+        }
+        .Format { parts: holes, .. } => {
+            let parts: Vec<Splice> = Vec.new()
+            for h in holes {
+                if h is .Hole { expr } {
+                    let v = w.emit(t, expr, "", false)
+                    parts.push(Splice { lo: lo(t, expr), hi: hi(t, expr), pieces: v.pieces.clone() })
+                }
+            }
+            Out { pieces: build(from, to, parts), ty: "str" }
+        }
+        .ImplicitVariant { name } => verbatim(t, id, if name == "None" { "none" } else { want })
+        _ => verbatim(t, id, "")
+    }
+}
+
+fn joined(first: Vec<Piece>, rest: Vec<Piece>) -> Vec<Piece> {
+    let out = first.clone()
+    append(mut out, rest)
+    out
+}
+priv fn functionType(f: Option<Fun>) -> str {
+    let .Some(known) = f else { return "" }
+    let out = "fn("
+    for i: u64 in 0..known.params.len() {
+        if i != 0 { out.push(",") }
+        out.push(known.params[i].ty)
+    }
+    "$out)->${known.ret}"
+}
+priv fn variantOwner(ty: str) -> str {
+    let end = std.bytes.rfind_byte(ty, '.') ?? return ""
+    let owner = sub(ty, 0, end)
+    if startsUpper(sub(owner, (std.bytes.rfind_byte(owner, '.') ?? return owner)+1, owner.len)) { owner } else { ty.clone() }
+}
+fn Work.fieldOfConstant(w: Work, t: blood.Surface, base: blood.SurfaceExprId, name: str) -> Option<str> {
+    let path = w.path(t, base)
+    let ty = w.table.values.get_cloned(path) ?? w.table.values.get_cloned("${w.ns}.$path") ?? ""
+    if ty == "" { if t.exprs[base.index()].kind is .Field { base: above, name: last } { ty = w.fieldOfConstant(t, above, last) ?? "" } }
+    if ty == "" { .None } else { w.table.field(ty, name) }
+}
+// e with one rewritten child.
+fn Work.one(w: Work, from: u64, to: u64, t: blood.Surface, child: blood.SurfaceExprId, move v: Out) -> Out {
+    let ty = v.ty.clone()
+    Out { pieces: build(from, to, [Splice { lo: lo(t, child), hi: hi(t, child), pieces: v.pieces.clone() }]), ty }
+}
+// The source text from..to with its first mark replaced.
+fn Work.swap(w: Work, from: u64, to: u64, mark: str, by: str) -> Vec<Piece> {
+    for i: u64 in from..to {
+        if w.src.byte(i) == mark.byte(0) { return [piece(from, i), text(by), piece(i+1, to)] }
+    }
+    [piece(from, to)]
+}
+
+// xyzw, rgba and stpq: the properties of a node that r188 sets with this.x.assign(value).
+fn isSwizzle(name: str) -> bool {
+    if name.len == 0 || name.len > 4 { return false }
+    for i: u64 in 0..name.len {
+        let c = name.byte(i)
+        let ok = c == 120 || c == 121 || c == 122 || c == 119 || c == 114 || c == 103 || c == 98 || c == 97 || c == 115 || c == 116 || c == 112 || c == 113
+        if !ok { return false }
+    }
+    true
+}
+
+fn Work.assign(mut w: Work, t: blood.Surface, id: blood.SurfaceExprId, place: blood.SurfaceExprId, value: blood.SurfaceExprId) -> Out {
+    let from = lo(t, id)
+    let to = hi(t, id)
+    // The parser gives a += b as a = a + b, where the sum has the span of the whole statement.
+    let right = value
+    let compound = false
+    if lo(t, value) == from && t.exprs[value.index()].kind is .Binary { rhs, .. } {
+        compound = true
+        right = rhs
+    }
+    let sign = if compound { std.text.trim(std.text.replace(sub(w.src, hi(t, place), lo(t, right)), "=", "")) } else { "" }
+    if sign.contains("(") { sign = std.text.trim(std.text.replace(sign, "(", "")) }
+    match t.exprs[place.index()].kind {
+        .Field { base, name } if w.path(t, place) == "" => {
+            let b = w.emit(t, base, "", false)
+            let o = w.open(move b, name)
+            if w.table.field(o.ty, name) is .None {
+                let setter = "set${capital(name)}"
+                if w.table.method(o.ty, setter) is .Some(f) {
+                    // SpotLight.colorNode takes a node or a function.
+                    if w.table.method(o.ty, "${setter}Fn") is .Some(_) {
+                        let v = w.value(t, right, "")
+                        if v.ty == "tsl.FnNode" { return w.store(o, ".${setter}Fn(", "", v, Vec.new(), simple(t, right)) }
+                    }
+                    let ty = if f.params.len() > 1 { f.params[1].ty.clone() } else { "" }
+                    for generic in f.generics { if ty == generic { ty = "*" } }
+                    let v = w.value(t, right, ty)
+                    return w.store(o, ".$setter(", if compound { ".$name() $sign " } else { "" }, v, Vec.new(), simple(t, right))
+                }
+                // velocity.x = value of r188 sets the swizzle: velocity.x.assign(value).
+                if o.ty == "tsl.Node" && isSwizzle(name) {
+                    if w.table.method(o.ty, name) is .Some(m) {
+                        if m.params.len() == 1 {
+                            let v = w.value(t, right, "tsl.Node")
+                            return w.store(o, ".$name().assign(", if compound { ".$name() $sign " } else { "" }, v, Vec.new(), simple(t, right))
+                        }
+                    }
+                }
+                if w.table.has(o.ty, name) {
+                    w.fail(lo(t, place), "`$name` is read-only, as in r188. Change it with a method, for example `$name.copy(value)`.")
+                    return verbatim(t, id, "()")
+                }
+            }
+            let ty = w.table.field(o.ty, name) ?? ""
+            let v = w.value(t, right, ty)
+            Out { pieces: build(from, to, [Splice { lo: lo(t, base), hi: hi(t, base), pieces: o.pieces.clone() }, Splice { lo: lo(t, right), hi: hi(t, right), pieces: v.pieces.clone() }]), ty: "()" }
+        }
+        .Index { base, index } => {
+            let b = w.emit(t, base, "", false)
+            let o = w.open(move b, "")
+            let i = w.emit(t, index, "", false)
+            if w.table.method(o.ty, "setAt") is .Some(f) {
+                let v = w.value(t, right, f.params[2].ty)
+                return w.store(o, ".setAt(", if compound { ".at(#) $sign " } else { "" }, v, i.pieces, simple(t, right))
+            }
+            if w.table.has(o.ty, "at") {
+                w.fail(lo(t, place), "This list is read-only. Change it with a method, for example `add` or `remove`.")
+                return verbatim(t, id, "()")
+            }
+            let v = w.value(t, right, element(o.ty))
+            if lo(t, index) == hi(t, index) {
+                let place = joined(joined(o.pieces, [text("[")]), joined(i.pieces, [text("]")]))
+                return Out { pieces: joined(joined(place, [text(" $sign= ")]), v.pieces), ty: "()" }
+            }
+            Out { pieces: build(from, to, [Splice { lo: lo(t, base), hi: hi(t, base), pieces: o.pieces.clone() }, Splice { lo: lo(t, index), hi: hi(t, index), pieces: i.pieces.clone() }, Splice { lo: lo(t, right), hi: hi(t, right), pieces: v.pieces.clone() }]), ty: "()" }
+        }
+        _ => {
+            let p = w.emit(t, place, "", false)
+            let v = w.value(t, right, p.ty)
+            Out { pieces: build(from, to, [Splice { lo: lo(t, right), hi: hi(t, right), pieces: v.pieces.clone() }]), ty: "()" }
+        }
+    }
+}
+priv fn simple(t: blood.Surface, id: blood.SurfaceExprId) -> bool { !(t.exprs[id.index()].kind is .Binary { .. } || t.exprs[id.index()].kind is .Default { .. } || t.exprs[id.index()].kind is .If { .. }) }
+
+// base.setX(value), or base.setX(base.x() + value) with one evaluation of base and index.
+fn Work.store(mut w: Work, base: Out, setter: str, getter: str, value: Out, index: Vec<Piece>, bare: bool) -> Out {
+    let out: Vec<Piece> = Vec.new()
+    let it = base.pieces.clone()
+    let at = index.clone()
+    let block = getter != "" && (!base.plain || index.len() != 0)
+    if block {
+        let name = w.fresh("it")
+        out.push(text("{ let $name = "))
+        append(mut out, base.pieces)
+        out.push(text("; "))
+        it = [text(name)]
+        if index.len() != 0 {
+            let number = w.fresh("at")
+            // The type of the setter gives an integer literal its type.
+            out.push(text("let $number: u64 = "))
+            append(mut out, index)
+            out.push(text("; "))
+            at = [text(number)]
+        }
+    }
+    append(mut out, it)
+    out.push(text(setter))
+    if at.len() != 0 {
+        append(mut out, at)
+        out.push(text(", "))
+    }
+    if getter != "" {
+        append(mut out, it)
+        if getter.contains("#") {
+            let mark = getter.find("#") ?? 0
+            out.push(text(sub(getter, 0, mark)))
+            append(mut out, at)
+            out.push(text(sub(getter, mark+1, getter.len)))
+        } else { out.push(text(getter)) }
+    }
+    if getter != "" && !bare { out.push(text("(")) }
+    append(mut out, value.pieces)
+    if getter != "" && !bare { out.push(text(")")) }
+    out.push(text(if block { ") }" } else { ")" }))
+    Out { pieces: out, ty: "()" }
+}
+
+// Writes "(args)" after pieces. first is the index of the parameter for the first argument.
+fn Work.finish(mut w: Work, move pieces: Vec<Piece>, t: blood.Surface, from: u64, to: u64, f: Fun, first: u64, args: Vec<blood.SurfaceArg>, stmt: bool) -> Out {
+    let out = move pieces
+    let before: Vec<Piece> = Vec.new()
+    let after: Vec<Piece> = Vec.new()
+    let changed = ""
+    let at = from
+    for k: u64 in 0..args.len() {
+        let id = args[k].value
+        let p = if k+first < f.params.len() { f.params[k+first].clone() } else { Param { name: "", ty: "" } }
+        let generic = false
+        for g in f.generics { if g == p.ty { generic = true } }
+        let v = w.value(t, id, if p.edits { "" } else if generic { "*" } else { p.ty })
+        if generic && f.whole && (v.ty == "int" || v.ty == "Vec<int>") {
+            let number = w.fresh("number")
+            let pieces: Vec<Piece> = [text(if v.ty == "int" { "{ let $number: u32 = " } else { "{ let $number: Vec<u32> = " })]
+            append(mut pieces, v.pieces)
+            pieces.push(text("; $number }"))
+            v = Out { pieces, ty: if v.ty == "int" { "u32" } else { "Vec<u32>" } }
+        }
+        let written = std.text.trim(sub(w.src, at, lo(t, id)))
+        let marked = written.ends_with("mut")
+        if p.edits && w.table.valueOf(v.ty) == p.ty && p.ty != "" {
+            // The callee changes the value of a live property: read it, call, and write it back.
+            let r = w.fresh("ref")
+            let value = w.fresh("value")
+            before.push(text("let $r = "))
+            append(mut before, v.pieces)
+            before.push(text("; let $value = $r.get(); "))
+            after.push(text("; $r.put($value)"))
+            if changed == "" && p.ty == f.ret { changed = r.clone() }
+            if marked {
+                let end = lo(t, id)
+                while w.src.byte(end-1) != 't' { end -= 1 }
+                out.push(piece(at, end-3))
+            } else { out.push(piece(at, lo(t, id))) }
+            out.push(text("mut $value"))
+        } else {
+            out.push(piece(at, lo(t, id)))
+            if p.edits && !marked && v.place { out.push(text("mut ")) }
+            append(mut out, v.pieces)
+        }
+        at = hi(t, id)
+    }
+    out.push(piece(at, to))
+    if before.len() == 0 { return Out { pieces: out, ty: f.ret.clone() } }
+    let all: Vec<Piece> = [text("{ ")]
+    append(mut all, before)
+    let result = if stmt || changed != "" || f.ret == "()" { "_" } else { w.fresh("out") }
+    all.push(text("let $result = "))
+    append(mut all, out)
+    append(mut all, after)
+    let ty = "()"
+    if changed != "" && !stmt {
+        all.push(text("; $changed"))
+        ty = w.typeOfChanged(f.ret)
+    } else if result != "_" {
+        all.push(text("; $result"))
+        ty = f.ret.clone()
+    }
+    all.push(text(" }"))
+    Out { pieces: all, ty }
+}
+// The ref type whose value is ty.
+priv fn Work.typeOfChanged(w: Work, ty: str) -> str { "${ty}Ref" }
+
+// vec2(), vec3() and vec4() make the zero vector of r188.
+fn isZeroConstructor(path: str) -> bool {
+    let last = std.bytes.rfind_byte(path, '.') ?? 0
+    let name = sub(path, last+1, path.len)
+    for kind in ["vec2", "vec3", "vec4"] {
+        if name == kind { return true }
+    }
+    false
+}
+fn Work.call(mut w: Work, t: blood.Surface, id: blood.SurfaceExprId, recv: blood.SurfaceExprId, member: str, end: u64, args: Vec<blood.SurfaceArg>, types: Vec<blood.SurfaceTyId>, want: str, stmt: bool) -> Out {
+    let from = lo(t, id)
+    let to = hi(t, id)
+    let path = w.path(t, recv)
+    if path != "" && w.constant(t, recv) == "" {
+        // three.SkeletonUtils.clone is three.SkeletonUtils.duplicate in Blood, as for handles.
+        if member == "clone" {
+            if w.table.method(path, "duplicate") is .Some(duplicate) {
+                return w.finish([piece(from, end - member.len), text("duplicate")], t, end, to, duplicate, 0, args, stmt)
+            }
+        }
+        let f = w.fun("$path.$member") ?? w.knownStatic(t, path, member, types, want)
+        if path == "tsl" && member == "replaceDefaultUV" && args.len() > 0 && t.exprs[args[0].value.index()].kind is .Closure { .. } {
+            let callback = w.fun("tsl.replaceDefaultUVWith") ?? f
+            return w.finish([piece(from, end), text("With")], t, end, to, callback, 0, args, stmt)
+        }
+        // Blood rejects a string default for a trait parameter (str or StructTypeNode).
+        if path == "tsl" && (member == "instancedArray" || member == "attributeArray") && args.len() == 1 {
+            let v = w.value(t, args[0].value, "*")
+            let out: Vec<Piece> = [piece(from, lo(t, args[0].value))]
+            append(mut out, v.pieces)
+            out.push(text(", \"float\")"))
+            return Out { pieces: out, ty: "tsl.Node" }
+        }
+        // uniform(camera.matrixWorld) follows the matrix of the camera.
+        if path == "tsl" && member == "uniform" && args.len() == 1 {
+            let v = w.emit(t, args[0].value, "", false)
+            if v.ty == "three.Matrix4Ref" || v.ty == "three.Vector3Ref" {
+                let out: Vec<Piece> = [text("tsl.uniformLive(")]
+                append(mut out, v.pieces)
+                out.push(text(")"))
+                return Out { pieces: out, ty: "tsl.Node" }
+            }
+        }
+        // Without a material, nothing gives the type of the material parameter.
+        if (path == "three.Mesh" || path == "three.SkinnedMesh") && member == "new" && types.len() == 0 && (args.len() < 2 || w.path(t, args[1].value) == "null") {
+            return w.finish([piece(from, end), text("<three.Material>")], t, end, to, f, 0, args, stmt)
+        }
+        // The common Loader handle also has HDR methods named setType and parse.
+        if path == "three.LUTCubeLoader" && member == "new" { f.ret = path.clone() }
+        // new Color(style) and new Color(color).
+        if path == "three.Color" && member == "new" && args.len() == 1 {
+            let ty = w.emit(t, args[0].value, "", false).ty
+            if ty == "str" || ty == "three.Color" || w.table.valueOf(ty) == "three.Color" {
+                f = w.fun("three.Color.fromSource") ?? f
+                return w.finish([piece(from, end-3), text("fromSource")], t, end, to, f, 0, args, stmt)
+            }
+        }
+        // r188's vector constructors with no arguments make the zero value: vec2() is vec2( 0 ).
+        if args.len() == 0 && isZeroConstructor("$path.$member") {
+            return Out { pieces: [piece(from, end), text("(0f64)")], ty: f.ret.clone() }
+        }
+        return w.finish([piece(from, end)], t, end, to, f, 0, args, stmt)
+    }
+    let inner = w.emit(t, recv, "", false)
+    if inner.ty == "" && path != "" { inner.ty = w.constant(t, recv) }
+    if inner.ty == "Vec<>" && member == "push" && args.len() == 1 {
+        // The first push gives an empty list its type.
+        let v = w.emit(t, args[0].value, "", false)
+        if t.exprs[recv.index()].kind is .Path { name } {
+            for i: u64 in 0..w.vars.len() { if w.vars[i].name == name { w.vars[i].ty = "Vec<${v.ty}>" } }
+        }
+    }
+    let r = w.open(move inner, member)
+    r.pieces = joined([piece(from, lo(t, recv))], r.pieces)
+    let dot: Vec<Piece> = [piece(hi(t, recv), end-member.len)]
+    if r.ty == "three.LUTCubeLoader" {
+        let owner = if member == "setType" { "three.Loader" } else { r.ty.clone() }
+        if w.fun("$owner.$member") is .Some(method) {
+            let out = joined([text("$owner.$member(")], r.pieces)
+            for arg in args {
+                out.push(text(", "))
+                let value = w.value(t, arg.value, "")
+                append(mut out, value.pieces)
+            }
+            out.push(text(")"))
+            return Out { pieces: out, ty: if method.ret == "three.Loader" { r.ty.clone() } else { method.ret.clone() } }
+        }
+        r.ty = "three.Loader"
+    }
+    if member == "clone" {
+        if w.table.has(r.ty, "duplicate") { return w.named(r, dot, "duplicate", end, to, t, args, stmt) }
+        let value = w.table.valueOf(r.ty)
+        if value != "" { return Out { pieces: joined(joined(r.pieces, dot), [text("get()")]), ty: value } }
+        if r.ty == "" {
+            w.fail(from, "`clone` on a value of unknown type. A handle would give the same object, not a copy. Give the variable a type, for example `let mesh: three.Object3D = ...`.")
+        }
+        return Out { pieces: joined(joined(r.pieces, dot), [piece(end-member.len, to)]), ty: r.ty.clone() }
+    }
+    if r.ty == "three.PMREMGenerator" && (member == "fromScene" || member == "fromSceneAsync") && args.len() > 0 {
+        if t.exprs[recv.index()].kind is .Path { name } {
+            let i = w.vars.len()
+            while i > 0 {
+                i -= 1
+                if w.vars[i].name != name { continue }
+                let renderer = w.vars[i].renderer.clone()
+                if renderer != "" && w.emit(t, args[0].value, "", false).ty == "three.Object3D" {
+                    if w.table.method(r.ty, member) is .Some(f) {
+                        let start = lo(t, args[0].value)
+                        let out = joined(r.pieces, [piece(hi(t, recv), start), text("mut $renderer, ")])
+                        return w.finish(move out, t, start, to, f, 2, args, stmt)
+                    }
+                }
+                break
+            }
+        }
+    }
+    // Keep the optional BufferAttribute form, including untyped .None.
+    if member == "setIndirect" && r.ty == "three.BufferGeometry" && args.len() > 0 {
+        if w.emit(t, args[0].value, "", false).ty == "three.StorageBufferAttribute" {
+            return w.named(r, dot, "setIndirectAttribute", end, to, t, args, stmt)
+        }
+    }
+    // Object3D.update(camera) is of LOD. The one of CubeCamera has two arguments.
+    if member == "update" && args.len() == 2 && r.ty == "three.Object3D" { return w.named(r, dot, "updateCube", end, to, t, args, stmt) }
+    if member == "copy" && args.len() >= 1 {
+        // Uniform values are snapshots. Copy through the node so the upload version changes.
+        if stmt && r.ty == "tsl.Value" && args.len() == 1 {
+            if t.exprs[recv.index()].kind is .Field { base, name } {
+                let node = w.emit(t, base, "", false)
+                if name == "value" && node.ty == "tsl.Node" {
+                    let source = w.value(t, args[0].value, "*")
+                    return Out { pieces: joined(joined(node.pieces, [text(".setValue(")]), joined(source.pieces, [text(")")])), ty: "()" }
+                }
+            }
+        }
+        if w.table.has(r.ty, "copyFrom") { return w.named(r, dot, "copyFrom", end, to, t, args, stmt) }
+        let value = w.table.valueOf(r.ty)
+        if value != "" {
+            let v = w.value(t, args[0].value, value)
+            if stmt { return Out { pieces: joined(joined(joined(r.pieces, dot), [text("put(")]), joined(v.pieces, [text(")")])), ty: "()" } }
+            let it = w.fresh("it")
+            return Out { pieces: joined(joined([text("{ let $it = ")], r.pieces), joined([text("; $it.put(")], joined(v.pieces, [text("); $it }")]))), ty: r.ty.clone() }
+        }
+        if w.table.shapes.contains(head(r.ty)) {
+            // A value struct without copyFrom: a.copy(b) is a = b.
+            let v = w.value(t, args[0].value, r.ty)
+            let copied = joined(joined(r.pieces, [text(" = ")]), joined(v.pieces, [text(".clone()")]))
+            if stmt { return Out { pieces: copied, ty: "()" } }
+            return Out { pieces: joined(joined([text("{ ")], copied), joined([text("; ")], joined(r.pieces, [text(".clone() }")]))), ty: r.ty.clone() }
+        }
+    }
+    let method = w.table.method(r.ty, member)
+    let live = method is .None && w.table.valueOf(r.ty) != ""
+    if live { method = w.table.method(w.table.valueOf(r.ty), member) }
+    if method is .Some(f) {
+        if f.params.len() != 0 && f.params[0].edits && (live || !r.place) { return w.edit(t, id, recv, r, member, end, args, f, live, stmt) }
+        if live { r.pieces.push(text(".get()")) }
+        if f.params.len() == 2 && args.len() > 1 && f.ret == r.ty {
+            // add(a, b) of r188.
+            let out = r.pieces.clone()
+            for a in args {
+                out.push(text(".$member("))
+                let v = w.value(t, a.value, f.params[1].ty)
+                append(mut out, v.pieces)
+                out.push(text(")"))
+            }
+            return Out { pieces: out, ty: f.ret.clone() }
+        }
+        return w.finish(joined(joined(r.pieces, dot), [piece(end-member.len, end)]), t, end, to, f, 1, args, stmt)
+    }
+    let f = w.knownMethod(r.ty, member)
+    if w.table.field(r.ty, member) is .Some(ty) {
+        f = Fun { params: [Param { name: "", ty: "" }], ret: callResult(ty), generics: Vec.new() }
+        for p in callParams(ty) { f.params.push(Param { name: "", ty: p.clone() }) }
+    }
+    w.finish(joined(joined(r.pieces, dot), [piece(end-member.len, end)]), t, end, to, f, 1, args, stmt)
+}
+// r188 has nodes such as screenUV and cameraNear as values. In Blood they are functions without parameters.
+fn Work.isNodeValue(w: Work, path: str) -> bool {
+    if !path.starts_with("tsl.") { return false }
+    if w.table.funs.get_cloned(path) is .Some(f) { return f.params.len() == 0 && f.ret == "tsl.Node" }
+    false
+}
+fn Work.constant(w: Work, t: blood.Surface, id: blood.SurfaceExprId) -> str {
+    let path = w.path(t, id)
+    let ty = w.table.values.get_cloned(path) ?? w.table.values.get_cloned("${w.ns}.$path") ?? ""
+    if ty != "" { return ty }
+    if w.isNodeValue(path) { return "tsl.Node" }
+    if t.exprs[id.index()].kind is .Field { base, name } {
+        if w.fieldOfConstant(t, base, name) is .Some(field) { return field }
+        let owner = w.constant(t, base)
+        if owner != "" { if w.table.method(owner, name) is .Some(f) { return f.ret.clone() } }
+    }
+    ""
+}
+fn Work.named(mut w: Work, r: Out, dot: Vec<Piece>, name: str, end: u64, to: u64, t: blood.Surface, args: Vec<blood.SurfaceArg>, stmt: bool) -> Out {
+    let f = w.table.method(r.ty, name) ?? Fun { params: Vec.new(), ret: r.ty.clone(), generics: Vec.new() }
+    if f.params.len() != 0 && f.params[0].edits && !r.place { w.fail(end, "`$name` changes its receiver. Store the value in a variable first.") }
+    w.finish(joined(joined(r.pieces, dot), [text(name)]), t, end, to, f, 1, args, stmt)
+}
+
+// A method that changes its receiver, on a temporary value or on a live property.
+fn Work.edit(mut w: Work, t: blood.Surface, id: blood.SurfaceExprId, recv: blood.SurfaceExprId, r: Out, member: str, end: u64, args: Vec<blood.SurfaceArg>, f: Fun, live: bool, stmt: bool) -> Out {
+    // v.add(a).multiplyScalar(2) changes v twice. Collect the calls down to the first place.
+    if !live {
+        let calls: Vec<blood.SurfaceExprId> = []
+        let at = recv
+        while t.exprs[at.index()].kind is .DotCall { recv: root, member: first, .. } {
+            let base = w.emit(t, root, "", false)
+            let changes = if w.table.method(base.ty, first) is .Some(g) { g.params.len() != 0 && g.params[0].edits && g.ret == base.ty } else { first == "copy" && w.table.shapes.contains(head(base.ty)) && w.table.valueOf(base.ty) == "" }
+            if !changes { break }
+            calls.push(at)
+            at = root
+            if !base.place { continue }
+            let out: Vec<Piece> = [text("{ ")]
+            for k: u64 in 0..calls.len() {
+                let call = calls[calls.len()-1-k]
+                if t.exprs[call.index()].kind is .DotCall { recv: before, member: name, member_hi, args: list, .. } {
+                    if w.table.method(base.ty, name) is .Some(g) {
+                        append(mut out, w.finish(joined(base.pieces, [piece(hi(t, before), member_hi.to_u64())]), t, member_hi.to_u64(), hi(t, call), g, 1, list, true).pieces)
+                    } else {
+                        append(mut out, joined(joined(base.pieces, [text(" = ")]), joined(w.value(t, list[0].value, base.ty).pieces, [text(".clone()")])))
+                    }
+                    out.push(text("; "))
+                }
+            }
+            append(mut out, w.finish(joined(base.pieces, [piece(hi(t, recv), end)]), t, end, hi(t, id), f, 1, args, true).pieces)
+            if stmt { return Out { pieces: joined(out, [text("; () }")]), ty: "()" } }
+            if f.ret != base.ty { return Out { pieces: joined(out, [text(" }")]), ty: f.ret.clone() } }
+            return Out { pieces: joined(joined(out, [text("; ")]), joined(base.pieces, [text(".clone() }")])), ty: f.ret.clone() }
+        }
+    }
+    let it = w.fresh("it")
+    let out = joined([text("{ let $it = ")], r.pieces)
+    out.push(text("; "))
+    let target = it.clone()
+    if live {
+        // r188 evaluates the arguments before the method reads the property.
+        target = w.fresh("value")
+    }
+    let call = w.finish([text("$target."), piece(end-member.len, end)], t, end, hi(t, id), f, 1, args, true)
+    let calls = false
+    for a in args { if hasCall(t, a.value) { calls = true } }
+    if live && calls && args.len() == 1 {
+        let v = w.value(t, args[0].value, if f.params.len() > 1 { f.params[1].ty } else { "" })
+        let name = w.fresh("argument")
+        out.push(text("let $name = "))
+        append(mut out, v.pieces)
+        out.push(text("; let $target = $it.get(); let _ = $target.$member($name)"))
+    } else {
+        if live { out.push(text("let $target = $it.get(); ")) }
+        let returns = f.ret != "()" && f.ret != w.table.valueOf(r.ty) && f.ret != r.ty && !stmt
+        if returns {
+            let result = w.fresh("out")
+            out.push(text("let $result = "))
+            append(mut out, call.pieces)
+            if live { out.push(text("; $it.put($target)")) }
+            out.push(text("; $result }"))
+            return Out { pieces: out, ty: f.ret.clone() }
+        }
+        out.push(text("let _ = "))
+        append(mut out, call.pieces)
+    }
+    if live { out.push(text("; $it.put($target)")) }
+    if stmt { return Out { pieces: joined(out, [text(if live { " }" } else { "; () }" })]), ty: "()" } }
+    Out { pieces: joined(out, [text("; $it }")]), ty: r.ty.clone() }
+}
+priv fn hasCall(t: blood.Surface, id: blood.SurfaceExprId) -> bool {
+    match t.exprs[id.index()].kind {
+        .Lit { .. } | .Path { .. } => false
+        .Field { base, .. } => hasCall(t, base)
+        .Unary { operand, .. } => hasCall(t, operand)
+        .Binary { lhs, rhs, .. } => hasCall(t, lhs) || hasCall(t, rhs)
+        _ => true
+    }
+}
+
+// The few std functions whose types an app needs for its properties.
+fn Work.knownStatic(w: Work, t: blood.Surface, path: str, member: str, types: Vec<blood.SurfaceTyId>, want: str) -> Fun {
+    let none = Fun { params: Vec.new(), ret: "", generics: Vec.new() }
+    if path == "Vec" || path == "std.Vec" {
+        let e = if types.len() == 1 { w.table.typeOf(t, types[0], w.ns) } else { "" }
+        none.ret = if e != "" { "Vec<$e>" } else if element(want) != "" { want.clone() } else { "Vec<>" }
+    }
+    if path == "std.web" && member == "step" && types.len() == 2 {
+        let result = w.table.typeOf(t, types[1], w.ns)
+        none.params.push(Param { name: "", ty: "u32" })
+        none.params.push(Param { name: "", ty: "fn(${w.table.typeOf(t, types[0], w.ns)})->$result" })
+        none.ret = result
+    }
+    if path == "std.f64" {
+        for _i: u64 in 0..3 { none.params.push(Param { name: "", ty: if member == "from_bits" { "u64" } else { "f64" } }) }
+        none.ret = if member.starts_with("is_") { "bool" } else if member.starts_with("to_") || member == "from_bits" { "" } else { "f64" }
+    }
+    none
+}
+fn Work.knownMethod(w: Work, ty: str, member: str) -> Fun {
+    let e = element(ty)
+    let inner = option(ty)
+    let ret = if member.starts_with("to_") { sub(member, 3, member.len) }
+        else if member == "len" { "u64" }
+        else if e != "" && member == "view_of" { ty.clone() }
+        else if e != "" && (member == "pop" || member == "get" || member == "first" || member == "last" || member == "get_cloned") { "Option<$e>" }
+        else if e != "" && (member == "remove" || member == "removeAt" || member == "swap_remove") { e.clone() }
+        else if inner != "" && (member == "unwrap_or" || member == "unwrap_or_else") { inner.clone() }
+        else if member == "push" || member == "clear" || member == "truncate" { "()" } else { "" }
+    let f = Fun { params: [Param { name: "", ty: "" }], ret, generics: Vec.new() }
+    let held = argument(ty, "std.web.Ref", 0)
+    if held != "" { f.params.push(Param { name: "", ty: "fn($held)->" }) }
+    else if e != "" && member != "push" { f.params.push(Param { name: "", ty: "fn($e,$e)->" }) }
+    else if member == "push" || inner != "" { f.params.push(Param { name: "", ty: if e != "" { e } else { inner } }) }
+    f
+}

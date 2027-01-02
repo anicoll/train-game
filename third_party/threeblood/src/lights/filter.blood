@@ -1,0 +1,88 @@
+// LightShadow.filterNode and biasNode, and the shadow filters of r188 src/nodes/lighting/ShadowFilterNode.js.
+// All shadow maps are tiles of one depth array, so the shadow map that a filter reads is the tile of the light in the loop.
+namespace three
+
+// texture(depthTexture, uv).compare(z) reads the shadow map, as in r188.
+@derive(Copy, Eq) pub struct ShadowDepthTexture {}
+impl tsl.IntoNode for ShadowDepthTexture {
+    fn node(_: ShadowDepthTexture) -> tsl.Node { shadowMapNode() }
+    fn value(_: ShadowDepthTexture) -> tsl.Value { shadowMapNode().value() }
+}
+pub struct ShadowFilterParams { depthTexture: ShadowDepthTexture, shadowCoord: tsl.Node, shadow: LightShadow }
+
+priv const SHADOW_FILTERS: u64 = 1u64 << 61
+priv const SHADOW_BIASES: u64 = 1u64 << 60
+// A function in SpotLight.colorNode.
+priv const LIGHT_PICTURES: u64 = 1u64 << 62
+fn shadowMapNode() -> tsl.Node { tsl.standIn(SHADOW_FILTERS) }
+priv fn filterCoord() -> tsl.Node { tsl.property("vec3", "shadow_coord") }
+priv fn filterTile() -> tsl.Node { tsl.property("vec4", "shadow_tile") }
+// The layer, half a texel, and 1 for the filter without interpolation.
+priv fn filterMap() -> tsl.Node { tsl.property("vec3", "shadow_map") }
+// The index of the light in the loop, for a light with nodes.
+priv fn shadowLight() -> tsl.Node { tsl.property("float", "shadow_light") }
+priv fn nameLight(s: ShadowScope, i: tsl.Node) { if s.filters.len()+s.biases.len()+s.pictures.len() != 0 { let _ = shadowLight().assign(tsl.float(i)) } }
+fn shadowTexel(uv: tsl.Node) -> tsl.Node {
+    let tile = filterTile()
+    let half = filterMap().y()
+    let at = tile.xy().add(uv.mul(tile.zw())).clamp(tile.xy().add(half), tile.xy().add(tile.zw()).sub(half))
+    at = tsl.mix(at, floor2(at.div(half.mul(2f64))).add(0.5f64).mul(half.mul(2f64)), filterMap().z())
+    compareDepth(SOURCE_SHADOW, at, tsl.int(filterMap().x()), tsl.NONE)
+}
+
+fn LightShadow.heldNode(shadow: LightShadow, word: u64) -> tsl.Node { std.web.load<tsl.Node>(shadow.place()+word*8) }
+fn LightShadow.holdNode(shadow: LightShadow, word: u64, node: tsl.Node) {
+    if shadow.heldNode(word) == node { return }
+    std.web.store<tsl.Node>(shadow.place()+word*8, node)
+    let place = shadow.place()+138*8
+    if std.web.load<tsl.Node>(place) == tsl.NONE { std.web.store<tsl.Node>(place, tsl.edit { g => g.uniform(tsl.scalar(tsl.FLOAT, -1.0), tsl.RENDER) }) }
+    tsl.setShadowNode(tsl.standIn((if word == 136 { SHADOW_FILTERS } else if word == 137 { SHADOW_BIASES } else { LIGHT_PICTURES }) | shadow.at), node)
+}
+// Before a render: `rows` has the lights of the scene in the order of the light buffer.
+fn placeShadowNodes(rows: Vec<Object3D>) {
+    let pairs = tsl.edit { g => g.shadowNodes.clone() }
+    for pair in pairs {
+        let id = tsl.standsFor(pair.0)
+        let at = id & (SHADOW_BIASES-1)
+        let color = id >> 60 == LIGHT_COLORS >> 60
+        let place = -1.0
+        for i: u64 in 0..rows.len() {
+            if (if color { lightAt(rows[i]) == at } else { (rows[i].castShadow() || id >> 60 == LIGHT_PICTURES >> 60 && spotKind(lightKind(rows[i]))) && rows[i].shadow().at == at }) { place = i.to_f64(); break }
+        }
+        std.web.load<tsl.Node>(at+(if color { 200 } else { 138*8 })).setValue(place)
+    }
+}
+// The nodes of one kind in the pairs of a look: the place of the light, and its node.
+priv fn shadowNodesOf(pairs: Vec<tsl.Node>, kind: u64) -> Vec<(tsl.Node, tsl.Node)> {
+    let list: Vec<(tsl.Node, tsl.Node)> = []
+    for i: u64 in 0..pairs.len()/2 {
+        let id = tsl.standsFor(pairs[i*2])
+        if id >> 60 == kind >> 60 && id != kind { list.push((std.web.load<tsl.Node>((id & (SHADOW_BIASES-1))+(if kind == LIGHT_COLORS { 200 } else { 138*8 })), pairs[i*2+1])) }
+    }
+    list
+}
+
+pub fn LightShadow.filterNode(shadow: LightShadow) -> Option<tsl.FnNode> { tsl.heldBy(shadow.heldNode(136)) }
+// `sun.shadow.filterNode = { params => ... }` runs the function once. r188 also gives this filter to a point light; Blood filters the
+// flat shadow maps with it.
+pub fn LightShadow.setFilterNode<R: tsl.IntoNode>(shadow: LightShadow, filterNode: (ShadowFilterParams) -> R from { filterNode }) {
+    let f = tsl.Fn({ _ => filterNode(ShadowFilterParams { depthTexture: ShadowDepthTexture {}, shadowCoord: filterCoord(), shadow }).node() })
+    shadow.holdNode(136, tsl.heldFn(f))
+}
+pub fn LightShadow.biasNode(shadow: LightShadow) -> Option<tsl.Node> { let node = shadow.heldNode(137); if node == tsl.NONE { .None } else { .Some(node) } }
+pub fn LightShadow.setBiasNode(shadow: LightShadow, biasNode: Option<tsl.Node>) { shadow.holdNode(137, biasNode ?? tsl.NONE) }
+
+// r188 light.colorNode: a node in place of the color. For a SpotLight also a function of the place in the picture of the light, in
+// place of the map. A shadow object of the light holds the function, with the nodes of the shadow.
+priv fn pictureOf(light: Object3D) -> tsl.Node {
+    if spotKind(lightKind(light)) && heldShadow(lightAt(light)) is .Some(shadow) { shadow.heldNode(139) } else { tsl.NONE }
+}
+// r188 has one property, so each value replaces the one before. The build step sends a function in light.colorNode to the second setter.
+pub fn Object3D.setColorNode(light: Object3D, colorNode: Option<tsl.Node>) {
+    holdColor(lightAt(light), colorNode ?? tsl.NONE)
+    if pictureOf(light) != tsl.NONE { light.shadow().holdNode(139, tsl.NONE) }
+}
+pub fn Object3D.setColorNodeFn(light: Object3D, colorNode: tsl.FnNode) {
+    holdColor(lightAt(light), tsl.NONE)
+    light.shadow().holdNode(139, tsl.heldFn(colorNode))
+}

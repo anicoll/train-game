@@ -1,0 +1,197 @@
+// Port of three r188 examples/jsm/tsl/display/SSAAPassNode.js. See ../core/LICENSE-three.
+// Supersampling: the scene renders once per sample with the projection of the camera jittered, and the samples add up
+// in the render target of the pass.
+namespace three
+
+// These jitter vectors are specified in integers because it is easier.
+// I am assuming a [-8,8) integer grid, but it needs to be mapped onto [-0.5,0.5)
+// before being used, thus these integers need to be scaled by 1/16.
+//
+// Sample patterns reference: https://msdn.microsoft.com/en-us/library/windows/desktop/ff476218%28v=vs.85%29.aspx?f=255&MSPPError=-2147217396
+priv fn ssaaJitterOffsets(level: u32) -> Vec<[f64; 2]> {
+    if level == 0u32 { return [[0.0f64, 0.0]].to_vec() }
+    if level == 1u32 { return [[4.0f64, 4.0], [-4.0, -4.0]].to_vec() }
+    if level == 2u32 { return [[-2.0f64, -6.0], [6.0, -2.0], [-6.0, 2.0], [2.0, 6.0]].to_vec() }
+    if level == 3u32 {
+        return [[1.0f64, -3.0], [-1.0, 3.0], [5.0, 1.0], [-3.0, -5.0], [-5.0, 5.0], [-7.0, -1.0], [3.0, 7.0], [7.0, -7.0]].to_vec()
+    }
+    if level == 4u32 {
+        return [[1.0f64, 1.0], [-1.0, -3.0], [-3.0, 2.0], [4.0, -1.0], [-5.0, -2.0], [2.0, 5.0], [5.0, 3.0], [3.0, -5.0],
+            [-2.0, 6.0], [0.0, -7.0], [-4.0, -6.0], [-6.0, 4.0], [-8.0, 0.0], [7.0, -4.0], [6.0, 7.0], [-7.0, -8.0]].to_vec()
+    }
+    [[-4.0f64, -7.0], [-7.0, -5.0], [-3.0, -5.0], [-5.0, -4.0], [-1.0, -4.0], [-2.0, -2.0], [-6.0, -1.0], [-4.0, 0.0],
+        [-7.0, 1.0], [-1.0, 2.0], [-6.0, 3.0], [-3.0, 3.0], [-7.0, 6.0], [-3.0, 6.0], [-5.0, 7.0], [-1.0, 7.0],
+        [5.0, -7.0], [1.0, -6.0], [6.0, -5.0], [4.0, -4.0], [2.0, -3.0], [7.0, -2.0], [1.0, -1.0], [4.0, -1.0],
+        [2.0, 1.0], [6.0, 2.0], [0.0, 4.0], [4.0, 4.0], [2.0, 5.0], [7.0, 5.0], [5.0, 6.0], [3.0, 7.0]].to_vec()
+}
+
+priv struct SSAAData {
+    pass: PassNode
+    sampleLevel: u32 = 4, unbiased: bool = true, sampleWeight: tsl.Node
+    sampleTarget: Option<RenderTarget> = .None, quad: Option<Object3D> = .None
+    feed: u32 = 0, output: tsl.Node = tsl.NONE
+}
+@derive(Copy, Eq) pub struct SSAAPassNode { priv id: u64 }
+priv fn ssaaData(s: SSAAPassNode) -> std.web.Ref<SSAAData> { std.web.Ref.from_id<SSAAData>(s.id) }
+
+pub fn SSAAPassNode.new(scene: Object3D, camera: Object3D) -> SSAAPassNode {
+    let pass = PassNode.new(PassNode.COLOR(), scene, camera, PassOptions { samples: .Some(0) })
+    // The pass draws itself once through its feed. SSAA draws the samples in its place, so that feed is closed.
+    closeFeed(passData(pass).edit { d => d.feed })
+    let id = std.web.Ref.new(SSAAData { pass, sampleWeight: tsl.uniform(1.0f64) }).id()
+    let feed = openFeed(id, updateSSAA)
+    let made = feedSlot(feed, pass.renderTarget().texture())
+    let s = SSAAPassNode { id }
+    ssaaData(s).edit { d => { d.feed = feed; d.output = made.0 } }
+    s
+}
+pub fn SSAAPassNode.isSSAAPassNode(s: SSAAPassNode) -> bool { let _ = s; true }
+// The sample level specified as n, where the number of samples is 2^n: sampleLevel = 4 is 16 samples.
+pub fn SSAAPassNode.sampleLevel(s: SSAAPassNode) -> u32 { ssaaData(s).edit { d => d.sampleLevel } }
+pub fn SSAAPassNode.setSampleLevel(s: SSAAPassNode, sampleLevel: u32) { ssaaData(s).edit { d => d.sampleLevel = sampleLevel } }
+// Whether rounding errors should be mitigated or not.
+pub fn SSAAPassNode.unbiased(s: SSAAPassNode) -> bool { ssaaData(s).edit { d => d.unbiased } }
+pub fn SSAAPassNode.setUnbiased(s: SSAAPassNode, unbiased: bool) { ssaaData(s).edit { d => d.unbiased = unbiased } }
+// A uniform node representing the sample weight.
+pub fn SSAAPassNode.sampleWeight(s: SSAAPassNode) -> tsl.Node { ssaaData(s).edit { d => d.sampleWeight } }
+pub fn SSAAPassNode.getTextureNode(s: SSAAPassNode, name: str = "output") -> tsl.Node {
+    let _ = name
+    ssaaData(s).edit { d => d.output }
+}
+pub fn SSAAPassNode.getTexture(s: SSAAPassNode, name: str = "output") -> Texture { ssaaData(s).edit { d => d.pass }.getTexture(name) }
+pub fn SSAAPassNode.scene(s: SSAAPassNode) -> Object3D { ssaaData(s).edit { d => d.pass }.scene() }
+pub fn SSAAPassNode.setScene(s: SSAAPassNode, scene: Object3D) { ssaaData(s).edit { d => d.pass }.setScene(scene) }
+pub fn SSAAPassNode.camera(s: SSAAPassNode) -> Object3D { ssaaData(s).edit { d => d.pass }.camera() }
+pub fn SSAAPassNode.setCamera(s: SSAAPassNode, camera: Object3D) { ssaaData(s).edit { d => d.pass }.setCamera(camera) }
+pub fn SSAAPassNode.renderTarget(s: SSAAPassNode) -> RenderTarget { ssaaData(s).edit { d => d.pass }.renderTarget() }
+pub fn SSAAPassNode.setSize(s: SSAAPassNode, width: u32, height: u32) { ssaaData(s).edit { d => d.pass }.setSize(width, height) }
+pub fn SSAAPassNode.setMRT(s: SSAAPassNode, mrt: Option<MRTNode>) -> SSAAPassNode { let _ = ssaaData(s).edit { d => d.pass }.setMRT(mrt); s }
+pub fn SSAAPassNode.getMRT(s: SSAAPassNode) -> Option<MRTNode> { ssaaData(s).edit { d => d.pass }.getMRT() }
+pub fn SSAAPassNode.name(s: SSAAPassNode) -> str { ssaaData(s).edit { d => d.pass }.name() }
+pub fn SSAAPassNode.setName(s: SSAAPassNode, name: str) { ssaaData(s).edit { d => d.pass }.setName(name) }
+
+// r188 SSAAPassNode.setup: the sample target, the accumulation quad of the samples.
+priv fn ssaaSetup(s: SSAAPassNode, pass: PassNode) {
+    let sampleTarget = pass.renderTarget().duplicate()
+    let weight = ssaaData(s).edit { d => d.sampleWeight }
+    let material = NodeMaterial.new()
+    material.setName("SSAA")
+    if pass.getMRT() is .Some(_) {
+        let outputs = MRTNode.new(MRTOutputs {})
+        for t in sampleTarget.textures() { let _ = outputs.set(t.name(), tsl.unpremultiplyAlpha(tsl.texture(t).mul(weight))) }
+        material.setMrtNode(.Some(outputs))
+    } else {
+        material.setFragmentNode(.Some(tsl.unpremultiplyAlpha(tsl.texture(sampleTarget.texture()).mul(weight))))
+    }
+    material.setTransparent(true)
+    material.setDepthTest(false)
+    material.setDepthWrite(false)
+    material.setPremultipliedAlpha(true)
+    material.setBlending(AdditiveBlending)
+    ssaaData(s).edit { d => { d.sampleTarget = .Some(sampleTarget); d.quad = .Some(QuadMesh.new(.Some(material))) } }
+}
+
+// r188 SSAAPassNode.updateBefore: render the scene once per jitter offset and add the samples up.
+priv fn updateSSAA(mut r: WebGPURenderer, id: u64, setup: bool) {
+    let s = SSAAPassNode { id }
+    let pass = ssaaData(s).edit { d => d.pass }
+    if setup {
+        updatePass(mut r, pass.id, true)
+        ssaaSetup(s, pass)
+        return
+    }
+    let sampleTarget = ssaaData(s).edit { d => d.sampleTarget } ?? return
+    let quad = ssaaData(s).edit { d => d.quad } ?? return
+    let size = r.outputSize()
+    pass.setSize(size[0], size[1])
+    let target = pass.renderTarget()
+    sampleTarget.setSize(target.width(), target.height())
+    let scene = pass.scene()
+    let camera = pass.camera()
+    passData(pass).edit { d => d.near }.setValue(camera.near())
+    passData(pass).edit { d => d.far }.setValue(camera.far())
+    let state = r.takeState()
+    let currentClear = Color {}
+    let _ = r.getClearColor(mut currentClear)
+    let currentClearAlpha = r.getClearAlpha()
+    r.setMRT(pass.getMRT())
+    r.autoClear = false
+    let level = ssaaData(s).edit { d => d.sampleLevel }
+    let jitterOffsets = ssaaJitterOffsets(if level > 5u32 { 5u32 } else { level })
+    let samples = jitterOffsets.len().to_f64()
+    let baseSampleWeight = 1.0 / samples
+    let roundingRange: f64 = 1.0 / 32.0
+    let fullWidth = target.width().to_f64()
+    let fullHeight = target.height().to_f64()
+    let offsetX: f64 = 0.0
+    let offsetY: f64 = 0.0
+    let viewWidth = fullWidth
+    let viewHeight = fullHeight
+    let original = camera.view()
+    if original is .Some(v) {
+        if v.enabled {
+            fullWidth = v.fullWidth
+            fullHeight = v.fullHeight
+            offsetX = v.offsetX
+            offsetY = v.offsetY
+            viewWidth = v.width
+            viewHeight = v.height
+        }
+    }
+    // render the scene multiple times, each slightly jitter offset from the last and accumulate the results.
+    let sceneName = scene.name()
+    let passName = pass.name()
+    let label = if passName == "" { "SSAA".clone() } else { passName.clone() }
+    let weight = ssaaData(s).edit { d => d.sampleWeight }
+    let unbiased = ssaaData(s).edit { d => d.unbiased }
+    let jitterIndex: u64 = 0
+    while jitterIndex < jitterOffsets.len() {
+        let jitterOffset = jitterOffsets[jitterIndex]
+        let sampleName = "$label / ${jitterIndex+1}"
+        camera.setViewOffset(fullWidth, fullHeight, offsetX + jitterOffset[0] * 0.0625, offsetY + jitterOffset[1] * 0.0625, viewWidth, viewHeight)
+        weight.setValue(baseSampleWeight)
+        if unbiased {
+            // the theory is that equal weights for each sample lead to an accumulation of rounding errors.
+            // The following equation varies the sampleWeight per sample so that it is uniformly distributed
+            // across a range of values whose rounding errors cancel each other out.
+            let uniformCenteredDistribution = -0.5 + (jitterIndex.to_f64() + 0.5) / samples
+            weight.setValue(baseSampleWeight + roundingRange * uniformCenteredDistribution)
+        }
+        r.setRenderTarget(.Some(sampleTarget))
+        r.clear()
+        scene.setName("$sampleName / Sample")
+        r.render(scene, camera)
+        scene.setName(sceneName)
+        // accumulation
+        r.setRenderTarget(.Some(target))
+        if jitterIndex == 0 {
+            r.setClearColor(0x000000u32, 0.0)
+            r.clear()
+            r.setClearColor(currentClear.getHex().to_u32(), currentClearAlpha)
+        }
+        quad.setName("$sampleName / Accumulate")
+        quad.render(mut r)
+        jitterIndex += 1
+    }
+    if sampleTarget.depthTexture() is .Some(from) { if target.depthTexture() is .Some(into) { r.copyTextureToTexture(from, into) } }
+    // restore
+    if original is .Some(v) {
+        if v.enabled { camera.setViewOffset(v.fullWidth, v.fullHeight, v.offsetX, v.offsetY, v.width, v.height) }
+        else { camera.clearViewOffset() }
+    } else { camera.clearViewOffset() }
+    r.putState(state)
+}
+pub fn SSAAPassNode.dispose(s: SSAAPassNode) {
+    closeFeed(ssaaData(s).edit { d => d.feed })
+    if (ssaaData(s).edit { d => d.sampleTarget }) is .Some(target) { target.dispose() }
+    if (ssaaData(s).edit { d => d.quad }) is .Some(quad) { quad.material().dispose(); quad.dispose() }
+    ssaaData(s).edit { d => d.pass }.dispose()
+}
+
+namespace tsl
+
+pub fn ssaaPass(scene: three.Object3D, camera: three.Object3D) -> three.SSAAPassNode { three.SSAAPassNode.new(scene, camera) }
+impl IntoNode for three.SSAAPassNode {
+    fn node(v: three.SSAAPassNode) -> Node { v.getTextureNode() }
+    fn value(v: three.SSAAPassNode) -> Value { let _ = v; Value {} }
+}

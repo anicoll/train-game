@@ -1,0 +1,40 @@
+// toJSON() and fromJSON() of the r188 math classes. See LICENSE-three.
+namespace three
+
+priv fn pointJSON(v: Vector3) -> std.json.Value { jsonNumbers([v.x, v.y, v.z]) }
+
+pub fn Box3.toJSON(b: Box3) -> std.json.Value {
+    let o = std.json.object()
+    o.push("min", pointJSON(b.min))
+    o.push("max", pointJSON(b.max))
+    o.finish()
+}
+pub fn Box3.fromJSON(mut b: Box3, json: std.json.Value) -> view Box3 from { b } {
+    b.min = jsonVector(json, "min", false)
+    b.max = jsonVector(json, "max", false)
+    b
+}
+pub fn Sphere.toJSON(s: Sphere) -> std.json.Value {
+    let o = std.json.object()
+    o.push("radius", jsonNumber(s.radius))
+    o.push("center", pointJSON(s.center))
+    o.finish()
+}
+pub fn Sphere.fromJSON(mut s: Sphere, json: std.json.Value) -> view Sphere from { s } {
+    s.radius = jsonNum(json, "radius")
+    s.center = jsonVector(json, "center", false)
+    s
+}
+pub fn Plane.toJSON(p: Plane) -> std.json.Value {
+    let o = std.json.object()
+    o.push("normal", pointJSON(p.normal))
+    o.push("constant", jsonNumber(p.constant))
+    o.finish()
+}
+pub fn Plane.fromJSON(mut p: Plane, json: std.json.Value) -> view Plane from { p } {
+    p.normal = jsonVector(json, "normal", false)
+    p.constant = jsonNum(json, "constant")
+    p
+}
+pub fn Color.toJSON(color: Color) -> std.json.Value { jsonNumber(color.getHex()) }
+pub fn Quaternion.toJSON(q: Quaternion) -> std.json.Value { jsonNumbers([q.x, q.y, q.z, q.w]) }

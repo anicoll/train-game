@@ -1,0 +1,47 @@
+// Port of three r188 TextGeometry (examples/jsm/geometries/TextGeometry.js). See LICENSE-three.
+namespace three
+
+// The r188 TextGeometry parameters: the font and the text settings, plus the ExtrudeGeometry options.
+pub struct TextGeometryParameters {
+    font: Option<Font> = .None
+    size: Option<f64> = .None
+    direction: Option<str> = .None
+    curveSegments: Option<f64> = .None
+    steps: Option<f64> = .None
+    depth: Option<f64> = .None
+    bevelEnabled: Option<bool> = .None
+    bevelThickness: Option<f64> = .None
+    bevelSize: Option<f64> = .None
+    bevelOffset: Option<f64> = .None
+    bevelSegments: Option<f64> = .None
+    extrudePath: Option<Curve> = .None
+    UVGenerator: Option<UVGenerator> = .None
+}
+
+pub fn TextGeometry.new(text: str, parameters: TextGeometryParameters = TextGeometryParameters {}) -> BufferGeometry {
+    let geometry = match parameters.font {
+        // r188: without a font the constructor makes the default extrude geometry
+        .None => ExtrudeGeometry.newDefault(ExtrudeGeometryOptions {}),
+        .Some(font) => {
+            let size = parameters.size ?? 100.0
+            let direction = parameters.direction ?? "ltr"
+            let shapes = Font.generateShapes(font, text, size, direction)
+            // defaults of r188
+            let options = ExtrudeGeometryOptions {
+                curveSegments: parameters.curveSegments,
+                steps: parameters.steps,
+                depth: .Some(parameters.depth ?? 50.0),
+                bevelEnabled: .Some(parameters.bevelEnabled ?? false),
+                bevelThickness: .Some(parameters.bevelThickness ?? 10.0),
+                bevelSize: .Some(parameters.bevelSize ?? 8.0),
+                bevelOffset: parameters.bevelOffset,
+                bevelSegments: parameters.bevelSegments,
+                extrudePath: parameters.extrudePath,
+                UVGenerator: parameters.UVGenerator,
+            }
+            ExtrudeGeometry.new(shapes, options)
+        }
+    }
+    geomEdit(geometry) { s => s.typeName = "TextGeometry".clone() }
+    geometry
+}

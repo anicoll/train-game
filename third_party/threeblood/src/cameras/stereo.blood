@@ -1,0 +1,86 @@
+// Port of three r188 StereoCamera. See LICENSE-three.
+namespace three
+
+// Record words: 0 aspect, 1 eyeSep, 2..3 cameraL, 4..5 cameraR, 6..12 the r188 cache {focus, fov,
+// aspect, near, far, zoom, eyeSep}, 13 hasCache.
+@derive(Copy, Eq) pub struct StereoCamera { priv at: u64 }
+
+pub fn StereoCamera.new() -> StereoCamera {
+    let at = std.web.cells<f64>(14)
+    for i: u64 in 0..14 { std.web.store<f64>(at+i*8, 0.0) }
+    let stereo = StereoCamera { at }
+    stereo.setAspect(1.0)
+    stereo.setEyeSep(0.064)
+    let left = PerspectiveCamera.new()
+    let layersL = left.layers().get()
+    layersL.enable(1)
+    left.layers().put(layersL)
+    left.setMatrixAutoUpdate(false)
+    let right = PerspectiveCamera.new()
+    let layersR = right.layers().get()
+    layersR.enable(2)
+    right.layers().put(layersR)
+    right.setMatrixAutoUpdate(false)
+    std.web.store<Object3D>(at+16, left)
+    std.web.store<Object3D>(at+32, right)
+    stereo
+}
+
+pub fn StereoCamera.aspect(s: StereoCamera) -> f64 { std.web.load<f64>(s.at) }
+pub fn StereoCamera.setAspect(s: StereoCamera, aspect: f64) { std.web.store<f64>(s.at, aspect) }
+pub fn StereoCamera.eyeSep(s: StereoCamera) -> f64 { std.web.load<f64>(s.at+8) }
+pub fn StereoCamera.setEyeSep(s: StereoCamera, eyeSep: f64) { std.web.store<f64>(s.at+8, eyeSep) }
+pub fn StereoCamera.cameraL(s: StereoCamera) -> Object3D { std.web.load<Object3D>(s.at+16) }
+pub fn StereoCamera.cameraR(s: StereoCamera) -> Object3D { std.web.load<Object3D>(s.at+32) }
+pub fn StereoCamera.type(s: StereoCamera) -> str { let _ = s; "StereoCamera" }
+
+pub fn StereoCamera.update(s: StereoCamera, camera: Object3D) {
+    let at = s.at
+    let focus = camera.focus()
+    let fov = camera.fov()
+    let aspect = camera.aspect() * s.aspect()
+    let near = camera.near()
+    let far = camera.far()
+    let zoom = camera.zoom()
+    let eyeSep = s.eyeSep()
+    let stale = get64(at+13*8) == 0 || std.web.load<f64>(at+6*8) != focus || std.web.load<f64>(at+7*8) != fov ||
+        std.web.load<f64>(at+8*8) != aspect || std.web.load<f64>(at+9*8) != near || std.web.load<f64>(at+10*8) != far ||
+        std.web.load<f64>(at+11*8) != zoom || std.web.load<f64>(at+12*8) != eyeSep
+    if stale {
+        std.web.store<f64>(at+6*8, focus)
+        std.web.store<f64>(at+7*8, fov)
+        std.web.store<f64>(at+8*8, aspect)
+        std.web.store<f64>(at+9*8, near)
+        std.web.store<f64>(at+10*8, far)
+        std.web.store<f64>(at+11*8, zoom)
+        std.web.store<f64>(at+12*8, eyeSep)
+        put64(at+13*8, 1)
+        let projectionMatrix = camera.projectionMatrix().get()
+        let eyeSepHalf = eyeSep * 0.5
+        let eyeSepOnProjection = eyeSepHalf * near / focus
+        let ymax = (near * std.f64.tan(0.017453292519943295 * fov * 0.5)) / zoom
+        let xmin = -ymax * aspect + eyeSepOnProjection
+        let xmax = ymax * aspect + eyeSepOnProjection
+        projectionMatrix.elements[0] = 2.0 * near / (xmax - xmin)
+        projectionMatrix.elements[8] = (xmax + xmin) / (xmax - xmin)
+        s.cameraL().projectionMatrix().put(projectionMatrix)
+        xmin = -ymax * aspect - eyeSepOnProjection
+        xmax = ymax * aspect - eyeSepOnProjection
+        projectionMatrix.elements[0] = 2.0 * near / (xmax - xmin)
+        projectionMatrix.elements[8] = (xmax + xmin) / (xmax - xmin)
+        s.cameraR().projectionMatrix().put(projectionMatrix)
+    }
+    let eyeLeft = Matrix4.new()
+    eyeLeft.elements[12] = -eyeSep * 0.5
+    let eyeRight = Matrix4.new()
+    eyeRight.elements[12] = eyeSep * 0.5
+    let world = camera.matrixWorld().get()
+    let matrixL = Matrix4.new()
+    let _ = matrixL.multiplyMatrices(world, eyeLeft)
+    s.cameraL().matrix().put(matrixL)
+    s.cameraL().setMatrixWorldNeedsUpdate(true)
+    let matrixR = Matrix4.new()
+    let _ = matrixR.multiplyMatrices(world, eyeRight)
+    s.cameraR().matrix().put(matrixR)
+    s.cameraR().setMatrixWorldNeedsUpdate(true)
+}

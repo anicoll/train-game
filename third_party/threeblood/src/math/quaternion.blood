@@ -1,0 +1,387 @@
+// Port of three r188 Quaternion. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Quaternion { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, w: f64 = 1.0 }
+
+pub fn Quaternion.new(x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0, w: f64 = 1.0) -> Quaternion { Quaternion { x, y, z, w } }
+
+pub fn Quaternion.isQuaternion(q: Quaternion) -> bool { let _ = q; true }
+
+// Static helpers on the class: no receiver.
+pub fn Quaternion.slerpFlat(mut dst: [f64], dstOffset: u64, src0: [f64], srcOffset0: u64, src1: [f64], srcOffset1: u64, t: f64) {
+    let x0 = src0[srcOffset0]
+    let y0 = src0[srcOffset0 + 1]
+    let z0 = src0[srcOffset0 + 2]
+    let w0 = src0[srcOffset0 + 3]
+    let x1 = src1[srcOffset1]
+    let y1 = src1[srcOffset1 + 1]
+    let z1 = src1[srcOffset1 + 2]
+    let w1 = src1[srcOffset1 + 3]
+    let tt = t
+    if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1 {
+        let dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+        let xa = x1
+        let ya = y1
+        let za = z1
+        let wa = w1
+        let dotn = dot
+        if dot < 0.0 {
+            xa = -x1
+            ya = -y1
+            za = -z1
+            wa = -w1
+            dotn = -dot
+        }
+        let s = 1.0 - tt
+        let ta = tt
+        if dotn < 0.9995 {
+            let theta = std.f64.acos(dotn)
+            let sin = std.f64.sin(theta)
+            s = std.f64.sin(s * theta) / sin
+            ta = std.f64.sin(ta * theta) / sin
+            x0 = x0 * s + xa * ta
+            y0 = y0 * s + ya * ta
+            z0 = z0 * s + za * ta
+            w0 = w0 * s + wa * ta
+        } else {
+            x0 = x0 * s + xa * ta
+            y0 = y0 * s + ya * ta
+            z0 = z0 * s + za * ta
+            w0 = w0 * s + wa * ta
+            let f = 1.0 / std.f64.sqrt(x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0)
+            x0 *= f
+            y0 *= f
+            z0 *= f
+            w0 *= f
+        }
+    }
+    dst[dstOffset] = x0
+    dst[dstOffset + 1] = y0
+    dst[dstOffset + 2] = z0
+    dst[dstOffset + 3] = w0
+}
+
+pub fn Quaternion.multiplyQuaternionsFlat(mut dst: [f64], dstOffset: u64, src0: [f64], srcOffset0: u64, src1: [f64], srcOffset1: u64) -> [f64] {
+    let x0 = src0[srcOffset0]
+    let y0 = src0[srcOffset0 + 1]
+    let z0 = src0[srcOffset0 + 2]
+    let w0 = src0[srcOffset0 + 3]
+    let x1 = src1[srcOffset1]
+    let y1 = src1[srcOffset1 + 1]
+    let z1 = src1[srcOffset1 + 2]
+    let w1 = src1[srcOffset1 + 3]
+    dst[dstOffset] = x0 * w1 + w0 * x1 + y0 * z1 - z0 * y1
+    dst[dstOffset + 1] = y0 * w1 + w0 * y1 + z0 * x1 - x0 * z1
+    dst[dstOffset + 2] = z0 * w1 + w0 * z1 + x0 * y1 - y0 * x1
+    dst[dstOffset + 3] = w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1
+    dst
+}
+
+pub fn Quaternion.set(mut q: Quaternion, x: f64, y: f64, z: f64, w: f64) -> view Quaternion from { q } {
+    q.x = x
+    q.y = y
+    q.z = z
+    q.w = w
+    q
+}
+
+pub fn Quaternion.setFromEuler(mut q: Quaternion, euler: Euler, update: bool = true) -> view Quaternion from { q } {
+    let _ = update
+    let x = euler.x
+    let y = euler.y
+    let z = euler.z
+    let c1 = std.f64.cos(x / 2.0)
+    let c2 = std.f64.cos(y / 2.0)
+    let c3 = std.f64.cos(z / 2.0)
+    let s1 = std.f64.sin(x / 2.0)
+    let s2 = std.f64.sin(y / 2.0)
+    let s3 = std.f64.sin(z / 2.0)
+    match euler.order {
+        "XYZ" => {
+            q.x = s1 * c2 * c3 + c1 * s2 * s3
+            q.y = c1 * s2 * c3 - s1 * c2 * s3
+            q.z = c1 * c2 * s3 + s1 * s2 * c3
+            q.w = c1 * c2 * c3 - s1 * s2 * s3
+        }
+        "YXZ" => {
+            q.x = s1 * c2 * c3 + c1 * s2 * s3
+            q.y = c1 * s2 * c3 - s1 * c2 * s3
+            q.z = c1 * c2 * s3 - s1 * s2 * c3
+            q.w = c1 * c2 * c3 + s1 * s2 * s3
+        }
+        "ZXY" => {
+            q.x = s1 * c2 * c3 - c1 * s2 * s3
+            q.y = c1 * s2 * c3 + s1 * c2 * s3
+            q.z = c1 * c2 * s3 + s1 * s2 * c3
+            q.w = c1 * c2 * c3 - s1 * s2 * s3
+        }
+        "ZYX" => {
+            q.x = s1 * c2 * c3 - c1 * s2 * s3
+            q.y = c1 * s2 * c3 + s1 * c2 * s3
+            q.z = c1 * c2 * s3 - s1 * s2 * c3
+            q.w = c1 * c2 * c3 + s1 * s2 * s3
+        }
+        "YZX" => {
+            q.x = s1 * c2 * c3 + c1 * s2 * s3
+            q.y = c1 * s2 * c3 + s1 * c2 * s3
+            q.z = c1 * c2 * s3 - s1 * s2 * c3
+            q.w = c1 * c2 * c3 - s1 * s2 * s3
+        }
+        "XZY" => {
+            q.x = s1 * c2 * c3 - c1 * s2 * s3
+            q.y = c1 * s2 * c3 - s1 * c2 * s3
+            q.z = c1 * c2 * s3 + s1 * s2 * c3
+            q.w = c1 * c2 * c3 + s1 * s2 * s3
+        }
+        _ => {}
+    }
+    q
+}
+
+pub fn Quaternion.setFromAxisAngle(mut q: Quaternion, axis: Vector3, angle: f64) -> view Quaternion from { q } {
+    let halfAngle = angle / 2.0
+    let s = std.f64.sin(halfAngle)
+    q.x = axis.x * s
+    q.y = axis.y * s
+    q.z = axis.z * s
+    q.w = std.f64.cos(halfAngle)
+    q
+}
+
+pub fn Quaternion.setFromRotationMatrix(mut q: Quaternion, m: Matrix4) -> view Quaternion from { q } {
+    let te = m.elements
+    let m11 = te[0]
+    let m12 = te[4]
+    let m13 = te[8]
+    let m21 = te[1]
+    let m22 = te[5]
+    let m23 = te[9]
+    let m31 = te[2]
+    let m32 = te[6]
+    let m33 = te[10]
+    let trace = m11 + m22 + m33
+    if trace > 0.0 {
+        let s = 0.5 / std.f64.sqrt(trace + 1.0)
+        q.w = 0.25 / s
+        q.x = (m32 - m23) * s
+        q.y = (m13 - m31) * s
+        q.z = (m21 - m12) * s
+    } else if m11 > m22 && m11 > m33 {
+        let s = 2.0 * std.f64.sqrt(1.0 + m11 - m22 - m33)
+        q.w = (m32 - m23) / s
+        q.x = 0.25 * s
+        q.y = (m12 + m21) / s
+        q.z = (m13 + m31) / s
+    } else if m22 > m33 {
+        let s = 2.0 * std.f64.sqrt(1.0 + m22 - m11 - m33)
+        q.w = (m13 - m31) / s
+        q.x = (m12 + m21) / s
+        q.y = 0.25 * s
+        q.z = (m23 + m32) / s
+    } else {
+        let s = 2.0 * std.f64.sqrt(1.0 + m33 - m11 - m22)
+        q.w = (m21 - m12) / s
+        q.x = (m13 + m31) / s
+        q.y = (m23 + m32) / s
+        q.z = 0.25 * s
+    }
+    q
+}
+
+pub fn Quaternion.setFromUnitVectors(mut q: Quaternion, vFrom: Vector3, vTo: Vector3) -> view Quaternion from { q } {
+    let r = vFrom.dot(vTo) + 1.0
+    if r < 1e-8 {
+        q.x = -vFrom.y
+        q.y = vFrom.x
+        q.z = 0.0
+        q.w = 0.0
+        if std.f64.abs(vFrom.x) <= std.f64.abs(vFrom.z) {
+            q.x = 0.0
+            q.y = -vFrom.z
+            q.z = vFrom.y
+        }
+    } else {
+        q.x = vFrom.y * vTo.z - vFrom.z * vTo.y
+        q.y = vFrom.z * vTo.x - vFrom.x * vTo.z
+        q.z = vFrom.x * vTo.y - vFrom.y * vTo.x
+        q.w = r
+    }
+    q.normalize()
+}
+
+pub fn Quaternion.angleTo(quat: Quaternion, q: Quaternion) -> f64 {
+    2.0 * std.f64.acos(std.f64.abs(mathClamp(quat.dot(q), -1.0, 1.0)))
+}
+
+pub fn Quaternion.rotateTowards(mut quat: Quaternion, q: Quaternion, step: f64) -> view Quaternion from { quat } {
+    let angle = quat.angleTo(q)
+    if angle == 0.0 { return quat }
+    let t = mathMin(1.0, step / angle)
+    quat.slerp(q, t)
+}
+
+pub fn Quaternion.identity(mut q: Quaternion) -> view Quaternion from { q } {
+    q.set(0.0, 0.0, 0.0, 1.0)
+}
+
+pub fn Quaternion.invert(mut q: Quaternion) -> view Quaternion from { q } { q.conjugate() }
+
+pub fn Quaternion.conjugate(mut q: Quaternion) -> view Quaternion from { q } {
+    q.x *= -1.0
+    q.y *= -1.0
+    q.z *= -1.0
+    q
+}
+
+pub fn Quaternion.dot(q: Quaternion, v: Quaternion) -> f64 {
+    q.x * v.x + q.y * v.y + q.z * v.z + q.w * v.w
+}
+
+pub fn Quaternion.lengthSq(q: Quaternion) -> f64 {
+    q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+}
+
+pub fn Quaternion.length(q: Quaternion) -> f64 { std.f64.sqrt(q.lengthSq()) }
+
+pub fn Quaternion.normalize(mut q: Quaternion) -> view Quaternion from { q } {
+    let l = q.length()
+    if l == 0.0 {
+        q.x = 0.0
+        q.y = 0.0
+        q.z = 0.0
+        q.w = 1.0
+    } else {
+        let inv = 1.0 / l
+        q.x = q.x * inv
+        q.y = q.y * inv
+        q.z = q.z * inv
+        q.w = q.w * inv
+    }
+    q
+}
+
+pub fn Quaternion.multiply(mut quat: Quaternion, q: Quaternion) -> view Quaternion from { quat } {
+    let a = quat.clone()
+    quat.multiplyQuaternions(a, q)
+}
+
+pub fn Quaternion.premultiply(mut quat: Quaternion, q: Quaternion) -> view Quaternion from { quat } {
+    let a = quat.clone()
+    quat.multiplyQuaternions(q, a)
+}
+
+pub fn Quaternion.multiplyQuaternions(mut q: Quaternion, a: Quaternion, b: Quaternion) -> view Quaternion from { q } {
+    let qax = a.x
+    let qay = a.y
+    let qaz = a.z
+    let qaw = a.w
+    let qbx = b.x
+    let qby = b.y
+    let qbz = b.z
+    let qbw = b.w
+    q.x = qax * qbw + qaw * qbx + qay * qbz - qaz * qby
+    q.y = qay * qbw + qaw * qby + qaz * qbx - qax * qbz
+    q.z = qaz * qbw + qaw * qbz + qax * qby - qay * qbx
+    q.w = qaw * qbw - qax * qbx - qay * qby - qaz * qbz
+    q
+}
+
+@inline(always)
+pub fn Quaternion.slerp(mut q: Quaternion, qb: Quaternion, t: f64) -> view Quaternion from { q } {
+    let qx = q.x
+    let qy = q.y
+    let qz = q.z
+    let qw = q.w
+    let x = qb.x
+    let y = qb.y
+    let z = qb.z
+    let w = qb.w
+    let dot0 = qx * x + qy * y + qz * z + qw * w
+    // Converged unit endpoints: the small-angle branch only adds rounding noise,
+    // so skip its sqrt/normalize once the two rotations agree to double noise.
+    if t >= 0.0 && t <= 1.0 && dot0 >= 1.0
+        && std.f64.abs(qx - x) <= 1e-14 && std.f64.abs(qy - y) <= 1e-14
+        && std.f64.abs(qz - z) <= 1e-14 && std.f64.abs(qw - w) <= 1e-14
+        && std.f64.abs(qx * qx + qy * qy + qz * qz + qw * qw - 1.0) <= 1e-12
+        && std.f64.abs(x * x + y * y + z * z + w * w - 1.0) <= 1e-12 {
+        return q
+    }
+    let dot = dot0
+    if dot < 0.0 {
+        x = -x
+        y = -y
+        z = -z
+        w = -w
+        dot = -dot
+    }
+    if dot < 0.9995 {
+        let theta = std.f64.acos(dot)
+        let sin = std.f64.sin(theta)
+        let s = std.f64.sin((1.0 - t) * theta) / sin
+        let tt = std.f64.sin(t * theta) / sin
+        q.x = qx * s + x * tt
+        q.y = qy * s + y * tt
+        q.z = qz * s + z * tt
+        q.w = qw * s + w * tt
+    } else {
+        let s = 1.0 - t
+        let nx = qx * s + x * t
+        let ny = qy * s + y * t
+        let nz = qz * s + z * t
+        let nw = qw * s + w * t
+        let f = 1.0 / std.f64.sqrt(nx * nx + ny * ny + nz * nz + nw * nw)
+        q.x = nx * f
+        q.y = ny * f
+        q.z = nz * f
+        q.w = nw * f
+    }
+    q
+}
+
+pub fn Quaternion.slerpQuaternions(mut q: Quaternion, qa: Quaternion, qb: Quaternion, t: f64) -> view Quaternion from { q } {
+    q.set(qa.x, qa.y, qa.z, qa.w)
+    q.slerp(qb, t)
+}
+
+pub fn Quaternion.random(mut q: Quaternion) -> view Quaternion from { q } {
+    let theta1 = 2.0 * std.f64.PI * random01()
+    let theta2 = 2.0 * std.f64.PI * random01()
+    let x0 = random01()
+    let r1 = std.f64.sqrt(1.0 - x0)
+    let r2 = std.f64.sqrt(x0)
+    q.set(
+        r1 * std.f64.sin(theta1),
+        r1 * std.f64.cos(theta1),
+        r2 * std.f64.sin(theta2),
+        r2 * std.f64.cos(theta2),
+    )
+}
+
+pub fn Quaternion.equals(q: Quaternion, quaternion: Quaternion) -> bool {
+    quaternion.x == q.x && quaternion.y == q.y && quaternion.z == q.z && quaternion.w == q.w
+}
+
+pub fn Quaternion.fromArray(mut q: Quaternion, array: [f64], offset: u64 = 0) -> view Quaternion from { q } {
+    q.x = array[offset]
+    q.y = array[offset + 1]
+    q.z = array[offset + 2]
+    q.w = array[offset + 3]
+    q
+}
+
+pub fn Quaternion.toArray(q: Quaternion, mut array: [f64], offset: u64 = 0) -> [f64] {
+    array[offset] = q.x
+    array[offset + 1] = q.y
+    array[offset + 2] = q.z
+    array[offset + 3] = q.w
+    array
+}
+
+pub fn Quaternion.fromBufferAttribute<T: BufferAttributeLike>(mut q: Quaternion, attribute: T, index: u64) -> view Quaternion from { q } {
+    q.x = attribute.getX(index)
+    q.y = attribute.getY(index)
+    q.z = attribute.getZ(index)
+    q.w = attribute.getW(index)
+    q
+}

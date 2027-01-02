@@ -1,0 +1,164 @@
+// Port of three r188 ShapeGeometry. See LICENSE-three.
+namespace three
+
+pub struct ShapeGeometryParameters {
+    shapes: Vec<Shape>
+    curveSegments: f64
+}
+
+// The serialized form. shapes holds the uuids of the Shape objects of ObjectLoader.parseShapes.
+@derive(std.Json)
+pub struct ShapeGeometryJSON {
+    pub shapes: Vec<str>
+    pub curveSegments: f64 = 12.0
+}
+
+// What the geometry keeps of its constructor arguments. ownsShapes is true when the constructor
+// made the default Shape, so the geometry frees it.
+pub struct ShapeGeometryData {
+    shapes: Vec<Shape>
+    curveSegments: f64
+    many: bool
+    ownsShapes: bool = false
+}
+
+// What a ShapeGeometry constructor takes: one Shape or a list of them, as r188's
+// `Shape | Array<Shape>` parameter. A list makes one group per shape.
+pub struct ShapeList { shapes: Vec<Shape>, many: bool, owned: bool }
+
+pub trait ShapeSource { fn shapeList(source: Self) -> ShapeList; }
+
+priv fn listed(shapes: Vec<Shape>, many: bool, owned: bool) -> ShapeList {
+    let out: Vec<Shape> = Vec.with_capacity(shapes.len())
+    for s in shapes { out.push(s) }
+    ShapeList { shapes: out, many, owned }
+}
+
+impl ShapeSource for Shape {
+    fn shapeList(source: Shape) -> ShapeList {
+        let out: Vec<Shape> = Vec.with_capacity(1)
+        out.push(source)
+        ShapeList { shapes: out, many: false, owned: false }
+    }
+}
+impl ShapeSource for Vec<Shape> {
+    fn shapeList(source: Vec<Shape>) -> ShapeList { listed(source, true, false) }
+}
+impl ShapeSource for [Shape] {
+    fn shapeList(source: [Shape]) -> ShapeList { listed(source.to_vec(), true, false) }
+}
+
+const SHAPE_GEOMETRY_DEFAULT_POINTS: [Vector2; 3] = [
+    Vector2 { x: 0.0, y: 0.5 }, Vector2 { x: -0.5, y: -0.5 }, Vector2 { x: 0.5, y: -0.5 }
+]
+
+pub struct DefaultShapeGeometrySource {}
+priv fn defaultShapeGeometryList(source: DefaultShapeGeometrySource) -> ShapeList {
+    let _ = source
+    let shape = Shape.new(.Some(SHAPE_GEOMETRY_DEFAULT_POINTS))
+    let out: Vec<Shape> = Vec.with_capacity(1)
+    out.push(shape)
+    ShapeList { shapes: out, many: false, owned: true }
+}
+impl ShapeSource for DefaultShapeGeometrySource {
+    fn shapeList(source: DefaultShapeGeometrySource) -> ShapeList { defaultShapeGeometryList(source) }
+}
+
+priv fn shapeGeometryAddShape(mut out: ShapeData, shape: Shape, curveSegments: f64) -> u32 {
+    let indexOffset = shapeVertexCount(out)
+    let points = Shape.extractPoints(shape, curveSegments)
+    let shapeVertices = points.shape
+    let shapeHoles = points.holes
+
+    if !ShapeUtils.isClockWise(shapeVertices) { shapeVertices.reverse() }
+    for i: u64 in 0..shapeHoles.len() {
+        if ShapeUtils.isClockWise(shapeHoles[i]) { shapeHoles[i].reverse() }
+    }
+
+    let faces = ShapeUtils.triangulateShape(shapeVertices, shapeHoles)
+    dropDupEndPoint(mut shapeVertices)
+    for i: u64 in 0..shapeHoles.len() { dropDupEndPoint(mut shapeHoles[i]) }
+
+    for i: u64 in 0..shapeHoles.len() {
+        let shapeHole = shapeHoles[i]
+        for vertex in shapeHole { shapeVertices.push(vertex) }
+    }
+
+    for vertex in shapeVertices {
+        shapeVertex(mut out, vertex.x, vertex.y, 0.0)
+        shapeNormal(mut out, 0.0, 0.0, 1.0)
+        shapeUV(mut out, vertex.x, vertex.y)
+    }
+
+    let added: u32 = 0
+    for face in faces {
+        shapeTriangle(mut out, face[0] + indexOffset, face[1] + indexOffset, face[2] + indexOffset)
+        added += 3
+    }
+    added
+}
+
+// Blood has no generic parameter defaults: new() always takes the Shape or the list of Shapes.
+// newDefault() builds the r188 default triangle.
+pub fn ShapeGeometry.new<S: ShapeSource>(shapes: S, curveSegments: f64 = 12.0) -> BufferGeometry {
+    shapeGeometryBuild(S.shapeList(shapes), curveSegments)
+}
+
+pub fn ShapeGeometry.newDefault(curveSegments: f64 = 12.0) -> BufferGeometry {
+    shapeGeometryBuild(defaultShapeGeometryList(DefaultShapeGeometrySource {}), curveSegments)
+}
+
+priv fn shapeGeometryBuild(input: ShapeList, curveSegments: f64) -> BufferGeometry {
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+
+    let groupStart: u32 = 0
+    if input.many {
+        for i: u64 in 0..input.shapes.len() {
+            let groupCount = shapeGeometryAddShape(mut out, input.shapes[i], curveSegments)
+            shapeGroup(mut out, groupStart, groupCount, i.to_u32())
+            groupStart += groupCount
+        }
+    } else if input.shapes.len() > 0 {
+        let _ = shapeGeometryAddShape(mut out, input.shapes[0], curveSegments)
+    }
+
+    let g = shapeToGeometry(move out, "ShapeGeometry")
+    let kept = listed(input.shapes, input.many, input.owned)
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.ShapeGeometry(ShapeGeometryData {
+        shapes: kept.shapes.clone(), curveSegments, many: input.many, ownsShapes: input.owned
+    })) }
+    g
+}
+
+pub fn ShapeGeometry.parameters(g: BufferGeometry) -> Option<ShapeGeometryParameters> {
+    geomEdit(g) { s =>
+        match s.shapeParameters {
+            .Some(sp) => match sp {
+                .ShapeGeometry(v) => .Some(ShapeGeometryParameters { shapes: v.shapes.clone(), curveSegments: v.curveSegments }),
+                _ => .None,
+            },
+            .None => .None,
+        }
+    }
+}
+
+pub fn ShapeGeometry.fromJSON(data: ShapeGeometryJSON, shapes: Map<str, Shape>) -> BufferGeometry {
+    let geometryShapes: Vec<Shape> = Vec.with_capacity(data.shapes.len())
+    for id in data.shapes {
+        // r188 throws for a shape that is not in the map.
+        geometryShapes.push(present(shapes.get_cloned_str(id)))
+    }
+    ShapeGeometry.new(geometryShapes, data.curveSegments)
+}
+
+// A JSON array of shape uuids, as r188 ShapeGeometry.toJSON and ExtrudeGeometry.toJSON write.
+priv fn pushShapeUuids(mut out: str, shapes: Vec<Shape>) {
+    out.push("[")
+    for i: u64 in 0..shapes.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(shapes[i].uuid()))
+    }
+    out.push("]")
+}

@@ -1,0 +1,369 @@
+namespace three.gpu
+
+// Audio commands, codes 40 to 64 and 80 to 89, in the same stream as the GPU commands of src/gpu/stream.blood.
+// The hosts hold no scene logic: every argument is a number, and hosts emit ended and analyser
+// records through the frame input of src/gpu/stream.blood. No new Wasm import is needed.
+
+// 40: context id, sample rate in Hz (0: the rate of the host).
+pub fn audioContextCreate(id: u32, sampleRate: u32 = 0) {
+    let at = command(40, 3)
+    set(at, 1, id)
+    set(at, 2, sampleRate)
+}
+
+// 41: listener id, context id, gain node id.
+pub fn audioListenerCreate(listenerId: u32, contextId: u32, gainId: u32) {
+    let at = command(41, 4)
+    set(at, 1, listenerId)
+    set(at, 2, contextId)
+    set(at, 3, gainId)
+}
+
+// 42: audio id, listener id, gain node id, panner node id (0 when not positional).
+pub fn audioCreate(audioId: u32, listenerId: u32, gainId: u32, pannerId: u32) {
+    let at = command(42, 5)
+    set(at, 1, audioId)
+    set(at, 2, listenerId)
+    set(at, 3, gainId)
+    set(at, 4, pannerId)
+}
+
+// 43: buffer id, context id, sample rate (f32), length, first sample, count, samples (f32 each).
+// 80: the same, then the channel count before the samples. The samples are interleaved: each frame has one sample of
+// each channel. Length, first sample and count are in samples.
+// The first part makes the buffer. A command holds at most 2^24 words, so a long clip comes in more parts.
+pub fn audioBufferCreate(id: u32, contextId: u32, sampleRate: f64, samples: [f32], channels: u32 = 1) {
+    assert channels > 0 && samples.len() % channels.to_u64() == 0
+    let head: u64 = if channels == 1 { 7 } else { 8 }
+    let from: u64 = 0
+    while from == 0 || from < samples.len() {
+        let count = std.num.min(samples.len() - from, 1048576)
+        let at = command(if channels == 1 { 43u32 } else { 80u32 }, head + count)
+        set(at, 1, id)
+        set(at, 2, contextId)
+        setFloat(at, 3, sampleRate)
+        set(at, 4, samples.len().to_u32())
+        set(at, 5, from.to_u32())
+        set(at, 6, count.to_u32())
+        if channels > 1 { set(at, 7, channels) }
+        for i: u64 in 0..count { setFloat(at, head + i, samples[from + i].to_f64()) }
+        from += 1048576
+    }
+}
+
+// 81: audio id, four gains (f32). The voice plays left = leftFromLeft x left + leftFromRight x right, and right the
+// same way. A mono voice has its sound in both channels before the matrix.
+pub fn audioSetMatrix(audioId: u32, leftFromLeft: f64, rightFromLeft: f64, leftFromRight: f64, rightFromRight: f64) {
+    let at = command(81, 6)
+    set(at, 1, audioId)
+    setFloat(at, 2, leftFromLeft)
+    setFloat(at, 3, rightFromLeft)
+    setFloat(at, 4, leftFromRight)
+    setFloat(at, 5, rightFromRight)
+}
+
+// 82: effect id, context id, kind (1 delay, 2 wave shaper, 3 chorus, 4 convolver), then the values of the kind.
+// An effect is a filter: audioSetFilters and audioListenerFilter take its id, and audioDestroy(5, id) frees it. Times
+// are in seconds. A field of audioEffectSet counts the values below from 0.
+priv fn effect(id: u32, contextId: u32, kind: u32, values: u64) -> u64 {
+    let at = command(82, 4 + values)
+    set(at, 1, id)
+    set(at, 2, contextId)
+    set(at, 3, kind)
+    at
+}
+// out = dry x in + wet x echo. The echo is the input of delayTime seconds ago, plus feedback x the echo of that time.
+// delayTime is at most 5 seconds, and Web Audio takes no echo shorter than 128 samples.
+pub fn audioDelayCreate(id: u32, contextId: u32, delayTime: f64, feedback: f64 = 0.0, dry: f64 = 1.0, wet: f64 = 1.0) {
+    let at = effect(id, contextId, 1, 4)
+    setFloat(at, 4, delayTime)
+    setFloat(at, 5, feedback)
+    setFloat(at, 6, dry)
+    setFloat(at, 7, wet)
+}
+// The curve maps the input from -1 to 1, as in WaveShaperNode. It has at least 2 values.
+pub fn audioShaperCreate(id: u32, contextId: u32, curve: [f32]) {
+    let count = curve.len()
+    let at = effect(id, contextId, 2, 1 + count)
+    set(at, 4, count.to_u32())
+    for i: u64 in 0..count { setFloat(at, 5 + i, curve[i].to_f64()) }
+}
+// Three taps of delayTime + depth x a sine of rate Hz, at phases of 0, 90 and 180 degrees, then
+// out = dry x in + wet1 x tap1 + wet2 x tap2 + wet3 x tap3. delayTime + depth is at most 1 second.
+pub fn audioChorusCreate(id: u32, contextId: u32, delayTime: f64, depth: f64, rate: f64, dry: f64 = 0.5,
+    wet1: f64 = 0.5, wet2: f64 = 0.5, wet3: f64 = 0.5) {
+    let at = effect(id, contextId, 3, 7)
+    setFloat(at, 4, delayTime)
+    setFloat(at, 5, depth)
+    setFloat(at, 6, rate)
+    setFloat(at, 7, dry)
+    setFloat(at, 8, wet1)
+    setFloat(at, 9, wet2)
+    setFloat(at, 10, wet3)
+}
+// out = dry x in + wet x (in convolved with the buffer). The buffer has 1, 2 or 4 channels, and the host gives it the
+// sample rate of the context. The values are the buffer id, dry and wet, so dry is field 1 of audioEffectSet.
+pub fn audioConvolverCreate(id: u32, contextId: u32, bufferId: u32, dry: f64 = 0.0, wet: f64 = 1.0) {
+    let at = effect(id, contextId, 4, 3)
+    set(at, 4, bufferId)
+    setFloat(at, 5, dry)
+    setFloat(at, 6, wet)
+}
+// 83: effect id, field, value (f32).
+pub fn audioEffectSet(id: u32, field: u32, value: f64) {
+    let at = command(83, 4)
+    set(at, 1, id)
+    set(at, 2, field)
+    setFloat(at, 3, value)
+}
+
+// 84: kind (1 listener, 2 audio), id, channel (0 left, 1 right), domain (0 samples, 1 spectrum), count. Record 7 of the
+// frame input answers: kind, id, channel, domain, count, then count values (f32). Samples are the last count samples.
+// A spectrum has count bins from 0 Hz to half the sample rate, in dB. The first request of a voice or of the output
+// makes its tap, so its answer can be silent.
+pub fn audioOutputData(kind: u32, id: u32, channel: u32, domain: u32, count: u32) {
+    let at = command(84, 6)
+    set(at, 1, kind)
+    set(at, 2, id)
+    set(at, 3, channel)
+    set(at, 4, domain)
+    set(at, 5, count)
+}
+
+// 44: filter id, context id, type code, frequency (f32), Q (f32).
+pub fn audioFilterCreate(id: u32, contextId: u32, kind: u32, frequency: f64, q: f64) {
+    let at = command(44, 6)
+    set(at, 1, id)
+    set(at, 2, contextId)
+    set(at, 3, kind)
+    setFloat(at, 4, frequency)
+    setFloat(at, 5, q)
+}
+
+// 45: audio id, buffer id.
+pub fn audioSetBuffer(audioId: u32, bufferId: u32) {
+    let at = command(45, 3)
+    set(at, 1, audioId)
+    set(at, 2, bufferId)
+}
+
+// 46: audio id, source id, buffer id, delay, offset, has duration, duration, loop,
+//     loop start, loop end, detune, playback rate.
+pub fn audioPlay(audioId: u32, sourceId: u32, bufferId: u32, delay: f64, offset: f64,
+    duration: Option<f64>, looping: bool, loopStart: f64, loopEnd: f64, detune: f64, playbackRate: f64) {
+    let at = command(46, 13)
+    set(at, 1, audioId)
+    set(at, 2, sourceId)
+    set(at, 3, bufferId)
+    setFloat(at, 4, delay)
+    setFloat(at, 5, offset)
+    if duration is .Some(value) {
+        set(at, 6, 1)
+        setFloat(at, 7, value)
+    } else {
+        set(at, 6, 0)
+        setFloat(at, 7, 0.0)
+    }
+    set(at, 8, if looping { 1u32 } else { 0u32 })
+    setFloat(at, 9, loopStart)
+    setFloat(at, 10, loopEnd)
+    setFloat(at, 11, detune)
+    setFloat(at, 12, playbackRate)
+}
+
+// 47: audio id.
+pub fn audioPause(audioId: u32) {
+    let at = command(47, 2)
+    set(at, 1, audioId)
+}
+
+// 48: audio id, delay (f32).
+pub fn audioStop(audioId: u32, delay: f64) {
+    let at = command(48, 3)
+    set(at, 1, audioId)
+    setFloat(at, 2, delay)
+}
+
+// 49: audio id.
+pub fn audioConnect(audioId: u32) {
+    let at = command(49, 2)
+    set(at, 1, audioId)
+}
+
+// 50: audio id, node id.
+pub fn audioSetNodeSource(audioId: u32, nodeId: u32) {
+    let at = command(50, 3)
+    set(at, 1, audioId)
+    set(at, 2, nodeId)
+}
+
+// 51: audio id.
+pub fn audioDisconnect(audioId: u32) {
+    let at = command(51, 2)
+    set(at, 1, audioId)
+}
+
+// 52: audio id, filter count, filter node ids.
+pub fn audioSetFilters(audioId: u32, filters: [u32]) {
+    let count = filters.len()
+    let at = command(52, 3 + count)
+    set(at, 1, audioId)
+    set(at, 2, count.to_u32())
+    for i: u64 in 0..count { set(at, 3 + i, filters[i]) }
+}
+
+// 53: audio id, loop flag.
+pub fn audioSetLoop(audioId: u32, value: bool) {
+    let at = command(53, 3)
+    set(at, 1, audioId)
+    set(at, 2, if value { 1u32 } else { 0u32 })
+}
+
+// 54: audio id, detune (f32).
+pub fn audioSetDetune(audioId: u32, value: f64) {
+    let at = command(54, 3)
+    set(at, 1, audioId)
+    setFloat(at, 2, value)
+}
+
+// 55: audio id, playback rate (f32).
+pub fn audioSetPlaybackRate(audioId: u32, value: f64) {
+    let at = command(55, 3)
+    set(at, 1, audioId)
+    setFloat(at, 2, value)
+}
+
+// 56: audio id, volume (f32).
+pub fn audioSetVolume(audioId: u32, value: f64) {
+    let at = command(56, 3)
+    set(at, 1, audioId)
+    setFloat(at, 2, value)
+}
+
+// 57: listener id, master volume (f32).
+pub fn audioSetMasterVolume(listenerId: u32, value: f64) {
+    let at = command(57, 3)
+    set(at, 1, listenerId)
+    setFloat(at, 2, value)
+}
+
+// 58: listener id, filter id (0 removes the filter).
+pub fn audioListenerFilter(listenerId: u32, filterId: u32) {
+    let at = command(58, 3)
+    set(at, 1, listenerId)
+    set(at, 2, filterId)
+}
+
+// 59: analyser id, audio id, FFT size.
+pub fn audioAnalyserCreate(analyserId: u32, audioId: u32, fftSize: u32) {
+    let at = command(59, 4)
+    set(at, 1, analyserId)
+    set(at, 2, audioId)
+    set(at, 3, fftSize)
+}
+
+// 60: kind (1 listener, 2 audio, 3 analyser, 4 buffer, 5 filter, 6 context), target id. Stops, disconnects and
+//     frees the host records. A buffer, a filter and a context stay until their last user is gone.
+pub fn audioDestroy(kind: u32, id: u32) {
+    let at = command(60, 3)
+    set(at, 1, kind)
+    set(at, 2, id)
+}
+
+// 61: listener id, position, forward, up (nine f32), time delta (f32).
+pub fn audioListenerTransform(listenerId: u32, px: f64, py: f64, pz: f64,
+    fx: f64, fy: f64, fz: f64, ux: f64, uy: f64, uz: f64, timeDelta: f64) {
+    let at = command(61, 12)
+    set(at, 1, listenerId)
+    setFloat(at, 2, px)
+    setFloat(at, 3, py)
+    setFloat(at, 4, pz)
+    setFloat(at, 5, fx)
+    setFloat(at, 6, fy)
+    setFloat(at, 7, fz)
+    setFloat(at, 8, ux)
+    setFloat(at, 9, uy)
+    setFloat(at, 10, uz)
+    setFloat(at, 11, timeDelta)
+}
+
+// 62: audio id, position, orientation (six f32), time delta (f32).
+pub fn audioPannerTransform(audioId: u32, px: f64, py: f64, pz: f64,
+    ox: f64, oy: f64, oz: f64, timeDelta: f64) {
+    let at = command(62, 9)
+    set(at, 1, audioId)
+    setFloat(at, 2, px)
+    setFloat(at, 3, py)
+    setFloat(at, 4, pz)
+    setFloat(at, 5, ox)
+    setFloat(at, 6, oy)
+    setFloat(at, 7, oz)
+    setFloat(at, 8, timeDelta)
+}
+
+// 63: audio id, panner field (0 refDistance, 1 maxDistance, 2 rolloffFactor, 3 distanceModel,
+//     4 coneInnerAngle, 5 coneOuterAngle, 6 coneOuterGain), value (f32 for fields 0..2 and 4..6,
+//     distance model enum for field 3).
+pub fn audioPannerSet(audioId: u32, field: u32, value: u32) {
+    let at = command(63, 4)
+    set(at, 1, audioId)
+    set(at, 2, field)
+    set(at, 3, value)
+}
+pub fn audioPannerSetFloat(audioId: u32, field: u32, value: f64) {
+    let at = command(63, 4)
+    set(at, 1, audioId)
+    set(at, 2, field)
+    setFloat(at, 3, value)
+}
+
+// 64: audio id. The app called onEnded, so the host resets the stored progress.
+pub fn audioOnEnded(audioId: u32) {
+    let at = command(64, 2)
+    set(at, 1, audioId)
+}
+
+// Host input records of the audio module: kind 5 holds analyser bytes, kind 6 an ended source.
+// Called at the start of every audio read or write.
+pub fn drainAudioInput() {
+    let record = next(Record {})
+    while record.kind != 0 {
+        if record.kind == 5 && record.words >= 3 {
+            let seq = record.word(0)
+            let id = record.word(1)
+            let count = record.word(2).to_u64()
+            let bytes = Vec.with_capacity<u8>(count)
+            let i: u64 = 0
+            while i < count {
+                let word = record.word(3 + i / 4)
+                bytes.push(((word >> ((i % 4) * 8).to_u32()) & 0xff).to_u8())
+                i += 1
+            }
+            three.audioInputAnalyser(seq, id, bytes)
+        } else if record.kind == 6 && record.words >= 2 {
+            three.audioInputEnded(record.word(0), record.word(1))
+        }
+        record = next(record)
+    }
+}
+
+// 85: record 8 per device (minimum Hz, maximum Hz, name as text), then an empty record 8.
+// 0,0 means unrestricted. Device names may be hidden until the first permission grant.
+pub fn audioCaptureDevices() { let _ = command(85, 1) }
+
+// 86: id, rate in Hz, UTF-8 device name (empty selects the default). Only start asks for access.
+// Record 9: id, event (1 started, 2 stopped, 3 denied), rate.
+// Record 10: id, absolute sample offset low and high, then record.words - 3 mono f32 samples.
+pub fn audioCaptureStart(id: u32, device: str, rate: u32) {
+    let bytes: [u8] = device
+    let at = command(86, 4 + (bytes.len() + 3) / 4)
+    set(at, 1, id)
+    set(at, 2, rate)
+    set(at, 3, bytes.len().to_u32())
+    for i: u64 in 0..bytes.len() { std.web.store<u8>(at + 16 + i, bytes[i]) }
+}
+
+pub fn audioCaptureStop(id: u32) {
+    let at = command(87, 2)
+    set(at, 1, id)
+}

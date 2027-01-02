@@ -1,0 +1,360 @@
+// Checks of an untrusted glTF document before the loader reads spans or allocates.
+// r188 lets out-of-range indices and spans fail inside the browser; Blood fails the load instead.
+namespace three
+
+priv fn componentBytes(kind: u64) -> u64 fails { AssetError } {
+    if kind == 5120 { return 1 }
+    if kind == 5121 { return 1 }
+    if kind == 5122 { return 2 }
+    if kind == 5123 { return 2 }
+    if kind == 5125 { return 4 }
+    if kind == 5126 { return 4 }
+    fail .Unsupported
+}
+
+priv fn shapeComponents(shape: str) -> u64 fails { AssetError } {
+    if shape == "SCALAR" { return 1 }
+    if shape == "VEC2" { return 2 }
+    if shape == "VEC3" { return 3 }
+    if shape == "VEC4" { return 4 }
+    if shape == "MAT2" { return 4 }
+    if shape == "MAT3" { return 9 }
+    if shape == "MAT4" { return 16 }
+    fail .Unsupported
+}
+
+const MAX_ACCESSOR_BYTES: u64 = 67108864
+const MAX_COUNT: u64 = 16777216
+
+priv fn bufferLength(buffers: Vec<Option<Vec<u8>>>, index: u64) -> u64 {
+    if index >= buffers.len() { return 0 }
+    if buffers[index] is .Some(bytes) { return bytes.len() }
+    0
+}
+
+// The spans of one bufferView inside its buffer, and its stride.
+pub fn viewSpan(doc: GLB, buffers: Vec<Option<Vec<u8>>>, index: u64) -> Option<[u64; 3]> {
+    if index >= doc.bufferViews.len() { return .None }
+    let v = doc.bufferViews[index]
+    let offset = v.byteOffset ?? 0u64
+    let length = v.byteLength
+    let total = bufferLength(buffers, v.buffer)
+    if offset + length > total || offset > total { return .None }
+    .Some([offset, length, v.byteStride ?? 0u64])
+}
+
+priv fn checkAccessor(doc: GLB, buffers: Vec<Option<Vec<u8>>>, index: u64) fails { AssetError } {
+    if index >= doc.accessors.len() { fail .Bounds }
+    let a = doc.accessors[index]
+    let size = componentBytes(a.componentType)?
+    let components = shapeComponents(a.shape)?
+    let item = size * components
+    if a.count > MAX_COUNT { fail .Bounds }
+    if a.count * item > MAX_ACCESSOR_BYTES { fail .Bounds }
+    let offset = a.byteOffset ?? 0u64
+    if a.bufferView is .Some(viewIndex) {
+        let span = viewSpan(doc, buffers, viewIndex) ?? fail .InvalidGLB
+        let stride = if span[2] != 0u64 { span[2] } else { item }
+        if stride < item || stride > 252u64 { fail .Bounds }
+        if span[2] != 0u64 && span[2] % 4u64 != 0u64 { fail .Bounds }
+        if offset % size != 0u64 { fail .Bounds }
+        if offset > span[1] { fail .Bounds }
+        let used = if a.count == 0u64 { 0u64 } else { (a.count - 1u64) * stride + item }
+        if used > span[1] - offset { fail .Bounds }
+    }
+    if a.sparse is .Some(sparse) {
+        let indices = sparse.indices
+        let values = sparse.values
+        let indexSize = componentBytes(indices.componentType)?
+        if indices.componentType != 5121 && indices.componentType != 5123 && indices.componentType != 5125 { fail .Unsupported }
+        let indexSpan = viewSpan(doc, buffers, indices.bufferView) ?? fail .InvalidGLB
+        let valueSpan = viewSpan(doc, buffers, values.bufferView) ?? fail .InvalidGLB
+        let indexOffset = indices.byteOffset ?? 0u64
+        let valueOffset = values.byteOffset ?? 0u64
+        if sparse.count > a.count || sparse.count > MAX_COUNT { fail .Bounds }
+        if indexOffset + sparse.count * indexSize > indexSpan[1] { fail .Bounds }
+        if valueOffset + sparse.count * item > valueSpan[1] { fail .Bounds }
+        if indexOffset % indexSize != 0u64 { fail .Bounds }
+    }
+    if a.min.len() != 0 && a.min.len() != components { fail .InvalidGLB }
+    if a.max.len() != 0 && a.max.len() != components { fail .InvalidGLB }
+}
+
+
+priv fn viewBuffer(doc: GLB, buffers: Vec<Option<Vec<u8>>>, viewIndex: u64) -> Option<[u8]> {
+    if viewIndex >= doc.bufferViews.len() { return .None }
+    let bufferIndex = doc.bufferViews[viewIndex].buffer
+    if bufferIndex >= buffers.len() { return .None }
+    let span = viewSpan(doc, buffers, viewIndex) ?? return .None
+    if buffers[bufferIndex] is .Some(bytes) {
+        return .Some(bytes[span[0]..span[0] + span[1]])
+    }
+    .None
+}
+
+priv fn checkFiniteFloats(doc: GLB, buffers: Vec<Option<Vec<u8>>>) fails { AssetError } {
+    for i: u64 in 0..doc.accessors.len() {
+        let a = doc.accessors[i]
+        if a.componentType == 5126 {
+            let components = shapeComponents(a.shape)?
+            let item = 4u64 * components
+            if a.bufferView is .Some(viewIndex) {
+                let view = viewBuffer(doc, buffers, viewIndex) ?? return
+                let base = a.byteOffset ?? 0u64
+                let stride = doc.bufferViews[viewIndex].byteStride ?? item
+                for n: u64 in 0..a.count {
+                    for k: u64 in 0..components {
+                        let bits = std.bytes.load_u32_le(view, base + n * stride + k * 4u64)
+                        if (bits & 0x7f800000u32) == 0x7f800000u32 { fail .InvalidGLB }
+                    }
+                }
+            }
+            if a.sparse is .Some(sparse) {
+                let values = sparse.values
+                if values.bufferView < doc.bufferViews.len() {
+                    let view = viewBuffer(doc, buffers, values.bufferView) ?? return
+                    let base = values.byteOffset ?? 0u64
+                    for n: u64 in 0..sparse.count {
+                        for k: u64 in 0..components {
+                            let bits = std.bytes.load_u32_le(view, base + (n * components + k) * 4u64)
+                            if (bits & 0x7f800000u32) == 0x7f800000u32 { fail .InvalidGLB }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn loadIndexValue(view: [u8], offset: u64, kind: u64) -> u64 {
+    if kind == 5121 { return view[offset].to_u64() }
+    if kind == 5123 { return std.bytes.load_u16_le(view, offset).to_u64() }
+    std.bytes.load_u32_le(view, offset).to_u64()
+}
+
+priv fn checkPrimitiveValues(doc: GLB, buffers: Vec<Option<Vec<u8>>>) fails { AssetError } {
+    for mi: u64 in 0..doc.meshes.len() {
+        let mesh = doc.meshes[mi]
+        let jointLimit: u64 = 0
+        for node in doc.nodes {
+            if node.mesh is .Some(m) && m == mi && node.skin is .Some(skinIndex) {
+                if skinIndex < doc.skins.len() { if doc.skins[skinIndex].joints.len() > jointLimit { jointLimit = doc.skins[skinIndex].joints.len() } }
+            }
+        }
+        for j: u64 in 0..mesh.primitives.len() {
+            let p = mesh.primitives[j]
+            if p.indices is .Some(indicesIndex) {
+                let positionCount: u64 = if p.attributes.get_cloned_str("POSITION") is .Some(posIndex) {
+                    if posIndex < doc.accessors.len() { doc.accessors[posIndex].count } else { 0 }
+                } else { 0 }
+                if positionCount != 0 {
+                    let acc = doc.accessors[indicesIndex]
+                    if acc.sparse is .None && acc.bufferView is .Some(viewIndex) {
+                        if viewBuffer(doc, buffers, viewIndex) is .Some(view) {
+                            let base = acc.byteOffset ?? 0u64
+                            let item = componentBytes(acc.componentType)?
+                            let stride = doc.bufferViews[viewIndex].byteStride ?? item
+                            for n: u64 in 0..acc.count {
+                                if loadIndexValue(view, base + n * stride, acc.componentType) >= positionCount { fail .Bounds }
+                            }
+                        }
+                    }
+                }
+            }
+            if jointLimit != 0 && p.attributes.get_cloned_str("JOINTS_0") is .Some(jointsIndex) {
+                if p.attributes.get_cloned_str("WEIGHTS_0") is .None { fail .InvalidGLB }
+                let acc = doc.accessors[jointsIndex]
+                if acc.sparse is .None && acc.bufferView is .Some(viewIndex) {
+                    if viewBuffer(doc, buffers, viewIndex) is .Some(view) {
+                        let components = shapeComponents(acc.shape)?
+                        let item = componentBytes(acc.componentType)? * components
+                        let base = acc.byteOffset ?? 0u64
+                        let stride = doc.bufferViews[viewIndex].byteStride ?? item
+                        for n: u64 in 0..acc.count {
+                            for k: u64 in 0..components {
+                                if loadIndexValue(view, base + n * stride + k * item / components, acc.componentType) >= jointLimit { fail .Bounds }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn checkPNG(doc: GLB, buffers: Vec<Option<Vec<u8>>>) fails { AssetError } {
+    for i: u64 in 0..doc.images.len() {
+        let image = doc.images[i]
+        let pngMime = if image.mimeType is .Some(mime) { mime == "image/png" } else if image.uri is .Some(uri) { std.text.starts_with(uri, "data:image/png") } else { false }
+        if pngMime && image.bufferView is .Some(viewIndex) {
+            let view = viewBuffer(doc, buffers, viewIndex) ?? return
+            if view.len() < 33u64 { fail .InvalidGLB }
+            if std.bytes.load_u32_be(view, 0u64) != 0x89504e47u32 ||
+               std.bytes.load_u32_be(view, 4u64) != 0x0d0a1a0au32 ||
+               std.bytes.load_u32_be(view, 8u64) != 13u32 ||
+               std.bytes.load_u32_be(view, 12u64) != 0x49484452u32 { fail .InvalidGLB }
+            let w = std.bytes.load_u32_be(view, 16u64).to_u64()
+            let h = std.bytes.load_u32_be(view, 20u64).to_u64()
+            if w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 67108864u64 { fail .Bounds }
+        }
+    }
+}
+
+pub fn validateDocument(doc: GLB, buffers: Vec<Option<Vec<u8>>>) fails { AssetError } {
+    if doc.buffers.len() != buffers.len() { fail .Bounds }
+    for i: u64 in 0..doc.buffers.len() {
+        let declared = doc.buffers[i].byteLength
+        if doc.buffers[i].uri is .Some(uri) {
+            if !std.text.starts_with(uri, "data:") && (!validAssetPath(uri) || !plainPath(uri)) { fail .Unsupported }
+        }
+        if declared > MAX_ACCESSOR_BYTES { fail .Bounds }
+        if buffers[i] is .Some(bytes) {
+            if bytes.len() < declared { fail .Bounds }
+            // A GLB body may be padded to four bytes; a data uri must hold the declared length. A file of its own can be longer.
+            let inside = if doc.buffers[i].uri is .Some(uri) { uri.starts_with("data:") } else { true }
+            if inside && bytes.len() > declared + 3u64 { fail .Bounds }
+        }
+    }
+    for i: u64 in 0..doc.bufferViews.len() {
+        let v = doc.bufferViews[i]
+        if v.buffer >= doc.buffers.len() { fail .Bounds }
+        if v.byteStride is .Some(stride) {
+            if stride < 4u64 || stride > 252u64 || stride % 4u64 != 0u64 { fail .Bounds }
+        }
+        if viewSpan(doc, buffers, i) is .None { fail .Bounds }
+    }
+    for i: u64 in 0..doc.accessors.len() { checkAccessor(doc, buffers, i)? }
+    checkFiniteFloats(doc, buffers)?
+    checkPrimitiveValues(doc, buffers)?
+    checkPNG(doc, buffers)?
+    for i: u64 in 0..doc.meshes.len() {
+        let mesh = doc.meshes[i]
+        for j: u64 in 0..mesh.primitives.len() {
+            let p = mesh.primitives[j]
+            let mode = p.mode ?? 4u64
+            if mode > 6u64 { fail .Unsupported }
+            for key in p.attributes.keys() {
+                let accessor = p.attributes.get_cloned_str(key) ?? fail .Bounds
+                if accessor >= doc.accessors.len() { fail .Bounds }
+            }
+            if p.indices is .Some(index) {
+                if index >= doc.accessors.len() { fail .Bounds }
+                let a = doc.accessors[index]
+                if a.shape != "SCALAR" { fail .Unsupported }
+                if a.componentType != 5121 && a.componentType != 5123 && a.componentType != 5125 { fail .Unsupported }
+            }
+            if p.material is .Some(index) { if index >= doc.materials.len() { fail .Bounds } }
+            for target in p.targets {
+                for key in target.keys() {
+                    let accessor = target.get_cloned_str(key) ?? fail .Bounds
+                    if accessor >= doc.accessors.len() { fail .Bounds }
+                }
+            }
+        }
+    }
+    for i: u64 in 0..doc.nodes.len() {
+        let node = doc.nodes[i]
+        if node.mesh is .Some(m) { if m >= doc.meshes.len() { fail .Bounds } }
+        if node.skin is .Some(s) { if s >= doc.skins.len() { fail .Bounds } }
+        if node.camera is .Some(c) { if c >= doc.cameras.len() { fail .Bounds } }
+        if node.matrix.len() != 0 && node.matrix.len() != 16 { fail .InvalidGLB }
+        if node.translation.len() != 0 && node.translation.len() != 3 { fail .InvalidGLB }
+        if node.rotation.len() != 0 && node.rotation.len() != 4 { fail .InvalidGLB }
+        if node.scale.len() != 0 && node.scale.len() != 3 { fail .InvalidGLB }
+        for child in node.children { if child >= doc.nodes.len() { fail .Bounds } }
+    }
+    // A cycle of children would make the node loader recurse forever. Kahn's peel finds one:
+    // nodes with no parent go first, and a cycle leaves nodes that no parentless node reaches.
+    let parents: Vec<u64> = Vec.filled(doc.nodes.len(), 0u64)
+    for node in doc.nodes { for child in node.children { parents[child] += 1u64 } }
+    let ready: Vec<u64> = Vec.new()
+    for i: u64 in 0..doc.nodes.len() { if parents[i] == 0u64 { ready.push(i) } }
+    let peeled: u64 = 0
+    let head: u64 = 0
+    while head < ready.len() {
+        let at = ready[head]
+        head += 1u64
+        peeled += 1u64
+        for child in doc.nodes[at].children {
+            parents[child] -= 1u64
+            if parents[child] == 0u64 { ready.push(child) }
+        }
+    }
+    if peeled != doc.nodes.len() { fail .InvalidGLB }
+    for i: u64 in 0..doc.scenes.len() {
+        for node in doc.scenes[i].nodes { if node >= doc.nodes.len() { fail .Bounds } }
+    }
+    // Animation targets must live in a scene: the old loader refused files with a loose animated node.
+    let inScene: Vec<bool> = Vec.filled(doc.nodes.len(), false)
+    let pendingNodes: Vec<u64> = Vec.new()
+    for i: u64 in 0..doc.scenes.len() {
+        for node in doc.scenes[i].nodes { pendingNodes.push(node) }
+    }
+    while pendingNodes.len() > 0 {
+        let at = pendingNodes.pop() ?? 0u64
+        if !inScene[at] {
+            inScene[at] = true
+            for child in doc.nodes[at].children { pendingNodes.push(child) }
+        }
+    }
+    for i: u64 in 0..doc.skins.len() {
+        let skin = doc.skins[i]
+        if skin.joints.len() == 0 { fail .InvalidGLB }
+        for joint in skin.joints { if joint >= doc.nodes.len() { fail .Bounds } }
+        if skin.inverseBindMatrices is .Some(a) {
+            if a >= doc.accessors.len() { fail .Bounds }
+            if doc.accessors[a].shape != "MAT4" { fail .Unsupported }
+        }
+        if skin.skeleton is .Some(s) { if s >= doc.nodes.len() { fail .Bounds } }
+    }
+    for i: u64 in 0..doc.cameras.len() {
+        let camera = doc.cameras[i]
+        if camera.cameraType == "perspective" && camera.perspective is .None { fail .InvalidGLB }
+        if camera.cameraType == "orthographic" && camera.orthographic is .None { fail .InvalidGLB }
+    }
+    for i: u64 in 0..doc.images.len() {
+        let image = doc.images[i]
+        if image.uri is .Some(uri) {
+            if !std.text.starts_with(uri, "data:") && (!validAssetPath(uri) || !plainPath(uri)) { fail .Unsupported }
+        }
+        if image.bufferView is .Some(index) {
+            if index >= doc.bufferViews.len() { fail .Bounds }
+            if image.uri is .Some(_) { fail .InvalidGLB }
+        }
+    }
+    for i: u64 in 0..doc.textures.len() {
+        let texture = doc.textures[i]
+        if texture.source is .Some(source) { if source >= doc.images.len() { fail .Bounds } }
+        if texture.sampler is .Some(sampler) { if sampler >= doc.samplers.len() { fail .Bounds } }
+    }
+    for i: u64 in 0..doc.materials.len() {
+        let material = doc.materials[i]
+        if material.pbrMetallicRoughness is .Some(pbr) {
+            if pbr.baseColorFactor.len() != 0 && pbr.baseColorFactor.len() != 4 { fail .InvalidGLB }
+            if pbr.baseColorTexture is .Some(t) { if t.index >= doc.textures.len() { fail .Bounds } }
+            if pbr.metallicRoughnessTexture is .Some(t) { if t.index >= doc.textures.len() { fail .Bounds } }
+        }
+        if material.normalTexture is .Some(t) { if t.index >= doc.textures.len() { fail .Bounds } }
+        if material.occlusionTexture is .Some(t) { if t.index >= doc.textures.len() { fail .Bounds } }
+        if material.emissiveTexture is .Some(t) { if t.index >= doc.textures.len() { fail .Bounds } }
+        if material.emissiveFactor.len() != 0 && material.emissiveFactor.len() != 3 { fail .InvalidGLB }
+    }
+    for i: u64 in 0..doc.animations.len() {
+        let animation = doc.animations[i]
+        if animation.channels.len() == 0 { fail .InvalidGLB }
+        for ch in animation.channels {
+            if ch.sampler >= animation.samplers.len() { fail .Bounds }
+            if ch.target.node is .Some(node) {
+                if node >= doc.nodes.len() { fail .Bounds }
+                if !inScene[node] { fail .Unsupported }
+            }
+            let path = ch.target.path
+            if path != "translation" && path != "rotation" && path != "scale" && path != "weights" { fail .Unsupported }
+        }
+        for sampler in animation.samplers {
+            if sampler.input >= doc.accessors.len() || sampler.output >= doc.accessors.len() { fail .Bounds }
+            let interpolation = sampler.interpolation ?? "LINEAR"
+            if interpolation != "LINEAR" && interpolation != "STEP" && interpolation != "CUBICSPLINE" { fail .Unsupported }
+        }
+    }
+}

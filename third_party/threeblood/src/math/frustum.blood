@@ -1,0 +1,169 @@
+// Port of three r188 Frustum and FrustumArray. See LICENSE-three.
+namespace three
+
+// Structural views of the objects three.js frustum culling takes. PRD-014 Object3D,
+// Mesh, Sprite and ArrayCamera implement them once they exist.
+pub trait FrustumObject {
+    fn worldBoundingSphere(o: Self) -> Sphere from {}
+}
+
+pub trait FrustumSprite {
+    fn spriteWorldSphere(s: Self) -> Sphere from {}
+}
+
+pub trait ArrayCameraLike {
+    fn cameraCount(c: Self) -> u64 from {}
+    fn cameraProjection(c: Self, i: u64) -> Matrix4 from {}
+    fn cameraWorldInverse(c: Self, i: u64) -> Matrix4 from {}
+    fn cameraCoordinateSystem(c: Self, i: u64) -> u32 from {}
+    fn cameraReversedDepth(c: Self, i: u64) -> bool from {}
+}
+
+@derive(Copy)
+pub struct Frustum {
+    planes: [Plane; 6] = [Plane {}, Plane {}, Plane {}, Plane {}, Plane {}, Plane {}]
+}
+
+pub fn Frustum.new(p0: Plane = Plane {}, p1: Plane = Plane {}, p2: Plane = Plane {}, p3: Plane = Plane {}, p4: Plane = Plane {}, p5: Plane = Plane {}) -> Frustum {
+    Frustum { planes: [p0, p1, p2, p3, p4, p5] }
+}
+
+pub fn Frustum.set(mut f: Frustum, p0: Plane, p1: Plane, p2: Plane, p3: Plane, p4: Plane, p5: Plane) -> view Frustum from { f } {
+    f.planes[0] = p0
+    f.planes[1] = p1
+    f.planes[2] = p2
+    f.planes[3] = p3
+    f.planes[4] = p4
+    f.planes[5] = p5
+    f
+}
+
+pub fn Frustum.setFromProjectionMatrix(mut f: Frustum, m: Matrix4, coordinateSystem: u32 = WebGLCoordinateSystem, reversedDepth: bool = false) -> view Frustum from { f } {
+    let me = m.elements
+    let me0 = me[0]; let me1 = me[1]; let me2 = me[2]; let me3 = me[3]
+    let me4 = me[4]; let me5 = me[5]; let me6 = me[6]; let me7 = me[7]
+    let me8 = me[8]; let me9 = me[9]; let me10 = me[10]; let me11 = me[11]
+    let me12 = me[12]; let me13 = me[13]; let me14 = me[14]; let me15 = me[15]
+    let _ = f.planes[0].setComponents(me3 - me0, me7 - me4, me11 - me8, me15 - me12)
+    let _ = f.planes[0].normalize()
+    let _ = f.planes[1].setComponents(me3 + me0, me7 + me4, me11 + me8, me15 + me12)
+    let _ = f.planes[1].normalize()
+    let _ = f.planes[2].setComponents(me3 + me1, me7 + me5, me11 + me9, me15 + me13)
+    let _ = f.planes[2].normalize()
+    let _ = f.planes[3].setComponents(me3 - me1, me7 - me5, me11 - me9, me15 - me13)
+    let _ = f.planes[3].normalize()
+    if reversedDepth {
+        let _ = f.planes[4].setComponents(me2, me6, me10, me14)
+        let _ = f.planes[4].normalize()
+        let _ = f.planes[5].setComponents(me3 - me2, me7 - me6, me11 - me10, me15 - me14)
+        let _ = f.planes[5].normalize()
+    } else {
+        let _ = f.planes[4].setComponents(me3 - me2, me7 - me6, me11 - me10, me15 - me14)
+        let _ = f.planes[4].normalize()
+        if coordinateSystem == WebGPUCoordinateSystem {
+            let _ = f.planes[5].setComponents(me2, me6, me10, me14)
+            let _ = f.planes[5].normalize()
+        } else {
+            let _ = f.planes[5].setComponents(me3 + me2, me7 + me6, me11 + me10, me15 + me14)
+            let _ = f.planes[5].normalize()
+        }
+    }
+    f
+}
+
+pub fn Frustum.intersectsObject<T: FrustumObject>(f: Frustum, object: T) -> bool {
+    let sphere = object.worldBoundingSphere()
+    f.intersectsSphere(sphere)
+}
+
+pub fn Frustum.intersectsSprite<T: FrustumSprite>(f: Frustum, sprite: T) -> bool {
+    let sphere = sprite.spriteWorldSphere()
+    f.intersectsSphere(sphere)
+}
+
+pub fn Frustum.intersectsSphere(f: Frustum, sphere: Sphere) -> bool {
+    let negativeRadius = -sphere.radius
+    for i: u64 in 0..6 {
+        if f.planes[i].distanceToPoint(sphere.center) < negativeRadius { return false }
+    }
+    true
+}
+
+pub fn Frustum.intersectsBox(f: Frustum, box: Box3) -> bool {
+    for i: u64 in 0..6 {
+        let plane = f.planes[i]
+        let n = plane.normal
+        let px = if n.x > 0.0 { box.max.x } else { box.min.x }
+        let py = if n.y > 0.0 { box.max.y } else { box.min.y }
+        let pz = if n.z > 0.0 { box.max.z } else { box.min.z }
+        let p = Vector3 { x: px, y: py, z: pz }
+        if plane.distanceToPoint(p) < 0.0 { return false }
+    }
+    true
+}
+
+pub fn Frustum.containsPoint(f: Frustum, point: Vector3) -> bool {
+    for i: u64 in 0..6 {
+        if f.planes[i].distanceToPoint(point) < 0.0 { return false }
+    }
+    true
+}
+
+pub struct FrustumArray {
+    coordinateSystem: u32 = WebGLCoordinateSystem
+    _frustums: Vec<Frustum> = Vec.new()
+    _count: u64 = 0
+}
+
+pub fn FrustumArray.new() -> FrustumArray { FrustumArray {} }
+
+pub fn FrustumArray.setFromArrayCamera<T: ArrayCameraLike>(mut fa: FrustumArray, cameraArray: T) -> view FrustumArray from { fa } {
+    let count = cameraArray.cameraCount()
+    fa._count = count
+    let i: u64 = 0
+    while i < count {
+        if i >= fa._frustums.len() { fa._frustums.push(Frustum.new()) }
+        let projScreen = Matrix4.new()
+        let _ = projScreen.multiplyMatrices(cameraArray.cameraProjection(i), cameraArray.cameraWorldInverse(i))
+        let _ = fa._frustums[i].setFromProjectionMatrix(projScreen, cameraArray.cameraCoordinateSystem(i), cameraArray.cameraReversedDepth(i))
+        i += 1
+    }
+    fa
+}
+
+pub fn FrustumArray.getFrustum(fa: FrustumArray, index: u64) -> Frustum { fa._frustums[index].clone() }
+
+pub fn FrustumArray.intersectsObject<T: FrustumObject>(fa: FrustumArray, object: T) -> bool {
+    for i: u64 in 0..fa._count {
+        if fa._frustums[i].intersectsObject(object) { return true }
+    }
+    false
+}
+
+pub fn FrustumArray.intersectsSprite<T: FrustumSprite>(fa: FrustumArray, sprite: T) -> bool {
+    for i: u64 in 0..fa._count {
+        if fa._frustums[i].intersectsSprite(sprite) { return true }
+    }
+    false
+}
+
+pub fn FrustumArray.intersectsSphere(fa: FrustumArray, sphere: Sphere) -> bool {
+    for i: u64 in 0..fa._count {
+        if fa._frustums[i].intersectsSphere(sphere) { return true }
+    }
+    false
+}
+
+pub fn FrustumArray.intersectsBox(fa: FrustumArray, box: Box3) -> bool {
+    for i: u64 in 0..fa._count {
+        if fa._frustums[i].intersectsBox(box) { return true }
+    }
+    false
+}
+
+pub fn FrustumArray.containsPoint(fa: FrustumArray, point: Vector3) -> bool {
+    for i: u64 in 0..fa._count {
+        if fa._frustums[i].containsPoint(point) { return true }
+    }
+    false
+}

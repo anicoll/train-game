@@ -1,0 +1,132 @@
+// r188 MeshletDrawingPipeline.createOcclusion. Redraw last frame's visible
+// clusters with the current transforms, then reduce 2x2 blocks to farthest depth.
+namespace three
+
+priv struct MeshletDepth {
+    width: u32 = 0, height: u32 = 0
+    depth: gpu.Texture = gpu.Texture {}
+    view: gpu.TextureView = gpu.TextureView {}
+    levels: gpu.Buffer = gpu.Buffer {}
+    sizes: gpu.Buffer = gpu.Buffer {}
+    drawLayout: gpu.BindGroupLayout = gpu.BindGroupLayout {}
+    draw: gpu.Pipeline = gpu.Pipeline {}
+    drawGroup: gpu.BindGroup = gpu.BindGroup {}
+    reduce: gpu.Pipeline = gpu.Pipeline {}
+    layout: gpu.BindGroupLayout = gpu.BindGroupLayout {}
+    groups: Vec<gpu.BindGroup> = []
+}
+
+priv const MESHLET_DEPTH: str = r#"
+struct ObjectRow { model: mat4x4f, info: vec4u }
+struct View { planes: array<vec4f,6>, eye: vec4f, limits: vec4f, count: vec4u, clip: mat4x4f, screen: vec4u }
+@group(0) @binding(0) var<storage, read> objects: array<ObjectRow>;
+@group(0) @binding(1) var<storage, read> pool: array<u32>;
+@group(0) @binding(2) var<uniform> view: View;
+@vertex fn main(@location(0) obj: u32, @location(1) base: u32, @builtin(vertex_index) k: u32) -> @builtin(position) vec4f {
+    let row = objects[obj & 1048575u];
+    let at = row.info.y + pool[base+k]*6;
+    let position = bitcast<vec3f>(vec3u(pool[at],pool[at+1],pool[at+2]));
+    var p = view.clip * (row.model * vec4f(position,1));
+    if (view.screen.z != 0u) { p.z = p.w-p.z; }
+    return p;
+}
+"#
+
+priv const MESHLET_REDUCE: str = r#"
+@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(1) var<storage, read_write> levels: array<f32>;
+@group(0) @binding(2) var<uniform> source: vec4u;
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    let size = (source.xy+1u)/2u;
+    if (any(id.xy >= size)) { return; }
+    var far = 0.0;
+    for (var i = 0u; i < 4; i++) {
+        let xy = min(id.xy*2u+vec2u(i&1u,i>>1u),source.xy-1u);
+        if (source.w == 0u) {
+            far = max(far,textureLoad(depth,xy,0));
+        } else {
+            far = max(far,levels[source.z + xy.y*source.x + xy.x]);
+        }
+    }
+    levels[source.w + id.y*size.x + id.x] = far;
+}
+"#
+
+fn resizeMeshletDepth(mut h: MeshletDepth, mut c: GpuCache, width: u32, height: u32) -> bool {
+    if h.levels.id != 0 && h.width == width && h.height == height { return false }
+    if h.levels.id != 0 { h.levels.destroy() }
+    if h.depth.id != 0 {
+        for group in h.groups { group.destroy() }
+        h.groups.clear()
+        h.sizes.destroy(); h.view.destroy(); h.depth.destroy()
+    }
+    h.width = width
+    h.height = height
+    if width == 0 || height == 0 {
+        h.depth = gpu.Texture {}
+        h.levels = gpu.createBuffer(gpu.BufferDescriptor { size: 4, usage: gpu.BufferUsage.STORAGE })
+        return true
+    }
+    if h.draw.id == 0 {
+        let v = gpu.ShaderStage.VERTEX
+        h.drawLayout = gpu.createBindGroupLayout([gpu.bufferEntry(0,v,"read-only-storage"), gpu.bufferEntry(1,v,"read-only-storage"), gpu.bufferEntry(2,v)])
+        let draw = gpu.createShaderModule(MESHLET_DEPTH)
+        h.draw = gpu.createRenderPipeline([h.drawLayout], [gpu.VertexBufferLayout { arrayStride: 8, instanced: true }],
+            [gpu.VertexAttribute { shaderLocation: 0, format: "uint32" }, gpu.VertexAttribute { shaderLocation: 1, offset: 4, format: "uint32" }], [], vertex: draw, depthFormat: "depth32float")
+        draw.destroy()
+        let stage = gpu.ShaderStage.COMPUTE
+        h.layout = gpu.createBindGroupLayout([gpu.textureEntry(0,stage,"depth"), gpu.bufferEntry(1,stage,"storage"), gpu.bufferEntry(2,stage)])
+        let module = gpu.createShaderModule(MESHLET_REDUCE)
+        h.reduce = gpu.createComputePipeline([h.layout], module)
+        module.destroy()
+    }
+    h.depth = gpu.createTexture(width: width, height: height, format: "depth32float", usage: gpu.TextureUsage.TEXTURE_BINDING | gpu.TextureUsage.RENDER_ATTACHMENT)
+    h.view = h.depth.createView()
+    let words: Vec<u32> = []
+    let w = width
+    let y = height
+    let start = 0u32
+    let end = 0u32
+    while true {
+        words.push(w); words.push(y); words.push(start); words.push(end)
+        while words.len()%64 != 0 { words.push(0) }
+        w = (w+1)/2
+        y = (y+1)/2
+        start = end
+        end += w*y
+        if w == 1 && y == 1 { break }
+    }
+    h.levels = gpu.createBuffer(gpu.BufferDescriptor { size: end*4, usage: gpu.BufferUsage.STORAGE })
+    h.sizes = gpu.createBuffer(gpu.BufferDescriptor { size: words.len().to_u32()*4, usage: gpu.BufferUsage.UNIFORM | gpu.BufferUsage.COPY_DST })
+    c.writeWords(h.sizes, 0, words.view_of())
+    for k: u64 in 0..words.len()/64 {
+        h.groups.push(gpu.createBindGroup(h.layout, [gpu.BindGroupEntry { binding: 0, resource: h.view.id }, gpu.BindGroupEntry { binding: 1, resource: h.levels.id },
+            gpu.BindGroupEntry { binding: 2, resource: h.sizes.id, offset: k.to_u32()*256, size: 16 }]))
+    }
+    true
+}
+
+priv fn meshletDepthPass(d: MeshletData, mut c: GpuCache, history: bool) {
+    gpu.beginRenderPass([], gpu.DepthStencilAttachment { view: d.hzb.view }, gpu.QuerySet {}, c.stamps())
+    if history {
+        gpu.setPipeline(d.hzb.draw)
+        gpu.setBindGroup(0, d.hzb.drawGroup)
+        for k: u64 in 0..d.batches.len() {
+            gpu.setVertexBuffer(0, d.visible, d.batches[k].first*8)
+            gpu.drawIndirect(d.indirect, 8+k.to_u32()*20)
+        }
+    }
+    gpu.endPass()
+    let w = d.hzb.width
+    let h = d.hzb.height
+    gpu.beginComputePass(c.stamps())
+    gpu.setPipeline(d.hzb.reduce)
+    for group in d.hzb.groups {
+        w = (w+1)/2
+        h = (h+1)/2
+        gpu.setBindGroup(0, group)
+        gpu.dispatchWorkgroups((w+7)/8, (h+7)/8)
+    }
+    gpu.endPass()
+}

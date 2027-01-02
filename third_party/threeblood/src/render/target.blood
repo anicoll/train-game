@@ -1,0 +1,451 @@
+// Port of three r188 RenderTarget, RenderTarget3D, CubeRenderTarget and BlendMode. See ../core/LICENSE-three.
+namespace three
+
+// A handle, as the r188 object: a copy of it is the same target.
+@derive(Copy, Eq) pub struct RenderTarget { priv id: u64 }
+
+// The options of the r188 constructor. The ones that are .None keep the default of the texture.
+pub struct RenderTargetOptions {
+    generateMipmaps: bool = false, internalFormat: Option<str> = .None, minFilter: u32 = 1006
+    depthBuffer: bool = true, stencilBuffer: bool = false
+    resolveColorBuffer: bool = true, resolveDepthBuffer: bool = true, resolveStencilBuffer: bool = true
+    storeMultisampledColorBuffer: bool = true, storeMultisampledDepthBuffer: bool = true, storeMultisampledStencilBuffer: bool = true
+    depthTexture: Option<Texture> = .None, samples: u32 = 0, count: u32 = 1, depth: u32 = 1
+    multiview: bool = false, useArrayDepthTexture: bool = false
+    mapping: Option<u32> = .None, wrapS: Option<u32> = .None, wrapT: Option<u32> = .None, wrapR: Option<u32> = .None
+    magFilter: Option<u32> = .None, format: Option<u32> = .None, type: Option<u32> = .None, anisotropy: Option<u32> = .None
+    colorSpace: Option<str> = .None, flipY: bool = false, mipmapsAutoUpdate: Option<bool> = .None
+}
+
+priv const TARGET_3D: u32 = 1
+// The views of one face, layer or slice and one mipmap level. A color has a view and, with 4 samples, the view of the
+// texture that resolves to it.
+priv struct TargetView { face: u32, level: u32, colors: Vec<[u32; 2]>, depth: u32 }
+// The depth textures that the engine makes, by mipmap level.
+@derive(Copy) priv struct TargetDepth { level: u32, view: u32, texture: u32 = 0 }
+@derive(std.Default) priv struct TargetGpu {
+    views: Vec<TargetView> = []
+    depths: Vec<TargetDepth> = []
+    // All GPU objects of this record: views, then textures.
+    ownViews: Vec<gpu.TextureView> = []
+    ownTextures: Vec<gpu.Texture> = []
+    // The passes that make the mipmaps of its colors.
+    chains: Vec<MipChain> = []
+    // The GPU textures and the samples that the views were made for.
+    made: Vec<u32> = []
+    samples: u32 = 0
+    // The part of the pipeline keys for its formats, and the MRTNode with its changes that it is for.
+    output: u64 = 0
+    outputFor: [u64; 2] = [0, 0]
+    // True after a pass wrote its depth.
+    drawn: bool = false
+}
+priv const TARGET_CUBE: u32 = 2
+priv struct TargetData {
+    kind: u32 = 0
+    width: u32 = 1
+    height: u32 = 1
+    depth: u32 = 1
+    // Eight f64: the viewport and the scissor.
+    boxes: u64 = 0
+    scissorTest: bool = false
+    textures: Vec<Texture>
+    depthTexture: Option<Texture> = .None
+    depthBuffer: bool = true
+    stencilBuffer: bool = false
+    resolveColorBuffer: bool = true
+    resolveDepthBuffer: bool = true
+    resolveStencilBuffer: bool = true
+    storeMultisampledColorBuffer: bool = true
+    storeMultisampledDepthBuffer: bool = true
+    storeMultisampledStencilBuffer: bool = true
+    samples: u32 = 0
+    multiview: bool = false
+    useArrayDepthTexture: bool = false
+    gpu: TargetGpu = TargetGpu {}
+    spare: TargetGpu = TargetGpu {}
+}
+@inline(always) priv fn targetData(t: RenderTarget) -> std.web.Ref<TargetData> { std.web.Ref.from_id<TargetData>(t.id) }
+
+priv fn openTarget(kind: u32, width: u32, height: u32, depth: u32, options: RenderTargetOptions) -> RenderTarget {
+    let o = options
+    let t = RenderTarget { id: std.web.Ref.new(TargetData {
+        kind, width, height, depth, boxes: std.web.cells<f64>(8), textures: Vec.new<Texture>()
+        depthBuffer: o.depthBuffer, stencilBuffer: o.stencilBuffer
+        resolveColorBuffer: o.resolveColorBuffer, resolveDepthBuffer: o.resolveDepthBuffer, resolveStencilBuffer: o.resolveStencilBuffer
+        storeMultisampledColorBuffer: o.storeMultisampledColorBuffer, storeMultisampledDepthBuffer: o.storeMultisampledDepthBuffer
+        storeMultisampledStencilBuffer: o.storeMultisampledStencilBuffer
+        samples: o.samples, multiview: o.multiview, useArrayDepthTexture: o.useArrayDepthTexture
+    }).id() }
+    t.fitBoxes(width, height)
+    for _i: u32 in 0..o.count {
+        let texture = if kind == TARGET_3D { Data3DTexture.new(.None, width, height, depth) }
+            else if kind == TARGET_CUBE { let image = Image.empty(width, height, 1); let cube = CubeTexture.new(image); image.dispose(); cube }
+            else { let image = Image.empty(width, height, depth); let flat = Texture.new(image); image.dispose(); flat }
+        t.adopt(texture)
+        targetTextureOptions(texture, o)
+        targetData(t).edit { d => d.textures.push(texture) }
+    }
+    t.setDepthTexture(o.depthTexture)
+    t
+}
+fn RenderTarget.adopt(t: RenderTarget, texture: Texture) {
+    texture.setIsRenderTargetTexture(true)
+    texture.setRenderTarget(.Some(t))
+}
+priv fn RenderTarget.fitBoxes(t: RenderTarget, width: u32, height: u32) {
+    let _ = t.viewport().set(0.0, 0.0, width.to_f64(), height.to_f64())
+    let _ = t.scissor().set(0.0, 0.0, width.to_f64(), height.to_f64())
+}
+// r188 RenderTarget._setTextureOptions.
+priv fn targetTextureOptions(texture: Texture, o: RenderTargetOptions) {
+    texture.setMinFilter(o.minFilter)
+    texture.setGenerateMipmaps(o.generateMipmaps)
+    texture.setFlipY(o.flipY)
+    texture.setInternalFormat(o.internalFormat.clone())
+    if o.mapping is .Some(v) { texture.setMapping(v) }
+    if o.wrapS is .Some(v) { texture.setWrapS(v) }
+    if o.wrapT is .Some(v) { texture.setWrapT(v) }
+    if o.wrapR is .Some(v) { texture.setWrapR(v) }
+    if o.magFilter is .Some(v) { texture.setMagFilter(v) }
+    if o.format is .Some(v) { texture.setFormat(v) }
+    if o.type is .Some(v) { texture.setType(v) }
+    if o.anisotropy is .Some(v) { texture.setAnisotropy(v) }
+    if o.colorSpace is .Some(v) { texture.setColorSpace(v) }
+    if o.mipmapsAutoUpdate is .Some(v) { texture.setMipmapsAutoUpdate(v) }
+}
+
+pub fn RenderTarget.new(width: u32 = 1, height: u32 = 1, options: RenderTargetOptions = RenderTargetOptions {}) -> RenderTarget {
+    let depth = options.depth
+    openTarget(0, width, height, depth, options)
+}
+pub fn RenderTarget3D.new(width: u32 = 1, height: u32 = 1, depth: u32 = 1, options: RenderTargetOptions = RenderTargetOptions {}) -> RenderTarget { openTarget(TARGET_3D, width, height, depth, options) }
+pub fn CubeRenderTarget.new(size: u32 = 1, options: RenderTargetOptions = RenderTargetOptions {}) -> RenderTarget {
+    let depth = options.depth
+    openTarget(TARGET_CUBE, size, size, depth, options)
+}
+pub fn RenderTarget.isRenderTarget(t: RenderTarget) -> bool { t.id != 0 }
+pub fn RenderTarget.isRenderTarget3D(t: RenderTarget) -> bool { targetData(t).edit { d => d.kind == TARGET_3D } }
+pub fn RenderTarget3D.isRenderTarget3D(t: RenderTarget) -> bool { t.isRenderTarget3D() }
+pub fn RenderTarget.isCubeRenderTarget(t: RenderTarget) -> bool { targetData(t).edit { d => d.kind == TARGET_CUBE } }
+pub fn CubeRenderTarget.isCubeRenderTarget(t: RenderTarget) -> bool { t.isCubeRenderTarget() }
+
+pub fn RenderTarget.width(t: RenderTarget) -> u32 { targetData(t).edit { d => d.width } }
+pub fn RenderTarget.setWidth(t: RenderTarget, width: u32) { targetData(t).edit { d => d.width = width } }
+pub fn RenderTarget.height(t: RenderTarget) -> u32 { targetData(t).edit { d => d.height } }
+pub fn RenderTarget.setHeight(t: RenderTarget, height: u32) { targetData(t).edit { d => d.height = height } }
+pub fn RenderTarget.depth(t: RenderTarget) -> u32 { targetData(t).edit { d => d.depth } }
+pub fn RenderTarget.setDepth(t: RenderTarget, depth: u32) { targetData(t).edit { d => d.depth = depth } }
+pub fn RenderTarget.viewport(t: RenderTarget) -> Vector4Ref { Vector4Ref { at: targetData(t).edit { d => d.boxes }, node: Object3D { page: 0, slot: 0, generation: 0 } } }
+pub fn RenderTarget.setViewport(t: RenderTarget, viewport: Vector4) { t.viewport().put(viewport) }
+pub fn RenderTarget.scissor(t: RenderTarget) -> Vector4Ref { Vector4Ref { at: targetData(t).edit { d => d.boxes }+32, node: Object3D { page: 0, slot: 0, generation: 0 } } }
+pub fn RenderTarget.setScissor(t: RenderTarget, scissor: Vector4) { t.scissor().put(scissor) }
+pub fn RenderTarget.scissorTest(t: RenderTarget) -> bool { targetData(t).edit { d => d.scissorTest } }
+pub fn RenderTarget.setScissorTest(t: RenderTarget, scissorTest: bool) { targetData(t).edit { d => d.scissorTest = scissorTest } }
+// The app stops for a target without color textures. r188 gives undefined there.
+pub fn RenderTarget.texture(t: RenderTarget) -> Texture { targetData(t).edit { d => d.textures[0] } }
+pub fn RenderTarget.setTexture(t: RenderTarget, texture: Texture) { targetData(t).edit { d => if d.textures.len() == 0 { d.textures.push(texture) } else { d.textures[0] = texture } } }
+pub fn RenderTarget.textures(t: RenderTarget) -> Vec<Texture> { targetData(t).edit { d => d.textures.clone() } }
+pub fn RenderTarget.setTextures(t: RenderTarget, textures: Vec<Texture>) { targetData(t).edit { d => d.textures = textures.clone() } }
+pub fn RenderTarget.depthTexture(t: RenderTarget) -> Option<Texture> { targetData(t).edit { d => d.depthTexture } }
+pub fn RenderTarget.setDepthTexture(t: RenderTarget, depthTexture: Option<Texture>) {
+    if t.depthTexture() is .Some(old) { if old.renderTarget() == .Some(t) { old.setRenderTarget(.None) } }
+    if depthTexture is .Some(now) { if now.renderTarget() is .None { now.setRenderTarget(.Some(t)) } }
+    targetData(t).edit { d => d.depthTexture = depthTexture }
+}
+pub fn RenderTarget.depthBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.depthBuffer } }
+pub fn RenderTarget.setDepthBuffer(t: RenderTarget, depthBuffer: bool) { targetData(t).edit { d => d.depthBuffer = depthBuffer } }
+pub fn RenderTarget.stencilBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.stencilBuffer } }
+pub fn RenderTarget.setStencilBuffer(t: RenderTarget, stencilBuffer: bool) { targetData(t).edit { d => d.stencilBuffer = stencilBuffer } }
+pub fn RenderTarget.resolveColorBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.resolveColorBuffer } }
+pub fn RenderTarget.setResolveColorBuffer(t: RenderTarget, value: bool) { targetData(t).edit { d => d.resolveColorBuffer = value } }
+pub fn RenderTarget.resolveDepthBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.resolveDepthBuffer } }
+pub fn RenderTarget.setResolveDepthBuffer(t: RenderTarget, value: bool) { targetData(t).edit { d => d.resolveDepthBuffer = value } }
+pub fn RenderTarget.resolveStencilBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.resolveStencilBuffer } }
+pub fn RenderTarget.setResolveStencilBuffer(t: RenderTarget, value: bool) { targetData(t).edit { d => d.resolveStencilBuffer = value } }
+pub fn RenderTarget.storeMultisampledColorBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.storeMultisampledColorBuffer } }
+pub fn RenderTarget.setStoreMultisampledColorBuffer(t: RenderTarget, value: bool) { targetData(t).edit { d => d.storeMultisampledColorBuffer = value } }
+pub fn RenderTarget.storeMultisampledDepthBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.storeMultisampledDepthBuffer } }
+pub fn RenderTarget.setStoreMultisampledDepthBuffer(t: RenderTarget, value: bool) { targetData(t).edit { d => d.storeMultisampledDepthBuffer = value } }
+pub fn RenderTarget.storeMultisampledStencilBuffer(t: RenderTarget) -> bool { targetData(t).edit { d => d.storeMultisampledStencilBuffer } }
+pub fn RenderTarget.setStoreMultisampledStencilBuffer(t: RenderTarget, value: bool) { targetData(t).edit { d => d.storeMultisampledStencilBuffer = value } }
+pub fn RenderTarget.samples(t: RenderTarget) -> u32 { targetData(t).edit { d => d.samples } }
+pub fn RenderTarget.setSamples(t: RenderTarget, samples: u32) { targetData(t).edit { d => d.samples = samples } }
+pub fn RenderTarget.multiview(t: RenderTarget) -> bool { targetData(t).edit { d => d.multiview } }
+pub fn RenderTarget.setMultiview(t: RenderTarget, multiview: bool) { targetData(t).edit { d => d.multiview = multiview } }
+pub fn RenderTarget.useArrayDepthTexture(t: RenderTarget) -> bool { targetData(t).edit { d => d.useArrayDepthTexture } }
+pub fn RenderTarget.setUseArrayDepthTexture(t: RenderTarget, value: bool) { targetData(t).edit { d => d.useArrayDepthTexture = value } }
+
+pub fn RenderTarget.setSize(t: RenderTarget, width: u32, height: u32, depth: u32 = 1) {
+    if t.width() != width || t.height() != height || t.depth() != depth {
+        t.setWidth(width)
+        t.setHeight(height)
+        t.setDepth(depth)
+        let all = t.textures()
+        for texture in all {
+            resizeImage(texture.image(), width, height, depth)
+            if !texture.isData3DTexture() { setTextureFlag(texture, F_ARRAY_TEXTURE, depth > 1) }
+        }
+        // A target with depth only has the size of its depth texture.
+        if all.len() == 0 && t.depthTexture() is .Some(only) { if only.renderTarget() == .Some(t) { resizeImage(only.image(), width, height, depth) } }
+        t.dispose()
+    }
+    t.fitBoxes(width, height)
+}
+pub fn RenderTarget.duplicate(t: RenderTarget) -> RenderTarget {
+    let kind = targetData(t).edit { d => d.kind }
+    openTarget(kind, 1, 1, 1, RenderTargetOptions { count: 0 }).copyFrom(t)
+}
+pub fn RenderTarget.copyFrom(t: RenderTarget, source: RenderTarget) -> RenderTarget {
+    t.setWidth(source.width())
+    t.setHeight(source.height())
+    t.setDepth(source.depth())
+    t.setScissor(source.scissor().get())
+    t.setScissorTest(source.scissorTest())
+    t.setViewport(source.viewport().get())
+    let textures = Vec.new<Texture>()
+    for from in source.textures() {
+        let texture = from.cloneOf()
+        t.adopt(texture)
+        // The two targets do not share an image.
+        let old = from.image()
+        let image = Image.empty(old.width(), old.height(), old.depth())
+        texture.setSource(newSource(image, false))
+        image.dispose()
+        textures.push(texture)
+    }
+    t.setTextures(textures)
+    t.setDepthBuffer(source.depthBuffer())
+    t.setStencilBuffer(source.stencilBuffer())
+    t.setResolveColorBuffer(source.resolveColorBuffer())
+    t.setResolveDepthBuffer(source.resolveDepthBuffer())
+    t.setResolveStencilBuffer(source.resolveStencilBuffer())
+    t.setStoreMultisampledColorBuffer(source.storeMultisampledColorBuffer())
+    t.setStoreMultisampledDepthBuffer(source.storeMultisampledDepthBuffer())
+    t.setStoreMultisampledStencilBuffer(source.storeMultisampledStencilBuffer())
+    let depthTexture = source.depthTexture()
+    if depthTexture is .Some(shared) {
+        if shared.renderTarget() == .Some(source) {
+            let own = shared.cloneOf()
+            own.setRenderTarget(.None)
+            depthTexture = .Some(own)
+        }
+    }
+    t.setDepthTexture(depthTexture)
+    t.setSamples(source.samples())
+    t.setMultiview(source.multiview())
+    t.setUseArrayDepthTexture(source.useArrayDepthTexture())
+    t
+}
+// Frees the GPU textures. The target stays usable, as in r188.
+pub fn RenderTarget.dispose(t: RenderTarget) {
+    t.dropViews()
+    for texture in t.textures() { dropTextureGpu(texture) }
+    if t.depthTexture() is .Some(depth) { dropTextureGpu(depth) }
+}
+priv fn RenderTarget.dropViews(t: RenderTarget, all: bool = true) {
+    if all {
+        targetData(t).edit { d => std.mem.swap(mut d.gpu, mut d.spare) }
+        t.dropViews(false)
+        targetData(t).edit { d => std.mem.swap(mut d.gpu, mut d.spare) }
+    }
+    let old = targetData(t).edit { d => { let old = std.mem.take(mut d.gpu); old } }
+    for chain in old.chains { dropChain(chain) }
+    for view in old.ownViews { view.destroy() }
+    for texture in old.ownTextures { texture.destroy() }
+}
+// The size of the first color, or of the depth texture of a target with depth only.
+fn RenderTarget.pixels(t: RenderTarget, level: u32 = 0) -> [u32; 2] {
+    let all = t.textures()
+    let from = if all.len() != 0 { all[0].image() } else if t.depthTexture() is .Some(only) { only.image() } else { Image {} }
+    [from.width() >> level, from.height() >> level]
+}
+priv fn RenderTarget.many(t: RenderTarget) -> bool { t.samples() >= 4 }
+// The bits of the pipelines that draw to this target.
+fn RenderTarget.bits(t: RenderTarget, mut c: GpuCache, mrt: Option<MRTNode>) -> u64 {
+    let now: [u64; 2] = if mrt is .Some(m) { [m.at, m.changes().to_u64()] } else { [0, 0] }
+    let known = targetData(t).edit { d => if d.gpu.outputFor == now { d.gpu.output } else { 0u64 } }
+    if known == 0 {
+        let formats: Vec<str> = []
+        let names: Vec<str> = []
+        let nodes: Vec<tsl.Node> = []
+        let blends: Vec<BlendMode> = []
+        let first = ""
+        for texture in t.textures() {
+            let name = texture.name()
+            if formats.len() == 0 { first = name.clone() }
+            formats.push(ownFormat(texture))
+            names.push(name.clone())
+            // r188 finds the node of a color by the name of its texture. The color of the material has the name of the first one.
+            let node = if name == first { tsl.output } else { tsl.NONE }
+            if mrt is .Some(m) {
+                if m.get(name) is .Some(own) { node = own }
+                blends.push(m.getBlendMode(name))
+            } else { blends.push(BlendMode.new(MaterialBlending)) }
+            nodes.push(node)
+        }
+        known = c.output(names, formats, t.depthName(), nodes, blends)
+        targetData(t).edit { d => d.gpu.output = known; d.gpu.outputFor = now }
+    }
+    known | (if t.many() { V_MULTISAMPLE } else { 0 }) | (if t.stencilBuffer() && t.depthBuffer() { V_STENCIL } else { 0 }) | (if t.depthBuffer() { 0 } else { V_FLAT })
+}
+fn RenderTarget.depthName(t: RenderTarget) -> str {
+    if !t.depthBuffer() { return "" }
+    if t.depthTexture() is .Some(own) { return ownFormat(own) }
+    if t.stencilBuffer() { "depth24plus-stencil8" } else { "depth24plus" }
+}
+// r188 Textures.updateRenderTarget: makes what is missing, and returns the attachments of a face and a level.
+fn RenderTarget.open(t: RenderTarget, mut c: GpuCache, face: u32, level: u32, mrt: Option<MRTNode>) -> Target {
+    let textures = t.textures()
+    let samples: u32 = if t.many() { 4 } else { 1 }
+    let size = t.pixels(level)
+    let user: Option<Texture> = if t.depthBuffer() || t.stencilBuffer() { t.depthTexture() } else { Option.None }
+    if user is .Some(own) {
+        // The target sets the size of its own depth texture, and the texture has the samples of the target.
+        if own.renderTarget() == .Some(t) {
+            let image = own.image()
+            if image.width() != size[0] || image.height() != size[1] { resizeImage(image, size[0], size[1], image.depth()); dropTextureGpu(own) }
+            else if (targetData(t).edit { d => d.gpu.samples != 0 && d.gpu.samples != samples }) { dropTextureGpu(own) }
+        }
+    }
+    let now: Vec<u32> = [samples]
+    for texture in textures { now.push(texture.upload().id) }
+    if user is .Some(own) { now.push(own.upload().id) }
+    if (targetData(t).edit { d => d.gpu.made != now }) {
+        // A pass with a history gives the target its textures in turns, so the views before these ones stay.
+        targetData(t).edit { d => std.mem.swap(mut d.gpu, mut d.spare) }
+        if (targetData(t).edit { d => d.gpu.made != now }) {
+            t.dropViews(false)
+            // New textures have no depth.
+            targetData(t).edit { d => d.gpu.made = now.clone(); d.gpu.samples = samples; d.gpu.drawn = false }
+        }
+    }
+    let output = t.bits(mut c, mrt) >> V_OUTPUT << V_OUTPUT
+    let volume = t.isRenderTarget3D()
+    targetData(t).edit { d =>
+        for v in d.gpu.views { if v.face == face && v.level == level { return } }
+        let view = TargetView { face, level, colors: [], depth: 0 }
+        for i: u64 in 0..textures.len() {
+            let flat = gpu.Texture { id: now[i+1] }.createView(gpu.TextureViewDescriptor {
+                baseMipLevel: level, mipLevelCount: 1, baseArrayLayer: if volume { 0 } else { face }, arrayLayerCount: 1, dimension: if volume { "3d" } else { "2d" } })
+            d.gpu.ownViews.push(flat)
+            if samples == 1 { view.colors.push([flat.id, 0]); continue }
+            let wide = gpu.createTexture(width: size[0], height: size[1], sampleCount: samples, format: c.outputs[outputPlace(output)-1].colors[i].clone(), usage: gpu.TextureUsage.RENDER_ATTACHMENT)
+            let whole = wide.createView()
+            d.gpu.ownTextures.push(wide)
+            d.gpu.ownViews.push(whole)
+            view.colors.push([whole.id, flat.id])
+        }
+        if d.depthBuffer {
+            if user is .Some(own) {
+                let layered = own.image().depth() > 1 || own.isCubeTexture()
+                let deep = gpu.Texture { id: now[now.len()-1] }.createView(gpu.TextureViewDescriptor { mipLevelCount: 1, baseArrayLayer: if layered { face } else { 0 }, arrayLayerCount: 1, dimension: "2d" })
+                d.gpu.ownViews.push(deep)
+                view.depth = deep.id
+            } else {
+                for k in d.gpu.depths { if k.level == level { view.depth = k.view } }
+                if view.depth == 0 {
+                    let deep = gpu.createTexture(width: size[0], height: size[1], sampleCount: samples, format: c.outputs[outputPlace(output)-1].depth.clone(), usage: gpu.TextureUsage.RENDER_ATTACHMENT | gpu.TextureUsage.COPY_SRC)
+                    let whole = deep.createView()
+                    d.gpu.ownTextures.push(deep)
+                    d.gpu.ownViews.push(whole)
+                    d.gpu.depths.push(TargetDepth { level, view: whole.id, texture: deep.id })
+                    view.depth = whole.id
+                }
+            }
+        }
+        d.gpu.views.push(move view)
+    }
+    let resolves = t.resolveColorBuffer()
+    targetData(t).edit { d =>
+        let target = Target { of: t.id, colors: textures.len(), slice: if volume { face.to_i32() } else { -1 }, stencil: d.stencilBuffer && d.depthBuffer }
+        for v in d.gpu.views {
+            if v.face != face || v.level != level { continue }
+            for i: u64 in 0..v.colors.len() {
+                let pair = [v.colors[i][0], if resolves { v.colors[i][1] } else { 0 }]
+                if i == 0 { target.color = gpu.TextureView { id: pair[0] }; target.resolve = gpu.TextureView { id: pair[1] } } else { target.more[i-1] = pair }
+            }
+            target.depth = gpu.TextureView { id: v.depth }
+        }
+        if mrt is .Some(m) { for i: u64 in 0..textures.len() { if m.getClearColor(textures[i].name()) is .Some(value) { target.clears[i] = value; target.named |= 1u32 << i.to_u32() } } }
+        target
+    }
+}
+// True for the first pass to new depth textures. They hold 0, so that pass clears them.
+fn RenderTarget.begin(t: RenderTarget) -> bool { targetData(t).edit { d => { let fresh = !d.gpu.drawn; d.gpu.drawn = true; fresh } } }
+// After a pass, r188 makes the mipmaps of the colors that ask for them.
+fn RenderTarget.finish(t: RenderTarget) {
+    for texture in t.textures() {
+        let s = getSlot(texture)
+        if s.gpuLevels < 2 || s.flags & F_GENERATE_MIPMAPS == 0 || s.flags & F_MIPMAPS_AUTO == 0 { continue }
+        let known = targetData(t).edit { d => { let ran = false; for i: u64 in 0..d.gpu.chains.len() { if d.gpu.chains[i].texture == s.gpuTexture { runChain(d.gpu.chains[i]); ran = true } }; ran } }
+        if known { continue }
+        let chain = openChain(gpu.Texture { id: s.gpuTexture }, s.gpuDepth, s.gpuLevels, ownFormat(texture), [])
+        runChain(chain)
+        targetData(t).edit { d => d.gpu.chains.push(chain.clone()) }
+    }
+}
+
+// ---------- the renderer ----------
+pub fn WebGPURenderer.setRenderTarget(mut r: WebGPURenderer, renderTarget: Option<RenderTarget>, activeCubeFace: u32 = 0, activeMipmapLevel: u32 = 0) {
+    r.into = renderTarget
+    r.face = activeCubeFace
+    r.level = activeMipmapLevel
+}
+pub fn WebGPURenderer.getRenderTarget(r: WebGPURenderer) -> Option<RenderTarget> { r.into }
+pub fn WebGPURenderer.getActiveCubeFace(r: WebGPURenderer) -> u32 { r.face }
+pub fn WebGPURenderer.getActiveMipmapLevel(r: WebGPURenderer) -> u32 { r.level }
+// Makes the GPU textures of a target before its first pass.
+pub fn WebGPURenderer.initRenderTarget(mut r: WebGPURenderer, renderTarget: RenderTarget) {
+    let owner = r.own()
+    cacheRef().edit { c => c.owner = owner; let _ = renderTarget.open(mut c, 0, 0, .None) }
+}
+// r188 returns a promise with a typed array. Here `buffer` of the result has the bytes as words in a later frame, without the
+// padding of the rows. f32.from_bits() reads a float. dispose() the result after its last use.
+pub fn WebGPURenderer.readRenderTargetPixelsAsync(mut r: WebGPURenderer, renderTarget: RenderTarget, x: u32, y: u32, width: u32, height: u32, textureIndex: u32 = 0, faceIndex: u32 = 0) -> ReadbackBuffer {
+    let owner = r.own()
+    let texture = renderTarget.textures()[textureIndex.to_u64()]
+    let row = width*texelBytes(getSlot(texture))
+    // WebGPU wants rows of a multiple of 256 bytes, and a word has 4.
+    assert row % 4 == 0
+    let padded = (row+255)/256*256
+    let result = ReadbackBuffer.new(padded*height)
+    cacheRef().edit { c =>
+        c.owner = owner
+        let bytes = gpu.createBuffer(gpu.BufferDescriptor { size: padded*height, usage: gpu.BufferUsage.COPY_SRC | gpu.BufferUsage.COPY_DST })
+        gpu.copyTextureToBuffer(gpu.TexelCopyTextureInfo { texture: texture.upload(), x, y, z: faceIndex }, bytes, gpu.TexelCopyBufferLayout { bytesPerRow: padded, rowsPerImage: height }, gpu.Extent3D { width, height })
+        result.readRows(bytes, [row/4, padded/4], height)
+        bytes.destroy()
+        c.readbacks.push(result.at)
+    }
+    result
+}
+
+// ---------- BlendMode ----------
+@derive(Copy, Eq)
+pub struct BlendMode {
+    pub blending: u32 = 1
+    pub blendSrc: u32 = 204
+    pub blendDst: u32 = 205
+    pub blendEquation: u32 = 100
+    pub blendSrcAlpha: Option<u32> = .None
+    pub blendDstAlpha: Option<u32> = .None
+    pub blendEquationAlpha: Option<u32> = .None
+    pub premultiplyAlpha: bool = false
+}
+pub fn BlendMode.new(blending: u32 = 1) -> BlendMode { BlendMode { blending } }
+// r188 WebGPUPipelineUtils._getBlending.
+fn blendState(b: BlendMode) -> Option<gpu.BlendState> {
+    if b.blending != CustomBlending { return gpu.blending(b.blending, b.premultiplyAlpha) }
+    .Some(gpu.BlendState { color: gpu.blendComponent(b.blendSrc, b.blendDst, b.blendEquation)
+        alpha: gpu.blendComponent(b.blendSrcAlpha ?? b.blendSrc, b.blendDstAlpha ?? b.blendDst, b.blendEquationAlpha ?? b.blendEquation) })
+}
+fn sameBlend(a: BlendMode, b: BlendMode) -> bool {
+    a.blending == b.blending && a.blendSrc == b.blendSrc && a.blendDst == b.blendDst && a.blendEquation == b.blendEquation && a.blendSrcAlpha == b.blendSrcAlpha
+        && a.blendDstAlpha == b.blendDstAlpha && a.blendEquationAlpha == b.blendEquationAlpha && a.premultiplyAlpha == b.premultiplyAlpha
+}
+pub fn BlendMode.copyFrom(mut b: BlendMode, source: BlendMode) -> view BlendMode from { b } {
+    b = source
+    b
+}
+pub fn BlendMode.duplicate(b: BlendMode) -> BlendMode { b }

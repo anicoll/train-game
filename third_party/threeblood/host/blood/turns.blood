@@ -1,0 +1,112 @@
+namespace host
+
+// The app on its own thread. The two threads take turns: the app waits from its answer until the next order. In that time the
+// main thread can use the memory of the app, so the input, the reads and the files need no lock.
+
+struct Order {
+    time: f64
+    // The new size of the canvas, or 0.
+    width: f64
+    height: f64
+}
+struct Answer {
+    // Why the start or the frame failed, or "".
+    why: str
+    // The milliseconds of the app thread for this frame.
+    cpu: f64
+    packet: u64
+    report: Vec<u32>
+}
+
+// Waits for the app thread.
+fn next(answers: std.sync.Channel<Answer>) -> Answer { try { answers.recv()? } catch { _ => Answer { why: "the app thread stopped", cpu: 0.0, packet: 0, report: [] } } }
+
+// Closed orders stop the app. The engine hangs its state off the thread, so each call of the app is here.
+fn appThread(orders: std.sync.Channel<Order>, answers: std.sync.Channel<Answer>, begin: Begin, out: std.web.Ref<Vec<u32>>) needs { Sdl, std.Unsafe, std.sys.Random } {
+    let (handle, report) = match startApp(begin) {
+        .Ok(made) => made
+        .Err(why) => {
+            let _ = answers.send(Answer { why, cpu: 0.0, packet: 0, report: [] })
+            return
+        }
+    }
+    let _ = answers.send(Answer { why: "", cpu: 0.0, packet: 0, report })
+    // The main thread draws one packet while the app fills the other one.
+    let packets = [std.web.Ref.new<Vec<u32>>([]), std.web.Ref.new<Vec<u32>>([])]
+    let turn: u64 = 0
+    while true {
+        let order = try { orders.recv()? } catch { _ => break }
+        let start = now()
+        if order.width > 0.0 { web.resize(handle, order.width, order.height) }
+        let fine = runApp(handle, order.time, out)
+        if fine { out.edit { words => packets[turn].edit { packet => fillPacket(mut packet, words.view_of()) } } }
+        let _ = answers.send(Answer { why: if fine { "" } else { "Invalid frame" }, cpu: now() - start, packet: packets[turn].id(), report: [] })
+        turn = 1 - turn
+    }
+    web.dispose(handle)
+    for one in packets { one.free() }
+}
+
+// ---------- packets ----------
+
+// The data that a command points at: the word of its address, and its bytes. The app can overwrite it in its next frame.
+fn borrowed(at: u64, length: u64) -> (u64, u64) {
+    let code = std.web.load<u32>(at) & 255
+    let word: u64 = if code == 16 && length >= 6 { 3 } else { if code == 17 && length >= 12 { 9 } else { if code == 65 && length >= 4 { 1 } else { 0 } } }
+    if word == 0 { return (0, 0) }
+    (word, std.web.load<u32>(at + word * 4 + 8).to_u64() * (if code == 65 { 4 } else { 1 }))
+}
+
+// The words of the command at this address, or 0 when it does not fit. Exec.commands refuses such a frame.
+fn lengthOf(at: u64, end: u64) -> u64 {
+    let length = (std.web.load<u32>(at) >> 8).to_u64()
+    if at + length * 4 > end { 0 } else { length }
+}
+
+// Copies a frame: its header of 16 words, the three streams, and the data of the commands. The addresses in the copy point into it.
+fn fillPacket(mut packet: Vec<u32>, header: [u32]) {
+    let size: u64 = 16 + header[9].to_u64() + header[12].to_u64() + header[15].to_u64()
+    let at = addressIn(header, 10)
+    let end = at + header[12].to_u64() * 4
+    while at < end {
+        let length = lengthOf(at, end)
+        if length == 0 { break }
+        size += (borrowed(at, length).1 + 3) / 4
+        at += length * 4
+    }
+    if packet.len() < size { packet = Vec.filled(size + size / 2, 0u32) }
+    let base = std.web.address(packet.view_of())
+    std.web.copy(base, std.web.address(header), 64)
+    let to = base + 64
+    for word in [7u64, 10, 13] {
+        let bytes = header[word + 2].to_u64() * 4
+        std.web.copy(to, addressIn(header, word), bytes)
+        std.web.store<u32>(base + word * 4, (to & 0xffffffff).to_u32())
+        std.web.store<u32>(base + word * 4 + 4, (to >> 32).to_u32())
+        to += bytes
+    }
+    at = base + 64 + header[9].to_u64() * 4
+    end = at + header[12].to_u64() * 4
+    while at < end {
+        let length = lengthOf(at, end)
+        if length == 0 { break }
+        let (word, bytes) = borrowed(at, length)
+        if word > 0 {
+            let place = at + word * 4
+            std.web.copy(to, std.web.load<u32>(place).to_u64() | (std.web.load<u32>(place + 4).to_u64() << 32), bytes)
+            std.web.store<u32>(place, (to & 0xffffffff).to_u32())
+            std.web.store<u32>(place + 4, (to >> 32).to_u32())
+            to += (bytes + 3) / 4 * 4
+        }
+        at += length * 4
+    }
+}
+
+// The app can free the target of a read when it destroys the buffer, and this packet is not drawn yet.
+fn Exec.cancelReads(mut exec: Exec, header: [u32]) {
+    let from = addressIn(header, 13)
+    for i: u64 in 0..header[15].to_u64() {
+        let id = std.web.load<u32>(from + i * 4)
+        for j: u64 in 0..exec.reads.len() { if exec.reads[j].id == id { exec.reads[j].target = 0 } }
+    }
+}

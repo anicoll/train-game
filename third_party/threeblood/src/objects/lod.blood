@@ -1,0 +1,128 @@
+// Port of three r188 LOD. See LICENSE-three.
+namespace three
+
+@derive(Copy) pub struct LODLevel { object: Object3D, distance: f64 = 0.0, hysteresis: f64 = 0.0 }
+priv struct Levels { list: Vec<LODLevel>, autoUpdate: bool = true, transition: bool = false, current: u32 = 0, progress: f64 = 0.0 }
+
+pub fn LOD.new() -> Object3D {
+    let lod = openNode(LEVELS)
+    openLevels(lod)
+    lod
+}
+priv fn openLevels(o: Object3D) { std.web.store<std.web.Ref<Levels>>(cell(o, PART, 8), std.web.Ref.new(Levels { list: Vec.new() })) }
+priv fn levelsAt(part: u64) -> std.web.Ref<Levels> { std.web.Ref.from_id<Levels>(part) }
+priv fn dropLevels(part: u64) { levelsAt(part).free() }
+priv fn levelsOf(o: Object3D) -> std.web.Ref<Levels> { levelsAt(partOf(o, LEVELS)) }
+
+pub fn Object3D.isLOD(object: Object3D) -> bool { hasState(object, LEVELS) }
+// A copy of the list. addLevel and removeLevel change the levels.
+pub fn Object3D.levels(lod: Object3D) -> Vec<LODLevel> { levelsOf(lod).edit { l => l.list.clone() } }
+pub fn Object3D.autoUpdate(lod: Object3D) -> bool { levelsOf(lod).edit { l => l.autoUpdate } }
+pub fn Object3D.setAutoUpdate(lod: Object3D, autoUpdate: bool) { levelsOf(lod).edit { l => l.autoUpdate = autoUpdate } }
+pub fn Object3D.transition(lod: Object3D) -> bool { levelsOf(lod).edit { l => l.transition } }
+pub fn Object3D.setTransition(lod: Object3D, transition: bool) { levelsOf(lod).edit { l => l.transition = transition } }
+pub fn Object3D.getCurrentLevel(lod: Object3D) -> u32 { levelsOf(lod).edit { l => l.current } }
+pub fn Object3D.getTransitionProgress(lod: Object3D) -> f64 { levelsOf(lod).edit { l => l.progress } }
+
+priv fn copyLevels(o: Object3D, source: Object3D) {
+    for level in source.levels() { o.addLevel(level.object.duplicate(), level.distance, level.hysteresis) }
+    o.setAutoUpdate(source.autoUpdate())
+    o.setTransition(source.transition())
+}
+
+pub fn Object3D.addLevel(lod: Object3D, object: Object3D, distance: f64 = 0.0, hysteresis: f64 = 0.0) -> Object3D {
+    let far = std.f64.abs(distance)
+    levelsOf(lod).edit { l =>
+        l.list.push(LODLevel { object, distance: far, hysteresis })
+        let i = l.list.len()-1
+        while i > 0 && far < l.list[i-1].distance {
+            l.list[i] = l.list[i-1]
+            i -= 1
+        }
+        l.list[i] = LODLevel { object, distance: far, hysteresis }
+    }
+    lod.add(object)
+}
+pub fn Object3D.removeLevel(lod: Object3D, distance: f64) -> bool {
+    let levels = lod.levels()
+    for i: u64 in 0..levels.len() {
+        if levels[i].distance == distance {
+            levelsOf(lod).edit { l => for k: u64 in i+1..l.list.len() { l.list[k-1] = l.list[k] }; l.list.truncate(l.list.len()-1) }
+            lod.remove(levels[i].object)
+            return true
+        }
+    }
+    false
+}
+
+// Distance at which level begins. A visible level keeps its place until the hysteresis band ends.
+priv fn levelStart(level: LODLevel, transition: bool) -> f64 {
+    if level.object.visible() && !transition { level.distance-level.distance*level.hysteresis } else { level.distance }
+}
+pub fn Object3D.getObjectForDistance(lod: Object3D, distance: f64) -> Option<Object3D> {
+    let transition = lod.transition()
+    levelsOf(lod).edit { l =>
+        if l.list.len() == 0 { return .None }
+        let i: u64 = 1
+        while i < l.list.len() && distance >= levelStart(l.list[i], transition) { i += 1 }
+        .Some(l.list[i-1].object)
+    }
+}
+pub fn Object3D.update(lod: Object3D, camera: Object3D = Object3D {}) {
+    if hasState(lod, HELPER) {
+        let kind = hkind(lod)
+        if kind == HK_BOX { boxHelperUpdate(lod); return }
+        if kind == HK_CAMERA { cameraHelperUpdate(lod); return }
+        if kind == HK_DIRECTIONAL { directionalLightHelperUpdate(lod); return }
+        if kind == HK_POINT { pointHelperUpdate(lod); return }
+        if kind == HK_HEMISPHERE { hemisphereLightHelperUpdate(lod); return }
+        if kind == HK_SPOT { spotHelperUpdate(lod); return }
+        if kind == HK_PROBE_GRID { lightProbeGridHelperUpdate(lod); return }
+    }
+    let a = camera.matrixWorld().elements()
+    let b = lod.matrixWorld().elements()
+    let distance = Vector3.new(a.at(12), a.at(13), a.at(14)).distanceTo(Vector3.new(b.at(12), b.at(13), b.at(14)))/camera.zoom()
+    levelsOf(lod).edit { l =>
+        let count = l.list.len()
+        if count < 2 { return }
+        l.list[0].object.setVisible(true)
+        let i: u64 = 1
+        while i < count && distance >= levelStart(l.list[i], l.transition) {
+            l.list[i-1].object.setVisible(false)
+            l.list[i].object.setVisible(true)
+            i += 1
+        }
+        l.current = (i-1).to_u32()
+        l.progress = 0.0
+        // The next level fades in over its hysteresis band, before its distance.
+        if l.transition && i < count && l.list[i].hysteresis > 0.0 {
+            let end = l.list[i].distance
+            let start = end*(1.0-std.f64.min(l.list[i].hysteresis, 1.0))
+            if distance > start {
+                l.list[i].object.setVisible(true)
+                l.progress = (distance-start)/(end-start)
+                i += 1
+            }
+        }
+        while i < count {
+            l.list[i].object.setVisible(false)
+            i += 1
+        }
+    }
+}
+
+// LODTransition.js stores a negative weight on the outgoing level so the masks are complementary.
+fn Object3D.lodCoverage(object: Object3D) -> f64 {
+    let level = object
+    while level.parent() is .Some(parent) {
+        if parent.isLOD() {
+            return levelsOf(parent).edit { l =>
+                if l.progress == 0.0 { 1.0 }
+                else if l.list[l.current.to_u64()].object == level { l.progress - 1.0 }
+                else { l.progress }
+            }
+        }
+        level = parent
+    }
+    1.0
+}

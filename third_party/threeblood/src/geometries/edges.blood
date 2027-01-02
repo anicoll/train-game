@@ -1,0 +1,156 @@
+// Port of three r188 EdgesGeometry. See LICENSE-three.
+namespace three
+
+pub struct EdgesGeometryParameters {
+    geometry: BufferGeometry
+    thresholdAngle: f64
+}
+
+@derive(Copy)
+priv struct EdgesEntry {
+    index0: u32
+    index1: u32
+    nx: f64
+    ny: f64
+    nz: f64
+    consumed: bool = false
+}
+
+// Math.round: ties go toward positive infinity.
+priv fn edgesRound(x: f64) -> i64 {
+    std.f64.floor(x + 0.5).to_i64()
+}
+
+priv fn edgesHash(x: f64, y: f64, z: f64) -> str {
+    let precision = 10000.0
+    let ix = edgesRound(x * precision)
+    let iy = edgesRound(y * precision)
+    let iz = edgesRound(z * precision)
+    "${ix},${iy},${iz}"
+}
+
+priv fn edgesAdd(mut out: ShapeData, mut edgeData: Map<str, i64>, mut entries: Vec<EdgesEntry>,
+        vh0: str, vh1: str, index0: u32, index1: u32,
+        v0x: f64, v0y: f64, v0z: f64, v1x: f64, v1y: f64, v1z: f64,
+        nx: f64, ny: f64, nz: f64, thresholdDot: f64) {
+    let hash = "${vh0}_${vh1}"
+    let reverseHash = "${vh1}_${vh0}"
+    let sibling: i64 = -1
+    if edgeData.lookup_str(reverseHash) is .Some(slot) { sibling = slot }
+    if sibling >= 0 {
+        let entry = entries[sibling.to_u64()]
+        if nx * entry.nx + ny * entry.ny + nz * entry.nz <= thresholdDot {
+            shapeVertex(mut out, v0x, v0y, v0z)
+            shapeVertex(mut out, v1x, v1y, v1z)
+        }
+        entries[sibling.to_u64()].consumed = true
+        edgeData.insert_str_view(reverseHash, -1)
+    } else if !edgeData.contains_str(hash) {
+        let slot = entries.len().to_i64()
+        entries.push(EdgesEntry { index0, index1, nx, ny, nz })
+        edgeData.insert_str_view(hash, slot)
+    }
+}
+
+priv fn edgesFromShape(data: ShapeData, hasIndex: bool, thresholdAngle: f64) -> ShapeData {
+    let thresholdDot = std.f64.cos((std.f64.PI / 180.0) * thresholdAngle)
+    let indexCount = if hasIndex { data.indices.len() } else { data.positions.len() / 3 }
+
+    let out = ShapeData.new()
+    let edgeData = Map.new<str, i64>()
+    let entries = Vec.new<EdgesEntry>()
+
+    let i: u64 = 0
+    while i < indexCount {
+        let i0: u32 = 0
+        let i1: u32 = 0
+        let i2: u32 = 0
+        if hasIndex {
+            i0 = data.indices[i]
+            i1 = data.indices[i + 1]
+            i2 = data.indices[i + 2]
+        } else {
+            i0 = i.to_u32()
+            i1 = (i + 1).to_u32()
+            i2 = (i + 2).to_u32()
+        }
+
+        let a3 = i0.to_u64() * 3
+        let b3 = i1.to_u64() * 3
+        let c3 = i2.to_u64() * 3
+        let ax = data.positions[a3].to_f64()
+        let ay = data.positions[a3 + 1].to_f64()
+        let az = data.positions[a3 + 2].to_f64()
+        let bx = data.positions[b3].to_f64()
+        let by = data.positions[b3 + 1].to_f64()
+        let bz = data.positions[b3 + 2].to_f64()
+        let cx = data.positions[c3].to_f64()
+        let cy = data.positions[c3 + 1].to_f64()
+        let cz = data.positions[c3 + 2].to_f64()
+
+        // Triangle.getNormal
+        let cbx = cx - bx
+        let cby = cy - by
+        let cbz = cz - bz
+        let abx = ax - bx
+        let aby = ay - by
+        let abz = az - bz
+        let nx0 = cby * abz - cbz * aby
+        let ny0 = cbz * abx - cbx * abz
+        let nz0 = cbx * aby - cby * abx
+        let lenSq = nx0 * nx0 + ny0 * ny0 + nz0 * nz0
+        let nx: f64 = if lenSq > 0.0 { nx0 * (1.0 / std.f64.sqrt(lenSq)) } else { 0.0 }
+        let ny: f64 = if lenSq > 0.0 { ny0 * (1.0 / std.f64.sqrt(lenSq)) } else { 0.0 }
+        let nz: f64 = if lenSq > 0.0 { nz0 * (1.0 / std.f64.sqrt(lenSq)) } else { 0.0 }
+
+        let h0 = edgesHash(ax, ay, az)
+        let h1 = edgesHash(bx, by, bz)
+        let h2 = edgesHash(cx, cy, cz)
+
+        // skip degenerate triangles
+        if !(h0 == h1 || h1 == h2 || h2 == h0) {
+            // edge a-b
+            edgesAdd(mut out, mut edgeData, mut entries, h0, h1, i0, i1, ax, ay, az, bx, by, bz, nx, ny, nz, thresholdDot)
+            // edge b-c
+            edgesAdd(mut out, mut edgeData, mut entries, h1, h2, i1, i2, bx, by, bz, cx, cy, cz, nx, ny, nz, thresholdDot)
+            // edge c-a
+            edgesAdd(mut out, mut edgeData, mut entries, h2, h0, i2, i0, cx, cy, cz, ax, ay, az, nx, ny, nz, thresholdDot)
+        }
+        i += 3
+    }
+
+    // remaining unmatched edges
+    for entry in entries {
+        if !entry.consumed {
+            let a3 = entry.index0.to_u64() * 3
+            let b3 = entry.index1.to_u64() * 3
+            shapeVertex(mut out, data.positions[a3].to_f64(), data.positions[a3 + 1].to_f64(), data.positions[a3 + 2].to_f64())
+            shapeVertex(mut out, data.positions[b3].to_f64(), data.positions[b3 + 1].to_f64(), data.positions[b3 + 2].to_f64())
+        }
+    }
+
+    out
+}
+
+pub fn EdgesGeometry.new(geometry: BufferGeometry = BufferGeometry {}, thresholdAngle: f64 = 1.0) -> BufferGeometry {
+    if geometry.ptr == 0 {
+        let g = BufferGeometry.new()
+        geomEdit(g) { s =>
+            s.typeName = "EdgesGeometry".clone()
+            s.shapeParameters = .Some(ShapeParameters.Edges(EdgesGeometryData { geometry: BufferGeometry {}, held: BufferGeometry {}, thresholdAngle }))
+        }
+        return g
+    }
+    let hasIndex = false
+    if geometry.getIndex() is .Some(_) { hasIndex = true }
+    let data = shapeFromGeometry(geometry)
+    let out = edgesFromShape(data, hasIndex, thresholdAngle)
+    let g = shapeToGeometry(move out, "EdgesGeometry")
+    let held = geometryRetain(geometry)
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Edges(EdgesGeometryData { geometry, held, thresholdAngle })) }
+    g
+}
+
+pub fn EdgesGeometry.parameters(g: BufferGeometry) -> Option<EdgesGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Edges(v) => .Some(EdgesGeometryParameters { geometry: v.geometry, thresholdAngle: v.thresholdAngle }), _ => .None }, .None => .None } }
+}

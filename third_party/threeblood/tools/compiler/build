@@ -1,0 +1,28 @@
+#!/bin/sh
+# build [--threads] build ...   Keep the ordinary compiler and its cache untouched.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+tools=${BLOOD_TOOLS:-$root/.tools}
+if [ "${1:-}" != --threads ]; then exec "$tools/blood" "$@"; fi
+shift
+pin=037eb2aa20363c98c916fedfe5dfd4d4d20b1e56
+key=$(sha256sum "$here/threads.patch" | cut -c1-16)
+cache=${THREEBLOOD_CACHE:-$root/.blood}
+mkdir -p "$cache"
+bin=$cache/threads-$key
+if [ ! -x "$bin" ]; then
+    temp=$(mktemp -d)
+    trap 'rm -rf "$temp"' EXIT
+    (
+        cd "$temp"
+        cp -R "$tools/blood-$pin"/std "$tools/blood-$pin"/compiler "$tools/blood-$pin"/pkg .
+        echo 'Workspace { members: ["std","compiler","pkg/**"] }' > workspace.blood
+        patch -s -p1 < "$here/threads.patch"
+        "$tools/blood" build --db "$temp/db" --dev blood.drive.main -o driver
+        cp driver "$bin.$$"
+        mv "$bin.$$" "$bin"
+    ) >&2
+    rm -rf "$temp"
+fi
+exec "$bin" "$@"

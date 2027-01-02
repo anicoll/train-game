@@ -1,0 +1,8 @@
+Package {
+    name: "web"
+    src: "."
+    entry: "web.root"
+    deps: [Dep { name: "GAME", caps: [] }, Dep { name: "threeblood", caps: [] }]
+    caps: []
+    ffi: Ffi { symbols: ["seed_math", "device_features", "start", "frame", "resize", "dispose"] }
+}

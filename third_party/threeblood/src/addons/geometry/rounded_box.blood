@@ -1,0 +1,129 @@
+// Port of three r188 RoundedBoxGeometry (examples/jsm/geometries/RoundedBoxGeometry.js). See LICENSE-three.
+namespace three
+
+priv fn rbSign(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+}
+
+priv fn rbComponent(v: Vector3, axis: u64) -> f64 {
+    if axis == 0u64 { v.x } else if axis == 1u64 { v.y } else { v.z }
+}
+
+priv fn rbSetComponent(mut v: Vector3, axis: u64, value: f64) {
+    if axis == 0u64 { v.x = value } else if axis == 1u64 { v.y = value } else { v.z = value }
+}
+
+// r188 getUv: uvAxis and projectionAxis are 0 for 'x', 1 for 'y' and 2 for 'z'.
+priv fn rbUv(faceDir: Vector3, normal: Vector3, uvAxis: u64, projectionAxis: u64, radius: f64, sideLength: f64) -> f64 {
+    let totArcLength = 2.0 * std.f64.PI * radius / 4.0
+    let centerLength = std.f64.max(sideLength - 2.0 * radius, 0.0)
+    let halfArc = std.f64.PI / 4.0
+    let tempNormal = Vector3 { x: normal.x, y: normal.y, z: normal.z }
+    rbSetComponent(mut tempNormal, projectionAxis, 0.0)
+    let _ = tempNormal.normalize()
+    let arcUvRatio = 0.5 * totArcLength / (totArcLength + centerLength)
+    let arcAngleRatio = 1.0 - (tempNormal.angleTo(faceDir) / halfArc)
+    if rbSign(rbComponent(tempNormal, uvAxis)) == 1.0 {
+        arcAngleRatio * arcUvRatio
+    } else {
+        let lenUv = centerLength / (totArcLength + centerLength)
+        lenUv + arcUvRatio + arcUvRatio * (1.0 - arcAngleRatio)
+    }
+}
+
+pub fn RoundedBoxGeometry.new(width: f64 = 1.0, height: f64 = 1.0, depth: f64 = 1.0, segments: f64 = 2.0, radius: f64 = 0.1) -> BufferGeometry {
+    // calculate total segments needed & ensure it's odd so that we have a plane connecting the rounded corners
+    let totalSegments = segments * 2.0 + 1.0
+    // ensure radius isn't bigger than shortest side
+    let r = std.f64.min(std.f64.min(width / 2.0, height / 2.0), std.f64.min(depth / 2.0, radius))
+    // start with a unit box geometry, its vertices will be modified to form the rounded box
+    let geometry = BoxGeometry.new(1.0, 1.0, 1.0, totalSegments, totalSegments, totalSegments)
+    geomEdit(geometry) { s => s.typeName = "RoundedBoxGeometry".clone() }
+    // if totalSegments is 1, no rounding is needed - return regular box
+    if totalSegments == 1.0 { return geometry }
+
+    let geometry2 = geometry.toNonIndexed()
+
+    // this.index = null
+    let oldIndex = borrowIndex(geometry)
+    geomEdit(geometry) { s => s.index = .None }
+    if oldIndex is .Some(a) { attrReleaseRef(a, true) }
+    // this.attributes.position = geometry2.attributes.position; normal; uv
+    for name in ["position", "normal", "uv"] {
+        match geometry2.getAttribute(name) {
+            .None => {}
+            .Some(attr) => { let _ = geometry.setAttribute(name, attr) }
+        }
+    }
+    geometryChanged(geometry)
+
+    let posAttr = present(geometry.getAttribute("position"))
+    let nrmAttr = present(geometry.getAttribute("normal"))
+    let uvAttr = present(geometry.getAttribute("uv"))
+    let positions = posAttr.array()
+    let normals = nrmAttr.array()
+    let uvs = uvAttr.array()
+
+    let box = Vector3 { x: width, y: height, z: depth }
+    let _ = box.divideScalar(2.0)
+    let _ = box.subScalar(r)
+
+    let positionCount = TypedArray.len(positions)
+    let faceTris = positionCount.to_f64() / 6.0
+    let halfSegmentSize = 0.5 / totalSegments
+    let half = std.mem.size_of<Vector3>()
+    let _ = half
+
+    let v: u64 = 0
+    while v * 3u64 < positionCount {
+        let i = (v * 3u64).to_f64()
+        let j = (v * 2u64).to_f64()
+        let position = Vector3 {
+            x: TypedArray.get(positions, i),
+            y: TypedArray.get(positions, i + 1.0),
+            z: TypedArray.get(positions, i + 2.0)
+        }
+        let normal = Vector3 { x: position.x, y: position.y, z: position.z }
+        normal.x -= rbSign(normal.x) * halfSegmentSize
+        normal.y -= rbSign(normal.y) * halfSegmentSize
+        normal.z -= rbSign(normal.z) * halfSegmentSize
+        let _ = normal.normalize()
+
+        TypedArray.set(positions, i, box.x * rbSign(position.x) + normal.x * r)
+        TypedArray.set(positions, i + 1.0, box.y * rbSign(position.y) + normal.y * r)
+        TypedArray.set(positions, i + 2.0, box.z * rbSign(position.z) + normal.z * r)
+        TypedArray.set(normals, i, normal.x)
+        TypedArray.set(normals, i + 1.0, normal.y)
+        TypedArray.set(normals, i + 2.0, normal.z)
+
+        let side = std.f64.floor(i / faceTris)
+        let faceDir = Vector3 {}
+        if side == 0.0 {
+            faceDir.set(1.0, 0.0, 0.0)
+            TypedArray.set(uvs, j, rbUv(faceDir, normal, 2u64, 1u64, r, depth))
+            TypedArray.set(uvs, j + 1.0, 1.0 - rbUv(faceDir, normal, 1u64, 2u64, r, height))
+        } else if side == 1.0 {
+            faceDir.set(-1.0, 0.0, 0.0)
+            TypedArray.set(uvs, j, 1.0 - rbUv(faceDir, normal, 2u64, 1u64, r, depth))
+            TypedArray.set(uvs, j + 1.0, 1.0 - rbUv(faceDir, normal, 1u64, 2u64, r, height))
+        } else if side == 2.0 {
+            faceDir.set(0.0, 1.0, 0.0)
+            TypedArray.set(uvs, j, 1.0 - rbUv(faceDir, normal, 0u64, 2u64, r, width))
+            TypedArray.set(uvs, j + 1.0, rbUv(faceDir, normal, 2u64, 0u64, r, depth))
+        } else if side == 3.0 {
+            faceDir.set(0.0, -1.0, 0.0)
+            TypedArray.set(uvs, j, 1.0 - rbUv(faceDir, normal, 0u64, 2u64, r, width))
+            TypedArray.set(uvs, j + 1.0, 1.0 - rbUv(faceDir, normal, 2u64, 0u64, r, depth))
+        } else if side == 4.0 {
+            faceDir.set(0.0, 0.0, 1.0)
+            TypedArray.set(uvs, j, 1.0 - rbUv(faceDir, normal, 0u64, 1u64, r, width))
+            TypedArray.set(uvs, j + 1.0, 1.0 - rbUv(faceDir, normal, 1u64, 0u64, r, height))
+        } else if side == 5.0 {
+            faceDir.set(0.0, 0.0, -1.0)
+            TypedArray.set(uvs, j, rbUv(faceDir, normal, 0u64, 1u64, r, width))
+            TypedArray.set(uvs, j + 1.0, 1.0 - rbUv(faceDir, normal, 1u64, 0u64, r, height))
+        }
+        v += 1u64
+    }
+    geometry
+}

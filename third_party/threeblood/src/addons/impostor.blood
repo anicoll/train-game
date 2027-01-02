@@ -1,0 +1,655 @@
+// Port of three r188 ImpostorAtlas (examples/jsm/utils/ImpostorAtlas.js) and of its default blend,
+// impostorBlendLinear (examples/jsm/tsl/utils/ImpostorUtils.js). See LICENSE-three.
+namespace three
+
+@derive(Copy) pub struct ImpostorSampleRow {
+    pub valueA: tsl.Node
+    pub valueB: tsl.Node
+    pub alphaA: tsl.Node
+    pub alphaB: tsl.Node
+}
+
+@derive(Copy) priv struct ImpostorFrame {
+    center: tsl.Node = tsl.NONE
+    halfWidth: tsl.Node = tsl.NONE
+    halfHeights: tsl.Node = tsl.NONE
+    anchors: tsl.Node = tsl.NONE
+    tileSize: tsl.Node = tsl.NONE
+}
+
+@derive(Copy) priv struct ImpostorCard {
+    positionNode: tsl.Node = tsl.NONE
+    forward: tsl.Node = tsl.NONE
+}
+
+priv struct ImpostorAtlasState {
+    object: Object3D
+    azimuths: f64 = 8.0
+    elevations: f64 = 3.0
+    maxElevation: f64 = 0.8
+    tileWidth: f64 = 128.0
+    samples: f64 = 4.0
+    outputs: Map<str, tsl.Node> = Map.new<str, tsl.Node>()
+    needsUpdate: bool = true
+    uuid: str
+    hasTextures: bool = false
+    textures: Map<str, Texture> = Map.new<str, Texture>()
+    center: Vector3 = Vector3 {}
+    halfWidth: f64 = 0.0
+    halfHeights: Vec<f64> = []
+    tileSize: Vector2 = Vector2 {}
+    boundingSphere: Sphere = Sphere {}
+    screenRadius: f64 = 24.0
+    shadowScreenRadius: f64 = 12.0
+    alphaTest: f64 = 0.5
+    material: Option<Material> = .None
+    blend: fn(ImpostorAtlas, str, tsl.Node, tsl.Node) -> tsl.Node
+    // The GPU resources and the nodes of the atlas.
+    atlases: Vec<RenderTarget> = []
+    maps: Map<str, tsl.Node> = Map.new<str, tsl.Node>()
+    // One placeholder texture for each map before its view is baked: the nodes of one texture share its place in the
+    // graph, so two maps of the same placeholder would follow the same view.
+    empties: Map<str, Texture> = Map.new<str, Texture>()
+    card: Option<ImpostorCard> = .None
+    frame: Option<ImpostorFrame> = .None
+}
+
+// A Copy handle to the atlas, like a JavaScript object reference.
+@derive(Copy, Eq) pub struct ImpostorAtlas { priv at: u64 = 0 }
+
+priv fn atlasState(atlas: ImpostorAtlas) -> std.web.Ref<ImpostorAtlasState> {
+    std.web.Ref.from_id<ImpostorAtlasState>(atlas.at)
+}
+
+pub fn ImpostorAtlas.new(object: Object3D) -> ImpostorAtlas {
+    let state = ImpostorAtlasState { object, uuid: MathUtils.generateUUID(), blend: impostorBlendLinear }
+    // the cards are culled by the bounds of the object until the views are baked
+    let box = Box3.new()
+    let _ = box.setFromObject(object)
+    let _ = box.getBoundingSphere(mut state.boundingSphere)
+    let r = std.web.Ref.new<ImpostorAtlasState>(move state)
+    ImpostorAtlas { at: std.web.Ref.id(r) }
+}
+
+// ---------- properties ----------
+pub fn ImpostorAtlas.isImpostorAtlas(atlas: ImpostorAtlas) -> bool { let _ = atlas; true }
+pub fn ImpostorAtlas.uuid(atlas: ImpostorAtlas) -> str { atlasState(atlas).edit { s => s.uuid.clone() } }
+
+pub fn ImpostorAtlas.object(atlas: ImpostorAtlas) -> Object3D { atlasState(atlas).edit { s => s.object } }
+pub fn ImpostorAtlas.setObject(atlas: ImpostorAtlas, object: Object3D) { atlasState(atlas).edit { s => s.object = object } }
+
+pub fn ImpostorAtlas.azimuths(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.azimuths } }
+pub fn ImpostorAtlas.setAzimuths(atlas: ImpostorAtlas, azimuths: f64) { atlasState(atlas).edit { s => s.azimuths = azimuths } }
+
+pub fn ImpostorAtlas.elevations(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.elevations } }
+pub fn ImpostorAtlas.setElevations(atlas: ImpostorAtlas, elevations: f64) { atlasState(atlas).edit { s => s.elevations = elevations } }
+
+pub fn ImpostorAtlas.maxElevation(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.maxElevation } }
+pub fn ImpostorAtlas.setMaxElevation(atlas: ImpostorAtlas, maxElevation: f64) { atlasState(atlas).edit { s => s.maxElevation = maxElevation } }
+
+pub fn ImpostorAtlas.tileWidth(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.tileWidth } }
+pub fn ImpostorAtlas.setTileWidth(atlas: ImpostorAtlas, tileWidth: f64) { atlasState(atlas).edit { s => s.tileWidth = tileWidth } }
+
+pub fn ImpostorAtlas.samples(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.samples } }
+pub fn ImpostorAtlas.setSamples(atlas: ImpostorAtlas, samples: f64) { atlasState(atlas).edit { s => s.samples = samples } }
+
+pub fn ImpostorAtlas.outputs(atlas: ImpostorAtlas) -> Map<str, tsl.Node> { atlasState(atlas).edit { s => s.outputs.clone() } }
+pub fn ImpostorAtlas.setOutputs(atlas: ImpostorAtlas, outputs: Map<str, tsl.Node>) { atlasState(atlas).edit { s => s.outputs = outputs.clone() } }
+
+pub fn ImpostorAtlas.needsUpdate(atlas: ImpostorAtlas) -> bool { atlasState(atlas).edit { s => s.needsUpdate } }
+pub fn ImpostorAtlas.setNeedsUpdate(atlas: ImpostorAtlas, needsUpdate: bool) { atlasState(atlas).edit { s => s.needsUpdate = needsUpdate } }
+
+pub fn ImpostorAtlas.screenRadius(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.screenRadius } }
+pub fn ImpostorAtlas.setScreenRadius(atlas: ImpostorAtlas, screenRadius: f64) { atlasState(atlas).edit { s => s.screenRadius = screenRadius } }
+
+pub fn ImpostorAtlas.shadowScreenRadius(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.shadowScreenRadius } }
+pub fn ImpostorAtlas.setShadowScreenRadius(atlas: ImpostorAtlas, shadowScreenRadius: f64) { atlasState(atlas).edit { s => s.shadowScreenRadius = shadowScreenRadius } }
+
+pub fn ImpostorAtlas.alphaTest(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.alphaTest } }
+pub fn ImpostorAtlas.setAlphaTest(atlas: ImpostorAtlas, alphaTest: f64) { atlasState(atlas).edit { s => s.alphaTest = alphaTest } }
+
+pub fn ImpostorAtlas.impostorBlendNode(atlas: ImpostorAtlas) -> fn(ImpostorAtlas, str, tsl.Node, tsl.Node) -> tsl.Node {
+    atlasState(atlas).edit { s => s.blend }
+}
+pub fn ImpostorAtlas.setImpostorBlendNode(atlas: ImpostorAtlas, impostorBlendNode: fn(ImpostorAtlas, str, tsl.Node, tsl.Node) -> tsl.Node) {
+    atlasState(atlas).edit { s => s.blend = impostorBlendNode }
+}
+
+// The atlases of the outputs of the bake, empty until the views are baked.
+pub fn ImpostorAtlas.textures(atlas: ImpostorAtlas) -> Option<Map<str, Texture>> {
+    atlasState(atlas).edit { s => if s.hasTextures { .Some(s.textures.clone()) } else { .None } }
+}
+
+pub fn ImpostorAtlas.center(atlas: ImpostorAtlas) -> Vector3 { atlasState(atlas).edit { s => s.center } }
+pub fn ImpostorAtlas.halfWidth(atlas: ImpostorAtlas) -> f64 { atlasState(atlas).edit { s => s.halfWidth } }
+pub fn ImpostorAtlas.halfHeights(atlas: ImpostorAtlas) -> Vec<f64> { atlasState(atlas).edit { s => s.halfHeights.clone() } }
+pub fn ImpostorAtlas.tileSize(atlas: ImpostorAtlas) -> Vector2 { atlasState(atlas).edit { s => s.tileSize } }
+pub fn ImpostorAtlas.boundingSphere(atlas: ImpostorAtlas) -> Sphere { atlasState(atlas).edit { s => s.boundingSphere } }
+
+// ---------- the elevations of the rows ----------
+priv fn impostorElevations(elevations: f64, maxElevation: f64) -> Vec<f64> {
+    let rows = std.f64.max(1.0, elevations)
+    let count = rows.to_u64()
+    let list: Vec<f64> = []
+    for i: u64 in 0..count {
+        list.push(if rows > 1.0 { i.to_f64() / (rows - 1.0) * maxElevation } else { 0.0 })
+    }
+    list
+}
+
+priv fn impostorRowAnchors(elevations: Vec<f64>, center: Vector3) -> Vec<f64> {
+    let list: Vec<f64> = []
+    for elevation in elevations { list.push(center.y * std.f64.cos(elevation)) }
+    list
+}
+
+// ---------- the frame of the views, as uniforms ----------
+priv fn impostorFrameOf(mut s: ImpostorAtlasState) -> ImpostorFrame {
+    if s.frame is .Some(known) { return known }
+    let rows = std.f64.max(1.0, s.elevations).to_u64()
+    let elevations = impostorElevations(s.elevations, s.maxElevation)
+    let heights: Vec<f64> = Vec.filled<f64>(rows, 0.0)
+    let anchors: Vec<f64> = Vec.filled<f64>(rows, 0.0)
+    if s.halfHeights.len() == rows {
+        for i: u64 in 0..rows { heights[i] = s.halfHeights[i] }
+        let list = impostorRowAnchors(elevations, s.center)
+        for i: u64 in 0..rows { anchors[i] = list[i] }
+    }
+    let frame = ImpostorFrame {
+        center: tsl.uniform(s.center),
+        halfWidth: tsl.uniform(s.halfWidth),
+        halfHeights: tsl.uniformArray(heights.view_of(), "float"),
+        anchors: tsl.uniformArray(anchors.view_of(), "float"),
+        tileSize: tsl.uniform(s.tileSize)
+    }
+    s.frame = .Some(frame)
+    frame
+}
+
+priv fn impostorFrame(atlas: ImpostorAtlas) -> ImpostorFrame {
+    atlasState(atlas).edit { s => impostorFrameOf(mut s) }
+}
+
+// ---------- the atlas of an output, which follows the bakes ----------
+priv fn impostorEmptyMap(mut s: ImpostorAtlasState, name: str) -> tsl.Node {
+    let blank: Vec<u8> = []
+    blank.push(0u8)
+    blank.push(0u8)
+    blank.push(0u8)
+    blank.push(0u8)
+    let placeholder = DataTexture.new(.Some(blank.view_of()), 1, 1)
+    placeholder.setNeedsUpdate(true)
+    s.empties.insert(name.clone(), placeholder)
+    tsl.texture(placeholder)
+}
+priv fn impostorMap(atlas: ImpostorAtlas, name: str) -> tsl.Node {
+    atlasState(atlas).edit { s =>
+        if s.maps.get_cloned_str(name) is .Some(known) { return known }
+        let node = if s.hasTextures {
+            match s.textures.get_cloned_str(name) {
+                .Some(found) => tsl.texture(found)
+                .None => impostorEmptyMap(mut s, name)
+            }
+        } else { impostorEmptyMap(mut s, name) }
+        s.maps.insert(name.clone(), node)
+        node
+    }
+}
+
+// ---------- the card of the impostor ----------
+priv fn impostorCard(atlas: ImpostorAtlas) -> ImpostorCard {
+    let known = atlasState(atlas).edit { s => s.card }
+    if known is .Some(card) { return card }
+    let frame = impostorFrame(atlas)
+    let setup = atlasState(atlas).edit { s => [s.azimuths, s.elevations, s.maxElevation] }
+    let azimuths = setup[0]
+    let elevations = impostorElevations(setup[1], setup[2])
+    let rows = elevations.len()
+    let firstElevation = elevations[0]
+    let rowScale = if rows > 1u64 { (rows - 1u64).to_f64() / (elevations[rows - 1u64] - elevations[0]) } else { 0.0 }
+    let rowsF = rows.to_f64()
+
+    let center = frame.center
+    let halfWidth = frame.halfWidth
+    let halfHeights = frame.halfHeights
+    let anchors = frame.anchors
+
+    // the direction to the camera in the space of the object, the view direction of orthographic cameras like the
+    // cameras of shadow passes
+    let perspective = tsl.cameraProjectionMatrix.element(3f64).w().lessThan(0.5f64)
+    let viewBackward = tsl.vec3(tsl.cameraViewMatrix.element(0f64).z(), tsl.cameraViewMatrix.element(1f64).z(), tsl.cameraViewMatrix.element(2f64).z())
+    let toCamera = tsl.select(perspective,
+        tsl.modelWorldMatrixInverse().mul(tsl.vec4(tsl.cameraPosition, tsl.float(1.0f64))).xyz().sub(center),
+        tsl.modelWorldMatrixInverse().mul(tsl.vec4(viewBackward, tsl.float(0.0f64))).xyz())
+    let forward = tsl.normalize(toCamera)
+
+    let vtile = tsl.varyingProperty("vec4", "vImpostorTile")
+    let vquad = tsl.varyingProperty("vec2", "vImpostorUv")
+
+    let positionNode: tsl.Node = tsl.Fn({ _ =>
+        // the corners of the two triangles of the card: x from -1 to 1, y from 0 to 1
+        let corner = tsl.vertexIndex.mod(6.0f64)
+        let x = tsl.select(corner.equal(1.0f64).or(corner.equal(2.0f64)).or(corner.equal(4.0f64)), tsl.float(1.0f64), tsl.float(-1.0f64))
+        let y = tsl.select(corner.equal(2.0f64).or(corner.equal(4.0f64)).or(corner.equal(5.0f64)), tsl.float(1.0f64), tsl.float(0.0f64))
+
+        let flat = tsl.max(tsl.length(toCamera.xz()), 1e-6f64).toVar()
+        let right = tsl.vec3(toCamera.z(), tsl.float(0.0f64), toCamera.x().negate()).div(flat)
+        let up = tsl.cross(forward, right)
+
+        // the views baked around the y axis and the rows of their elevations
+        let turn = tsl.atan(toCamera.x(), toCamera.z()).mul(azimuths / (2.0 * std.f64.PI)).add(azimuths).toVar()
+        let row = tsl.clamp(tsl.atan(toCamera.y(), flat).sub(firstElevation).mul(rowScale), tsl.float(0.0f64), tsl.float(rowsF - 1.0)).toVar()
+        let rowA = tsl.int(tsl.floor(row))
+        let rowB = tsl.min(rowA.add(1.0f64), tsl.int(rowsF - 1.0))
+
+        // the views of the two rows keep their size in the world and are moved to the anchor of the impostor seen from
+        // the camera (see _getRowAnchors): a view stretched to the height between the rows would move the foot of a
+        // tree up or down by the difference of their heights. The card covers the views of both rows
+        let anchor = center.y().mul(flat).div(tsl.max(tsl.length(toCamera), 1e-6f64))
+        let shiftA = anchors.element(rowA).sub(anchor)
+        let shiftB = anchors.element(rowB).sub(anchor)
+        let bottom = tsl.min(shiftA.sub(halfHeights.element(rowA)), shiftB.sub(halfHeights.element(rowB)))
+        let top = tsl.max(shiftA.add(halfHeights.element(rowA)), shiftB.add(halfHeights.element(rowB)))
+        let height = tsl.mix(bottom, top, y)
+
+        vtile.assign(tsl.vec4(tsl.mod(tsl.floor(turn), tsl.float(azimuths)), tsl.fract(turn), row, height.add(anchor)))
+        vquad.assign(tsl.vec2(x.mul(0.5f64).add(0.5f64), y))
+
+        // the card seen by the camera stands in front of the object, half its width toward the camera, scaled about the
+        // camera so it covers the same pixels. In orthographic projections like the shadow maps the card stands behind
+        // the object, half its width away from the light
+        let point = center.add(right.mul(x.mul(halfWidth))).add(up.mul(height)).toVar()
+        let eye = center.add(toCamera)
+        let scale = tsl.max(tsl.float(1.0f64).sub(halfWidth.div(tsl.max(tsl.length(toCamera), 1e-6f64))), 0.5f64)
+        let position = tsl.select(perspective,
+            eye.add(point.sub(eye).mul(scale)),
+            point.sub(forward.mul(halfWidth.mul(tsl.smoothstep(0.0f64, center.y().mul(1.2f64), point.y()))))).toVar()
+
+        // the card faces the camera
+        tsl.normalLocal.assign(forward)
+
+        // the velocity of the point of the card in the world: the card has no positions of its own
+        tsl.positionPrevious().assign(position)
+
+        position
+    }).call()
+
+    let card = ImpostorCard { positionNode, forward }
+    atlasState(atlas).edit { s => s.card = .Some(card) }
+    card
+}
+
+// ---------- the default material ----------
+priv fn impostorCreateMaterial(atlas: ImpostorAtlas) -> Material {
+    let material = MeshStandardNodeMaterial.new(.{ roughness: .Some(1.0), metalness: .Some(0.0) })
+    Material.setColorNode(material, .Some(ImpostorAtlas.sample(atlas, "albedo")))
+    Material.setNormalNode(material, .Some(tsl.transformNormalToView(tsl.normalize(ImpostorAtlas.sample(atlas, "normal").xyz().mul(2.0f64).sub(1.0f64)))))
+    Material.setAlphaTest(material, ImpostorAtlas.alphaTest(atlas))
+    // with MSAA, the edges of the views are antialiased instead of cut by the alpha test
+    Material.setAlphaToCoverage(material, true)
+    material
+}
+
+pub fn ImpostorAtlas.material(atlas: ImpostorAtlas) -> Material {
+    let known = atlasState(atlas).edit { s => s.material }
+    if known is .Some(material) { return material }
+    let created = impostorCreateMaterial(atlas)
+    ImpostorAtlas.setMaterial(atlas, .Some(created))
+    created
+}
+
+pub fn ImpostorAtlas.setMaterial(atlas: ImpostorAtlas, material: Option<Material>) {
+    // a node material without a position node gets the one of the card, which faces the camera and the light: its
+    // shadow is cast by its front, not by the side opposite to the material. A material already used is built again
+    if material is .Some(value) {
+        if Material.isNodeMaterial(value) && Material.positionNode(value) is .None {
+            Material.setPositionNode(value, .Some(impostorCard(atlas).positionNode))
+            Material.setNeedsUpdate(value, true)
+        }
+        if Material.shadowSide(value) is .None {
+            Material.setShadowSide(value, .Some(DoubleSide))
+            Material.setNeedsUpdate(value, true)
+        }
+    }
+    atlasState(atlas).edit { s => s.material = material }
+}
+
+// ---------- the views ----------
+pub fn ImpostorAtlas.sampleRow(atlas: ImpostorAtlas, name: str, row: tsl.Node) -> ImpostorSampleRow {
+    let gridInfo = atlasState(atlas).edit { s => [s.azimuths, impostorElevations(s.elevations, s.maxElevation).len().to_f64()] }
+    let azimuths = gridInfo[0]
+    let rowsF = gridInfo[1]
+    let frame = impostorFrame(atlas)
+    let vtile = tsl.varyingProperty("vec4", "vImpostorTile")
+    let vquad = tsl.varyingProperty("vec2", "vImpostorUv")
+
+    let grid = tsl.vec2(azimuths, tsl.float(rowsF))
+    let rowBounded = tsl.min(row, tsl.float(rowsF - 1.0))
+
+    // the index of the view, rounded: the interpolation of the varying can return 6.9999 for 7
+    let view = tsl.floor(vtile.x().add(0.5f64))
+
+    // the height in the view of the row: the height on the quad above the anchor, at the size of the view in the
+    // world (see _getRowAnchors)
+    let halfHeight = frame.halfHeights.element(tsl.int(rowBounded))
+    let height = vtile.w().sub(frame.anchors.element(tsl.int(rowBounded)))
+    let y = tsl.float(0.5f64).sub(height.div(halfHeight.mul(2.0f64)))
+    let inside = tsl.step(0.0f64, y).mul(tsl.step(y, 1.0f64))
+
+    // the texels at the borders of a view, half a texel inside
+    let border = tsl.vec2(0.5f64).div(frame.tileSize)
+    let inView = tsl.clamp(tsl.vec2(vquad.x(), y), border, tsl.vec2(1.0f64).sub(border))
+    let uvA = tsl.vec2(view, rowBounded).add(inView).div(grid)
+    let uvB = tsl.vec2(tsl.mod(view.add(1.0f64), tsl.float(azimuths)), rowBounded).add(inView).div(grid)
+
+    // r188 takes the mip level from the derivatives of the view coordinates (grad); Blood samples with the
+    // derivatives of uvA and uvB, which are the same inside a view. ponytail: the seam between two views picks a
+    // sharper mip level; add a grad row of the node system if the seam shows.
+    let albedoMap = impostorMap(atlas, "albedo")
+    let map = impostorMap(atlas, name)
+
+    let albedoA = albedoMap.sample(uvA)
+    let albedoB = albedoMap.sample(uvB)
+    let valueA = if map == albedoMap { albedoA } else { map.sample(uvA) }
+    let valueB = if map == albedoMap { albedoB } else { map.sample(uvB) }
+
+    ImpostorSampleRow { valueA, valueB, alphaA: albedoA.a().mul(inside), alphaB: albedoB.a().mul(inside) }
+}
+
+// The value of an output of the bake for the current fragment of the impostor.
+pub fn ImpostorAtlas.sample(atlas: ImpostorAtlas, name: str = "albedo") -> tsl.Node {
+    let blend = atlasState(atlas).edit { s => s.blend }
+    let vtile = tsl.varyingProperty("vec4", "vImpostorTile")
+    blend(atlas, name, vtile.z(), vtile.y())
+}
+
+// Blends the views of an impostor linearly: the views of the two nearest elevation rows and of the two nearest
+// azimuths, weighted by their coverage. The default of ImpostorAtlas#impostorBlendNode.
+pub fn impostorBlendLinear(atlas: ImpostorAtlas, name: str, row: tsl.Node, blend: tsl.Node) -> tsl.Node {
+    let lower = ImpostorAtlas.sampleRow(atlas, name, tsl.floor(row))
+    let upper = ImpostorAtlas.sampleRow(atlas, name, tsl.floor(row).add(1.0f64))
+    let rowBlend = tsl.fract(row)
+
+    let offBlend = tsl.float(1.0f64).sub(blend)
+    let offRow = tsl.float(1.0f64).sub(rowBlend)
+    let w0 = lower.alphaA.mul(offBlend).mul(offRow)
+    let w1 = lower.alphaB.mul(blend).mul(offRow)
+    let w2 = upper.alphaA.mul(offBlend).mul(rowBlend)
+    let w3 = upper.alphaB.mul(blend).mul(rowBlend)
+
+    let coverage = w0.add(w1).add(w2).add(w3)
+    let value = lower.valueA.mul(w0).add(lower.valueB.mul(w1)).add(upper.valueA.mul(w2)).add(upper.valueB.mul(w3)).div(tsl.max(coverage, 1e-4f64))
+
+    // the parts seen by one view only stay solid while the views blend
+    let solid = tsl.mix(tsl.max(lower.alphaA, lower.alphaB), tsl.max(upper.alphaA, upper.alphaB), rowBlend)
+
+    if name == "albedo" { tsl.vec4(value.rgb(), tsl.mix(coverage, solid, 0.5f64)) } else { value }
+}
+
+// ---------- the bake ----------
+pub fn ImpostorAtlas.bake(atlas: ImpostorAtlas, mut renderer: WebGPURenderer) -> ImpostorAtlas {
+    let setup = atlasState(atlas).edit { s => ImpostorBakeSetup {
+        object: s.object, azimuths: s.azimuths, elevations: impostorElevations(s.elevations, s.maxElevation),
+        tileWidth: s.tileWidth, samples: s.samples.to_u32(), outputs: s.outputs.clone()
+    } }
+    let object = setup.object
+    let azimuths = setup.azimuths
+    let elevations = setup.elevations
+    let rows = elevations.len()
+    let tileWidth = setup.tileWidth
+    let samples = setup.samples
+    let outputs = setup.outputs
+
+    object.updateWorldMatrix(true, true)
+    let inverse = object.matrixWorld().get()
+    let _ = inverse.invert()
+
+    // the meshes in the space of the object
+    let scene = Scene.new()
+    object.traverse { child =>
+        if child.isMesh() && child.visible() {
+            let mesh = Mesh.new(child.geometry(), .Some(child.material()))
+            mesh.setMatrixAutoUpdate(false)
+            let local = Matrix4.new()
+            let _ = local.multiplyMatrices(inverse, child.matrixWorld().get())
+            mesh.matrix().put(local)
+            mesh.setFrustumCulled(false)
+            let _ = scene.add(mesh)
+        }
+    }
+    scene.updateMatrixWorld(true)
+
+    // the frame of the views: the vertical axis through the center of the bounds, the largest distance of the vertices
+    // to the axis and the half heights of the views at each elevation
+    let box = Box3.new()
+    box.makeEmpty()
+    for mesh in scene.children() {
+        if mesh.geometry().getAttribute("position") is .Some(position) {
+            let mtx = mesh.matrix().get()
+            let count = position.count().to_u64()
+            for i: u64 in 0..count {
+                let point = Vector3 { x: position.getX(i.to_f64()), y: position.getY(i.to_f64()), z: position.getZ(i.to_f64()) }
+                let _ = point.applyMatrix4(mtx)
+                box.expandByPoint(point)
+            }
+        }
+    }
+    let center = Vector3 {}
+    let _ = box.getCenter(mut center)
+    let halfY = (box.max.y - box.min.y) / 2.0
+
+    let radius = 0.0
+    for mesh in scene.children() {
+        if mesh.geometry().getAttribute("position") is .Some(position) {
+            let mtx = mesh.matrix().get()
+            let count = position.count().to_u64()
+            for i: u64 in 0..count {
+                let point = Vector3 { x: position.getX(i.to_f64()), y: position.getY(i.to_f64()), z: position.getZ(i.to_f64()) }
+                let _ = point.applyMatrix4(mtx)
+                let dx = point.x - center.x
+                let dz = point.z - center.z
+                radius = std.f64.max(radius, std.f64.sqrt(dx*dx + dz*dz))
+            }
+        }
+    }
+
+    let halfWidth = radius * 1.02 + 1e-4
+    let halfHeights: Vec<f64> = []
+    let maxHalfHeight = 0.0
+    for elevation in elevations {
+        let halfHeight = (halfY * std.f64.cos(elevation) + radius * std.f64.sin(elevation)) * 1.02 + 1e-4
+        halfHeights.push(halfHeight)
+        maxHalfHeight = std.f64.max(maxHalfHeight, halfHeight)
+    }
+
+    // the views keep the aspect of the tallest view
+    let tileHeight = std.f64.max(4.0, std.f64.round(tileWidth * maxHalfHeight / halfWidth)).to_u32()
+    let tileHeightF = tileHeight.to_f64()
+    let width = (azimuths * tileWidth).to_u32()
+    let height = (rows.to_f64() * tileHeightF).to_u32()
+
+    // the views, multisampled, then the filled atlases with mipmaps
+    let names: Vec<str> = ["albedo".clone(), "normal".clone()]
+    for name in outputs.keys() { names.push(name.clone()) }
+
+    let views = RenderTarget.new(width, height, .{ count: names.len().to_u32(), samples: samples, type: .Some(HalfFloatType), depthBuffer: true, minFilter: NearestFilter, magFilter: .Some(NearestFilter) })
+    let viewTextures = views.textures()
+    for i: u64 in 0..names.len() { viewTextures[i].setName(names[i]) }
+
+    let atlases: Vec<RenderTarget> = []
+    for name in names {
+        let target = RenderTarget.new(width, height, .{ type: .Some(UnsignedByteType), depthBuffer: false, generateMipmaps: true, minFilter: LinearMipmapLinearFilter, magFilter: .Some(LinearFilter) })
+        let targetTexture = target.texture()
+        targetTexture.setName(name)
+        targetTexture.setColorSpace(if name == "albedo" { SRGBColorSpace } else { NoColorSpace })
+        targetTexture.setAnisotropy(4u32)
+        atlases.push(target)
+    }
+
+    // the bake can run in another render call, like a shadow pass drawing the impostor the first time: its state is
+    // saved and restored
+    let previousTarget = renderer.getRenderTarget()
+    let previousMrt = renderer.getMRT()
+    let previousAutoClear = renderer.autoClear
+    let previousClear = Color {}
+    let _ = renderer.getClearColor(mut previousClear)
+    let previousClearAlpha = renderer.getClearAlpha()
+
+    renderer.autoClear = false
+    renderer.setClearColor(0x000000u32, 0.0)
+
+    // the outputs: written fragments are covered, the normals in the space of the object, which is the world space of
+    // the bake
+    let mrtNode = tsl.mrt(.{})
+    let _ = mrtNode.set("albedo", tsl.vec4(tsl.diffuseColor().rgb(), tsl.float(1.0f64)))
+    let _ = mrtNode.set("normal", tsl.vec4(tsl.normalWorld.mul(0.5f64).add(0.5f64), tsl.float(1.0f64)))
+    for name in outputs.keys() {
+        if outputs.get_cloned_str(name) is .Some(node) { let _ = mrtNode.set(name, node) }
+    }
+    renderer.setMRT(.Some(mrtNode))
+
+    renderer.setRenderTarget(.Some(views))
+    renderer.clear()
+    views.setScissorTest(true)
+
+    let distance = std.f64.sqrt(halfWidth * halfWidth + halfY * halfY) * 2.0 + 1.0
+    let camera = OrthographicCamera.new(-halfWidth, halfWidth, 1.0, -1.0, distance * 0.25, distance * 2.0)
+    for row: u64 in 0..rows {
+        let elevation = elevations[row]
+        camera.setTop(halfHeights[row])
+        camera.setBottom(-halfHeights[row])
+        camera.updateProjectionMatrix()
+        for viewIndex: u64 in 0..azimuths.to_u64() {
+            let azimuth = viewIndex.to_f64() / azimuths * std.f64.PI * 2.0
+            let dir = Vector3 {
+                x: std.f64.sin(azimuth) * std.f64.cos(elevation),
+                y: std.f64.sin(elevation),
+                z: std.f64.cos(azimuth) * std.f64.cos(elevation)
+            }
+            let _ = camera.position().set(dir.x * distance + center.x, dir.y * distance + center.y, dir.z * distance + center.z)
+            camera.lookAt(center)
+            camera.updateMatrixWorld()
+
+            let _ = views.viewport().set(viewIndex.to_f64() * tileWidth, row.to_f64() * tileHeightF, tileWidth, tileHeightF)
+            views.scissor().put(views.viewport().get())
+
+            renderer.render(scene, camera)
+        }
+    }
+
+    renderer.setMRT(.None)
+
+    // the coverage of the multisampled views is resolved into the alpha of the albedo, the outputs are divided by it
+    let quad = QuadMesh.new()
+    let albedoView = viewTextures[0]
+    let tile = tsl.vec2(tileWidth, tsl.float(tileHeightF))
+
+    for i: u64 in 0..names.len() {
+        let source = viewTextures[i]
+        let firstOutput = i == 0u64
+        let material = NodeMaterial.new()
+        let fragment: tsl.Node = tsl.Fn({ _ =>
+            let pixel = tsl.floor(tsl.screenCoordinate().xy())
+            let coverage = tsl.textureLoad(albedoView, tsl.ivec2(pixel)).a()
+            let value = tsl.textureLoad(source, tsl.ivec2(pixel)).div(tsl.max(coverage, 1e-4f64)).toVar()
+
+            tsl.If(coverage.lessThan(0.02f64)) { =>
+                // the empty texels take the nearest covered texels of the same view
+                let low = tsl.floor(pixel.div(tile)).mul(tile)
+                let high = low.add(tile).sub(1.0f64)
+                let sum = tsl.vec4(0.0f64).toVar()
+                let weight = tsl.float(0.0f64).toVar()
+
+                for radius in [1.0f64, 2.0f64, 4.0f64, 8.0f64] {
+                    tsl.If(weight.equal(0.0f64)) { =>
+                        for sy: i64 in -1i64..2i64 {
+                            for sx: i64 in -1i64..2i64 {
+                                let shift = tsl.vec2(tsl.float(sx.to_f64() * radius), tsl.float(sy.to_f64() * radius))
+                                let neighbor = tsl.ivec2(tsl.clamp(pixel.add(shift), low, high))
+                                let neighborCoverage = tsl.textureLoad(albedoView, neighbor).a()
+                                let w = tsl.step(0.02f64, neighborCoverage)
+                                sum.addAssign(tsl.textureLoad(source, neighbor).div(tsl.max(neighborCoverage, 1e-4f64)).mul(w))
+                                weight.addAssign(w)
+                            }
+                        }
+                    }
+                }
+                value.assign(sum.div(tsl.max(weight, 1.0f64)))
+            }
+
+            // the albedo keeps the coverage
+            if firstOutput { tsl.vec4(value.rgb(), coverage) } else { value }
+        }).call()
+        material.setFragmentNode(.Some(fragment))
+        quad.setMaterial(material)
+        renderer.setRenderTarget(.Some(atlases[i]))
+        quad.render(mut renderer)
+        material.dispose()
+    }
+
+    renderer.setRenderTarget(previousTarget)
+    renderer.setMRT(previousMrt)
+    renderer.setClearColor(previousClear.getHex().to_u32(), previousClearAlpha)
+    renderer.autoClear = previousAutoClear
+
+    views.dispose()
+
+    let textures = Map.new<str, Texture>()
+    for i: u64 in 0..names.len() { textures.insert(names[i].clone(), atlases[i].texture()) }
+
+    // the frame of the views; the uniforms of materials already sampling the views follow it
+    atlasState(atlas).edit { s =>
+        for target in s.atlases { target.dispose() }
+        s.atlases = atlases.clone()
+        s.textures = textures.clone()
+        s.hasTextures = true
+        s.center = center
+        s.halfWidth = halfWidth
+        s.halfHeights = halfHeights.clone()
+        s.tileSize = Vector2 { x: tileWidth, y: tileHeightF }
+        let boundingRadius = std.f64.sqrt(halfWidth * halfWidth + maxHalfHeight * maxHalfHeight)
+        s.boundingSphere = Sphere { center, radius: boundingRadius }
+
+        let frame = impostorFrameOf(mut s)
+        tsl.Node.setValue(frame.center, center)
+        tsl.Node.setValue(frame.halfWidth, halfWidth)
+        tsl.Node.setArray(frame.halfHeights, halfHeights.view_of())
+        let anchors = impostorRowAnchors(elevations, center)
+        tsl.Node.setArray(frame.anchors, anchors.view_of())
+        tsl.Node.setValue(frame.tileSize, s.tileSize)
+
+        for mapName in s.maps.keys() {
+            if s.maps.get_cloned_str(mapName) is .Some(mapNode) {
+                match s.textures.get_cloned_str(mapName) {
+                    .Some(source) => tsl.Node.setValue(mapNode, source)
+                    .None => if s.empties.get_cloned_str(mapName) is .Some(placeholder) { tsl.Node.setValue(mapNode, placeholder) }
+                }
+            }
+        }
+        s.needsUpdate = false
+    }
+    atlas
+}
+
+priv struct ImpostorBakeSetup {
+    object: Object3D
+    azimuths: f64
+    elevations: Vec<f64>
+    tileWidth: f64
+    samples: u32
+    outputs: Map<str, tsl.Node>
+}
+
+// Frees the GPU-related resources of the atlas: its textures and material.
+pub fn ImpostorAtlas.dispose(atlas: ImpostorAtlas) {
+    atlasState(atlas).edit { s =>
+        for target in s.atlases { target.dispose() }
+        if s.material is .Some(material) { material.dispose() }
+        for name in s.empties.keys() { if s.empties.get_cloned_str(name) is .Some(placeholder) { placeholder.dispose() } }
+        s.empties = Map.new<str, Texture>()
+        s.atlases = []
+        s.hasTextures = false
+        s.textures = Map.new<str, Texture>()
+        s.needsUpdate = true
+    }
+}

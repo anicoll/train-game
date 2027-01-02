@@ -1,0 +1,58 @@
+// Port of three r188 OrthographicCamera. See LICENSE-three.
+namespace three
+
+pub fn OrthographicCamera.new(left: f64 = -1.0, right: f64 = 1.0, top: f64 = 1.0, bottom: f64 = -1.0, near: f64 = 0.1, far: f64 = 2000.0) -> Object3D {
+    let camera = openNode(CAMERA | ORTHO)
+    openCamera(camera)
+    camera.setLeft(left)
+    camera.setRight(right)
+    camera.setTop(top)
+    camera.setBottom(bottom)
+    camera.setNear(near)
+    camera.setFar(far)
+    camera.updateProjectionMatrix()
+    camera
+}
+
+pub fn Object3D.isOrthographicCamera(camera: Object3D) -> bool { hasState(camera, ORTHO) }
+pub fn Object3D.left(camera: Object3D) -> f64 { cameraValue(camera, 56) }
+pub fn Object3D.setLeft(camera: Object3D, left: f64) { setCameraValue(camera, 56, left) }
+pub fn Object3D.right(camera: Object3D) -> f64 { cameraValue(camera, 57) }
+pub fn Object3D.setRight(camera: Object3D, right: f64) { setCameraValue(camera, 57, right) }
+pub fn Object3D.top(camera: Object3D) -> f64 { cameraValue(camera, 58) }
+pub fn Object3D.setTop(camera: Object3D, top: f64) { setCameraValue(camera, 58, top) }
+pub fn Object3D.bottom(camera: Object3D) -> f64 { cameraValue(camera, 59) }
+pub fn Object3D.setBottom(camera: Object3D, bottom: f64) { setCameraValue(camera, 59, bottom) }
+
+priv fn updateOrthographic(camera: Object3D) {
+    let dx = (camera.right() - camera.left()) / (2.0 * camera.zoom())
+    let dy = (camera.top() - camera.bottom()) / (2.0 * camera.zoom())
+    let cx = (camera.right() + camera.left()) / 2.0
+    let cy = (camera.top() + camera.bottom()) / 2.0
+    let left = cx - dx
+    let right = cx + dx
+    let top = cy + dy
+    let bottom = cy - dy
+    let at = cameraAt(camera)
+    if get64(at+62*8) != 0 && get64(at+63*8) != 0 {
+        let fullWidth = std.web.load<f64>(at+64*8)
+        let fullHeight = std.web.load<f64>(at+65*8)
+        let offsetX = std.web.load<f64>(at+66*8)
+        let offsetY = std.web.load<f64>(at+67*8)
+        let viewWidth = std.web.load<f64>(at+68*8)
+        let viewHeight = std.web.load<f64>(at+69*8)
+        let scaleW = (camera.right() - camera.left()) / fullWidth / camera.zoom()
+        let scaleH = (camera.top() - camera.bottom()) / fullHeight / camera.zoom()
+        left += scaleW * offsetX
+        right = left + scaleW * viewWidth
+        top -= scaleH * offsetY
+        bottom = top - scaleH * viewHeight
+    }
+    let projection = camera.projectionMatrix().get()
+    let _ = projection.makeOrthographic(left, right, top, bottom, camera.near(), camera.far(),
+        camera.coordinateSystem() ?? WebGLCoordinateSystem, camera.reversedDepth())
+    camera.projectionMatrix().put(projection)
+    let inverse = projection
+    let _ = inverse.invert()
+    camera.projectionMatrixInverse().put(inverse)
+}

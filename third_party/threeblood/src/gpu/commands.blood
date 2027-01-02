@@ -1,0 +1,580 @@
+namespace three.gpu
+
+// The WebGPU calls, with the names, defaults and text values of the JavaScript API. Each call writes one
+// command. The hosts run them and hold no scene logic. Two format names are extra: "canvas" is the format of
+// the canvas and "canvas-srgb" is its sRGB form.
+
+@derive(Copy, Eq) pub struct Buffer { pub id: u32 = 0 }
+@derive(Copy, Eq) pub struct Texture { pub id: u32 = 0 }
+@derive(Copy, Eq) pub struct TextureView { pub id: u32 = 0 }
+@derive(Copy, Eq) pub struct Sampler { pub id: u32 = 0 }
+@derive(Copy, Eq) pub struct BindGroupLayout { pub id: u32 = 0 }
+@derive(Copy, Eq) pub struct BindGroup { pub id: u32 = 0 }
+@derive(Copy, Eq) pub struct ShaderModule { pub id: u32 = 0 }
+@derive(Copy, Eq) pub struct QuerySet { pub id: u32 = 0 }
+// A render or a compute pipeline.
+@derive(Copy, Eq) pub struct Pipeline { pub id: u32 = 0 }
+
+pub fn Buffer.destroy(buffer: Buffer) { release(buffer.id) }
+pub fn Texture.destroy(texture: Texture) { release(texture.id) }
+pub fn TextureView.destroy(view: TextureView) { release(view.id) }
+pub fn Sampler.destroy(sampler: Sampler) { release(sampler.id) }
+pub fn BindGroupLayout.destroy(layout: BindGroupLayout) { release(layout.id) }
+pub fn BindGroup.destroy(group: BindGroup) { release(group.id) }
+pub fn ShaderModule.destroy(module: ShaderModule) { release(module.id) }
+pub fn QuerySet.destroy(set: QuerySet) { release(set.id) }
+pub fn Pipeline.destroy(pipeline: Pipeline) { release(pipeline.id) }
+
+// The canvas of this frame. The host skips a pass that draws to it while the canvas has no size.
+pub fn canvasTexture() -> Texture { Texture { id: 1 } }
+pub fn canvasView() -> TextureView { TextureView { id: 2 } }
+pub fn canvasSRGBView() -> TextureView { TextureView { id: 3 } }
+// Built-in host resources. The hosts resolve these ids to the DFG lookup texture view and sampler.
+pub fn dfgView() -> TextureView { TextureView { id: 0xfffffffe } }
+pub fn dfgSampler() -> Sampler { Sampler { id: 0xffffffff } }
+
+pub struct BufferUsage {}
+pub const BufferUsage.COPY_SRC: u32 = 4
+pub const BufferUsage.COPY_DST: u32 = 8
+pub const BufferUsage.INDEX: u32 = 16
+pub const BufferUsage.VERTEX: u32 = 32
+pub const BufferUsage.UNIFORM: u32 = 64
+pub const BufferUsage.STORAGE: u32 = 128
+pub const BufferUsage.INDIRECT: u32 = 256
+pub const BufferUsage.QUERY_RESOLVE: u32 = 512
+pub struct TextureUsage {}
+pub const TextureUsage.COPY_SRC: u32 = 1
+pub const TextureUsage.COPY_DST: u32 = 2
+pub const TextureUsage.TEXTURE_BINDING: u32 = 4
+pub const TextureUsage.STORAGE_BINDING: u32 = 8
+pub const TextureUsage.RENDER_ATTACHMENT: u32 = 16
+pub struct ShaderStage {}
+pub const ShaderStage.VERTEX: u32 = 1
+pub const ShaderStage.FRAGMENT: u32 = 2
+pub const ShaderStage.COMPUTE: u32 = 4
+
+// ---------- create ----------
+
+// 1: id, size, usage.
+pub struct BufferDescriptor { size: u32, usage: u32 }
+pub fn createBuffer(descriptor: BufferDescriptor) -> Buffer {
+    let start = creates()
+    let id = create(1)
+    let s = state() + CREATE
+    push(s, descriptor.size)
+    push(s, descriptor.usage)
+    finish(start)
+    Buffer { id }
+}
+
+// 2: id, width, height, layers, mip levels, samples, usage, dimension text, format text.
+pub struct TextureDescriptor {
+    width: u32, height: u32 = 1, depthOrArrayLayers: u32 = 1, mipLevelCount: u32 = 1, sampleCount: u32 = 1
+    dimension: str = "2d", format: str, usage: u32
+}
+pub fn createTexture(descriptor: TextureDescriptor) -> Texture {
+    let start = creates()
+    let id = create(2)
+    let s = state() + CREATE
+    push(s, descriptor.width)
+    push(s, descriptor.height)
+    push(s, descriptor.depthOrArrayLayers)
+    push(s, descriptor.mipLevelCount)
+    push(s, descriptor.sampleCount)
+    push(s, descriptor.usage)
+    pushText(s, descriptor.dimension)
+    pushText(s, descriptor.format)
+    finish(start)
+    Texture { id }
+}
+
+// 3: id, texture, base mip, mips, base layer, layers, dimension text, format text, aspect text.
+// Zero counts and empty texts mean the WebGPU default.
+pub struct TextureViewDescriptor {
+    baseMipLevel: u32 = 0, mipLevelCount: u32 = 0, baseArrayLayer: u32 = 0, arrayLayerCount: u32 = 0
+    dimension: str = "", format: str = "", aspect: str = "all"
+}
+pub fn Texture.createView(texture: Texture, descriptor: TextureViewDescriptor = TextureViewDescriptor {}) -> TextureView {
+    let start = creates()
+    let id = create(3)
+    let s = state() + CREATE
+    push(s, texture.id)
+    push(s, descriptor.baseMipLevel)
+    push(s, descriptor.mipLevelCount)
+    push(s, descriptor.baseArrayLayer)
+    push(s, descriptor.arrayLayerCount)
+    pushText(s, descriptor.dimension)
+    pushText(s, descriptor.format)
+    pushText(s, descriptor.aspect)
+    finish(start)
+    TextureView { id }
+}
+
+// 4: id, anisotropy, lod min, lod max, texts: address u, v, w, mag, min, mipmap filter, compare.
+pub struct SamplerDescriptor {
+    addressModeU: str = "clamp-to-edge", addressModeV: str = "clamp-to-edge", addressModeW: str = "clamp-to-edge"
+    magFilter: str = "nearest", minFilter: str = "nearest", mipmapFilter: str = "nearest"
+    lodMinClamp: f64 = 0.0, lodMaxClamp: f64 = 32.0, compare: str = "", maxAnisotropy: u32 = 1
+}
+pub fn createSampler(descriptor: SamplerDescriptor = SamplerDescriptor {}) -> Sampler {
+    let start = creates()
+    let id = create(4)
+    let s = state() + CREATE
+    push(s, descriptor.maxAnisotropy)
+    pushFloat(s, descriptor.lodMinClamp)
+    pushFloat(s, descriptor.lodMaxClamp)
+    pushText(s, descriptor.addressModeU)
+    pushText(s, descriptor.addressModeV)
+    pushText(s, descriptor.addressModeW)
+    pushText(s, descriptor.magFilter)
+    pushText(s, descriptor.minFilter)
+    pushText(s, descriptor.mipmapFilter)
+    pushText(s, descriptor.compare)
+    finish(start)
+    Sampler { id }
+}
+
+// 5: id, count, then for each entry: binding, visibility, kind, flag, type text, format text, dimension text.
+// Kinds: 0 buffer, 1 sampler, 2 texture (the flag is multisampled), 3 storage texture (the type is its access).
+pub struct BindGroupLayoutEntry {
+    binding: u32, visibility: u32, priv kind: u32 = 0, priv multisampled: bool = false
+    priv resource: str = "", priv format: str = "", priv viewDimension: str = ""
+}
+// "uniform", "storage" or "read-only-storage".
+pub fn bufferEntry(binding: u32, visibility: u32, bufferType: str = "uniform") -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry { binding, visibility, resource: bufferType.clone() }
+}
+// "filtering", "non-filtering" or "comparison".
+pub fn samplerEntry(binding: u32, visibility: u32, samplerType: str = "filtering") -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry { binding, visibility, kind: 1, resource: samplerType.clone() }
+}
+// "float", "unfilterable-float", "depth", "sint" or "uint".
+pub fn textureEntry(binding: u32, visibility: u32, sampleType: str = "float", viewDimension: str = "2d", multisampled: bool = false) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry { binding, visibility, kind: 2, multisampled, resource: sampleType.clone(), viewDimension: viewDimension.clone() }
+}
+// "write-only", "read-only" or "read-write".
+pub fn storageTextureEntry(binding: u32, visibility: u32, format: str, access: str = "write-only", viewDimension: str = "2d") -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry { binding, visibility, kind: 3, resource: access.clone(), format: format.clone(), viewDimension: viewDimension.clone() }
+}
+pub fn createBindGroupLayout(entries: [BindGroupLayoutEntry]) -> BindGroupLayout {
+    let start = creates()
+    let id = create(5)
+    let s = state() + CREATE
+    push(s, entries.len().to_u32())
+    for e in entries {
+        push(s, e.binding)
+        push(s, e.visibility)
+        push(s, e.kind)
+        pushFlag(s, e.multisampled)
+        pushText(s, e.resource)
+        pushText(s, e.format)
+        pushText(s, e.viewDimension)
+    }
+    finish(start)
+    BindGroupLayout { id }
+}
+
+// 6: id, layout, count, then for each entry: binding, resource ID, offset, size. Size 0 is the rest of the buffer.
+// The resource is the ID of a buffer, a texture view or a sampler.
+@derive(Copy) pub struct BindGroupEntry { binding: u32, resource: u32, offset: u32 = 0, size: u32 = 0 }
+pub fn createBindGroup(layout: BindGroupLayout, entries: [BindGroupEntry]) -> BindGroup {
+    let start = creates()
+    let id = create(6)
+    let s = state() + CREATE
+    push(s, layout.id)
+    push(s, entries.len().to_u32())
+    for e in entries {
+        push(s, e.binding)
+        push(s, e.resource)
+        push(s, e.offset)
+        push(s, e.size)
+    }
+    finish(start)
+    BindGroup { id }
+}
+
+// 7: id, WGSL text. A module has one entry point for each stage, so pipelines do not name it.
+pub fn createShaderModule(code: str) -> ShaderModule {
+    let start = creates()
+    let id = create(7)
+    pushText(state() + CREATE, code)
+    finish(start)
+    ShaderModule { id }
+}
+
+@derive(Copy) pub struct VertexBufferLayout { arrayStride: u32, instanced: bool = false }
+// buffer is the index of the vertex buffer that holds the attribute.
+pub struct VertexAttribute { buffer: u32 = 0, shaderLocation: u32, offset: u32 = 0, format: str }
+pub struct BlendComponent { srcFactor: str = "one", dstFactor: str = "zero", operation: str = "add" }
+pub struct BlendState { color: BlendComponent, alpha: BlendComponent }
+pub struct ColorTargetState { format: str, blend: Option<BlendState> = .None, writeMask: u32 = 15 }
+pub struct StencilFaceState { compare: str = "always", failOp: str = "keep", depthFailOp: str = "keep", passOp: str = "keep" }
+// An empty depthFormat means no depth buffer. The stencil state is for both faces, as in r188.
+pub struct RenderPipelineDescriptor {
+    vertex: ShaderModule, fragment: ShaderModule = ShaderModule {}
+    topology: str = "triangle-list", stripIndexFormat: str = "", frontFace: str = "ccw", cullMode: str = "none"
+    depthFormat: str = "", depthWriteEnabled: bool = true, depthCompare: str = "less-equal"
+    stencil: StencilFaceState = StencilFaceState {}, stencilReadMask: u32 = 0xff, stencilWriteMask: u32 = 0xff
+    depthBias: i32 = 0, depthBiasSlopeScale: f64 = 0.0, depthBiasClamp: f64 = 0.0
+    sampleCount: u32 = 1, alphaToCoverageEnabled: bool = false
+}
+priv fn pushBlend(s: u64, c: BlendComponent) {
+    pushText(s, c.srcFactor)
+    pushText(s, c.dstFactor)
+    pushText(s, c.operation)
+}
+// 8: id, the four lists with their counts, then the descriptor in the order below.
+pub fn createRenderPipeline(layouts: [BindGroupLayout], buffers: [VertexBufferLayout], attributes: [VertexAttribute],
+    targets: [ColorTargetState], descriptor: RenderPipelineDescriptor) -> Pipeline {
+    let start = creates()
+    let id = create(8)
+    let s = state() + CREATE
+    push(s, layouts.len().to_u32())
+    for layout in layouts { push(s, layout.id) }
+    push(s, buffers.len().to_u32())
+    for b in buffers {
+        push(s, b.arrayStride)
+        pushFlag(s, b.instanced)
+    }
+    push(s, attributes.len().to_u32())
+    for a in attributes {
+        push(s, a.buffer)
+        push(s, a.shaderLocation)
+        push(s, a.offset)
+        pushText(s, a.format)
+    }
+    push(s, targets.len().to_u32())
+    for t in targets {
+        pushText(s, t.format)
+        push(s, t.writeMask)
+        if t.blend is .Some(blend) {
+            push(s, 1)
+            pushBlend(s, blend.color)
+            pushBlend(s, blend.alpha)
+        } else { push(s, 0) }
+    }
+    let d = descriptor
+    push(s, d.vertex.id)
+    push(s, d.fragment.id)
+    pushText(s, d.topology)
+    pushText(s, d.stripIndexFormat)
+    pushText(s, d.frontFace)
+    pushText(s, d.cullMode)
+    push(s, d.sampleCount)
+    pushFlag(s, d.alphaToCoverageEnabled)
+    pushText(s, d.depthFormat)
+    pushFlag(s, d.depthWriteEnabled)
+    pushText(s, d.depthCompare)
+    pushText(s, d.stencil.compare)
+    pushText(s, d.stencil.failOp)
+    pushText(s, d.stencil.depthFailOp)
+    pushText(s, d.stencil.passOp)
+    push(s, d.stencilReadMask)
+    push(s, d.stencilWriteMask)
+    push(s, d.depthBias.to_u32())
+    pushFloat(s, d.depthBiasSlopeScale)
+    pushFloat(s, d.depthBiasClamp)
+    finish(start)
+    Pipeline { id }
+}
+
+// 9: id, module, layout count, layouts.
+pub fn createComputePipeline(layouts: [BindGroupLayout], compute: ShaderModule) -> Pipeline {
+    let start = creates()
+    let id = create(9)
+    let s = state() + CREATE
+    push(s, compute.id)
+    push(s, layouts.len().to_u32())
+    for layout in layouts { push(s, layout.id) }
+    finish(start)
+    Pipeline { id }
+}
+
+// 10: id, 1 for "timestamp", count. In a device without timestamps the times of the set stay 0. A read gives nanoseconds.
+pub fn createQuerySet(queryType: str, count: u32) -> QuerySet {
+    let start = creates()
+    let id = create(10)
+    let s = state() + CREATE
+    pushFlag(s, queryType == "timestamp")
+    push(s, count)
+    finish(start)
+    QuerySet { id }
+}
+
+// ---------- queue ----------
+
+// The host reads the data after the frame call returns. Keep it alive and unchanged until the next frame.
+// 16: buffer, offset, address, bytes.
+pub fn writeBuffer<T>(buffer: Buffer, bufferOffset: u32, data: [T]) {
+    writeMemory(buffer, bufferOffset, std.web.address(data), (data.len() * std.mem.size_of<T>()).to_u32())
+}
+// The same for memory from std.web.cells. Gives the word of the command in the stream, for a later move of its
+// address with writeMemoryAddress.
+pub fn writeMemoryPlace(buffer: Buffer, bufferOffset: u32, address: u64, size: u32) -> u64 {
+    let at = command(16, 6)
+    set(at, 1, buffer.id)
+    set(at, 2, bufferOffset)
+    setAddress(at, 3, address)
+    set(at, 5, size)
+    std.web.load<u64>(state() + COMMAND + LENGTH) - 6u64
+}
+// Points an earlier writeMemory, by its place in the stream, at another memory.
+pub fn writeMemoryAddress(place: u64, address: u64) {
+    let at = std.web.load<u64>(state() + COMMAND + ADDRESS) + place * 4u64
+    setAddress(at, 3, address)
+}
+pub fn writeMemory(buffer: Buffer, bufferOffset: u32, address: u64, size: u32) {
+    let _ = writeMemoryPlace(buffer, bufferOffset, address, size)
+}
+
+// The place in a texture for writes and copies.
+@derive(Copy) pub struct TexelCopyTextureInfo { texture: Texture, mipLevel: u32 = 0, x: u32 = 0, y: u32 = 0, z: u32 = 0 }
+// 0 bytes per row or rows per image: the value is not set, which is enough for one row or one image.
+@derive(Copy) pub struct TexelCopyBufferLayout { offset: u32 = 0, bytesPerRow: u32, rowsPerImage: u32 }
+@derive(Copy) pub struct Extent3D { width: u32, height: u32 = 1, depthOrArrayLayers: u32 = 1 }
+@inline priv fn setPlace(at: u64, index: u64, place: TexelCopyTextureInfo) {
+    set(at, index, place.texture.id)
+    set(at, index + 1, place.mipLevel)
+    set(at, index + 2, place.x)
+    set(at, index + 3, place.y)
+    set(at, index + 4, place.z)
+}
+@inline priv fn setSize(at: u64, index: u64, size: Extent3D) {
+    set(at, index, size.width)
+    set(at, index + 1, size.height)
+    set(at, index + 2, size.depthOrArrayLayers)
+}
+// 17: place, size, address, bytes, bytes per row, rows per image. The layout offset is part of the address.
+pub fn writeTexture<T>(destination: TexelCopyTextureInfo, data: [T], dataLayout: TexelCopyBufferLayout, size: Extent3D) {
+    let bytes = (data.len() * std.mem.size_of<T>()).to_u32()
+    // An offset past the end leaves no data, and the host reports the write.
+    let offset = if dataLayout.offset < bytes { dataLayout.offset } else { bytes }
+    writeTextureAt(destination, std.web.address(data) + offset.to_u64(), bytes - offset, dataLayout, size)
+}
+// 17 with an address instead of a slice. The app keeps the bytes in place until the frame call returns.
+pub fn writeTextureAt(destination: TexelCopyTextureInfo, address: u64, bytes: u32, dataLayout: TexelCopyBufferLayout, size: Extent3D) {
+    let at = command(17, 14)
+    setPlace(at, 1, destination)
+    setSize(at, 6, size)
+    setAddress(at, 9, address)
+    set(at, 11, bytes)
+    set(at, 12, dataLayout.bytesPerRow)
+    set(at, 13, dataLayout.rowsPerImage)
+}
+
+// 65: address (two words), words. A block of asset requests, see src/loaders/image.blood. The host's assets
+// module owns the block and answers with input records 32 to 47.
+pub fn requestAssets(address: u64, words: u32) {
+    let at = command(65, 4)
+    setAddress(at, 1, address)
+    set(at, 3, words)
+}
+
+// 70: canvas, width, height, CSS width, CSS height. Selects the host canvas with this pixel size for the canvas
+// texture (1) and its views (2 and 3). 1 is the page canvas, which the frame header sizes; the host makes a canvas
+// for each other id (an offscreen surface on the native host).
+pub fn useCanvas(canvas: u32, width: u32, height: u32, cssWidth: u32, cssHeight: u32) {
+    let at = command(70, 6)
+    set(at, 1, canvas)
+    set(at, 2, width)
+    set(at, 3, height)
+    set(at, 4, cssWidth)
+    set(at, 5, cssHeight)
+}
+
+// ---------- passes ----------
+
+// loadOp is "clear" or "load", storeOp is "store" or "discard".
+pub struct ColorAttachment {
+    view: TextureView, resolveTarget: TextureView = TextureView {}, loadOp: str = "clear", storeOp: str = "store"
+    clearValue: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    // The slice of a 3D texture, or -1.
+    depthSlice: i32 = -1
+}
+pub struct DepthStencilAttachment {
+    view: TextureView = TextureView {}, depthLoadOp: str = "clear", depthStoreOp: str = "store", depthClearValue: f64 = 1.0
+    stencil: bool = false, stencilLoadOp: str = "clear", stencilStoreOp: str = "store", stencilClearValue: u32 = 0
+}
+@inline priv fn ops(load: str, store: str) -> u32 {
+    (if load == "load" { 1u32 } else { 0u32 }) | (if store == "discard" { 2u32 } else { 0u32 })
+}
+// 18: depth view, depth ops, depth clear, has stencil, stencil ops, stencil clear, color count, then for each
+// color: view, resolve view, ops, clear RGBA. Ops: 1 load, 2 discard, and the 3D slice plus one from bit 8. Then the occlusion query set, and the timestamp query
+// set with the index of its first query. The end of the pass takes the next index.
+pub fn beginRenderPass(colorAttachments: [ColorAttachment], depth: DepthStencilAttachment = DepthStencilAttachment {}, occlusionQuerySet: QuerySet = QuerySet {}, timestampWrites: TimestampWrites = TimestampWrites {}) {
+    let count = colorAttachments.len()
+    let at = command(18, 11 + count * 7)
+    set(at, 1, depth.view.id)
+    set(at, 2, ops(depth.depthLoadOp, depth.depthStoreOp))
+    setFloat(at, 3, depth.depthClearValue)
+    set(at, 4, if depth.stencil { 1 } else { 0 })
+    set(at, 5, ops(depth.stencilLoadOp, depth.stencilStoreOp))
+    set(at, 6, depth.stencilClearValue)
+    set(at, 7, count.to_u32())
+    let index: u64 = 8
+    for color in colorAttachments {
+        set(at, index, color.view.id)
+        set(at, index + 1, color.resolveTarget.id)
+        set(at, index + 2, ops(color.loadOp, color.storeOp) | ((color.depthSlice+1).to_u32() << 8))
+        for i: u64 in 0..4 { setFloat(at, index + 3 + i, color.clearValue[i]) }
+        index += 7
+    }
+    set(at, index, occlusionQuerySet.id)
+    set(at, index + 1, timestampWrites.querySet.id)
+    set(at, index + 2, timestampWrites.index)
+}
+@derive(Copy) pub struct TimestampWrites { querySet: QuerySet = QuerySet {}, index: u32 = 0 }
+// 19: timestamp query set, index.
+pub fn beginComputePass(timestampWrites: TimestampWrites = TimestampWrites {}) {
+    let at = command(19, 3)
+    set(at, 1, timestampWrites.querySet.id)
+    set(at, 2, timestampWrites.index)
+}
+// 20: no arguments.
+pub fn endPass() { let _ = command(20, 1) }
+
+// 21: pipeline.
+pub fn setPipeline(pipeline: Pipeline) { set(command(21, 2), 1, pipeline.id) }
+// 22: index, group.
+pub fn setBindGroup(index: u32, group: BindGroup) {
+    let at = command(22, 3)
+    set(at, 1, index)
+    set(at, 2, group.id)
+}
+// 23: slot, buffer, offset.
+pub fn setVertexBuffer(slot: u32, buffer: Buffer, offset: u32 = 0) {
+    let at = command(23, 4)
+    set(at, 1, slot)
+    set(at, 2, buffer.id)
+    set(at, 3, offset)
+}
+// 24: buffer, 1 for uint32, offset.
+pub fn setIndexBuffer(buffer: Buffer, indexFormat: str = "uint32", offset: u32 = 0) {
+    let at = command(24, 4)
+    set(at, 1, buffer.id)
+    set(at, 2, if indexFormat == "uint16" { 0 } else { 1 })
+    set(at, 3, offset)
+}
+// 25: x, y, width, height, min depth, max depth.
+pub fn setViewport(x: f64, y: f64, width: f64, height: f64, minDepth: f64 = 0.0, maxDepth: f64 = 1.0) {
+    let at = command(25, 7)
+    setFloat(at, 1, x)
+    setFloat(at, 2, y)
+    setFloat(at, 3, width)
+    setFloat(at, 4, height)
+    setFloat(at, 5, minDepth)
+    setFloat(at, 6, maxDepth)
+}
+// 26: x, y, width, height.
+pub fn setScissorRect(x: u32, y: u32, width: u32, height: u32) {
+    let at = command(26, 5)
+    set(at, 1, x)
+    set(at, 2, y)
+    set(at, 3, width)
+    set(at, 4, height)
+}
+// 27: reference.
+pub fn setStencilReference(reference: u32) { set(command(27, 2), 1, reference) }
+// 28: r, g, b, a.
+pub fn setBlendConstant(r: f64, g: f64, b: f64, a: f64) {
+    let at = command(28, 5)
+    setFloat(at, 1, r)
+    setFloat(at, 2, g)
+    setFloat(at, 3, b)
+    setFloat(at, 4, a)
+}
+// 29: vertices, instances, first vertex, first instance.
+pub fn draw(vertexCount: u32, instanceCount: u32 = 1, firstVertex: u32 = 0, firstInstance: u32 = 0) {
+    let at = command(29, 5)
+    set(at, 1, vertexCount)
+    set(at, 2, instanceCount)
+    set(at, 3, firstVertex)
+    set(at, 4, firstInstance)
+}
+// 30: indices, instances, first index, base vertex, first instance.
+pub fn drawIndexed(indexCount: u32, instanceCount: u32 = 1, firstIndex: u32 = 0, baseVertex: i32 = 0, firstInstance: u32 = 0) {
+    let at = command(30, 6)
+    set(at, 1, indexCount)
+    set(at, 2, instanceCount)
+    set(at, 3, firstIndex)
+    set(at, 4, baseVertex.to_u32())
+    set(at, 5, firstInstance)
+}
+// 31 to 33: buffer, offset.
+@inline priv fn indirect(code: u32, buffer: Buffer, offset: u32) {
+    let at = command(code, 3)
+    set(at, 1, buffer.id)
+    set(at, 2, offset)
+}
+pub fn drawIndirect(indirectBuffer: Buffer, indirectOffset: u32 = 0) { indirect(31, indirectBuffer, indirectOffset) }
+pub fn drawIndexedIndirect(indirectBuffer: Buffer, indirectOffset: u32 = 0) { indirect(32, indirectBuffer, indirectOffset) }
+pub fn dispatchWorkgroupsIndirect(indirectBuffer: Buffer, indirectOffset: u32 = 0) { indirect(33, indirectBuffer, indirectOffset) }
+// 34: x, y, z.
+pub fn dispatchWorkgroups(workgroupCountX: u32, workgroupCountY: u32 = 1, workgroupCountZ: u32 = 1) {
+    let at = command(34, 4)
+    set(at, 1, workgroupCountX)
+    set(at, 2, workgroupCountY)
+    set(at, 3, workgroupCountZ)
+}
+
+// ---------- copies, outside a pass ----------
+
+// 35: source, offset, destination, offset, bytes.
+pub fn copyBufferToBuffer(source: Buffer, sourceOffset: u32, destination: Buffer, destinationOffset: u32, size: u32) {
+    let at = command(35, 6)
+    set(at, 1, source.id)
+    set(at, 2, sourceOffset)
+    set(at, 3, destination.id)
+    set(at, 4, destinationOffset)
+    set(at, 5, size)
+}
+// 36 to texture, 37 to buffer: buffer, offset, bytes per row, rows per image, place, size.
+priv fn copyTexels(code: u32, buffer: Buffer, layout: TexelCopyBufferLayout, place: TexelCopyTextureInfo, size: Extent3D) {
+    let at = command(code, 13)
+    set(at, 1, buffer.id)
+    set(at, 2, layout.offset)
+    set(at, 3, layout.bytesPerRow)
+    set(at, 4, layout.rowsPerImage)
+    setPlace(at, 5, place)
+    setSize(at, 10, size)
+}
+pub fn copyBufferToTexture(source: Buffer, layout: TexelCopyBufferLayout, destination: TexelCopyTextureInfo, copySize: Extent3D) {
+    copyTexels(36, source, layout, destination, copySize)
+}
+pub fn copyTextureToBuffer(source: TexelCopyTextureInfo, destination: Buffer, layout: TexelCopyBufferLayout, copySize: Extent3D) {
+    copyTexels(37, destination, layout, source, copySize)
+}
+// 38: source place, destination place, size.
+pub fn copyTextureToTexture(source: TexelCopyTextureInfo, destination: TexelCopyTextureInfo, copySize: Extent3D) {
+    let at = command(38, 14)
+    setPlace(at, 1, source)
+    setPlace(at, 6, destination)
+    setSize(at, 11, copySize)
+}
+// Copies GPU bytes into data. They arrive before a later frame, in which isRead(buffer) is true.
+// Keep the data alive and in place until then, or destroy the buffer, which cancels the read. The offset and the byte count are multiples of 4.
+// 39: buffer, offset, bytes, address.
+pub fn readBuffer<T>(buffer: Buffer, bufferOffset: u32, mut data: [T]) {
+    forgetRead(buffer)
+    let at = command(39, 6)
+    set(at, 1, buffer.id)
+    set(at, 2, bufferOffset)
+    set(at, 3, (data.len() * std.mem.size_of<T>()).to_u32())
+    setAddress(at, 4, std.web.address(data))
+}
+
+// ---------- queries ----------
+
+// 66: index.
+pub fn beginOcclusionQuery(queryIndex: u32) { set(command(66, 2), 1, queryIndex) }
+// 67: no arguments.
+pub fn endOcclusionQuery() { let _ = command(67, 1) }
+// 68: query set, first query, count, buffer, offset.
+pub fn resolveQuerySet(querySet: QuerySet, firstQuery: u32, queryCount: u32, destination: Buffer, destinationOffset: u32 = 0) {
+    let at = command(68, 6)
+    set(at, 1, querySet.id)
+    set(at, 2, firstQuery)
+    set(at, 3, queryCount)
+    set(at, 4, destination.id)
+    set(at, 5, destinationOffset)
+}

@@ -1,0 +1,163 @@
+// A flat mirror: the scene from a camera behind the plane of an object, as a texture node. r188 source:
+// src/nodes/utils/ReflectorNode.js. See ../core/LICENSE-three.
+namespace three
+
+pub struct ReflectorParameters {
+    target: Option<Object3D> = .None
+    resolutionScale: f64 = 1.0
+    generateMipmaps: bool = false
+    bounces: bool = true
+    depth: bool = false
+    samples: u32 = 0
+}
+// What one camera sees in the mirror.
+@derive(Copy) priv struct MirrorView { camera: Object3D, virtual: Object3D, into: Option<RenderTarget> = .None }
+priv struct ReflectorData {
+    options: ReflectorParameters, target: Object3D, idle: RenderTarget, place: u32 = 0, views: Vec<MirrorView> = [], feed: u32 = 0
+    depthNode: tsl.Node = tsl.NONE, depthPlace: u32 = 0, forceUpdate: bool = false, hasOutput: bool = false
+}
+@derive(Copy, Eq) pub struct ReflectorBaseNode { priv id: u64 }
+priv fn mirror(b: ReflectorBaseNode) -> std.web.Ref<ReflectorData> { std.web.Ref.from_id<ReflectorData>(b.id) }
+fn openReflector(parameters: ReflectorParameters) -> tsl.Node {
+    let idle = RenderTarget.new()
+    idle.setDepthTexture(.Some(DepthTexture.new()))
+    let id = std.web.Ref.new(ReflectorData { target: parameters.target ?? Object3D.new(), options: parameters.clone(), idle }).id()
+    let feed = openFeed(id, reflectNothing)
+    openFeeds().edit { f => f.list[(feed-1).to_u64()].mirror = true }
+    let made = feedSlot(feed, idle.texture())
+    mirror(ReflectorBaseNode { id }).edit { d => d.feed = feed; d.place = made.1 }
+    made.0.sample(tsl.screenUV().flipX())
+}
+priv fn reflectNothing(mut r: WebGPURenderer, id: u64, setup: bool) { let _ = r; let _ = id; let _ = setup }
+fn reflectorOf(node: tsl.Node) -> ReflectorBaseNode {
+    let place = tsl.textureSlotOf(node)
+    ReflectorBaseNode { id: openFeeds().edit { f => { let feed = if place < f.places.len() { f.places[place] } else { 0u32 }; assert feed != 0 && f.list[(feed-1).to_u64()].mirror; f.list[(feed-1).to_u64()].owner } } }
+}
+pub fn ReflectorBaseNode.target(b: ReflectorBaseNode) -> Object3D { mirror(b).edit { d => d.target } }
+pub fn ReflectorBaseNode.resolutionScale(b: ReflectorBaseNode) -> f64 { mirror(b).edit { d => d.options.resolutionScale } }
+pub fn ReflectorBaseNode.setResolutionScale(b: ReflectorBaseNode, value: f64) { mirror(b).edit { d => d.options.resolutionScale = value } }
+pub fn ReflectorBaseNode.forceUpdate(b: ReflectorBaseNode) -> bool { mirror(b).edit { d => d.forceUpdate } }
+pub fn ReflectorBaseNode.setForceUpdate(b: ReflectorBaseNode, value: bool) { mirror(b).edit { d => d.forceUpdate = value } }
+pub fn ReflectorBaseNode.hasOutput(b: ReflectorBaseNode) -> bool { mirror(b).edit { d => d.hasOutput } }
+fn ReflectorBaseNode.depthNode(b: ReflectorBaseNode) -> tsl.Node {
+    let known = mirror(b).edit { d => d.depthNode }
+    if known != tsl.NONE { return known }
+    let (feed, idle) = mirror(b).edit { d => { assert d.options.depth; (d.feed, d.idle) } }
+    let made = feedSlot(feed, idle.depthTexture() ?? idle.texture())
+    let node = made.0.sample(tsl.screenUV().flipX())
+    mirror(b).edit { d => d.depthNode = node; d.depthPlace = made.1 }
+    node
+}
+priv fn ReflectorBaseNode.viewOf(b: ReflectorBaseNode, camera: Object3D) -> u64 {
+    let (at, count) = mirror(b).edit { d => { let at = d.views.len(); for i: u64 in 0..d.views.len() { if d.views[i].camera == camera { at = i } }; (at, d.views.len()) } }
+    if at < count { return at }
+    let virtual = camera.duplicate(false)
+    mirror(b).edit { d => d.views.push(MirrorView { camera, virtual }); d.views.len()-1 }
+}
+pub fn ReflectorBaseNode.getVirtualCamera(b: ReflectorBaseNode, camera: Object3D) -> Object3D { let at = b.viewOf(camera); mirror(b).edit { d => d.views[at].virtual } }
+// r188 takes the virtual camera here.
+pub fn ReflectorBaseNode.getRenderTarget(b: ReflectorBaseNode, camera: Object3D) -> RenderTarget {
+    let at = mirror(b).edit { d => { let at = d.views.len(); for i: u64 in 0..d.views.len() { if d.views[i].virtual == camera { at = i } }; at } }
+    let (known, samples, mips, depth) = mirror(b).edit { d => (d.views[at].into, d.options.samples, d.options.generateMipmaps, d.options.depth) }
+    if known is .Some(t) { return t }
+    let into = RenderTarget.new(1, 1, RenderTargetOptions { type: .Some(HalfFloatType), samples })
+    into.texture().setName("Reflector")
+    if mips { into.texture().setMinFilter(LinearMipmapLinearFilter); into.texture().setGenerateMipmaps(true) }
+    if depth { into.setDepthTexture(.Some(DepthTexture.new())) }
+    mirror(b).edit { d => d.views[at].into = .Some(into) }
+    into
+}
+pub fn ReflectorBaseNode.dispose(b: ReflectorBaseNode) {
+    let (feed, idle, views) = mirror(b).edit { d => (d.feed, d.idle, std.mem.take(mut d.views)) }
+    closeFeed(feed)
+    let targets: Vec<RenderTarget> = [idle]
+    for v in views { v.virtual.dispose(); if v.into is .Some(t) { targets.push(t) } }
+    for t in targets { if t.depthTexture() is .Some(depth) { depth.dispose() }; t.dispose() }
+}
+priv fn signOf(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+// Draws the mirror for a camera. False when the frame can still have a picture for another one.
+fn ReflectorBaseNode.reflect(b: ReflectorBaseNode, mut r: WebGPURenderer, scene: Object3D, camera: Object3D, material: Material) -> bool {
+    let (target, scale, bounces) = mirror(b).edit { d => (d.target, d.options.resolutionScale, d.options.bounces) }
+    if !bounces && r.mirrored { return false }
+    let virtual = b.getVirtualCamera(camera)
+    let into = b.getRenderTarget(virtual)
+    let size = r.outputSize()
+    let now = [std.f64.floor(size[0].to_f64()*scale+0.5).to_u32(), std.f64.floor(size[1].to_f64()*scale+0.5).to_u32()]
+    if now != [into.width(), into.height()] { into.setSize(now[0], now[1]) }
+    let world = target.matrixWorld().get()
+    let place = Vector3.new()
+    let _ = place.setFromMatrixPosition(world)
+    let eye = Vector3.new()
+    let _ = eye.setFromMatrixPosition(camera.matrixWorld().get())
+    let turn = Matrix4.new()
+    let _ = turn.extractRotation(world)
+    let normal = Vector3.new(0.0, 0.0, 1.0)
+    let _ = normal.applyMatrix4(turn)
+    let view = Vector3.new()
+    let _ = view.subVectors(place, eye)
+    // The camera is behind the mirror.
+    let wipe = false
+    if view.dot(normal) > 0.0 && !b.forceUpdate() {
+        if !b.hasOutput() { return true }
+        wipe = true
+    }
+    let _ = view.reflect(normal)
+    let _ = view.negate()
+    let _ = view.add(place)
+    let _ = turn.extractRotation(camera.matrixWorld().get())
+    let look = Vector3.new(0.0, 0.0, -1.0)
+    let _ = look.applyMatrix4(turn)
+    let _ = look.add(eye)
+    let aim = Vector3.new()
+    let _ = aim.subVectors(place, look)
+    let _ = aim.reflect(normal)
+    let _ = aim.negate()
+    let _ = aim.add(place)
+    let up = Vector3.new(0.0, 1.0, 0.0)
+    let _ = up.applyMatrix4(turn)
+    let _ = up.reflect(normal)
+    virtual.setCoordinateSystem(camera.coordinateSystem())
+    virtual.position().put(view)
+    virtual.up().put(up)
+    virtual.lookAt(aim)
+    virtual.setNear(camera.near())
+    virtual.setFar(camera.far())
+    virtual.updateMatrixWorld()
+    let p = camera.projectionMatrix().get()
+    // The picture is mirrored from left to right, so the view offset is too.
+    p.elements[8] *= -1.0
+    p.elements[12] *= -1.0
+    // The mirror is the near plane: http://www.terathon.com/lengyel/Lengyel-Oblique.pdf
+    let plane = Plane.new()
+    let _ = plane.setFromNormalAndCoplanarPoint(normal, place)
+    let _ = plane.applyMatrix4(virtual.matrixWorldInverse().get())
+    let clip = Vector4.new(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant)
+    let q = Vector4.new((signOf(clip.x)+p.elements[8])/p.elements[0], (signOf(clip.y)+p.elements[9])/p.elements[5], -1.0, (1.0+p.elements[10])/p.elements[14])
+    // The matrix has the depth range of the camera: 0 to 1, or -1 to 1 that the draw converts.
+    let short = depthMapped(camera)
+    let _ = clip.multiplyScalar((if short { 1.0 } else { 2.0 })/clip.dot(q))
+    p.elements[2] = clip.x
+    p.elements[6] = clip.y
+    p.elements[10] = if short { clip.z } else { clip.z+1.0 }
+    p.elements[14] = clip.w
+    virtual.projectionMatrix().put(p)
+    material.setVisible(false)
+    let state = r.takeState()
+    let outer = r.mirrored
+    r.mirrored = true
+    r.setRenderTarget(.Some(into))
+    if wipe { r.clear() } else { r.render(scene, virtual) }
+    mirror(b).edit { d => d.hasOutput = !wipe; d.forceUpdate = false }
+    r.mirrored = outer
+    r.putState(state)
+    material.setVisible(true)
+    true
+}
+// The textures for a camera. A bounce behind another mirror can leave those of another camera.
+fn ReflectorBaseNode.aim(b: ReflectorBaseNode, camera: Object3D) {
+    if !(mirror(b).edit { d => d.hasOutput }) { return }
+    let into = b.getRenderTarget(b.getVirtualCamera(camera))
+    let (place, depthPlace, deep) = mirror(b).edit { d => (d.place, d.depthPlace, d.depthNode != tsl.NONE) }
+    tsl.setTextureSlot(place, into.texture())
+    if deep { if into.depthTexture() is .Some(depth) { tsl.setTextureSlot(depthPlace, depth) } }
+}

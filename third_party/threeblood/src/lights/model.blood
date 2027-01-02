@@ -1,0 +1,87 @@
+// The lighting model of an app: r188 src/nodes/core/LightingModel.js. A hook runs once, when it is set, and its nodes go into
+// the light loop of ./shade.blood, so set the hooks before the first draw. The values of `light` and `builder.context` are shader variables that the loop fills.
+namespace three
+
+priv const HOOK_START: u64 = 0
+priv const HOOK_DIRECT: u64 = 1
+priv const HOOK_RECT: u64 = 2
+priv const HOOK_INDIRECT: u64 = 3
+priv const HOOK_FINISH: u64 = 4
+
+// `layers`: the LOOK_ flags of the layers that a PhysicalLightingModel leaves out of the shader.
+priv struct ModelData { physical: bool = false, layers: u32 = 0, hooks: [Option<tsl.FnNode>; 5] = [.None; 5] }
+@derive(Copy, Eq) pub struct LightingModel { priv id: u64 }
+@derive(Copy) pub struct ReflectedLight { directDiffuse: tsl.Node, directSpecular: tsl.Node, indirectDiffuse: tsl.Node, indirectSpecular: tsl.Node }
+// The last three have a value in directRectArea() only.
+@derive(Copy) pub struct LightData { lightDirection: tsl.Node, lightColor: tsl.Node, reflectedLight: ReflectedLight, lightPosition: tsl.Node, halfWidth: tsl.Node, halfHeight: tsl.Node }
+@derive(Copy) pub struct LightingValues { radiance: tsl.Node, irradiance: tsl.Node, ambientOcclusion: tsl.Node, reflectedLight: ReflectedLight, outgoingLight: tsl.Node }
+@derive(Copy) pub struct LightingBuilder { context: LightingValues }
+
+priv fn modelData(m: LightingModel) -> std.web.Ref<ModelData> { std.web.Ref.from_id<ModelData>(m.id) }
+priv fn lightValue(name: str) -> tsl.Node { tsl.property("vec3", "lighting_$name") }
+fn lightData() -> LightData {
+    LightData { lightDirection: lightValue("direction"), lightColor: lightValue("color"), reflectedLight: lightValues().reflectedLight, lightPosition: lightValue("position"), halfWidth: lightValue("halfWidth"), halfHeight: lightValue("halfHeight") }
+}
+fn lightValues() -> LightingValues {
+    let reflectedLight = ReflectedLight { directDiffuse: lightValue("directDiffuse"), directSpecular: lightValue("directSpecular"), indirectDiffuse: lightValue("indirectDiffuse"), indirectSpecular: lightValue("indirectSpecular") }
+    LightingValues { radiance: lightValue("radiance"), irradiance: lightValue("irradiance"), ambientOcclusion: tsl.property("float", "lighting_ambientOcclusion"), reflectedLight, outgoingLight: lightValue("outgoingLight") }
+}
+
+pub fn LightingModel.new() -> LightingModel { LightingModel { id: std.web.Ref.new(ModelData {}).id() } }
+// The base of a model that adds to the light of the material: r188 `class extends PhysicalLightingModel`, where each hook also calls super.
+pub struct PhysicalLightingModel {}
+pub fn PhysicalLightingModel.new(clearcoat: bool = false, sheen: bool = false, iridescence: bool = false, anisotropy: bool = false, transmission: bool = false, dispersion: bool = false, retroreflection: bool = false, diffuseRoughness: bool = false) -> LightingModel {
+    let layers = (if clearcoat { 0 } else { LOOK_CLEARCOAT }) | (if sheen { 0 } else { LOOK_SHEEN }) | (if iridescence { 0 } else { LOOK_IRIDESCENCE }) | (if anisotropy { 0 } else { LOOK_ANISOTROPY })
+        | (if transmission { 0 } else { LOOK_TRANSMISSION }) | (if dispersion { 0 } else { LOOK_DISPERSION }) | (if diffuseRoughness { 0 } else { LOOK_ROUGH_DIFFUSE }) | (if retroreflection { 0 } else { LOOK_RETRO })
+    LightingModel { id: std.web.Ref.new(ModelData { physical: true, layers }).id() }
+}
+pub fn LightingModel.clearcoat(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_CLEARCOAT == 0 }
+pub fn LightingModel.sheen(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_SHEEN == 0 }
+pub fn LightingModel.iridescence(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_IRIDESCENCE == 0 }
+pub fn LightingModel.anisotropy(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_ANISOTROPY == 0 }
+pub fn LightingModel.transmission(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_TRANSMISSION == 0 }
+pub fn LightingModel.dispersion(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_DISPERSION == 0 }
+pub fn LightingModel.retroreflection(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_RETRO == 0 }
+pub fn LightingModel.diffuseRoughness(m: LightingModel) -> bool { m.isPhysical() && m.layersOff() & LOOK_ROUGH_DIFFUSE == 0 }
+priv fn setLayer(m: LightingModel, flag: u32, value: bool) {
+    if !m.isPhysical() { return }
+    modelData(m).edit { d => d.layers = if value { d.layers & (0xffffffffu32 - flag) } else { d.layers | flag } }
+}
+pub fn LightingModel.setClearcoat(m: LightingModel, value: bool) { setLayer(m, LOOK_CLEARCOAT, value) }
+pub fn LightingModel.setSheen(m: LightingModel, value: bool) { setLayer(m, LOOK_SHEEN, value) }
+pub fn LightingModel.setIridescence(m: LightingModel, value: bool) { setLayer(m, LOOK_IRIDESCENCE, value) }
+pub fn LightingModel.setAnisotropy(m: LightingModel, value: bool) { setLayer(m, LOOK_ANISOTROPY, value) }
+pub fn LightingModel.setTransmission(m: LightingModel, value: bool) { setLayer(m, LOOK_TRANSMISSION, value) }
+pub fn LightingModel.setDispersion(m: LightingModel, value: bool) { setLayer(m, LOOK_DISPERSION, value) }
+pub fn LightingModel.setRetroreflection(m: LightingModel, value: bool) { setLayer(m, LOOK_RETRO, value) }
+pub fn LightingModel.setDiffuseRoughness(m: LightingModel, value: bool) { setLayer(m, LOOK_ROUGH_DIFFUSE, value) }
+pub fn LightingModel.isRequired(_: LightingModel, lightsNode: LightsNode) -> bool { lightsNode.hasLights() }
+
+priv fn setHook<R>(m: LightingModel, k: u64, body: () -> R from { body }) {
+    let f = tsl.Fn({ _ => body(); tsl.NONE })
+    modelData(m).edit { d => d.hooks[k] = .Some(f) }
+}
+pub fn LightingModel.setStart<R>(m: LightingModel, start: LightingBuilder -> R from { start }) { setHook(m, HOOK_START, { => start(LightingBuilder { context: lightValues() }) }) }
+pub fn LightingModel.setDirect<R>(m: LightingModel, direct: (LightData, LightingBuilder) -> R from { direct }) { setHook(m, HOOK_DIRECT, { => direct(lightData(), LightingBuilder { context: lightValues() }) }) }
+pub fn LightingModel.setDirectRectArea<R>(m: LightingModel, directRectArea: (LightData, LightingBuilder) -> R from { directRectArea }) { setHook(m, HOOK_RECT, { => directRectArea(lightData(), LightingBuilder { context: lightValues() }) }) }
+pub fn LightingModel.setIndirect<R>(m: LightingModel, indirect: LightingBuilder -> R from { indirect }) { setHook(m, HOOK_INDIRECT, { => indirect(LightingBuilder { context: lightValues() }) }) }
+pub fn LightingModel.setFinish<R>(m: LightingModel, finish: LightingBuilder -> R from { finish }) { setHook(m, HOOK_FINISH, { => finish(LightingBuilder { context: lightValues() }) }) }
+
+// A call runs the hook, so one model can use another: r188 `super.direct(light, builder)`.
+pub fn LightingModel.start(m: LightingModel, _builder: LightingBuilder) { m.run(HOOK_START) }
+pub fn LightingModel.direct(m: LightingModel, lightData: LightData, _builder: LightingBuilder) { m.give(lightData); m.run(HOOK_DIRECT) }
+pub fn LightingModel.directRectArea(m: LightingModel, lightData: LightData, _builder: LightingBuilder) { m.give(lightData); m.run(HOOK_RECT) }
+pub fn LightingModel.indirect(m: LightingModel, _builder: LightingBuilder) { m.run(HOOK_INDIRECT) }
+pub fn LightingModel.finish(m: LightingModel, _builder: LightingBuilder) { m.run(HOOK_FINISH) }
+priv fn LightingModel.give(_: LightingModel, light: LightData) {
+    let own = lightData()
+    if light.lightDirection != own.lightDirection { let _ = own.lightDirection.assign(light.lightDirection) }
+    if light.lightColor != own.lightColor { let _ = own.lightColor.assign(light.lightColor) }
+}
+
+fn LightingModel.hook(m: LightingModel, k: u64) -> Option<tsl.FnNode> { modelData(m).edit { d => d.hooks[k] } }
+// Runs a hook in the shader that is being built.
+fn LightingModel.run(m: LightingModel, k: u64) { if m.hook(k) is .Some(f) { let _ = f.call() } }
+fn LightingModel.has(m: LightingModel, k: u64) -> bool { m.hook(k) is .Some(_) }
+fn LightingModel.isPhysical(m: LightingModel) -> bool { modelData(m).edit { d => d.physical } }
+fn LightingModel.layersOff(m: LightingModel) -> u32 { modelData(m).edit { d => d.layers } }

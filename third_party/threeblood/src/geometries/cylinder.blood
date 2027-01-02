@@ -1,0 +1,132 @@
+// Port of three r188 CylinderGeometry. See LICENSE-three.
+namespace three
+
+pub struct CylinderGeometryParameters {
+    radiusTop: f64
+    radiusBottom: f64
+    height: f64
+    radialSegments: f64
+    heightSegments: f64
+    openEnded: bool
+    thetaStart: f64
+    thetaLength: f64
+}
+
+priv fn cylinderCap(mut out: ShapeData, top: bool, radius: f64, halfHeight: f64, radial: u64,
+        thetaStart: f64, thetaLength: f64, mut index: u32, mut groupStart: u32) {
+    let centerIndexStart = index
+    let sign: f64 = if top { 1.0 } else { -1.0 }
+    let groupCount: u32 = 0
+
+    for _x in 1..=radial {
+        shapeVertex(mut out, 0.0, halfHeight * sign, 0.0)
+        shapeNormal(mut out, 0.0, sign, 0.0)
+        shapeUV(mut out, 0.5, 0.5)
+        index += 1
+    }
+
+    let centerIndexEnd = index
+
+    for x in 0..=radial {
+        let u = x.to_f64() / radial.to_f64()
+        let theta = u * thetaLength + thetaStart
+        let cosTheta = std.f64.cos(theta)
+        let sinTheta = std.f64.sin(theta)
+        shapeVertex(mut out, radius * sinTheta, halfHeight * sign, radius * cosTheta)
+        shapeNormal(mut out, 0.0, sign, 0.0)
+        shapeUV(mut out, (cosTheta * 0.5) + 0.5, (sinTheta * 0.5 * sign) + 0.5)
+        index += 1
+    }
+
+    for x in 0..radial {
+        let c = centerIndexStart + x.to_u32()
+        let i = centerIndexEnd + x.to_u32()
+        if top {
+            shapeTriangle(mut out, i, i + 1, c)
+        } else {
+            shapeTriangle(mut out, i + 1, i, c)
+        }
+        groupCount += 3
+    }
+
+    shapeGroup(mut out, groupStart, groupCount, if top { 1 } else { 2 })
+    groupStart += groupCount
+}
+
+priv fn cylinderShape(radiusTop: f64, radiusBottom: f64, height: f64, radialSegments: f64,
+        heightSegments: f64, openEnded: bool, thetaStart: f64, thetaLength: f64) -> ShapeData {
+    let radial = std.f64.floor(radialSegments).to_u64()
+    let hs = std.f64.floor(heightSegments).to_u64()
+    let rows = radial + 1
+
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+    let halfHeight = height / 2.0
+    let index: u32 = 0
+    let groupStart: u32 = 0
+    let groupCount: u32 = 0
+
+    // torso
+    let slope = (radiusBottom - radiusTop) / height
+    for y in 0..=hs {
+        let v = y.to_f64() / hs.to_f64()
+        let radius = v * (radiusBottom - radiusTop) + radiusTop
+        for x in 0..=radial {
+            let u = x.to_f64() / radial.to_f64()
+            let theta = u * thetaLength + thetaStart
+            let sinTheta = std.f64.sin(theta)
+            let cosTheta = std.f64.cos(theta)
+            shapeVertex(mut out, radius * sinTheta, -v * height + halfHeight, radius * cosTheta)
+            let (nx, ny, nz) = unit(sinTheta, slope, cosTheta)
+            shapeNormal(mut out, nx, ny, nz)
+            shapeUV(mut out, u, 1.0 - v)
+            index += 1
+        }
+    }
+
+    for x in 0..radial {
+        for y in 0..hs {
+            let a = (y * rows + x).to_u32()
+            let b = ((y + 1) * rows + x).to_u32()
+            let c = ((y + 1) * rows + x + 1).to_u32()
+            let d = (y * rows + x + 1).to_u32()
+            if radiusTop > 0.0 || y != 0 {
+                shapeTriangle(mut out, a, b, d)
+                groupCount += 3
+            }
+            if radiusBottom > 0.0 || y != hs - 1 {
+                shapeTriangle(mut out, b, c, d)
+                groupCount += 3
+            }
+        }
+    }
+
+    shapeGroup(mut out, groupStart, groupCount, 0)
+    groupStart += groupCount
+
+    if !openEnded {
+        if radiusTop > 0.0 {
+            cylinderCap(mut out, true, radiusTop, halfHeight, radial, thetaStart, thetaLength, mut index, mut groupStart)
+        }
+        if radiusBottom > 0.0 {
+            cylinderCap(mut out, false, radiusBottom, halfHeight, radial, thetaStart, thetaLength, mut index, mut groupStart)
+        }
+    }
+
+    out
+}
+
+pub fn CylinderGeometry.new(radiusTop: f64 = 1.0, radiusBottom: f64 = 1.0, height: f64 = 1.0, radialSegments: f64 = 32.0, heightSegments: f64 = 1.0, openEnded: bool = false, thetaStart: f64 = 0.0, thetaLength: f64 = 6.283185307179586) -> BufferGeometry {
+    let g = shapeToGeometry(move cylinderShape(radiusTop, radiusBottom, height, radialSegments, heightSegments, openEnded, thetaStart, thetaLength), "CylinderGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Cylinder(CylinderGeometryParameters { radiusTop, radiusBottom, height, radialSegments, heightSegments, openEnded, thetaStart, thetaLength })) }
+    g
+}
+
+pub fn CylinderGeometry.parameters(g: BufferGeometry) -> Option<CylinderGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Cylinder(v) => .Some(CylinderGeometryParameters { radiusTop: v.radiusTop, radiusBottom: v.radiusBottom, height: v.height, radialSegments: v.radialSegments, heightSegments: v.heightSegments, openEnded: v.openEnded, thetaStart: v.thetaStart, thetaLength: v.thetaLength }), _ => .None }, .None => .None } }
+}
+
+pub fn CylinderGeometry.fromJSON(data: CylinderGeometryParameters) -> BufferGeometry {
+    CylinderGeometry.new(data.radiusTop, data.radiusBottom, data.height, data.radialSegments, data.heightSegments, data.openEnded, data.thetaStart, data.thetaLength)
+}

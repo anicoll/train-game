@@ -1,0 +1,173 @@
+// TextureLoader and CubeTextureLoader of r188. The picture arrives later through the host's assets module.
+namespace three
+
+// The six faces of one cube load until they are assembled into one image of six layers.
+priv struct CubeLoad {
+    texture: Texture = Texture {}
+    generation: u32 = 0
+    onLoad: Option<fn(Texture) -> ()> = .None
+    faces: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    mismatch: bool = false
+    data: Vec<Vec<u8>> = Vec.new()
+}
+
+priv fn cubeTable() -> std.web.Ref<Vec<std.web.Ref<CubeLoad>>> {
+    std.web.load<std.web.Ref<Vec<std.web.Ref<CubeLoad>>>>(loadStore() + LS_CUBES)
+}
+
+// Releases the faces and empties the slot so a later cube load can use it again. Only the texture and
+// generation that own the slot may release it, so a late reply of an older cube cannot clear a reused slot.
+priv fn cubeRelease(group: u32, texture: Texture, generation: u32) {
+    if group == 0u32 { return }
+    cubeTable().edit { t => {
+        let idx = group.to_u64() - 1u64
+        if idx < t.len() {
+            let owner = t[idx].edit { g => g.texture.page != 0u64 && g.texture == texture && g.generation == generation }
+            if owner {
+                t[idx].edit { g => {
+                    g.texture = Texture {}
+                    g.generation = 0u32
+                    g.onLoad = .None
+                    g.faces = 0u32
+                    g.width = 0u32
+                    g.height = 0u32
+                    g.mismatch = false
+                    g.data.clear()
+                } }
+            }
+        }
+    } }
+}
+
+priv fn newCubeGroup(texture: Texture, generation: u32, onLoad: Option<fn(Texture) -> ()>) -> u32 {
+    cubeTable().edit { t => {
+        let at: u64 = 0
+        let found = false
+        for i: u64 in 0..t.len() {
+            let free = t[i].edit { g => g.texture.page == 0u64 }
+            if !found && free { at = i; found = true }
+        }
+        if found {
+            t[at].edit { g => {
+                g.texture = texture
+                g.generation = generation
+                g.onLoad = onLoad
+                g.faces = 0u32
+                g.width = 0u32
+                g.height = 0u32
+                g.mismatch = false
+                g.data.clear()
+                for _i in 0..6 { g.data.push(Vec.new<u8>()) }
+            } }
+            (at + 1u64).to_u32()
+        } else {
+            let group = std.web.Ref.new(CubeLoad { texture, generation, onLoad })
+            group.edit { g => { for _i in 0..6 { g.data.push(Vec.new<u8>()) } } }
+            t.push(group)
+            t.len().to_u32()
+        }
+    } }
+}
+
+priv fn cubeFace(req: LoadRequest, width: u32, height: u32, bytes: Vec<u8>) {
+    if req.group == 0u32 { return }
+    let table = cubeTable()
+    let exists = table.edit { t => req.group.to_u64() <= t.len() }
+    if !exists { return }
+    let group = table.edit { t => t[req.group.to_u64() - 1u64].clone() }
+    let valid = group.edit { g => {
+        g.texture.page != 0u64 && g.texture == req.texture && g.generation == req.generation && g.faces < 6u32
+    } }
+    if !valid { return }
+    let complete = group.edit { g => {
+        if g.faces == 0 { g.width = width; g.height = height }
+        if g.width != width || g.height != height { g.mismatch = true }
+        let face = req.face.to_u64()
+        if face < 6u64 { g.data[face] = bytes.clone() }
+        g.faces += 1u32
+        g.faces >= 6u32
+    } }
+    if !complete { return }
+    let bad = group.edit { g => g.mismatch }
+    if bad {
+        if req.onError is .Some(report) { report("Cube texture faces differ in size") }
+        cubeRelease(req.group, req.texture, req.generation)
+        return
+    }
+    let image = group.edit { g => {
+        let all = Vec.with_capacity<u8>(g.width.to_u64() * g.height.to_u64() * 4u64 * 6u64)
+        for face in g.data { all.push_bytes(face.view_of()) }
+        loaderImage(all.view_of(), g.width, g.height, 6)
+    } }
+    let texture = group.edit { g => g.texture }
+    let generation = group.edit { g => g.generation }
+    let onLoad = group.edit { g => g.onLoad }
+    cubeRelease(req.group, req.texture, req.generation)
+    if !textureDisposed(texture) && generationOf(texture) == generation {
+        texture.setImage(image)
+        texture.setNeedsUpdate(true)
+        if onLoad is .Some(done) { done(texture) }
+    }
+}
+priv fn cubeFailed(req: LoadRequest, text: str) {
+    cubeRelease(req.group, req.texture, req.generation)
+    if req.onError is .Some(report) { report(text) }
+}
+
+pub fn TextureLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_TEXTURE, manager) }
+pub fn CubeTextureLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_CUBE, manager) }
+
+// What load() takes: one url, or the six urls of a cube.
+pub trait LoaderUrl {
+    fn load(url: Self, l: Loader, onLoad: Option<fn(Texture) -> ()>, onProgress: Option<fn(str, u64, u64) -> ()>, onError: Option<fn(str) -> ()>) -> Texture
+}
+impl LoaderUrl for str {
+    fn load(url: str, l: Loader, onLoad: Option<fn(Texture) -> ()>, onProgress: Option<fn(str, u64, u64) -> ()>, onError: Option<fn(str) -> ()>) -> Texture { loadOne(l, url, onLoad, onProgress, onError) }
+}
+impl LoaderUrl for [str; 6] {
+    fn load(urls: [str; 6], l: Loader, onLoad: Option<fn(Texture) -> ()>, onProgress: Option<fn(str, u64, u64) -> ()>, onError: Option<fn(str) -> ()>) -> Texture {
+        let kind = loaderKind(l)
+        if kind == LOADER_HDR_CUBE { HDRCubeTextureLoader.load(l, urls, onLoad, onProgress, onError) }
+        else if kind == LOADER_CUBE { CubeTextureLoader.load(l, urls, onLoad, onProgress, onError) }
+        else { Texture {} }
+    }
+}
+pub fn Loader.load<U: LoaderUrl>(l: Loader, url: U, onLoad: Option<fn(Texture) -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) -> Texture { url.load(l, onLoad, onProgress, onError) }
+
+// Loader.load of r188, which TextureLoader overrides. The other kinds have no single url to load:
+// CubeTextureLoader.load takes six, FileLoader.load gives bytes, and the base Loader does nothing.
+priv fn loadOne(l: Loader, url: str, onLoad: Option<fn(Texture) -> ()>, onProgress: Option<fn(str, u64, u64) -> ()>, onError: Option<fn(str) -> ()>) -> Texture {
+    let kind = loaderKind(l)
+    if kind == LOADER_BASE || kind == LOADER_CUBE || kind == LOADER_FILE || kind == LOADER_HDR_CUBE || kind >= LOADER_DRACO { return Texture {} }
+    if kind >= LOADER_DATA { return loadData(l, url, onLoad, onProgress, onError) }
+    let texture = Texture.new()
+    let manager = l.manager()
+    let path = l.path()
+    let resolved = manager.resolveURL(combinedPath(path, url))
+    let generation = nextGeneration(texture)
+    let premultiply = 2u32
+    let orientation = 0u32
+    if kind == LOADER_IMAGE_BITMAP {
+        let options = l.options()
+        premultiply = premultiplyCode(options.premultiplyAlpha)
+        orientation = orientationCode(options.imageOrientation)
+    }
+    beginImage(l, manager, texture, generation, resolved, premultiply, if kind == LOADER_IMAGE_BITMAP { orientation } else { orientation | CONVERT_PROFILE }, onLoad, onProgress, onError, 0u32, 0u32, kind == LOADER_TEXTURE)
+    texture
+}
+
+pub fn CubeTextureLoader.load(l: Loader, urls: [str], onLoad: Option<fn(Texture) -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) -> Texture {
+    let texture = CubeTexture.new()
+    texture.setColorSpace(SRGBColorSpace)
+    let manager = l.manager()
+    let path = l.path()
+    let generation = nextGeneration(texture)
+    let group = newCubeGroup(texture, generation, onLoad)
+    for i: u64 in 0..urls.len() {
+        let resolved = manager.resolveURL(combinedPath(path, urls[i]))
+        beginImage(l, manager, texture, generation, resolved, 2u32, CONVERT_PROFILE, .None, onProgress, onError, i.to_u32(), group, true)
+    }
+    texture
+}

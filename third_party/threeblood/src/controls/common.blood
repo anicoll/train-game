@@ -1,0 +1,303 @@
+// Shared state for the r188 controls of examples/jsm/controls. See LICENSE-three.
+// Every control is a Copy handle to one fixed cell of state. The cell is never freed, as a
+// Material handle stays valid after dispose, so no accessor needs a liveness check.
+namespace three
+
+// The host element of renderer.domElement. 0 is r188's null, 1 is the canvas.
+@derive(Copy, Eq) pub struct Element { priv id: u32 = 0 }
+pub fn Element.canvas() -> Element { Element { id: 1 } }
+
+// r188 returns the element of the current canvas target, which is the page canvas of the host until setCanvasTarget().
+pub fn WebGPURenderer.domElement(r: WebGPURenderer) -> Element { CanvasTarget.domElement(r.getCanvasTarget()) }
+
+// The CSS box of the element, sent by the host input record kind 16.
+@derive(Copy) priv struct ElementBox {
+    left: f64 = 0.0
+    top: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    clientWidth: f64 = 0.0
+    clientHeight: f64 = 0.0
+}
+
+// Seeds the CSS box with the host's logical canvas size before GAME.start, so controls used during
+// startup see the real dimensions. Later element records update it.
+pub fn controlsSetElement(width: f64, height: f64) {
+    ctlSetElement(ElementBox {
+        left: 0.0
+        top: 0.0
+        width: width
+        height: height
+        clientWidth: width
+        clientHeight: height
+    })
+}
+
+// The control kinds in the registry.
+priv const CTL_ORBIT: u32 = 1
+priv const CTL_FIRST_PERSON: u32 = 2
+priv const CTL_TRANSFORM: u32 = 3
+priv const CTL_MAX: u64 = 64
+// The word of the runtime thread block that holds the control store. 60 is the root table,
+// 61 and 62 are the MathUtils random seed.
+priv const CTL_ROOT_WORD: u64 = 63
+
+@derive(Copy) priv struct ControlRoot {
+    element: ElementBox = ElementBox {}
+    count: u32 = 0
+    kinds: [u32; 64] = [0u32; 64]
+    cells: [u64; 64] = [0u64; 64]
+    rayAt: u64 = 0
+    // r188 keeps the plane direction in the module-scope _dirVector of TransformControls.js.
+    planeDir: Vector3 = Vector3 {}
+}
+
+// The shared picker raycaster of TransformControls (r188 has one at module scope).
+priv fn ctlRayAt() -> u64 {
+    let root = ctlRoot()
+    if root.rayAt != 0 { return root.rayAt }
+    let at = std.web.cells<Raycaster>(1)
+    std.web.store<Raycaster>(at, Raycaster.new())
+    root.rayAt = at
+    ctlSaveRoot(root)
+    at
+}
+
+@cold priv fn ctlRootAt() -> u64 {
+    let known = std.web.spareWord(CTL_ROOT_WORD)
+    if known != 0 { return known }
+    let at = std.web.cells<ControlRoot>(1)
+    std.web.store<ControlRoot>(at, ControlRoot {})
+    std.web.setSpareWord(CTL_ROOT_WORD, at)
+    at
+}
+priv fn ctlRoot() -> ControlRoot { std.web.load<ControlRoot>(ctlRootAt()) }
+priv fn ctlSaveRoot(root: ControlRoot) { std.web.store<ControlRoot>(ctlRootAt(), root) }
+// The shared _dirVector of r188 TransformControlsPlane.updateMatrixWorld.
+priv fn ctlPlaneDir() -> Vector3 { ctlRoot().planeDir }
+priv fn ctlSetPlaneDir(dir: Vector3) {
+    let root = ctlRoot()
+    root.planeDir = dir
+    ctlSaveRoot(root)
+}
+
+priv fn ctlRegister(kind: u32, cell: u64) {
+    let root = ctlRoot()
+    let n = root.count.to_u64()
+    // shortcut: 64 connected controls cover the 40-canvas example, grow dynamically for larger lists.
+    assert n < CTL_MAX
+    root.kinds[n] = kind
+    root.cells[n] = cell
+    root.count = root.count + 1u32
+    ctlSaveRoot(root)
+}
+priv fn ctlUnregister(cell: u64) {
+    let root = ctlRoot()
+    let i: u64 = 0
+    let w: u64 = 0
+    while i < root.count.to_u64() {
+        if root.cells[i] != cell {
+            root.kinds[w] = root.kinds[i]
+            root.cells[w] = root.cells[i]
+            w += 1
+        }
+        i += 1
+    }
+    root.count = w.to_u32()
+    ctlSaveRoot(root)
+}
+
+// A short string in fixed storage. The keys of OrbitControls, the event types and the
+// mode/space/axis names fit. The host key code and key events carry text, not this type.
+@derive(Copy) priv struct Text32 { len: u32 = 0, bytes: [u8; 32] = [0u8; 32] }
+priv fn ctlText(s: str) -> Text32 {
+    // ponytail: 32 bytes for key codes, event types and mode names. Grow it if a binding is longer.
+    assert s.len <= 32u64
+    let bytes: [u8; 32] = [0u8; 32]
+    for i: u64 in 0..s.len { bytes[i] = s.byte(i) }
+    Text32 { len: s.len.to_u32(), bytes }
+}
+priv fn ctlTextEquals(t: Text32, s: str) -> bool {
+    if t.len.to_u64() != s.len { return false }
+    for i: u64 in 0..s.len { if t.bytes[i] != s.byte(i) { return false } }
+    true
+}
+priv fn ctlTextStr(t: Text32) -> str {
+    let out = ""
+    for i: u64 in 0..t.len.to_u64() { out.push_byte(t.bytes[i]) }
+    out
+}
+priv fn ctlTextSame(a: Text32, b: Text32) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0
+    while i < a.len.to_u64() {
+        if a.bytes[i] != b.bytes[i] { return false }
+        i += 1
+    }
+    true
+}
+priv fn ctlTextHas(t: Text32, c: u8) -> bool {
+    let i: u64 = 0
+    while i < t.len.to_u64() {
+        if t.bytes[i] == c { return true }
+        i += 1
+    }
+    false
+}
+priv fn ctlTextContains(t: Text32, s: str) -> bool {
+    if s.len == 0u64 { return true }
+    if s.len > t.len.to_u64() { return false }
+    let start: u64 = 0
+    while start + s.len <= t.len.to_u64() {
+        let ok = false
+        let j: u64 = 0
+        while j < s.len && t.bytes[start+j] == s.byte(j) { j += 1 }
+        if j == s.len { return true }
+        start += 1
+    }
+    false
+}
+
+// A live Vector3 inside a control cell, as camera.position is a live Vector3 on a node.
+@derive(Copy, Eq) pub struct VecRef { priv at: u64 }
+@inline(always) pub fn VecRef.x(v: VecRef) -> f64 { std.web.load<f64>(v.at) }
+@inline(always) pub fn VecRef.y(v: VecRef) -> f64 { std.web.load<f64>(v.at+8) }
+@inline(always) pub fn VecRef.z(v: VecRef) -> f64 { std.web.load<f64>(v.at+16) }
+pub fn VecRef.setX(v: VecRef, x: f64) { std.web.store<f64>(v.at, x) }
+pub fn VecRef.setY(v: VecRef, y: f64) { std.web.store<f64>(v.at+8, y) }
+pub fn VecRef.setZ(v: VecRef, z: f64) { std.web.store<f64>(v.at+16, z) }
+pub fn VecRef.get(v: VecRef) -> Vector3 { Vector3 { x: v.x(), y: v.y(), z: v.z() } }
+pub fn VecRef.put(v: VecRef, value: Vector3) { let _ = v.set(value.x, value.y, value.z) }
+pub fn VecRef.set(v: VecRef, x: f64, y: f64, z: f64) -> VecRef {
+    v.setX(x)
+    v.setY(y)
+    v.setZ(z)
+    v
+}
+@inline(always) priv fn ctlVecAt(at: u64) -> VecRef { VecRef { at } }
+@inline(always) priv fn ctlVecRead(at: u64) -> Vector3 { VecRef { at }.get() }
+@inline(always) priv fn ctlVecWrite(at: u64, value: Vector3) { VecRef { at }.put(value) }
+
+// A live Vector4 inside a control cell.
+@derive(Copy, Eq) pub struct Vec4Ref { priv at: u64 }
+@inline(always) pub fn Vec4Ref.x(v: Vec4Ref) -> f64 { std.web.load<f64>(v.at) }
+@inline(always) pub fn Vec4Ref.y(v: Vec4Ref) -> f64 { std.web.load<f64>(v.at+8) }
+@inline(always) pub fn Vec4Ref.z(v: Vec4Ref) -> f64 { std.web.load<f64>(v.at+16) }
+@inline(always) pub fn Vec4Ref.w(v: Vec4Ref) -> f64 { std.web.load<f64>(v.at+24) }
+pub fn Vec4Ref.setX(v: Vec4Ref, x: f64) { std.web.store<f64>(v.at, x) }
+pub fn Vec4Ref.setY(v: Vec4Ref, y: f64) { std.web.store<f64>(v.at+8, y) }
+pub fn Vec4Ref.setZ(v: Vec4Ref, z: f64) { std.web.store<f64>(v.at+16, z) }
+pub fn Vec4Ref.setW(v: Vec4Ref, w: f64) { std.web.store<f64>(v.at+24, w) }
+pub fn Vec4Ref.get(v: Vec4Ref) -> Vector4 { Vector4 { x: v.x(), y: v.y(), z: v.z(), w: v.w() } }
+pub fn Vec4Ref.put(v: Vec4Ref, value: Vector4) { let _ = v.set(value.x, value.y, value.z, value.w) }
+@inline(always) priv fn ctlVec4At(at: u64) -> Vec4Ref { Vec4Ref { at } }
+@inline(always) priv fn ctlVec4Read(at: u64) -> Vector4 { Vec4Ref { at }.get() }
+@inline(always) priv fn ctlVec4Write(at: u64, value: Vector4) { Vec4Ref { at }.put(value) }
+pub fn Vec4Ref.set(v: Vec4Ref, x: f64, y: f64, z: f64, w: f64) -> Vec4Ref {
+    v.setX(x)
+    v.setY(y)
+    v.setZ(z)
+    v.setW(w)
+    v
+}
+
+// ---------- event listeners ----------
+@derive(Copy) priv struct Listener { kind: Text32 = Text32 {}, call: fn(Event) -> () }
+priv fn ctlNoListener(event: Event) { let _ = event }
+
+priv fn ctlAddListener(listeners: u64, count: u32, kind: str, call: fn(Event) -> ()) -> u32 {
+    let size = std.mem.size_of<Listener>()
+    // ponytail: 32 listeners on one control. Make it grow if an app needs more.
+    if count.to_u64() >= 32u64 { return count }
+    let i: u32 = 0
+    while i < count {
+        let entry = std.web.load<Listener>(listeners + i.to_u64()*size)
+        if ctlTextEquals(entry.kind, kind) && sameListener(entry.call, call) { return count }
+        i += 1
+    }
+    std.web.store<Listener>(listeners + count.to_u64()*size, Listener { kind: ctlText(kind), call })
+    count + 1u32
+}
+priv fn ctlRemoveListener(listeners: u64, count: u32, kind: str, call: fn(Event) -> ()) -> u32 {
+    let size = std.mem.size_of<Listener>()
+    let i: u32 = 0
+    let out: u32 = 0
+    while i < count {
+        let entry = std.web.load<Listener>(listeners + i.to_u64()*size)
+        let found = ctlTextEquals(entry.kind, kind) && sameListener(entry.call, call)
+        if !found {
+            if out != i { std.web.store<Listener>(listeners + out.to_u64()*size, entry) }
+            out += 1
+        }
+        i += 1
+    }
+    out
+}
+// Runs the listeners of one type in registration order, on a copy of their function values.
+priv fn ctlFire(listeners: u64, count: u32, kind: str, value: EventValue) {
+    if count == 0 { return }
+    let size = std.mem.size_of<Listener>()
+    let calls: [fn(Event) -> (); 32] = [ctlNoListener; 32]
+    let n: u64 = 0
+    let i: u32 = 0
+    while i < count {
+        let entry = std.web.load<Listener>(listeners + i.to_u64()*size)
+        if ctlTextEquals(entry.kind, kind) {
+            calls[n] = entry.call
+            n += 1
+        }
+        i += 1
+    }
+    if n == 0 { return }
+    let sent = Event { type: kind.clone(), target: .None, child: .None, value: value.clone() }
+    let j: u64 = 0
+    while j < n {
+        let call = calls[j]
+        call(sent)
+        j += 1
+    }
+}
+
+priv fn ctlListeners() -> u64 { std.web.cells<Listener>(32) }
+
+// r188 EventDispatcher identity for a control. Blood has no == on function values, so compare their bytes.
+priv fn ctlSameListener(a: fn(Event) -> (), b: fn(Event) -> ()) -> bool { sameListener(a, b) }
+
+// ---------- element size and host event state ----------
+priv fn ctlSetElement(box: ElementBox) {
+    let root = ctlRoot()
+    root.element = box
+    ctlSaveRoot(root)
+}
+priv fn ctlElement(el: Element) -> ElementBox {
+    if el.id == 0 { return ElementBox {} }
+    ctlRoot().element
+}
+
+// A normalized pointer from host/web/input.js or host/blood/input.blood.
+@derive(Copy) priv struct HostPointer {
+    id: u32 = 0
+    kind: u32 = 0
+    button: i32 = 0
+    modifiers: u32 = 0
+    clientX: f64 = 0.0
+    clientY: f64 = 0.0
+    pageX: f64 = 0.0
+    pageY: f64 = 0.0
+}
+@derive(Copy) priv struct HostWheel {
+    modifiers: u32 = 0
+    deltaMode: u32 = 0
+    deltaX: f64 = 0.0
+    deltaY: f64 = 0.0
+    deltaZ: f64 = 0.0
+    clientX: f64 = 0.0
+    clientY: f64 = 0.0
+}
+priv fn ctlCtrl(p: HostPointer) -> bool { p.modifiers & 1u32 != 0 }
+priv fn ctlShift(p: HostPointer) -> bool { p.modifiers & 2u32 != 0 }
+priv fn ctlMeta(p: HostPointer) -> bool { p.modifiers & 8u32 != 0 }
+priv fn ctlCtrlWheel(p: HostWheel) -> bool { p.modifiers & 1u32 != 0 }
+priv fn ctlCtrlKey(modifiers: u32) -> bool { modifiers & 1u32 != 0 }
+priv fn ctlShiftKey(modifiers: u32) -> bool { modifiers & 2u32 != 0 }
+priv fn ctlMetaKey(modifiers: u32) -> bool { modifiers & 8u32 != 0 }

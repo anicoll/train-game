@@ -1,0 +1,58 @@
+// The values of ../tsl/watched.blood, and the clock of r188 src/nodes/core/NodeFrame.js.
+namespace three
+
+fn watchedValue(watch: tsl.Watch, object: Object3D, view: Matrix4, shadows: bool) -> Option<tsl.Value> {
+    if !isLive(object) { return .None }
+    let world = object.matrixWorld().get()
+    .Some(match watch {
+        .WorldMatrix => world.value()
+        .Position => placeOf(world).value()
+        .ViewPosition => { let p = placeOf(world); p.applyMatrix4(view); p.value() }
+        .Scale => { let v = Vector3 {}; v.setFromMatrixScale(world); v.value() }
+        .Direction => { let v = Vector3 {}; object.getWorldDirection(mut v); v.value() }
+        .Radius => {
+            let geometry = object.geometry()
+            if geometry.boundingSphere() is .None { geometry.computeBoundingSphere() }
+            ((geometry.boundingSphere() ?? BoundingSphere {}).radius*world.getMaxScaleOnAxis()).value()
+        }
+        .TargetPosition => placeOf(object.target().matrixWorld().get()).value()
+        .ShadowMatrix => {
+            // A light with a shadow map has its matrix already.
+            if !object.castShadow() || !shadows { object.shadow().updateMatrices(object) }
+            object.shadow().matrix().get().value()
+        }
+    })
+}
+priv fn placeOf(m: Matrix4) -> Vector3 { let v = Vector3 {}; v.setFromMatrixPosition(m); v }
+
+// The time moves once per frame, at the first render or compute call of it.
+fn WebGPURenderer.tick(mut r: WebGPURenderer) {
+    if r.ticked != r.info.frame+1 {
+        r.ticked = r.info.frame+1
+        let now = time()
+        r.nodeDelta = if r.lastTime < 0.0 { 0.0 } else { (now-r.lastTime)/1000.0 }
+        r.lastTime = now
+        r.nodeTime += r.nodeDelta
+    }
+    tsl.time.setValue(r.nodeTime)
+    tsl.deltaTime().setValue(r.nodeDelta)
+    tsl.frameId().setValue(r.ticked)
+}
+fn WebGPURenderer.refreshInputs(mut r: WebGPURenderer, scene: Object3D, camera: Object3D, projection: Matrix4, view: Matrix4) {
+    r.tick()
+    let inverse = projection
+    let _ = inverse.invert()
+    tsl.cameraProjectionMatrixInverse().setValue(inverse)
+    tsl.cameraWorldMatrix().setValue(camera.matrixWorld().get())
+    tsl.cameraNear().setValue(camera.near())
+    tsl.cameraFar().setValue(camera.far())
+    if hasState(scene, SCENE) {
+        tsl.backgroundBlurriness().setValue(scene.backgroundBlurriness())
+        tsl.backgroundIntensity().setValue(scene.backgroundIntensity())
+        let turn = Matrix4.new()
+        let turns = scene.backgroundNode() is .Some(_) || match scene.backgroundTexture() { .Some(t) => t.mapping() != UVMapping, .None => false }
+        if turns { turn.makeRotationFromEuler(scene.backgroundRotation().get()); turn.transpose() }
+        tsl.backgroundRotation().setValue(turn)
+    }
+    tsl.refreshWatched(view, r.shadowMap.enabled)
+}

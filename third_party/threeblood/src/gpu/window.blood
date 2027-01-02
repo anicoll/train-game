@@ -1,0 +1,74 @@
+namespace three.gpu
+
+// Pointer, cursor and window calls, codes 90 to 99, in the same stream as the GPU commands. host/web/gpu/screen.js and
+// host/blood/window.blood run them. The answers arrive as input records 25 to 29, which src/gpu/stream.blood lists.
+
+// 90: mode. 0 frees the pointer, 1 confines it to the window and 2 locks it. A browser gives a lock only after a user
+// action, so the host keeps the request and applies it at the next click. Record 26 has the mode that the host has now.
+pub fn pointerMode(mode: u32) { set(command(90, 2), 1, mode) }
+
+// 91: visible flag. A locked pointer is hidden with any value.
+pub fn cursorVisible(visible: bool) { set(command(91, 2), 1, if visible { 1u32 } else { 0u32 }) }
+
+// 92: width, height, hotspot x, hotspot y, RGBA8 pixels, rows from the top. A browser shows a picture of up to
+// 128 x 128 pixels.
+pub fn cursorImage(width: u32, height: u32, pixels: [u8], hotspotX: u32 = 0, hotspotY: u32 = 0) {
+    let count = width.to_u64() * height.to_u64()
+    assert pixels.len() == count * 4
+    let at = command(92, 5 + count)
+    set(at, 1, width)
+    set(at, 2, height)
+    set(at, 3, hotspotX)
+    set(at, 4, hotspotY)
+    for i: u64 in 0..count * 4 { std.web.store<u8>(at + 20 + i, pixels[i]) }
+}
+// 92 with a size of 0: the cursor of the system again.
+pub fn cursorDefault() {
+    let at = command(92, 5)
+    for i: u64 in 1..5 { set(at, i, 0) }
+}
+
+// 93: width, height of the window in physical pixels. A browser resizes only a window that a script opened, so a tab
+// keeps its size.
+pub fn windowSize(width: u32, height: u32) {
+    let at = command(93, 3)
+    set(at, 1, width)
+    set(at, 2, height)
+}
+
+// 94: on flag. A browser goes to full screen only after a user action, so the host applies it at the next click.
+pub fn fullScreen(on: bool) { set(command(94, 2), 1, if on { 1u32 } else { 0u32 }) }
+
+// 95: x, y of the outer window on the desktop, in physical pixels. A browser moves only a window that a script opened.
+pub fn windowPosition(x: i32, y: i32) {
+    let at = command(95, 3)
+    std.web.store<i32>(at + 4, x)
+    std.web.store<i32>(at + 8, y)
+}
+
+// 96: byte length, bytes. Only http, https and mailto addresses open: a system opener also runs a local file. A browser
+// opens a tab only after a user action, so the host waits for the next click.
+pub fn openURL(url: str) {
+    let bytes: [u8] = url
+    let count = bytes.len()
+    let at = command(96, 2 + (count + 3) / 4)
+    set(at, 1, count.to_u32())
+    for i: u64 in 0..count { std.web.store<u8>(at + 8 + i, bytes[i]) }
+}
+
+// 97: asks for record 29 with the window and the monitor. After it, each change sends the record again.
+pub fn windowReport() { let _ = command(97, 1) }
+
+// 98: the most frames in a second, for Application.targetFrameRate. -1 or 0 is the rate of the display. A browser cannot
+// go above that rate.
+pub fn targetFrameRate(rate: i32) {
+    let at = command(98, 2)
+    std.web.store<i32>(at + 4, rate)
+}
+
+// 99: 0 requests immediate presentation, 1 every vertical blank, 2 every second blank.
+// A browser cannot disable compositor sync. 0 and 1 use every animation callback, 2 every second callback.
+pub fn vSyncCount(count: u32) {
+    assert count <= 2
+    set(command(99, 2), 1, count)
+}

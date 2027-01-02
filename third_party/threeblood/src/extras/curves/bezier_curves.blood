@@ -1,0 +1,81 @@
+// Port of three r188 CubicBezierCurve, CubicBezierCurve3, QuadraticBezierCurve and
+// QuadraticBezierCurve3. See LICENSE-three.
+namespace three
+
+pub struct CubicBezierCurve { v0: Vector3, v1: Vector3, v2: Vector3, v3: Vector3, isCubicBezierCurve: bool }
+
+pub fn CubicBezierCurve.new(v0: Vector2 = Vector2 {}, v1: Vector2 = Vector2 {}, v2: Vector2 = Vector2 {}, v3: Vector2 = Vector2 {}) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "CubicBezierCurve"
+        d.kind = CURVE_KIND_CUBIC
+        d.v0 = Vector3.new(v0.x, v0.y, 0.0)
+        d.v1 = Vector3.new(v1.x, v1.y, 0.0)
+        d.v2 = Vector3.new(v2.x, v2.y, 0.0)
+        d.v3 = Vector3.new(v3.x, v3.y, 0.0)
+        d.isCubicBezierCurve = true
+    }}
+    c
+}
+
+pub struct CubicBezierCurve3 { v0: Vector3, v1: Vector3, v2: Vector3, v3: Vector3, isCubicBezierCurve3: bool }
+
+pub fn CubicBezierCurve3.new(v0: Vector3 = Vector3 {}, v1: Vector3 = Vector3 {}, v2: Vector3 = Vector3 {}, v3: Vector3 = Vector3 {}) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "CubicBezierCurve3"
+        d.kind = CURVE_KIND_CUBIC3
+        d.v0 = v0
+        d.v1 = v1
+        d.v2 = v2
+        d.v3 = v3
+        d.isCubicBezierCurve3 = true
+    }}
+    c
+}
+
+pub struct QuadraticBezierCurve { v0: Vector3, v1: Vector3, v2: Vector3, isQuadraticBezierCurve: bool }
+
+pub fn QuadraticBezierCurve.new(v0: Vector2 = Vector2 {}, v1: Vector2 = Vector2 {}, v2: Vector2 = Vector2 {}) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "QuadraticBezierCurve"
+        d.kind = CURVE_KIND_QUAD
+        d.v0 = Vector3.new(v0.x, v0.y, 0.0)
+        d.v1 = Vector3.new(v1.x, v1.y, 0.0)
+        d.v2 = Vector3.new(v2.x, v2.y, 0.0)
+        d.isQuadraticBezierCurve = true
+    }}
+    c
+}
+
+pub struct QuadraticBezierCurve3 { v0: Vector3, v1: Vector3, v2: Vector3, isQuadraticBezierCurve3: bool }
+
+pub fn QuadraticBezierCurve3.new(v0: Vector3 = Vector3 {}, v1: Vector3 = Vector3 {}, v2: Vector3 = Vector3 {}) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "QuadraticBezierCurve3"
+        d.kind = CURVE_KIND_QUAD3
+        d.v0 = v0
+        d.v1 = v1
+        d.v2 = v2
+        d.isQuadraticBezierCurve3 = true
+    }}
+    c
+}
+
+priv fn cubicBezierPoint(d: view CurveData, t: f64, mut target: Vector3) -> Vector3 {
+    let x = CubicBezier(t, d.v0.x, d.v1.x, d.v2.x, d.v3.x)
+    let y = CubicBezier(t, d.v0.y, d.v1.y, d.v2.y, d.v3.y)
+    let z = if d.kind == CURVE_KIND_CUBIC3 { CubicBezier(t, d.v0.z, d.v1.z, d.v2.z, d.v3.z) } else { 0.0 }
+    target.set(x, y, z)
+    target
+}
+
+priv fn quadraticBezierPoint(d: view CurveData, t: f64, mut target: Vector3) -> Vector3 {
+    let x = QuadraticBezier(t, d.v0.x, d.v1.x, d.v2.x)
+    let y = QuadraticBezier(t, d.v0.y, d.v1.y, d.v2.y)
+    let z = if d.kind == CURVE_KIND_QUAD3 { QuadraticBezier(t, d.v0.z, d.v1.z, d.v2.z) } else { 0.0 }
+    target.set(x, y, z)
+    target
+}

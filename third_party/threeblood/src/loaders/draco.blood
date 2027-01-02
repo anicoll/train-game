@@ -1,0 +1,1135 @@
+// DRACOLoader of r188 (examples/jsm/loaders/DRACOLoader.js). See ../core/LICENSE-three.
+// r188 decodes through draco_wasm_wrapper.js and draco_decoder.wasm in Web Workers. Blood has no
+// workers and decodes the Draco bitstream in process, so the browser and the native host share it.
+// Meshes decode through the pinned blood_draco package (vendor/blood-3d-formats/draco). The sequential
+// point clouds of Draco 2.x stay on our decoder: raw, integer, quantized and octahedral normal
+// attributes, RANS symbol coding and the delta prediction scheme. KD-tree point clouds and Draco 1.x
+// files fail with a message.
+namespace three
+
+// A free word of the runtime thread block, as CTL_ROOT_WORD in src/controls/common.blood. The table of DRACOLoader states.
+priv const DRACO_WORD: u64 = 57
+
+// The decoder file paths of r188 DRACOLoader.decoderPaths and DRACO_GLTF_CONFIG.
+pub struct DRACODecoderPaths {
+    pub js: str = ""
+    pub wasm: str = ""
+    pub dep_js: str = ""
+}
+
+// r188 module URLs depend on where the package is installed. In Blood the paths are relative to the
+// Three.js package root, as they are in node_modules/three.
+pub const DRACO_GLTF_CONFIG: DRACODecoderPaths = DRACODecoderPaths {
+    js: "examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js",
+    wasm: "examples/jsm/libs/draco/gltf/draco_decoder.wasm",
+}
+
+// r188's deprecated setDecoderConfig() config: { type: 'js' | 'wasm' }.
+pub struct DRACODecoderConfig { pub kind: str = "" }
+
+// One attribute that the app asks of the geometry. With useUniqueIds false, name is the semantic
+// (position, normal, color, uv -> POSITION, NORMAL, COLOR, TEX_COORD); with useUniqueIds true, id
+// is the unique id of the attribute in the bitstream. componentType is the glTF accessor type of
+// the output array: 5120 i8, 5121 u8, 5122 i16, 5123 u16, 5125 u32, 5126 f32.
+pub struct DRACOAttribute {
+    pub name: str = "position"
+    pub id: Option<u64> = .None
+    pub componentType: u32 = 5126
+}
+
+priv struct DRACOState {
+    owner: u32 = 0
+    decoderPaths: DRACODecoderPaths = DRACODecoderPaths {}
+    decoderConfig: DRACODecoderConfig = DRACODecoderConfig {}
+    workerLimit: f64 = 4.0
+}
+
+priv fn dracoTable() -> std.web.Ref<Vec<std.web.Ref<DRACOState>>> {
+    let known = std.web.spareWord(DRACO_WORD)
+    if known != 0 { return std.web.Ref.from_id<Vec<std.web.Ref<DRACOState>>>(known) }
+    let table = std.web.Ref.new(Vec.new<std.web.Ref<DRACOState>>())
+    std.web.setSpareWord(DRACO_WORD, table.id())
+    table
+}
+
+priv fn dracoState(l: Loader) -> std.web.Ref<DRACOState> {
+    let table = dracoTable()
+    let found = table.edit { t => {
+        let hit: Option<std.web.Ref<DRACOState>> = .None
+        for i: u64 in 0..t.len() {
+            if (t[i].edit { s => s.owner }) == l.index { hit = .Some(t[i].clone()) }
+        }
+        hit
+    } }
+    if found is .Some(state) { return state }
+    let state = std.web.Ref.new(DRACOState { owner: l.index })
+    table.edit { t => t.push(state.clone()) }
+    state
+}
+
+// ---------- the public API of r188 DRACOLoader ----------
+
+pub fn DRACOLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_DRACO, manager) }
+
+// r188 also takes a { js, wasm } object here; Blood takes the folder of the decoder files.
+pub fn Loader.setDecoderPath(l: Loader, path: str) -> Loader {
+    dracoState(l).edit { s => s.decoderPaths = DRACODecoderPaths {
+        js: path.concat("draco_wasm_wrapper.js"),
+        wasm: path.concat("draco_decoder.wasm"),
+        dep_js: path.concat("draco_decoder.js"),
+    } }
+    l
+}
+pub fn Loader.setDecoderPaths(l: Loader, paths: DRACODecoderPaths) -> Loader {
+    dracoState(l).edit { s => s.decoderPaths = paths.clone() }
+    l
+}
+pub fn Loader.decoderPaths(l: Loader) -> DRACODecoderPaths {
+    dracoState(l).edit { s => DRACODecoderPaths { js: s.decoderPaths.js.clone(), wasm: s.decoderPaths.wasm.clone(), dep_js: s.decoderPaths.dep_js.clone() } }
+}
+
+pub fn Loader.setDecoderConfig(l: Loader, config: DRACODecoderConfig) -> Loader {
+    dracoState(l).edit { s => s.decoderConfig = config.clone() }
+    l
+}
+pub fn Loader.decoderConfig(l: Loader) -> DRACODecoderConfig {
+    dracoState(l).edit { s => DRACODecoderConfig { kind: s.decoderConfig.kind.clone() } }
+}
+
+// r188 loads the decoder library here. The decoder is Blood code, so there is nothing to load.
+pub fn Loader.preload(l: Loader) -> Loader { let _ = l; l }
+
+priv fn dracoError(message: str) -> LoadError { LoadError.Failed { message: "THREE.DRACOLoader: ".concat(message) } }
+
+priv fn defaultAttributes() -> Vec<DRACOAttribute> {
+    let attrs = Vec.with_capacity<DRACOAttribute>(4u64)
+    attrs.push(DRACOAttribute { name: "position" })
+    attrs.push(DRACOAttribute { name: "normal" })
+    attrs.push(DRACOAttribute { name: "color" })
+    attrs.push(DRACOAttribute { name: "uv" })
+    attrs
+}
+
+// Decodes one Draco file of r188: a .drc file or a glTF buffer view. r188 calls onLoad with the
+// geometry and onError with the text of a failure.
+pub fn DRACOLoader.parse(l: Loader, buffer: [u8], onLoad: Option<fn(BufferGeometry) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) {
+    let result = try l.decodeDracoFile(buffer, defaultAttributes(), false, SRGBColorSpace)
+    match result {
+        .Ok(geometry) => { if onLoad is .Some(done) { done(geometry) } }
+        .Err(error) => {
+            let message = match error { .Failed { message } => message }
+            if onError is .Some(report) { report(message) }
+        }
+    }
+}
+
+// The file of a url comes through FileLoader's request, then parse() decodes it.
+pub fn DRACOLoader.load(l: Loader, url: str, onLoad: Option<fn(BufferGeometry) -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) {
+    requestFile(l, url, LoadRequest { onProgress, onError, geometryLoad: onLoad, bytesLoad: .Some(dracoArrived) })
+}
+
+// The bytes of load() arrive. Decoding runs in process, as r188's worker does.
+priv fn dracoArrived(req: LoadRequest, buffer: [u8]) {
+    let result = try req.loader.decodeDracoFile(buffer, defaultAttributes(), false, SRGBColorSpace)
+    match result {
+        .Ok(geometry) => { if req.geometryLoad is .Some(done) { done(geometry) } }
+        .Err(error) => {
+            let message = match error { .Failed { message } => message }
+            if req.onError is .Some(report) { report(message) }
+        }
+    }
+}
+
+// A Draco header says whether the file holds a triangle mesh (1) or a point cloud (0).
+priv fn isMeshFile(buffer: [u8]) -> bool { buffer.len > 7u64 && buffer[7] == 1u8 }
+
+// The glTF hook of r188 decodeDracoFile(): the attributes the app asks for, by unique id or by
+// semantic, and the color space of vertex colors. r188's callback becomes the result.
+pub fn Loader.decodeDracoFile(l: Loader, buffer: [u8], attributes: Vec<DRACOAttribute>, useUniqueIds: bool, vertexColorSpace: str) -> BufferGeometry fails { LoadError } {
+    let _ = l
+    let geometry = BufferGeometry.new()
+    if isMeshFile(buffer) {
+        // Meshes decode through blood_draco; point clouds stay on our sequential decoder.
+        let most = buffer.len * 64u64 + 64u64
+        let .Some(mesh) = blood_draco.decode(buffer, most) else { fail dracoError("Decoding failed: the bitstream is damaged.") }
+        // r188 decodeIndex always makes a Uint32Array index, whatever the vertex count is.
+        let _ = geometry.setIndex(Uint32BufferAttribute.new(mesh.indices.clone(), 1.0, false))
+        let count = mesh.points
+        for k: u64 in 0..attributes.len() {
+            let spec = attributes[k]
+            let found: Option<u64> = .None
+            for a: u64 in 0..mesh.fields.len() {
+                if useUniqueIds {
+                    if spec.id is .Some(want) {
+                        if mesh.fields[a].id == want { found = .Some(a); break }
+                    }
+                } else {
+                    if semanticOf(spec.name) is .Some(wantType) {
+                        if mesh.fields[a].role == wantType.to_u32() { found = .Some(a); break }
+                    }
+                }
+            }
+            if found is .Some(a) {
+                buildMeshAttribute(mut geometry, mesh, a, spec, count, vertexColorSpace)?
+            }
+        }
+        return geometry
+    }
+    let mesh = decodeDraco(buffer)?
+    let count = mesh.numPoints
+    for k: u64 in 0..attributes.len() {
+        let spec = attributes[k]
+        let found: Option<u64> = .None
+        for a: u64 in 0..mesh.attrs.len() {
+            if useUniqueIds {
+                if spec.id is .Some(want) {
+                    if mesh.attrs[a].uniqueId == want { found = .Some(a); break }
+                }
+            } else {
+                if semanticOf(spec.name) is .Some(wantType) {
+                    if mesh.attrs[a].attType == wantType { found = .Some(a); break }
+                }
+            }
+        }
+        if found is .Some(a) {
+            buildAttribute(mut geometry, mesh, a, spec, count, vertexColorSpace)?
+        }
+    }
+    geometry
+}
+
+// Values of one decoded attribute as the old decoder kept them: plain numbers for integer coding,
+// decoded floats for quantized and normal coding.
+priv fn dracoRawValues(mesh: blood_draco.DecodedMesh, index: u64, count: u64, ncomp: u64) -> Vec<f64> fails { LoadError } {
+    let total = count * ncomp
+    let f = mesh.fields[index]
+    let out = Vec.with_capacity<f64>(total)
+    if f.coding < 2u32 {
+        // rows says which value a vertex has. An empty list means one value for each vertex.
+        let rows = mesh.rows[f.rows]
+        if rows.len() == 0u64 && f.values.len() < total { fail dracoError("Decoding failed: an attribute has too few values.") }
+        for i: u64 in 0..total {
+            let v = f.values[if rows.len() == 0u64 { i } else { rows[i / ncomp].to_u64() * ncomp + i % ncomp }]
+            out.push(if f.stored == 9u32 { std.f32.from_bits(v.to_u32()).to_f64() } else if f.stored == 2u32 || f.stored == 4u32 || f.stored == 6u32 { v.to_u32().to_f64() } else { v.to_f64() })
+        }
+        return out
+    }
+    let bytes = Vec.filled(total * 4u64, 0u8)
+    if !mesh.write(index, 5126u32, ncomp, ncomp * 4u64, mut bytes) { fail dracoError("Decoding failed: an attribute does not fit its array.") }
+    let view = bytes.view_of()
+    for i: u64 in 0..total { out.push(std.f32.from_bits(std.bytes.load_u32_le(view, i * 4u64)).to_f64()) }
+    out
+}
+
+// Sets a float attribute, converting vertex colors from sRGB as r188's DRACOLoader.parse does.
+priv fn setFloatAttribute(mut geometry: BufferGeometry, name: str, move v: Vec<f32>, ncomp: u64, isColor: bool, vertexColorSpace: str, outNormalized: bool) {
+    let size = ncomp.to_f64()
+    if isColor && vertexColorSpace == SRGBColorSpace && ncomp >= 3u64 {
+        let out = Vec.with_capacity<f32>(v.len())
+        for i: u64 in 0..v.len() / ncomp {
+            let at = i * ncomp
+            let c = Color { r: v[at].to_f64(), g: v[at + 1u64].to_f64(), b: v[at + 2u64].to_f64() }
+            ColorManagement.colorSpaceToWorking(mut c, SRGBColorSpace)
+            out.push(c.r.to_f32())
+            out.push(c.g.to_f32())
+            out.push(c.b.to_f32())
+            for j: u64 in 3u64..ncomp { out.push(v[at + j]) }
+        }
+        let _ = geometry.setAttribute(name, BufferAttribute.new(out, size, outNormalized))
+        return
+    }
+    let _ = geometry.setAttribute(name, BufferAttribute.new(v, size, outNormalized))
+}
+
+// Writes one attribute of the decoded mesh into a BufferAttribute of the requested component type.
+priv fn buildMeshAttribute(mut geometry: BufferGeometry, mesh: blood_draco.DecodedMesh, index: u64, spec: DRACOAttribute, count: u64, vertexColorSpace: str) fails { LoadError } {
+    let f = mesh.fields[index]
+    let ncomp = f.size
+    let ct = spec.componentType
+    if ncomp == 0u64 || ncomp > 4u64 { fail dracoError("Decoding failed: unsupported attribute component count.") }
+    if ct != 5120u32 && ct != 5121u32 && ct != 5122u32 && ct != 5123u32 && ct != 5125u32 && ct != 5126u32 {
+        fail dracoError("Decoding failed: unsupported output component type.")
+    }
+    let total = count * ncomp
+    let size = ncomp.to_f64()
+    let isColor = spec.name == "color"
+    let outNormalized = isColor && ct != 5126u32
+    if ct == 5126u32 && !f.normalized {
+        let bytes = Vec.filled(total * 4u64, 0u8)
+        if !mesh.write(index, 5126u32, ncomp, ncomp * 4u64, mut bytes) { fail dracoError("Decoding failed: an attribute does not fit its array.") }
+        let view = bytes.view_of()
+        let v = Vec.with_capacity<f32>(total)
+        for i: u64 in 0..total { v.push(std.f32.from_bits(std.bytes.load_u32_le(view, i * 4u64))) }
+        setFloatAttribute(mut geometry, spec.name, move v, ncomp, isColor, vertexColorSpace, outNormalized)
+        return
+    }
+    // Normalized attributes and integer output arrays convert as old buildAttribute did:
+    // toFloatValue and toIntValue apply Google's scaling and range checks.
+    let raw = dracoRawValues(mesh, index, count, ncomp)?
+    let dt = f.stored.to_u8()
+    if ct == 5126u32 {
+        let v = Vec.with_capacity<f32>(total)
+        for i: u64 in 0..total { v.push(toFloatValue(raw[i], dt, f.normalized).to_f32()) }
+        setFloatAttribute(mut geometry, spec.name, move v, ncomp, isColor, vertexColorSpace, outNormalized)
+        return
+    }
+    if ct == 5125u32 {
+        let v = Vec.with_capacity<u32>(total)
+        for i: u64 in 0..total { v.push(toIntValue(raw[i], dt, f.normalized, ct)?.to_u32()) }
+        let _ = geometry.setAttribute(spec.name, BufferAttribute.new(v, size, outNormalized))
+        return
+    }
+    if ct == 5123u32 {
+        let v = Vec.with_capacity<u16>(total)
+        for i: u64 in 0..total { v.push(toIntValue(raw[i], dt, f.normalized, ct)?.to_u16()) }
+        let _ = geometry.setAttribute(spec.name, BufferAttribute.new(v, size, outNormalized))
+        return
+    }
+    if ct == 5122u32 {
+        let v = Vec.with_capacity<i16>(total)
+        for i: u64 in 0..total { v.push(toIntValue(raw[i], dt, f.normalized, ct)?.to_i16()) }
+        let _ = geometry.setAttribute(spec.name, BufferAttribute.new(v, size, outNormalized))
+        return
+    }
+    if ct == 5121u32 {
+        let v = Vec.with_capacity<u8>(total)
+        for i: u64 in 0..total { v.push(toIntValue(raw[i], dt, f.normalized, ct)?.to_u8()) }
+        let _ = geometry.setAttribute(spec.name, BufferAttribute.new(v, size, outNormalized))
+        return
+    }
+    let v = Vec.with_capacity<i8>(total)
+    for i: u64 in 0..total { v.push(toIntValue(raw[i], dt, f.normalized, ct)?.to_i8()) }
+    let _ = geometry.setAttribute(spec.name, BufferAttribute.new(v, size, outNormalized))
+}
+
+priv fn semanticOf(name: str) -> Option<u8> {
+    if name == "position" { return .Some(0u8) }
+    if name == "normal" { return .Some(1u8) }
+    if name == "color" { return .Some(2u8) }
+    if name == "uv" { return .Some(3u8) }
+    .None
+}
+
+// ---------- bitstream reader ----------
+
+priv const DRACO_DT_INT8: u8 = 1
+priv const DRACO_DT_UINT8: u8 = 2
+priv const DRACO_DT_INT16: u8 = 3
+priv const DRACO_DT_UINT16: u8 = 4
+priv const DRACO_DT_INT32: u8 = 5
+priv const DRACO_DT_UINT32: u8 = 6
+priv const DRACO_DT_FLOAT32: u8 = 9
+
+// The largest point count this decoder allocates for (64M values per attribute).
+priv const DRACO_MAX_POINTS: u64 = 16777216
+priv const DRACO_MAX_VALUES: u64 = 67108864
+
+priv struct DBuf {
+    data: Vec<u8> = Vec.new()
+    pos: u64 = 0
+}
+
+priv fn dRemaining(b: DBuf) -> u64 { b.data.len() - b.pos }
+
+priv fn dNeed(mut b: DBuf, n: u64) -> u64 fails { LoadError } {
+    if b.pos > b.data.len() || n > b.data.len() - b.pos { fail dracoError("Decoding failed: the bitstream is truncated.") }
+    let at = b.pos
+    b.pos += n
+    at
+}
+
+priv fn readU8(mut b: DBuf) -> u8 fails { LoadError } {
+    let at = dNeed(mut b, 1u64)?
+    b.data[at]
+}
+priv fn readU16(mut b: DBuf) -> u16 fails { LoadError } {
+    let at = dNeed(mut b, 2u64)?
+    std.bytes.load_u16_le(b.data.view_of(), at)
+}
+priv fn readU32(mut b: DBuf) -> u32 fails { LoadError } {
+    let at = dNeed(mut b, 4u64)?
+    std.bytes.load_u32_le(b.data.view_of(), at)
+}
+priv fn readF32(mut b: DBuf) -> f32 fails { LoadError } {
+    std.f32.from_bits(readU32(mut b)?)
+}
+priv fn readI32(mut b: DBuf) -> i64 fails { LoadError } {
+    let bits = readU32(mut b)?.to_i64()
+    if bits >= 2147483648i64 { bits - 4294967296i64 } else { bits }
+}
+
+// Draco varints hold 7 bits per byte, the low bits first, and a high bit says another byte follows.
+priv fn readVarint(mut b: DBuf, maxBytes: u64) -> u64 fails { LoadError } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    loop {
+        let byte = readU8(mut b)?
+        count += 1u64
+        if count > maxBytes { fail dracoError("Decoding failed: malformed varint.") }
+        value |= (byte & 0x7fu8).to_u64() << shift
+        if (byte & 0x80u8) == 0u8 { break }
+        shift += 7u64
+    }
+    value
+}
+
+// ---------- RANS symbol decoding (Draco ans.h and symbol_decoding.cc) ----------
+
+priv struct DSymbols {
+    prob: Vec<u32> = Vec.new()
+    cum: Vec<u32> = Vec.new()
+    lut: Vec<u32> = Vec.new()
+    state: u32 = 0
+    offset: u64 = 0
+    data: Vec<u8> = Vec.new()
+    precision: u32 = 0
+    base: u32 = 0
+    symbolBits: u32 = 0
+}
+
+priv fn symPrecisionBits(symbolBits: u32) -> u32 {
+    let p = (3u32 * symbolBits) / 2u32
+    if p < 12u32 { 12u32 } else if p > 20u32 { 20u32 } else { p }
+}
+
+priv fn symCreate(mut s: DSymbols, mut b: DBuf, symbolBits: u32) -> u64 fails { LoadError } {
+    let numSymbols = readVarint(mut b, 5u64)?
+    s.symbolBits = symbolBits
+    if numSymbols == 0u64 {
+        s.precision = 1u32 << symPrecisionBits(symbolBits)
+        s.base = s.precision * 4u32
+        return 0u64
+    }
+    if numSymbols / 64u64 > dRemaining(b) { fail dracoError("Decoding failed: the symbol table is too large.") }
+    if numSymbols > 4194304u64 { fail dracoError("Decoding failed: the symbol table is too large.") }
+    let ns = numSymbols
+    s.prob = Vec.filled(ns, 0u32)
+    let i: u64 = 0
+    while i < ns {
+        let probData = readU8(mut b)?
+        let token = probData & 3u8
+        if token == 3u8 {
+            let offset = (probData >> 2u8).to_u64()
+            if i + offset >= ns { fail dracoError("Decoding failed: bad run in the symbol table.") }
+            i += offset + 1u64
+        } else {
+            let extra = token.to_u32()
+            let prob: u32 = (probData >> 2u8).to_u32()
+            let e: u32 = 0
+            while e < extra {
+                let eb = readU8(mut b)?
+                prob = prob | (eb.to_u32() << (8u32 * (e + 1u32) - 2u32))
+                e += 1u32
+            }
+            s.prob[i] = prob
+            i += 1u64
+        }
+    }
+    let bits = symPrecisionBits(symbolBits)
+    let precision: u32 = 1u32 << bits
+    s.precision = precision
+    s.base = precision * 4u32
+    s.cum = Vec.filled(ns, 0u32)
+    s.lut = Vec.filled(precision.to_u64(), 0u32)
+    let total: u64 = 0
+    let act: u64 = 0
+    for k: u64 in 0..ns {
+        s.cum[k] = total.to_u32()
+        let p = s.prob[k]
+        total += p.to_u64()
+        if total > precision.to_u64() { fail dracoError("Decoding failed: the symbol table does not sum to the RANS precision.") }
+        for j: u64 in act..total {
+            s.lut[j] = k.to_u32()
+        }
+        act = total
+    }
+    if total != precision.to_u64() { fail dracoError("Decoding failed: the symbol table does not sum to the RANS precision.") }
+    numSymbols
+}
+
+priv fn symStart(mut s: DSymbols, mut b: DBuf) -> bool fails { LoadError } {
+    let bytesEncoded = readVarint(mut b, 9u64)?
+    if bytesEncoded > dRemaining(b) { fail dracoError("Decoding failed: the RANS data is past the end of the buffer.") }
+    let at = dNeed(mut b, bytesEncoded)?
+    s.data = Vec.with_capacity<u8>(bytesEncoded)
+    if bytesEncoded > 0u64 { s.data.push_bytes(b.data.view_of()[at..at + bytesEncoded]) }
+    let n = bytesEncoded
+    if n < 1u64 { fail dracoError("Decoding failed: empty RANS data.") }
+    let last = s.data[n - 1u64]
+    let x = last >> 6u8
+    let state: u32 = 0
+    if x == 0u8 {
+        s.offset = n - 1u64
+        state = (last & 0x3fu8).to_u32()
+    } else if x == 1u8 {
+        if n < 2u64 { fail dracoError("Decoding failed: short RANS state.") }
+        s.offset = n - 2u64
+        state = std.bytes.load_u16_le(s.data.view_of(), s.offset).to_u32() & 0x3fffu32
+    } else if x == 2u8 {
+        if n < 3u64 { fail dracoError("Decoding failed: short RANS state.") }
+        s.offset = n - 3u64
+        let lo = std.bytes.load_u16_le(s.data.view_of(), s.offset).to_u32()
+        let hi = s.data[s.offset + 2u64].to_u32()
+        state = (lo | (hi << 16u32)) & 0x3fffffu32
+    } else {
+        if n < 4u64 { fail dracoError("Decoding failed: short RANS state.") }
+        s.offset = n - 4u64
+        state = std.bytes.load_u32_le(s.data.view_of(), s.offset) & 0x3fffffffu32
+    }
+    let full = state.to_u64() + s.base.to_u64()
+    if full >= s.base.to_u64() * 256u64 { fail dracoError("Decoding failed: bad RANS state.") }
+    s.state = full.to_u32()
+    true
+}
+
+priv fn symDecode(mut s: DSymbols) -> u32 fails { LoadError } {
+    while s.state < s.base && s.offset > 0u64 {
+        s.offset -= 1u64
+        let byte = s.data[s.offset].to_u64()
+        s.state = ((s.state.to_u64() * 256u64 + byte) & 0xffffffffu64).to_u32()
+    }
+    let quo = s.state / s.precision
+    let rem = s.state % s.precision
+    if rem >= s.lut.len().to_u32() { fail dracoError("Decoding failed: RANS symbol out of range.") }
+    let symbol = s.lut[rem.to_u64()]
+    let prob = s.prob[symbol.to_u64()]
+    let cum = s.cum[symbol.to_u64()]
+    let next = quo.to_u64() * prob.to_u64() + rem.to_u64() - cum.to_u64()
+    s.state = (next & 0xffffffffu64).to_u32()
+    symbol
+}
+
+priv fn decodeSymbols(mut b: DBuf, numValues: u64, numComponents: u64) -> Vec<u32> fails { LoadError } {
+    let out = Vec.with_capacity<u32>(numValues)
+    if numValues == 0u64 { return out }
+    let scheme = readU8(mut b)?
+    if scheme == 0u8 {
+        // Tagged: the tag of each value group holds the bit length of its values.
+        let tag = DSymbols {}
+        let numTags = symCreate(mut tag, mut b, 5u32)?
+        let _ = symStart(mut tag, mut b)?
+        if numTags == 0u64 { fail dracoError("Decoding failed: tagged symbols without tags.") }
+        let base = b.pos
+        let len = b.data.len()
+        let bitOffset: u64 = 0
+        let i: u64 = 0
+        while i < numValues {
+            let bitLength = symDecode(mut tag)?
+            if bitLength > 32u32 { fail dracoError("Decoding failed: a tag holds more than 32 bits.") }
+            let j: u64 = 0
+            while j < numComponents && i < numValues {
+                let value: u32 = 0
+                let k: u32 = 0
+                while k < bitLength {
+                    let byteAt = base + (bitOffset >> 3u64)
+                    if byteAt < len {
+                        let bit = (b.data[byteAt] >> (bitOffset & 7u64).to_u8()) & 1u8
+                        value = value | (bit.to_u32() << k)
+                        bitOffset += 1u64
+                    }
+                    k += 1u32
+                }
+                out.push(value)
+                j += 1u64
+                i += 1u64
+            }
+        }
+        let used = (bitOffset + 7u64) / 8u64
+        if used > len - base { b.pos = len } else { b.pos = base + used }
+        return out
+    }
+    if scheme != 1u8 { fail dracoError("Decoding failed: unknown symbol coding scheme.") }
+    let maxBits = readU8(mut b)?
+    if maxBits < 1u8 || maxBits > 18u8 { fail dracoError("Decoding failed: bad symbol bit length.") }
+    let dec = DSymbols {}
+    let numSymbols = symCreate(mut dec, mut b, maxBits.to_u32())?
+    if numSymbols == 0u64 { fail dracoError("Decoding failed: symbols without a table.") }
+    let _ = symStart(mut dec, mut b)?
+    for i: u64 in 0..numValues {
+        out.push(symDecode(mut dec)?)
+    }
+    out
+}
+
+// ---------- attributes ----------
+
+priv struct DAttr {
+    attType: u8 = 0
+    dataType: u8 = 0
+    numComponents: u8 = 0
+    normalized: bool = false
+    uniqueId: u64 = 0
+    decoderType: u8 = 0
+    values: Vec<f64> = Vec.new()
+}
+
+priv struct DMesh {
+    numPoints: u64 = 0
+    attrs: Vec<DAttr> = Vec.new()
+}
+
+priv fn readGenericValue(mut b: DBuf, dt: u8) -> f64 fails { LoadError } {
+    if dt == DRACO_DT_UINT8 { return readU8(mut b)?.to_f64() }
+    if dt == DRACO_DT_INT8 {
+        let v = readU8(mut b)?.to_i64()
+        if v >= 128i64 { return (v - 256i64).to_f64() }
+        return v.to_f64()
+    }
+    if dt == DRACO_DT_UINT16 { return readU16(mut b)?.to_f64() }
+    if dt == DRACO_DT_INT16 {
+        let v = readU16(mut b)?.to_i64()
+        if v >= 32768i64 { return (v - 65536i64).to_f64() }
+        return v.to_f64()
+    }
+    if dt == DRACO_DT_UINT32 { return readU32(mut b)?.to_f64() }
+    if dt == DRACO_DT_INT32 { return readI32(mut b)?.to_f64() }
+    if dt == DRACO_DT_FLOAT32 { return readF32(mut b)?.to_f64() }
+    fail dracoError("Decoding failed: unsupported attribute data type.")
+}
+
+priv fn wrapToType(v: i64, dt: u8) -> f64 {
+    if dt == DRACO_DT_UINT8 { return (v & 255i64).to_f64() }
+    if dt == DRACO_DT_INT8 {
+        let u = v & 255i64
+        let s = if u >= 128i64 { u - 256i64 } else { u }
+        return s.to_f64()
+    }
+    if dt == DRACO_DT_UINT16 { return (v & 65535i64).to_f64() }
+    if dt == DRACO_DT_INT16 {
+        let u = v & 65535i64
+        let s = if u >= 32768i64 { u - 65536i64 } else { u }
+        return s.to_f64()
+    }
+    if dt == DRACO_DT_UINT32 { return (v & 4294967295i64).to_f64() }
+    // int32
+    let u = v & 4294967295i64
+    let s = if u >= 2147483648i64 { u - 4294967296i64 } else { u }
+    s.to_f64()
+}
+
+priv fn wrapU32(v: i64) -> i64 { v & 4294967295i64 }
+priv fn wrapI32v(v: i64) -> i64 {
+    let u = v & 4294967295i64
+    if u >= 2147483648i64 { u - 4294967296i64 } else { u }
+}
+priv fn absI64(v: i64) -> i64 { if v < 0i64 { -v } else { v } }
+
+priv struct OctBox {
+    maxq: i64 = 0
+    center: i64 = 0
+    bits: u32 = 0
+}
+
+// OctahedronToolBox::SetQuantizationBits for an odd max_quantized_value.
+priv fn octBox(maxQuantized: i64) -> OctBox fails { LoadError } {
+    if maxQuantized <= 0i64 || (maxQuantized & 1i64) == 0i64 { fail dracoError("Decoding failed: bad octahedron max value.") }
+    let q: i64 = 0
+    let v = maxQuantized
+    while v > 0i64 { q += 1i64; v = v >> 1i64 }
+    if q < 2i64 || q > 30i64 { fail dracoError("Decoding failed: bad octahedron quantization.") }
+    let maxq = (1i64 << q) - 1i64
+    OctBox { maxq, center: (maxq - 1i64) / 2i64, bits: q.to_u32() }
+}
+
+priv fn inDiamond(s: i64, t: i64, center: i64) -> bool {
+    wrapU32(absI64(s)) + wrapU32(absI64(t)) <= center
+}
+
+priv fn invertDiamond(s: i64, t: i64, center: i64) -> (i64, i64) {
+    let signS: i64 = 0
+    let signT: i64 = 0
+    if s >= 0i64 && t >= 0i64 {
+        signS = 1i64
+        signT = 1i64
+    } else if s <= 0i64 && t <= 0i64 {
+        signS = -1i64
+        signT = -1i64
+    } else {
+        signS = if s > 0i64 { 1i64 } else { -1i64 }
+        signT = if t > 0i64 { 1i64 } else { -1i64 }
+    }
+    let cs = wrapU32(signS * center)
+    let ct = wrapU32(signT * center)
+    let us = wrapU32(s)
+    let ut = wrapU32(t)
+    us = wrapU32(us + us - cs)
+    ut = wrapU32(ut + ut - ct)
+    if signS * signT >= 0i64 {
+        let temp = us
+        us = wrapU32(-ut)
+        ut = wrapU32(-temp)
+    } else {
+        let temp = us
+        us = ut
+        ut = temp
+    }
+    us = wrapU32(us + cs)
+    ut = wrapU32(ut + ct)
+    (wrapI32v(us) / 2i64, wrapI32v(ut) / 2i64)
+}
+
+priv fn octModMax(x: i64, center: i64, maxq: i64) -> i64 {
+    if x > center { return x - maxq }
+    if x < -center { return x + maxq }
+    x
+}
+
+priv fn octRotate(p0: i64, p1: i64, rotationCount: i64) -> (i64, i64) {
+    if rotationCount == 1i64 { return (p1, -p0) }
+    if rotationCount == 2i64 { return (-p0, -p1) }
+    if rotationCount == 3i64 { return (-p1, p0) }
+    (p0, p1)
+}
+
+priv fn octRotationCount(p0: i64, p1: i64) -> i64 {
+    if p0 == 0i64 {
+        if p1 == 0i64 { return 0i64 }
+        if p1 > 0i64 { return 3i64 }
+        return 1i64
+    }
+    if p0 > 0i64 {
+        if p1 >= 0i64 { return 2i64 }
+        return 1i64
+    }
+    if p1 <= 0i64 { return 0i64 }
+    3i64
+}
+
+// The original octahedral values from the predicted pair and the correction pair, as the
+// octahedron and canonicalized octahedron decoding transforms compute them.
+priv fn octOriginal(canonical: bool, box: OctBox, pred0: i64, pred1: i64, corr0: i64, corr1: i64) -> (i64, i64) {
+    let t = box.center
+    let p0 = wrapI32v(wrapU32(pred0) - wrapU32(t))
+    let p1 = wrapI32v(wrapU32(pred1) - wrapU32(t))
+    let inside = inDiamond(p0, p1, t)
+    let q0: i64 = if inside { p0 } else { invertDiamond(p0, p1, t).0 }
+    let q1: i64 = if inside { p1 } else { invertDiamond(p0, p1, t).1 }
+    if !canonical {
+        let o0 = octModMax(wrapI32v(wrapU32(q0) + wrapU32(corr0)), t, box.maxq)
+        let o1 = octModMax(wrapI32v(wrapU32(q1) + wrapU32(corr1)), t, box.maxq)
+        let f0 = if inside { o0 } else { invertDiamond(o0, o1, t).0 }
+        let f1 = if inside { o1 } else { invertDiamond(o0, o1, t).1 }
+        return (wrapI32v(wrapU32(f0) + wrapU32(t)), wrapI32v(wrapU32(f1) + wrapU32(t)))
+    }
+    let bottomLeft = (q0 == 0i64 && q1 == 0i64) || (q0 < 0i64 && q1 <= 0i64)
+    let rotation = octRotationCount(q0, q1)
+    let r0 = if bottomLeft { q0 } else { octRotate(q0, q1, rotation).0 }
+    let r1 = if bottomLeft { q1 } else { octRotate(q0, q1, rotation).1 }
+    let mo0 = octModMax(wrapI32v(wrapU32(r0) + wrapU32(corr0)), t, box.maxq)
+    let mo1 = octModMax(wrapI32v(wrapU32(r1) + wrapU32(corr1)), t, box.maxq)
+    let back = (4i64 - rotation) % 4i64
+    let b0 = if bottomLeft { mo0 } else { octRotate(mo0, mo1, back).0 }
+    let b1 = if bottomLeft { mo1 } else { octRotate(mo0, mo1, back).1 }
+    let f0 = if inside { b0 } else { invertDiamond(b0, b1, t).0 }
+    let f1 = if inside { b1 } else { invertDiamond(b0, b1, t).1 }
+    (wrapI32v(wrapU32(f0) + wrapU32(t)), wrapI32v(wrapU32(f1) + wrapU32(t)))
+}
+
+// The portable values of one attribute: raw bytes for generic attributes, integers with the
+// optional delta prediction for the others.
+priv fn decodeAttrPortable(mut b: DBuf, mut a: DAttr, numPoints: u64, minor: u8) fails { LoadError } {
+    if a.decoderType == 0u8 {
+        let count = numPoints * a.numComponents.to_u64()
+        if count > DRACO_MAX_VALUES { fail dracoError("Decoding failed: the attribute is too large.") }
+        for i: u64 in 0..count {
+            a.values.push(readGenericValue(mut b, a.dataType)?)
+        }
+        return
+    }
+    let valueComponents: u64 = if a.decoderType == 3u8 { 2u64 } else { a.numComponents.to_u64() }
+    let valueCount = numPoints * valueComponents
+    if valueCount > DRACO_MAX_VALUES { fail dracoError("Decoding failed: the attribute is too large.") }
+    let method = readU8(mut b)?
+    let transform: u8 = 0u8
+    let hasPrediction = false
+    if method == 254u8 {
+        hasPrediction = false
+    } else if method == 0u8 {
+        transform = readU8(mut b)?
+        if transform == 1u8 {
+            hasPrediction = true
+        } else if transform == 2u8 || transform == 3u8 {
+            // Only the normal attribute decoder knows the octahedron transforms; the others drop the prediction.
+            hasPrediction = a.decoderType == 3u8
+        } else {
+            fail dracoError("Decoding failed: unsupported prediction transform.")
+        }
+    } else {
+        fail dracoError("Decoding failed: unsupported prediction scheme.")
+    }
+    let compressed = readU8(mut b)?
+    let syms: Vec<u32> = Vec.new()
+    if compressed > 0u8 {
+        let decoded = decodeSymbols(mut b, valueCount, valueComponents)?
+        for i: u64 in 0..decoded.len() { syms.push(decoded[i]) }
+    } else {
+        let numBytes = readU8(mut b)?
+        if numBytes == 0u8 || numBytes > 4u8 { fail dracoError("Decoding failed: bad integer byte width.") }
+        for i: u64 in 0..valueCount {
+            let v: u32 = 0
+            let k: u32 = 0
+            while k < numBytes.to_u32() {
+                let byte = readU8(mut b)?
+                v = v | (byte.to_u32() << (8u32 * k))
+                k += 1u32
+            }
+            syms.push(v)
+        }
+    }
+    let octTransform = hasPrediction && (transform == 2u8 || transform == 3u8)
+    let ints = Vec.with_capacity<i64>(valueCount)
+    if octTransform {
+        // The octahedron transforms keep non-negative corrections, without zigzag coding.
+        for i: u64 in 0..syms.len() { ints.push(syms[i].to_i64()) }
+    } else {
+        for i: u64 in 0..syms.len() {
+            let s = syms[i]
+            let mag = (s >> 1u32).to_i64()
+            let v = if (s & 1u32) == 0u32 { mag } else { -mag - 1i64 }
+            ints.push(v)
+        }
+    }
+    if !hasPrediction {
+        for i: u64 in 0..ints.len() { a.values.push(ints[i].to_f64()) }
+        return
+    }
+    let out = Vec.filled(valueCount, 0i64)
+    if transform == 1u8 {
+        let minValue = readI32(mut b)?
+        let maxValue = readI32(mut b)?
+        if minValue > maxValue { fail dracoError("Decoding failed: bad prediction bounds.") }
+        let dif = maxValue - minValue
+        if dif >= 2147483647i64 { fail dracoError("Decoding failed: bad prediction bounds.") }
+        let maxDif = 1i64 + dif
+        for i: u64 in 0..valueCount {
+            let pred = if i >= valueComponents { out[i - valueComponents] } else { 0i64 }
+            let clamped = if pred > maxValue { maxValue } else if pred < minValue { minValue } else { pred }
+            let raw = (wrapU32(clamped) + wrapU32(ints[i]))
+            let signed = wrapI32v(raw)
+            let v = if signed > maxValue { signed - maxDif } else if signed < minValue { signed + maxDif } else { signed }
+            out[i] = v
+        }
+    } else {
+        let maxq = readI32(mut b)?
+        if transform == 3u8 || minor < 2u8 {
+            let _center = readI32(mut b)?
+            let _ = _center
+        }
+        let box = octBox(maxq)?
+        let canonical = transform == 3u8
+        let i: u64 = 0
+        while i < valueCount {
+            let p0 = if i >= 2u64 { out[i - 2u64] } else { 0i64 }
+            let p1 = if i >= 2u64 { out[i - 1u64] } else { 0i64 }
+            let orig = octOriginal(canonical, box, p0, p1, ints[i], ints[i + 1u64])
+            out[i] = orig.0
+            out[i + 1u64] = orig.1
+            i += 2u64
+        }
+    }
+    for i: u64 in 0..valueCount { a.values.push(out[i].to_f64()) }
+}
+
+// The parameters of the quantization and normal transforms, and the conversion back to the
+// original format.
+priv fn decodeAttrTransform(mut b: DBuf, mut a: DAttr, numPoints: u64) fails { LoadError } {
+    if a.decoderType == 2u8 {
+        let ncomp = a.numComponents.to_u64()
+        let mins = Vec.with_capacity<f32>(ncomp)
+        for c: u64 in 0..ncomp { mins.push(readF32(mut b)?) }
+        let range = readF32(mut b)?
+        let bits = readU8(mut b)?
+        if bits < 1u8 || bits > 30u8 { fail dracoError("Decoding failed: bad quantization bits.") }
+        let maxq = (1u64 << bits.to_u64()) - 1u64
+        let delta: f32 = range / maxq.to_f32()
+        let count = numPoints * ncomp
+        let out = Vec.with_capacity<f64>(count)
+        for i: u64 in 0..count {
+            let c = i % ncomp
+            let q = a.values[i].to_i64()
+            let v: f32 = (q.to_f32() * delta) + mins[c]
+            out.push(v.to_f64())
+        }
+        a.values = out
+    } else if a.decoderType == 3u8 {
+        let bits = readU8(mut b)?
+        if bits < 2u8 || bits > 30u8 { fail dracoError("Decoding failed: bad normal quantization bits.") }
+        let maxq = (1u64 << bits.to_u64()) - 1u64
+        let maxValue = maxq - 1u64
+        if maxValue == 0u64 { fail dracoError("Decoding failed: bad normal quantization bits.") }
+        let dequant: f32 = 2.0f32 / maxValue.to_f32()
+        let out = Vec.with_capacity<f64>(numPoints * 3u64)
+        for i: u64 in 0..numPoints {
+            let sv = a.values[i * 2u64].to_i64()
+            let tv = a.values[i * 2u64 + 1u64].to_i64()
+            let inS: f32 = sv.to_f32() * dequant - 1.0f32
+            let inT: f32 = tv.to_f32() * dequant - 1.0f32
+            let y0: f32 = inS
+            let z0: f32 = inT
+            let x: f32 = 1.0f32 - std.f32.abs(y0) - std.f32.abs(z0)
+            let xo0: f32 = -x
+            let xo: f32 = if xo0 < 0.0f32 { 0.0f32 } else { xo0 }
+            let y: f32 = if y0 < 0.0f32 { y0 + xo } else { y0 - xo }
+            let z: f32 = if z0 < 0.0f32 { z0 + xo } else { z0 - xo }
+            let norm: f32 = x * x + y * y + z * z
+            if norm < 1e-6f32 {
+                out.push(0.0)
+                out.push(0.0)
+                out.push(0.0)
+            } else {
+                let d: f32 = 1.0f32 / std.f32.sqrt(norm)
+                out.push((x * d).to_f64())
+                out.push((y * d).to_f64())
+                out.push((z * d).to_f64())
+            }
+        }
+        a.values = out
+    } else if a.decoderType == 1u8 {
+        if a.dataType < DRACO_DT_INT8 || a.dataType > DRACO_DT_UINT32 {
+            fail dracoError("Decoding failed: the integer decoder needs an integer attribute.")
+        }
+        for i: u64 in 0..a.values.len() {
+            a.values[i] = wrapToType(a.values[i].to_i64(), a.dataType)
+        }
+    }
+}
+
+
+// Skips one Draco metadata block (without its leading name), including nested sub-metadata.
+priv fn skipMetaBlock(mut b: DBuf) fails { LoadError } {
+    let levels = Vec.with_capacity<u64>(16u64)
+    levels.push(0u64)
+    let first = true
+    while levels.len() > 0u64 {
+        let n = levels.len()
+        let level = levels[n - 1u64]
+        levels.truncate(n - 1u64)
+        if level > 1000u64 { fail dracoError("Decoding failed: metadata is too deep.") }
+        if !first {
+            let nameLen = readU8(mut b)?.to_u64()
+            let _ = dNeed(mut b, nameLen)?
+        }
+        first = false
+        let numEntries = readVarint(mut b, 5u64)?
+        if numEntries > dRemaining(b) { fail dracoError("Decoding failed: bad metadata entry count.") }
+        let e: u64 = 0
+        while e < numEntries {
+            let entryNameLen = readU8(mut b)?.to_u64()
+            let _ = dNeed(mut b, entryNameLen)?
+            let dataSize = readVarint(mut b, 5u64)?
+            if dataSize == 0u64 || dataSize > dRemaining(b) { fail dracoError("Decoding failed: bad metadata entry.") }
+            let _ = dNeed(mut b, dataSize)?
+            e += 1u64
+        }
+        let numSub = readVarint(mut b, 5u64)?
+        if numSub > dRemaining(b) { fail dracoError("Decoding failed: bad metadata sub count.") }
+        let k: u64 = 0
+        while k < numSub {
+            levels.push(level + 1u64)
+            k += 1u64
+        }
+    }
+}
+
+// Decodes and discards Draco geometry and attribute metadata.
+priv fn skipDracoMetadata(mut b: DBuf) fails { LoadError } {
+    let numAtt = readVarint(mut b, 5u64)?
+    if numAtt > dRemaining(b) { fail dracoError("Decoding failed: bad metadata attribute count.") }
+    let i: u64 = 0
+    while i < numAtt {
+        let _uid = readVarint(mut b, 5u64)?
+        skipMetaBlock(mut b)?
+        i += 1u64
+    }
+    skipMetaBlock(mut b)?
+}
+
+priv fn decodeDraco(buffer: [u8]) -> DMesh fails { LoadError } {
+    let bytes = Vec.with_capacity<u8>(buffer.len)
+    bytes.push_bytes(buffer)
+    let b = DBuf { data: bytes }
+    let magic = dNeed(mut b, 5u64)?
+    let expect: [u8; 5] = [68u8, 82u8, 65u8, 67u8, 79u8]
+    for i: u64 in 0..5u64 {
+        if b.data[magic + i] != expect[i] { fail dracoError("Decoding failed: Not a Draco file.") }
+    }
+    let major = readU8(mut b)?
+    let minor = readU8(mut b)?
+    let encoderType = readU8(mut b)?
+    let encoderMethod = readU8(mut b)?
+    let flags = readU16(mut b)?
+    if major != 2u8 { fail dracoError("Decoding failed: unsupported Draco bitstream version.") }
+    if encoderType != 0u8 { fail dracoError("Decoding failed: unknown geometry type.") }
+    if minor > 3u8 { fail dracoError("Decoding failed: unsupported Draco bitstream version.") }
+    if (flags & 0x8000u16) != 0u16 { skipDracoMetadata(mut b)? }
+    if encoderMethod == 1u8 { fail dracoError("Decoding failed: edgebreaker needs a mesh.") }
+    if encoderMethod != 0u8 { fail dracoError("Decoding failed: unknown encoding method.") }
+
+    let points = readI32(mut b)?
+    if points < 0i64 || points.to_u64() > DRACO_MAX_POINTS { fail dracoError("Decoding failed: bad point count.") }
+    let numPoints = points.to_u64()
+    let mesh = DMesh { numPoints }
+
+    let numDecoders = readU8(mut b)?
+    if numDecoders != 1u8 { fail dracoError("Decoding failed: only one attribute decoder is supported.") }
+    let numAttrs = readVarint(mut b, 5u64)?
+    if numAttrs == 0u64 { fail dracoError("Decoding failed: the file has no attributes.") }
+    if numAttrs > 5u64 * dRemaining(b) { fail dracoError("Decoding failed: too many attributes.") }
+    if numAttrs > 64u64 { fail dracoError("Decoding failed: too many attributes.") }
+    let attrs = Vec.with_capacity<DAttr>(numAttrs)
+    for i: u64 in 0..numAttrs {
+        let attType = readU8(mut b)?
+        let dataType = readU8(mut b)?
+        let numComponents = readU8(mut b)?
+        let normalized = readU8(mut b)?
+        if attType >= 5u8 { fail dracoError("Decoding failed: bad attribute type.") }
+        if dataType == 0u8 || dataType > 11u8 { fail dracoError("Decoding failed: bad attribute data type.") }
+        if numComponents == 0u8 { fail dracoError("Decoding failed: bad attribute component count.") }
+        let uniqueId = readVarint(mut b, 5u64)?
+        attrs.push(DAttr { attType, dataType, numComponents, normalized: normalized > 0u8, uniqueId })
+    }
+    for i: u64 in 0..numAttrs {
+        let decoderType = readU8(mut b)?
+        if decoderType > 3u8 { fail dracoError("Decoding failed: unknown attribute decoder.") }
+        if decoderType == 2u8 && attrs[i].dataType != DRACO_DT_FLOAT32 {
+            fail dracoError("Decoding failed: quantization needs a float attribute.")
+        }
+        if decoderType == 3u8 && (attrs[i].numComponents != 3u8 || attrs[i].dataType != DRACO_DT_FLOAT32) {
+            fail dracoError("Decoding failed: the normal decoder needs a float32 three component attribute.")
+        }
+        attrs[i].decoderType = decoderType
+    }
+    for i: u64 in 0..numAttrs {
+        decodeAttrPortable(mut b, mut attrs[i], numPoints, minor)?
+    }
+    for i: u64 in 0..numAttrs {
+        decodeAttrTransform(mut b, mut attrs[i], numPoints)?
+    }
+    mesh.attrs = attrs
+    mesh
+}
+
+// ---------- the BufferGeometry of the decoded file ----------
+
+priv fn truncF64(v: f64) -> f64 {
+    if v >= 0.0 { std.f64.floor(v) } else { -std.f64.floor(-v) }
+}
+
+priv fn dtMax(dt: u8) -> f64 {
+    if dt == DRACO_DT_INT8 { return 127.0 }
+    if dt == DRACO_DT_UINT8 { return 255.0 }
+    if dt == DRACO_DT_INT16 { return 32767.0 }
+    if dt == DRACO_DT_UINT16 { return 65535.0 }
+    if dt == DRACO_DT_INT32 { return 2147483647.0 }
+    4294967295.0
+}
+
+// What draco GeometryAttribute::ConvertComponentValue does for a float output array.
+priv fn toFloatValue(raw: f64, dt: u8, normalized: bool) -> f64 {
+    if normalized && dt >= DRACO_DT_INT8 && dt <= DRACO_DT_UINT32 {
+        let v: f32 = raw.to_f32()
+        let m: f32 = dtMax(dt).to_f32()
+        let out: f32 = v / m
+        return out.to_f64()
+    }
+    raw
+}
+
+priv fn targetBounds(componentType: u32) -> (f64, f64) {
+    if componentType == 5120u32 { return (-128.0, 127.0) }
+    if componentType == 5121u32 { return (0.0, 255.0) }
+    if componentType == 5122u32 { return (-32768.0, 32767.0) }
+    if componentType == 5123u32 { return (0.0, 65535.0) }
+    (0.0, 4294967295.0)
+}
+
+// What draco GeometryAttribute::ConvertComponentValue does for an integer output array.
+priv fn toIntValue(raw: f64, dt: u8, normalized: bool, componentType: u32) -> i64 fails { LoadError } {
+    let minV = targetBounds(componentType)
+    let lo = minV.0
+    let hi = minV.1
+    if dt == DRACO_DT_FLOAT32 {
+        if !std.f64.is_finite(raw) { fail dracoError("Decoding failed: a float attribute does not fit an integer array.") }
+        if raw < lo || raw >= hi { fail dracoError("Decoding failed: a float attribute is out of range for its integer array.") }
+        if normalized {
+            if raw > 1.0 || raw < 0.0 { fail dracoError("Decoding failed: a normalized float is outside 0..1.") }
+            return std.f64.floor(raw * hi + 0.5).to_i64()
+        }
+        return truncF64(raw).to_i64()
+    }
+    // An integer source keeps the range check of its own signedness.
+    let kOutMin = if dt == DRACO_DT_INT8 || dt == DRACO_DT_INT16 || dt == DRACO_DT_INT32 { lo } else { 0.0 }
+    if raw < kOutMin || raw > hi { fail dracoError("Decoding failed: an attribute is out of range for its integer array.") }
+    raw.to_i64()
+}
+
+priv fn buildAttribute(mut geometry: BufferGeometry, mesh: DMesh, index: u64, spec: DRACOAttribute, count: u64, vertexColorSpace: str) fails { LoadError } {
+    let ncomp = mesh.attrs[index].numComponents.to_u64()
+    let dt = mesh.attrs[index].dataType
+    let normalized = mesh.attrs[index].normalized
+    let ct = spec.componentType
+    let values = mesh.attrs[index].values
+    let total = count * ncomp
+    if values.len() < total { fail dracoError("Decoding failed: an attribute has too few values.") }
+    let isColor = spec.name == "color"
+    let convertColor = isColor && vertexColorSpace == SRGBColorSpace && ct == 5126u32 && ncomp >= 3u64
+    let outNormalized = isColor && ct != 5126u32
+    if ct == 5126u32 {
+        let out = Vec.with_capacity<f32>(total)
+        if convertColor {
+            for i: u64 in 0..count {
+                let r = toFloatValue(values[i * ncomp], dt, normalized)
+                let g = toFloatValue(values[i * ncomp + 1u64], dt, normalized)
+                let b0 = toFloatValue(values[i * ncomp + 2u64], dt, normalized)
+                let c = Color { r, g, b: b0 }
+                ColorManagement.colorSpaceToWorking(mut c, SRGBColorSpace)
+                out.push(c.r.to_f32())
+                out.push(c.g.to_f32())
+                out.push(c.b.to_f32())
+                for j: u64 in 3u64..ncomp { out.push(toFloatValue(values[i * ncomp + j], dt, normalized).to_f32()) }
+            }
+        } else {
+            for i: u64 in 0..total { out.push(toFloatValue(values[i], dt, normalized).to_f32()) }
+        }
+        let attribute = BufferAttribute.new(out, ncomp.to_f64(), outNormalized)
+        let _ = geometry.setAttribute(spec.name, attribute)
+        return
+    }
+    if ct == 5120u32 {
+        let out = Vec.with_capacity<i8>(total)
+        for i: u64 in 0..total { out.push(toIntValue(values[i], dt, normalized, ct)?.to_i8()) }
+        let attribute = BufferAttribute.new(out, ncomp.to_f64(), outNormalized)
+        let _ = geometry.setAttribute(spec.name, attribute)
+        return
+    }
+    if ct == 5121u32 {
+        let out = Vec.with_capacity<u8>(total)
+        for i: u64 in 0..total { out.push(toIntValue(values[i], dt, normalized, ct)?.to_u8()) }
+        let attribute = BufferAttribute.new(out, ncomp.to_f64(), outNormalized)
+        let _ = geometry.setAttribute(spec.name, attribute)
+        return
+    }
+    if ct == 5122u32 {
+        let out = Vec.with_capacity<i16>(total)
+        for i: u64 in 0..total { out.push(toIntValue(values[i], dt, normalized, ct)?.to_i16()) }
+        let attribute = BufferAttribute.new(out, ncomp.to_f64(), outNormalized)
+        let _ = geometry.setAttribute(spec.name, attribute)
+        return
+    }
+    if ct == 5123u32 {
+        let out = Vec.with_capacity<u16>(total)
+        for i: u64 in 0..total { out.push(toIntValue(values[i], dt, normalized, ct)?.to_u16()) }
+        let attribute = BufferAttribute.new(out, ncomp.to_f64(), outNormalized)
+        let _ = geometry.setAttribute(spec.name, attribute)
+        return
+    }
+    if ct == 5125u32 {
+        let out = Vec.with_capacity<u32>(total)
+        for i: u64 in 0..total { out.push(toIntValue(values[i], dt, normalized, ct)?.to_u32()) }
+        let attribute = BufferAttribute.new(out, ncomp.to_f64(), outNormalized)
+        let _ = geometry.setAttribute(spec.name, attribute)
+        return
+    }
+    fail dracoError("Decoding failed: unsupported output component type.")
+}

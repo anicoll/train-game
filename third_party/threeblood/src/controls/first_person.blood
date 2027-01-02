@@ -1,0 +1,289 @@
+// Port of three r188 FirstPersonControls (examples/jsm/controls/FirstPersonControls.js). See LICENSE-three.
+namespace three
+
+@derive(Copy) priv struct FirstPersonState {
+    object: Object3D
+    domElement: Element = Element {}
+    enabled: bool = true
+    listeners: u64 = 0
+    listenerCount: u32 = 0
+    movementSpeed: f64 = 1.0
+    lookSpeed: f64 = 0.005
+    dampingFactor: f64 = 0.1
+    lookVertical: bool = true
+    autoForward: bool = false
+    heightSpeed: bool = false
+    heightCoef: f64 = 1.0
+    heightMin: f64 = 0.0
+    heightMax: f64 = 1.0
+    constrainVertical: bool = false
+    verticalMin: f64 = 0.0
+    verticalMax: f64 = std.f64.PI
+    mouseDragOn: bool = false
+    velocity: Vector3 = Vector3 {}
+    pointerX: f64 = 0.0
+    pointerY: f64 = 0.0
+    pointerDownX: f64 = 0.0
+    pointerDownY: f64 = 0.0
+    pointerCount: i32 = 0i32
+    keyForward: bool = false
+    keyBackward: bool = false
+    pointerForward: bool = false
+    pointerBackward: bool = false
+    moveLeft: bool = false
+    moveRight: bool = false
+    moveUp: bool = false
+    moveDown: bool = false
+    lat: f64 = 0.0
+    lon: f64 = 0.0
+    lonVelocity: f64 = 0.0
+    latVelocity: f64 = 0.0
+}
+
+@derive(Copy, Eq) pub struct FirstPersonControls { priv at: u64 }
+priv fn fpFrom(cell: u64) -> FirstPersonControls { FirstPersonControls { at: cell } }
+priv fn fpGet(c: FirstPersonControls) -> FirstPersonState { std.web.load<FirstPersonState>(c.at) }
+priv fn fpPut(c: FirstPersonControls, s: FirstPersonState) { std.web.store<FirstPersonState>(c.at, s) }
+
+pub fn FirstPersonControls.new(object: Object3D, domElement: Option<Element> = .None) -> FirstPersonControls {
+    let at = std.web.cells<FirstPersonState>(1)
+    let c = FirstPersonControls { at }
+    let s = FirstPersonState { object: object }
+    s.listeners = ctlListeners()
+    s.listenerCount = 0
+    fpPut(c, s)
+    if domElement is .Some(element) {
+        fpConnect(c, element)
+    }
+    fpSetOrientation(c)
+    c
+}
+
+// ---------- properties ----------
+pub fn FirstPersonControls.object(c: FirstPersonControls) -> Object3D { fpGet(c).object }
+pub fn FirstPersonControls.setObject(c: FirstPersonControls, value: Object3D) { let s = fpGet(c); s.object = value; fpPut(c, s) }
+pub fn FirstPersonControls.domElement(c: FirstPersonControls) -> Option<Element> {
+    let el = fpGet(c).domElement
+    if el.id == 0 { .None } else { .Some(el) }
+}
+pub fn FirstPersonControls.setDomElement(c: FirstPersonControls, value: Option<Element>) {
+    let s = fpGet(c)
+    if value is .Some(el) { s.domElement = el } else { s.domElement = Element {} }
+    fpPut(c, s)
+}
+pub fn FirstPersonControls.enabled(c: FirstPersonControls) -> bool { fpGet(c).enabled }
+pub fn FirstPersonControls.setEnabled(c: FirstPersonControls, value: bool) { let s = fpGet(c); s.enabled = value; fpPut(c, s) }
+pub fn FirstPersonControls.state(c: FirstPersonControls) -> i32 { -1i32 }
+pub fn FirstPersonControls.setState(c: FirstPersonControls, value: i32) { let _ = c; let _ = value }
+pub fn FirstPersonControls.movementSpeed(c: FirstPersonControls) -> f64 { fpGet(c).movementSpeed }
+pub fn FirstPersonControls.setMovementSpeed(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.movementSpeed = value; fpPut(c, s) }
+pub fn FirstPersonControls.lookSpeed(c: FirstPersonControls) -> f64 { fpGet(c).lookSpeed }
+pub fn FirstPersonControls.setLookSpeed(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.lookSpeed = value; fpPut(c, s) }
+pub fn FirstPersonControls.dampingFactor(c: FirstPersonControls) -> f64 { fpGet(c).dampingFactor }
+pub fn FirstPersonControls.setDampingFactor(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.dampingFactor = value; fpPut(c, s) }
+pub fn FirstPersonControls.lookVertical(c: FirstPersonControls) -> bool { fpGet(c).lookVertical }
+pub fn FirstPersonControls.setLookVertical(c: FirstPersonControls, value: bool) { let s = fpGet(c); s.lookVertical = value; fpPut(c, s) }
+pub fn FirstPersonControls.autoForward(c: FirstPersonControls) -> bool { fpGet(c).autoForward }
+pub fn FirstPersonControls.setAutoForward(c: FirstPersonControls, value: bool) { let s = fpGet(c); s.autoForward = value; fpPut(c, s) }
+pub fn FirstPersonControls.heightSpeed(c: FirstPersonControls) -> bool { fpGet(c).heightSpeed }
+pub fn FirstPersonControls.setHeightSpeed(c: FirstPersonControls, value: bool) { let s = fpGet(c); s.heightSpeed = value; fpPut(c, s) }
+pub fn FirstPersonControls.heightCoef(c: FirstPersonControls) -> f64 { fpGet(c).heightCoef }
+pub fn FirstPersonControls.setHeightCoef(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.heightCoef = value; fpPut(c, s) }
+pub fn FirstPersonControls.heightMin(c: FirstPersonControls) -> f64 { fpGet(c).heightMin }
+pub fn FirstPersonControls.setHeightMin(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.heightMin = value; fpPut(c, s) }
+pub fn FirstPersonControls.heightMax(c: FirstPersonControls) -> f64 { fpGet(c).heightMax }
+pub fn FirstPersonControls.setHeightMax(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.heightMax = value; fpPut(c, s) }
+pub fn FirstPersonControls.constrainVertical(c: FirstPersonControls) -> bool { fpGet(c).constrainVertical }
+pub fn FirstPersonControls.setConstrainVertical(c: FirstPersonControls, value: bool) { let s = fpGet(c); s.constrainVertical = value; fpPut(c, s) }
+pub fn FirstPersonControls.verticalMin(c: FirstPersonControls) -> f64 { fpGet(c).verticalMin }
+pub fn FirstPersonControls.setVerticalMin(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.verticalMin = value; fpPut(c, s) }
+pub fn FirstPersonControls.verticalMax(c: FirstPersonControls) -> f64 { fpGet(c).verticalMax }
+pub fn FirstPersonControls.setVerticalMax(c: FirstPersonControls, value: f64) { let s = fpGet(c); s.verticalMax = value; fpPut(c, s) }
+pub fn FirstPersonControls.mouseDragOn(c: FirstPersonControls) -> bool { fpGet(c).mouseDragOn }
+pub fn FirstPersonControls.setMouseDragOn(c: FirstPersonControls, value: bool) { let s = fpGet(c); s.mouseDragOn = value; fpPut(c, s) }
+
+// ---------- listeners and connection ----------
+pub fn FirstPersonControls.addEventListener(c: FirstPersonControls, type: str, listener: fn(Event) -> ()) {
+    let s = fpGet(c)
+    s.listenerCount = ctlAddListener(s.listeners, s.listenerCount, type, listener)
+    fpPut(c, s)
+}
+pub fn FirstPersonControls.removeEventListener(c: FirstPersonControls, type: str, listener: fn(Event) -> ()) {
+    let s = fpGet(c)
+    s.listenerCount = ctlRemoveListener(s.listeners, s.listenerCount, type, listener)
+    fpPut(c, s)
+}
+pub fn FirstPersonControls.dispatchEvent(c: FirstPersonControls, event: Event) {
+    let s = fpGet(c)
+    ctlFire(s.listeners, s.listenerCount, event.type, event.value)
+}
+pub fn FirstPersonControls.connect(c: FirstPersonControls, element: Element) {
+    if fpGet(c).domElement.id != 0 { c.disconnect() }
+    let s = fpGet(c)
+    s.domElement = element
+    fpPut(c, s)
+    ctlRegister(CTL_FIRST_PERSON, c.at)
+}
+priv fn fpConnect(c: FirstPersonControls, element: Element) {
+    if fpGet(c).domElement.id != 0 { c.disconnect() }
+    let s = fpGet(c)
+    s.domElement = element
+    fpPut(c, s)
+    ctlRegister(CTL_FIRST_PERSON, c.at)
+}
+pub fn FirstPersonControls.disconnect(c: FirstPersonControls) {
+    ctlUnregister(c.at)
+}
+pub fn FirstPersonControls.dispose(c: FirstPersonControls) { c.disconnect() }
+
+// ---------- movement ----------
+pub fn FirstPersonControls.lookAt<T: LookAtTarget>(c: FirstPersonControls, x: T, y: f64 = 0.0, z: f64 = 0.0) -> FirstPersonControls {
+    let s = fpGet(c)
+    let target = x.point(y, z)
+    s.object.lookAt(target)
+    fpPut(c, s)
+    fpSetOrientation(c)
+    c
+}
+pub fn FirstPersonControls.handleResize(c: FirstPersonControls) { let _ = c }
+
+priv fn fpSetOrientation(c: FirstPersonControls) {
+    let s = fpGet(c)
+    let quaternion = s.object.quaternion().get()
+    let look = Vector3.new(0.0, 0.0, -1.0)
+    let _ = look.applyQuaternion(quaternion)
+    let spherical = Spherical {}
+    let _ = spherical.setFromVector3(look)
+    s.lat = 90.0 - MathUtils.radToDeg(spherical.phi)
+    s.lon = MathUtils.radToDeg(spherical.theta)
+    fpPut(c, s)
+}
+
+pub fn FirstPersonControls.update(c: FirstPersonControls, delta: f64 = 0.0) -> () {
+    let s = fpGet(c)
+    if !s.enabled { return }
+    let drive0: f64 = (if s.keyForward { 1.0 } else { 0.0 }) - (if s.keyBackward { 1.0 } else { 0.0 })
+    let lookMove0: f64 = (if s.pointerForward { 1.0 } else { 0.0 }) - (if s.pointerBackward { 1.0 } else { 0.0 })
+    let drive: f64 = drive0
+    let lookMove: f64 = lookMove0
+    // r188: autoForward adds forward movement along the camera's look direction (lookMove),
+    // not on the horizontal plane.
+    if s.autoForward && drive == 0.0 && lookMove == 0.0 {
+        lookMove = 1.0
+    }
+    let forwardSpeed = s.movementSpeed
+    if s.heightSpeed {
+        let y = MathUtils.clamp(s.object.position().y(), s.heightMin, s.heightMax)
+        forwardSpeed += (y - s.heightMin) * s.heightCoef
+    }
+    let yaw = MathUtils.degToRad(s.lon)
+    let sinYaw = std.f64.sin(yaw)
+    let cosYaw = std.f64.cos(yaw)
+    let strafe: f64 = (if s.moveRight { 1.0 } else { 0.0 }) - (if s.moveLeft { 1.0 } else { 0.0 })
+    let climb: f64 = (if s.moveUp { 1.0 } else { 0.0 }) - (if s.moveDown { 1.0 } else { 0.0 })
+    let keyScale = 1.0 / std.f64.max(1.0, std.f64.sqrt(strafe * strafe + climb * climb + drive * drive))
+    strafe *= s.movementSpeed * keyScale
+    climb *= s.movementSpeed * keyScale
+    let driveScaled = drive * (if drive > 0.0 { forwardSpeed } else { s.movementSpeed }) * keyScale
+    let targetVelocity = Vector3.new(sinYaw * driveScaled - cosYaw * strafe, climb, cosYaw * driveScaled + sinYaw * strafe)
+    if lookMove != 0.0 {
+        let lookDirection = Vector3.new(0.0, 0.0, -1.0)
+        let _ = lookDirection.applyQuaternion(s.object.quaternion().get())
+        let _ = targetVelocity.addScaledVector(lookDirection, lookMove * (if lookMove > 0.0 { forwardSpeed } else { s.movementSpeed }))
+    }
+    let _ = s.velocity.lerp(targetVelocity, s.dampingFactor)
+    let pos = s.object.position().get()
+    let _ = pos.addScaledVector(s.velocity, delta)
+    s.object.position().put(pos)
+    let verticalLookRatio = 1.0
+    if s.constrainVertical {
+        verticalLookRatio = std.f64.PI / (s.verticalMax - s.verticalMin)
+    }
+    let targetLon = if s.mouseDragOn { -s.pointerX * s.lookSpeed } else { 0.0 }
+    let targetLat = if s.mouseDragOn && s.lookVertical { -s.pointerY * s.lookSpeed * verticalLookRatio } else { 0.0 }
+    s.lonVelocity = MathUtils.lerp(s.lonVelocity, targetLon, s.dampingFactor)
+    s.latVelocity = MathUtils.lerp(s.latVelocity, targetLat, s.dampingFactor)
+    s.lon += s.lonVelocity * delta
+    s.lat += s.latVelocity * delta
+    s.lat = std.f64.max(-85.0, std.f64.min(85.0, s.lat))
+    let phi = MathUtils.degToRad(90.0 - s.lat)
+    let theta = MathUtils.degToRad(s.lon)
+    if s.constrainVertical {
+        phi = MathUtils.mapLinear(phi, 0.0, std.f64.PI, s.verticalMin, s.verticalMax)
+    }
+    let position = s.object.position().get()
+    let targetPosition = Vector3 {}
+    let _ = targetPosition.setFromSphericalCoords(1.0, phi, theta)
+    let _ = targetPosition.add(position)
+    s.object.lookAt(targetPosition)
+    fpPut(c, s)
+}
+
+// ---------- event handlers ----------
+priv fn fpOnPointerDown(c: FirstPersonControls, p: HostPointer) {
+    let s = fpGet(c)
+    s.pointerCount += 1i32
+    if p.kind == 2u32 {
+        s.pointerForward = s.pointerCount == 1i32
+        s.pointerBackward = s.pointerCount >= 2i32
+    } else {
+        if p.button == 0i32 {
+            if !s.keyForward && !s.keyBackward { s.pointerForward = true }
+        } else if p.button == 2i32 {
+            if !s.keyForward && !s.keyBackward { s.pointerBackward = true }
+        }
+    }
+    s.pointerDownX = p.pageX
+    s.pointerDownY = p.pageY
+    s.pointerX = 0.0
+    s.pointerY = 0.0
+    s.mouseDragOn = true
+    fpPut(c, s)
+}
+priv fn fpOnPointerUp(c: FirstPersonControls, p: HostPointer) {
+    let s = fpGet(c)
+    if !s.mouseDragOn { return }
+    s.pointerCount -= 1i32
+    if p.kind == 2u32 {
+        s.pointerForward = s.pointerCount == 1i32
+        s.pointerBackward = false
+    } else {
+        if p.button == 0i32 {
+            s.pointerForward = false
+        } else if p.button == 2i32 {
+            s.pointerBackward = false
+        }
+    }
+    s.pointerX = 0.0
+    s.pointerY = 0.0
+    if s.pointerCount == 0i32 { s.mouseDragOn = false }
+    fpPut(c, s)
+}
+priv fn fpOnPointerMove(c: FirstPersonControls, p: HostPointer) {
+    let s = fpGet(c)
+    if !s.mouseDragOn { return }
+    s.pointerX = p.pageX - s.pointerDownX
+    s.pointerY = p.pageY - s.pointerDownY
+    fpPut(c, s)
+}
+priv fn fpOnKeyDown(c: FirstPersonControls, code: Text32) {
+    let s = fpGet(c)
+    if ctlTextEquals(code, "ArrowUp") || ctlTextEquals(code, "KeyW") { s.keyForward = true }
+    else if ctlTextEquals(code, "ArrowLeft") || ctlTextEquals(code, "KeyA") { s.moveLeft = true }
+    else if ctlTextEquals(code, "ArrowDown") || ctlTextEquals(code, "KeyS") { s.keyBackward = true }
+    else if ctlTextEquals(code, "ArrowRight") || ctlTextEquals(code, "KeyD") { s.moveRight = true }
+    else if ctlTextEquals(code, "KeyR") { s.moveUp = true }
+    else if ctlTextEquals(code, "KeyF") { s.moveDown = true }
+    fpPut(c, s)
+}
+priv fn fpOnKeyUp(c: FirstPersonControls, code: Text32) {
+    let s = fpGet(c)
+    if ctlTextEquals(code, "ArrowUp") || ctlTextEquals(code, "KeyW") { s.keyForward = false }
+    else if ctlTextEquals(code, "ArrowLeft") || ctlTextEquals(code, "KeyA") { s.moveLeft = false }
+    else if ctlTextEquals(code, "ArrowDown") || ctlTextEquals(code, "KeyS") { s.keyBackward = false }
+    else if ctlTextEquals(code, "ArrowRight") || ctlTextEquals(code, "KeyD") { s.moveRight = false }
+    else if ctlTextEquals(code, "KeyR") { s.moveUp = false }
+    else if ctlTextEquals(code, "KeyF") { s.moveDown = false }
+    fpPut(c, s)
+}
+priv fn fpOnContextMenu(c: FirstPersonControls) { let _ = c }

@@ -1,0 +1,117 @@
+// The matrices of the frame before for ../tsl/velocity.blood, as the update() of r188 VelocityNode.js.
+namespace three
+
+@derive(std.Default) priv struct PastRow {
+    id: u32 = 0
+    // The frame of the last draw, plus one.
+    frame: u32 = 0
+    first: u32 = 0
+    // The last matrix, or the last pose of the bones.
+    now: Vec<u32> = []
+}
+@derive(Copy) priv struct PastEye { camera: Object3D, frame: u32, projection: Matrix4, view: Matrix4, lastProjection: Matrix4, lastView: Matrix4 }
+@derive(std.Default) struct Past {
+    rows: Vec<PastRow> = []
+    // By object row: the content of tsl.PAST_WORLDS. And the poses, which start again in each frame.
+    worlds: Vec<u32> = []
+    bones: Vec<u32> = []
+    frame: u32 = 0
+    worldGpu: Retained = Retained {}
+    boneGpu: Retained = Retained {}
+    eyes: Vec<PastEye> = []
+    // r188 VelocityNode.setProjectionMatrix: the projection the velocity uses instead of the one of the camera.
+    projection: Option<Matrix4> = .None
+}
+priv const IDENTITY_WORDS: [u32; 16] = [0x3f800000, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 0x3f800000]
+
+// ponytail: the first render of a frame moves an object for all cameras. r188 keeps the matrices for each camera.
+fn GpuCache.syncPast(mut c: GpuCache, f: Frame, camera: Object3D, projection: Matrix4, view: Matrix4, frame: u32) {
+    let made = tsl.edit { g => g.past }
+    let nodes = made ?? return
+    let p = std.mem.take(mut c.past)
+    let projection = match p.projection {
+        .Some(known) => known
+        .None => projection
+    }
+    if p.frame != frame { p.bones.clear(); p.frame = frame }
+    let eye = PastEye { camera, frame, projection, view, lastProjection: projection, lastView: view }
+    let i = p.eyes.len()
+    while i > 0 { i -= 1; if !isLive(p.eyes[i].camera) { let _ = p.eyes.swap_remove(i) ?? eye } }
+    let at = p.eyes.len()
+    for k: u64 in 0..p.eyes.len() { if p.eyes[k].camera == camera { at = k; break } }
+    if at == p.eyes.len() { p.eyes.push(eye) }
+    else if p.eyes[at].frame != frame {
+        eye.lastProjection = p.eyes[at].projection
+        eye.lastView = p.eyes[at].view
+        p.eyes[at] = eye
+    }
+    nodes.projection.setValue(p.eyes[at].projection)
+    nodes.lastProjection.setValue(p.eyes[at].lastProjection)
+    nodes.lastView.setValue(p.eyes[at].lastView)
+
+    for item in f.items {
+        if item.flags & I_USED == 0 { continue }
+        let row = item.index.to_u64()
+        while p.rows.len() <= row { p.rows.push(PastRow {}); for word in IDENTITY_WORDS { p.worlds.push(word) } }
+        let id = nodeAt(item.index).id()+1
+        if p.rows[row].id == id && p.rows[row].frame == frame { continue }
+        let skinned = item.flags & I_SKINNED != 0
+        let now: Vec<u32> = []
+        if skinned { let from = item.info[3].to_u64()*12; for k: u64 in 0..nodeAt(item.index).skeleton().boneCount()*12 { now.push(f.bones[from+k].to_bits()) } }
+        else { for k: u64 in 0..16 { now.push(get32(c.rows+row*80+k*4)) } }
+        let last = if p.rows[row].id == id && p.rows[row].now.len() == now.len() { std.mem.take(mut p.rows[row].now) } else { now.clone() }
+        if skinned {
+            p.worlds[row*16] = (p.bones.len()/12).to_f32().to_bits()
+            for word in last { p.bones.push(word) }
+        } else { for k: u64 in 0..16 { p.worlds[row*16+k] = last[k] } }
+        p.rows[row] = PastRow { id, frame, now }
+    }
+    // A buffer needs content before a shader binds it.
+    if p.worlds.len() == 0 { for word in IDENTITY_WORDS { p.worlds.push(word) } }
+    if p.bones.len() == 0 { for _k: u64 in 0..12 { p.bones.push(0) } }
+    let _ = c.sync(mut p.worldGpu, std.web.address(p.worlds.view_of()), p.worlds.len(), gpu.BufferUsage.STORAGE)
+    let _ = c.sync(mut p.boneGpu, std.web.address(p.bones.view_of()), p.bones.len(), gpu.BufferUsage.STORAGE)
+    c.past = move p
+}
+// The content of tsl.VIEW_WORLDS for the render that follows: camera.matrixWorldInverse * matrixWorld with 64 bits.
+// ponytail: the bones of a skinned mesh hold world space with 32 bits, so there it is the view matrix.
+fn GpuCache.syncPrecise(mut c: GpuCache, f: Frame, view: Matrix4) {
+    if (tsl.edit { g => g.precise }) == tsl.NONE { return }
+    let words = std.mem.take(mut c.preciseWords)
+    let table = get64(nodeStore()+TABLE)
+    if words.len() == 0 { for word in IDENTITY_WORDS { words.push(word) } }
+    for item in f.items {
+        if item.flags & I_USED == 0 { continue }
+        let row = item.index.to_u64()
+        while words.len() < (row+1)*16 { words.push(0) }
+        if item.flags & I_SKINNED != 0 { for k: u64 in 0..16 { words[row*16+k] = view.elements[k].to_f32().to_bits() }; continue }
+        let world = pageOf(table, item.index)+WORLD+(item.index & 1023).to_u64()*128
+        for column: u64 in 0..4 { for line: u64 in 0..4 {
+            let sum = 0.0f64
+            for k: u64 in 0..4 { sum += view.elements[k*4+line]*std.web.load<f64>(world+(column*4+k)*8) }
+            words[(row*4+column)*4+line] = sum.to_f32().to_bits()
+        } }
+    }
+    while c.precise.len() <= c.renders { c.precise.push(Retained {}) }
+    let buffer = std.mem.take(mut c.precise[c.renders])
+    let _ = c.sync(mut buffer, std.web.address(words.view_of()), words.len(), gpu.BufferUsage.STORAGE)
+    c.precise[c.renders] = move buffer
+    c.preciseWords = move words
+}
+fn GpuCache.dropPast(mut c: GpuCache) {
+    for i: u64 in 0..c.precise.len() { c.precise[i].free() }
+    c.objectInputs.free()
+    c.past.worldGpu.free()
+    c.past.boneGpu.free()
+}
+// r188 VelocityNode.setProjectionMatrix: a temporal effect jitters the camera of the frame, and the velocity is between the
+// projections without the jitter. .None gives the camera's own projection back.
+pub fn setVelocityProjectionMatrix(matrix: Option<Matrix4>) {
+    if gpu.cache() == 0 { return }
+    let c = std.web.Ref.from_id<GpuCache>(gpu.cache())
+    c.edit { c =>
+        let p = std.mem.take(mut c.past)
+        p.projection = matrix
+        c.past = move p
+    }
+}

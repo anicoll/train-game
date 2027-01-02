@@ -1,0 +1,23 @@
+namespace host
+
+// Android: the activity of SDL loads libmain.so and calls SDL_main.
+
+extern service Android {
+    fn create(@ptr path: [u8], mode: u32) -> i32 = "creat"
+    fn duplicate(from: i32, to: i32) -> i32 = "dup2"
+    fn environment() -> u64 = "SDL_GetAndroidJNIEnv"
+    fn activity() -> u64 = "SDL_GetAndroidActivity"
+    fn startSound(environment: u64, activity: u64) = "threeblood_sound_android"
+}
+
+@export("SDL_main") pub fn sdlMain(_count: i32, _args: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.tasks.PoolTasks, Android, std.sys.SystemStdio, std.sys.Random.Live } {
+        // Android drops the error output of an app, so it goes to host.log in the folder of the app.
+        let _ = Android.duplicate(Android.create(cText("${textAt(Sdl.getPrefPath(c"threeblood", c"app"))}host.log").view_of(), 384), 2)
+        Android.startSound(Android.environment(), Android.activity())
+        // The files of the app are in its package, and SDL reads them there without a folder.
+        let code = run("")
+        log("exit $code")
+        code
+    } }
+}

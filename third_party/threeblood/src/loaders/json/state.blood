@@ -1,0 +1,87 @@
+// State of the JSON loaders (src/loaders/json/) and the libraries that MaterialLoader and
+// ObjectLoader register into. It rides on the loader table of src/loaders/file.blood: a Loader
+// keeps the id of a Ref<JsonLoaderState>, and one sentinel loader (kind LOADER_JSON_STATICS)
+// keeps the two static libraries.
+namespace three
+
+priv const LOADER_JSON_STATICS: u32 = 0x4a534f4e
+
+priv struct JsonLoaderState {
+    textures: Map<str, Texture> = Map.new()
+    // NodeLoader/NodeObjectLoader node types: type name to a factory that makes the node.
+    nodeTypes: Map<str, NodeFactory> = Map.new()
+    // NodeMaterialLoader/NodeObjectLoader node material types.
+    nodeMaterials: Map<str, fn() -> Material> = Map.new()
+    // NodeMaterialLoader nodes by uuid.
+    nodeInstances: Map<str, tsl.Node> = Map.new()
+    // True for a loader made by NodeObjectLoader: its materials parse through NodeMaterialLoader.
+    nodeObject: bool = false
+}
+
+priv struct JsonStatics {
+    materials: Map<str, fn() -> Material> = Map.new()
+    geometries: Map<str, fn(std.json.Value, Map<str, Shape>) -> BufferGeometry> = Map.new()
+    // Images whose url ObjectLoader.parseImages loads: each load, each wait, and the object that
+    // parse() returns when a load finishes after it.
+    pendingImages: Vec<PendingObjectImage> = Vec.new()
+    imageWaiters: Vec<ImageWaiter> = Vec.new()
+    cubeImages: Vec<CubeImageLoad> = Vec.new()
+    parseCallback: Option<fn(Object3D) -> ()> = .None
+    parseResult: Object3D = Object3D {}
+    parseReady: bool = false
+}
+
+priv struct PendingObjectImage {
+    texture: Texture
+    source: TextureSource
+    waiter: u32
+    cube: u32
+    face: u32
+}
+priv struct ImageWaiter {
+    remaining: u64 = 0
+    onLoad: fn() -> ()
+    hasOnLoad: bool = false
+    fired: bool = false
+}
+priv struct CubeImageLoad {
+    source: TextureSource
+    waiter: u32
+    faces: Vec<Vec<u8>> = Vec.new()
+    widths: Vec<u32> = Vec.new()
+    heights: Vec<u32> = Vec.new()
+    received: u64 = 0
+}
+
+priv fn jsonState(l: Loader) -> std.web.Ref<JsonLoaderState> {
+    let extra = loaderState(l).edit { s => s.extra }
+    if extra == 0 {
+        let r = std.web.Ref.new(JsonLoaderState {})
+        loaderState(l).edit { mut s => s.extra = std.web.Ref.id(r) }
+        return r
+    }
+    refFrom<JsonLoaderState>(extra)
+}
+
+// The loader table entry that holds the static libraries, made the first time a loader asks.
+priv fn jsonStaticsEntry() -> u64 {
+    let t = loaderTable()
+    let found = t.edit { tb => {
+        let hit: u64 = 0
+        for i: u64 in 0..tb.len() {
+            let kind = tb[i].edit { s => s.kind }
+            if hit == 0 && kind == LOADER_JSON_STATICS { hit = i + 1u64 }
+        }
+        hit
+    } }
+    if found != 0 { return found }
+    let l = newLoader(LOADER_JSON_STATICS, .None)
+    let r = std.web.Ref.new(JsonStatics {})
+    loaderState(l).edit { mut s => s.extra = std.web.Ref.id(r) }
+    l.index.to_u64()
+}
+priv fn jsonStatics() -> std.web.Ref<JsonStatics> {
+    let entry = jsonStaticsEntry()
+    let extra = loaderTable().edit { tb => tb[entry - 1u64].edit { s => s.extra } }
+    refFrom<JsonStatics>(extra)
+}

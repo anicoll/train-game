@@ -1,0 +1,98 @@
+// Port of three r188 Clock and Timer. See LICENSE-three.
+// r188 reads performance.now(). The Wasm engine has no host imports, so the host frame time is
+// stored here: tools/gpu/entry.blood sets it from the frame timestamp, and a Blood app sets it
+// with three.setTime before using these classes outside a frame.
+namespace three
+
+// Slot 10 of the engine roots holds one f64: milliseconds, the performance.now() timeline.
+priv fn timeAt() -> u64 {
+    let at = std.web.root(10)
+    if at != 0 { return at }
+    let fresh = std.web.cells<f64>(1)
+    std.web.store<f64>(fresh, 0.0)
+    std.web.setRoot(10, fresh)
+    fresh
+}
+pub fn setTime(milliseconds: f64) { std.web.store<f64>(timeAt(), milliseconds) }
+pub fn time() -> f64 { std.web.load<f64>(timeAt()) }
+
+pub struct Clock {
+    autoStart: bool = true
+    startTime: f64 = 0.0
+    oldTime: f64 = 0.0
+    elapsedTime: f64 = 0.0
+    running: bool = false
+}
+
+pub fn Clock.new(autoStart: bool = true) -> Clock { Clock { autoStart } }
+
+pub fn Clock.start(mut clock: Clock) {
+    clock.startTime = time()
+    clock.oldTime = clock.startTime
+    clock.elapsedTime = 0.0
+    clock.running = true
+}
+
+pub fn Clock.stop(mut clock: Clock) {
+    let _ = clock.getElapsedTime()
+    clock.running = false
+    clock.autoStart = false
+}
+
+pub fn Clock.getElapsedTime(mut clock: Clock) -> f64 {
+    let _ = clock.getDelta()
+    clock.elapsedTime
+}
+
+pub fn Clock.getDelta(mut clock: Clock) -> f64 {
+    let diff = 0.0
+    if clock.autoStart && !clock.running {
+        clock.start()
+        return 0.0
+    }
+    if clock.running {
+        let newTime = time()
+        diff = (newTime - clock.oldTime) / 1000.0
+        clock.oldTime = newTime
+        clock.elapsedTime += diff
+    }
+    diff
+}
+
+pub struct Timer {
+    _previousTime: f64 = 0.0
+    _currentTime: f64 = 0.0
+    _startTime: f64 = 0.0
+    _delta: f64 = 0.0
+    _elapsed: f64 = 0.0
+    _timescale: f64 = 1.0
+}
+
+pub fn Timer.new() -> Timer { Timer { _startTime: time() } }
+
+// r188 connect(document) and disconnect() hook the DOM Page Visibility API. Blood has no document.
+
+pub fn Timer.getDelta(timer: Timer) -> f64 { timer._delta / 1000.0 }
+pub fn Timer.getElapsed(timer: Timer) -> f64 { timer._elapsed / 1000.0 }
+pub fn Timer.getTimescale(timer: Timer) -> f64 { timer._timescale }
+
+pub fn Timer.setTimescale(mut timer: Timer, timescale: f64) -> view Timer from { timer } {
+    timer._timescale = timescale
+    timer
+}
+
+pub fn Timer.reset(mut timer: Timer) -> view Timer from { timer } {
+    timer._currentTime = time() - timer._startTime
+    timer
+}
+
+pub fn Timer.dispose(timer: Timer) { let _ = timer }
+
+pub fn Timer.update(mut timer: Timer, timestamp: Option<f64> = .None) -> view Timer from { timer } {
+    timer._previousTime = timer._currentTime
+    let at = timestamp ?? time()
+    timer._currentTime = at - timer._startTime
+    timer._delta = (timer._currentTime - timer._previousTime) * timer._timescale
+    timer._elapsed += timer._delta
+    timer
+}

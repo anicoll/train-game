@@ -1,0 +1,245 @@
+// r188 ClusteredLighting and ClusteredLightsNode. See ../core/LICENSE-three.
+namespace three
+
+pub struct ClusteredLighting {
+    maxLights: f64 = 1024.0, tileSize: f64 = 32.0, zSlices: f64 = 24.0, maxLightsPerCluster: f64 = 64.0
+}
+priv struct ClusterScene { scene: Object3D, depth: u64 = 0, nodes: Vec<ClusteredLightsNode> = [] }
+priv struct ClusterManager { options: ClusteredLighting, scenes: Vec<ClusterScene> = [] }
+priv fn manager(l: Lighting) -> std.web.Ref<ClusterManager> { std.web.Ref.from_id<ClusterManager>(l.manager) }
+pub fn ClusteredLighting.new(maxLights: f64 = 1024.0, tileSize: f64 = 32.0, zSlices: f64 = 24.0, maxLightsPerCluster: f64 = 64.0) -> Lighting {
+    let options = ClusteredLighting { maxLights, tileSize, zSlices, maxLightsPerCluster }
+    Lighting { manager: std.web.Ref.new(ClusterManager { options }).id() }
+}
+@derive(Copy, Eq) pub struct ClusteredLightsNode { priv id: u64 }
+priv struct ClusterData {
+    options: ClusteredLighting, saved: Vec<Object3D> = [], lights: Vec<Object3D> = [], regular: Vec<Object3D> = [], clustered: Vec<Object3D> = []
+    sizes: tsl.Node = tsl.NONE, slot: u32 = 0, width: f64 = 0.0, height: f64 = 0.0
+}
+priv fn clusterData(n: ClusteredLightsNode) -> std.web.Ref<ClusterData> { std.web.Ref.from_id<ClusterData>(n.id) }
+pub fn ClusteredLightsNode.new(maxLights: f64 = 1024.0, tileSize: f64 = 32.0, zSlices: f64 = 24.0, maxLightsPerCluster: f64 = 64.0) -> ClusteredLightsNode {
+    let options = ClusteredLighting { maxLights, tileSize, zSlices, maxLightsPerCluster }
+    ClusteredLightsNode { id: std.web.Ref.new(ClusterData { options }).id() }
+}
+pub fn clusteredLights(maxLights: f64 = 1024.0, tileSize: f64 = 32.0, zSlices: f64 = 24.0, maxLightsPerCluster: f64 = 64.0) -> ClusteredLightsNode {
+    ClusteredLightsNode.new(maxLights, tileSize, zSlices, maxLightsPerCluster)
+}
+pub fn ClusteredLightsNode.isClusteredLightsNode(n: ClusteredLightsNode) -> bool { n.id != 0 }
+pub fn ClusteredLightsNode.setLights(n: ClusteredLightsNode, lights: Vec<Object3D>) -> ClusteredLightsNode {
+    clusterData(n).edit { d =>
+        d.regular.clear()
+        d.clustered.clear()
+        d.lights.clear()
+        for light in lights {
+            d.lights.push(light)
+            if clusterable(light, lightKind(light)) { d.clustered.push(light) } else { d.regular.push(light) }
+        }
+    }
+    n
+}
+pub fn ClusteredLightsNode.getLights(n: ClusteredLightsNode) -> Vec<Object3D> { clusterData(n).edit { d => d.lights.clone() } }
+pub fn ClusteredLightsNode.materialLights(n: ClusteredLightsNode) -> Vec<Object3D> { clusterData(n).edit { d => d.regular.clone() } }
+pub fn ClusteredLightsNode.clusteredLights(n: ClusteredLightsNode) -> Vec<Object3D> { clusterData(n).edit { d => d.clustered.clone() } }
+pub fn ClusteredLightsNode.getBuiltinLights(n: ClusteredLightsNode) -> Vec<Object3D> { n.materialLights() }
+pub fn Lighting.createNode(l: Lighting, lights: Vec<Object3D> = []) -> ClusteredLightsNode {
+    let node = manager(l).edit { m => ClusteredLightsNode { id: std.web.Ref.new(ClusterData { options: m.options.clone() }).id() } }
+    node.setLights(lights)
+}
+pub fn Lighting.getNode(l: Lighting, scene: Object3D) -> ClusteredLightsNode {
+    manager(l).edit { m =>
+        let index = m.scenes.len()
+        for i: u64 in 0..index { if m.scenes[i].scene == scene { index = i; break } }
+        if index == m.scenes.len() { m.scenes.push(ClusterScene { scene }) }
+        let depth = m.scenes[index].depth
+        let at = if depth > 0 { depth-1 } else { 0u64 }
+        if at == m.scenes[index].nodes.len() {
+            let id = std.web.Ref.new(ClusterData { options: m.options.clone() }).id()
+            m.scenes[index].nodes.push(ClusteredLightsNode { id })
+        }
+        m.scenes[index].nodes[at]
+    }
+}
+pub fn Lighting.beginRender(l: Lighting, scene: Object3D) {
+    let _ = l.getNode(scene)
+    manager(l).edit { m => for i: u64 in 0..m.scenes.len() { if m.scenes[i].scene == scene { m.scenes[i].depth += 1 } } }
+    let node = l.getNode(scene)
+    clusterData(node).edit { d => std.mem.swap(mut d.saved, mut d.lights) }
+}
+pub fn Lighting.finishRender(l: Lighting, scene: Object3D) {
+    let node = l.getNode(scene)
+    let saved = clusterData(node).edit { d => std.mem.take(mut d.saved) }
+    let _ = node.setLights(saved)
+    manager(l).edit { m => for i: u64 in 0..m.scenes.len() { if m.scenes[i].scene == scene { m.scenes[i].depth -= 1 } } }
+}
+pub fn Lighting.dispose(l: Lighting) { if l.manager != 0 { manager(l).edit { m => m.scenes.clear() } } }
+pub fn ClusteredLightsNode.setSize(n: ClusteredLightsNode, width: f64, height: f64) -> ClusteredLightsNode {
+    clusterData(n).edit { d => d.width = width; d.height = height }
+    n.updateSize()
+    n
+}
+pub fn ClusteredLightsNode.updateSize(n: ClusteredLightsNode) {
+    clusterData(n).edit { d =>
+        if d.sizes != tsl.NONE { d.sizes.setValue(Vector2.new(std.f64.ceil(d.width/d.options.tileSize), std.f64.ceil(d.height/d.options.tileSize))) }
+    }
+}
+pub fn ClusteredLightsNode.getClusterLightCount(n: ClusteredLightsNode, zSliceNode: tsl.Node) -> tsl.Node {
+    let sizes = clusterData(n).edit { d =>
+        if d.sizes == tsl.NONE {
+            d.sizes = tsl.uniform(Vector2.new())
+            d.slot = StorageBufferAttribute.new(1u32, 1).gpuKey()
+        }
+        d.sizes
+    }
+    n.updateSize()
+    let slot = clusterData(n).edit { d => d.slot }
+    let xy = tsl.screenCoordinate().div(n.tileSize()).floor()
+    let z = tsl.positionView.z().negate().div(tsl.cameraNear()).log().div(tsl.cameraFar().div(tsl.cameraNear()).log()).mul(n.zSlices()).floor().max(0f64).min(n.zSlices()-1.0)
+    let slice = zSliceNode.lessThan(tsl.int(0f64)).select(z, zSliceNode.toFloat())
+    let cell = slice.mul(sizes.y()).add(xy.y()).mul(sizes.x()).add(xy.x())
+    tsl.int(tsl.storageRow(tsl.UINT, slot).element(tsl.uint(cell).mul(number(n.maxLightsPerCluster().to_u32()+1))))
+}
+pub fn Lighting.maxLights(n: Lighting) -> f64 { manager(n).edit { d => d.options.maxLights } }
+pub fn Lighting.setMaxLights(n: Lighting, value: f64) { manager(n).edit { d => d.options.maxLights = value } }
+pub fn Lighting.tileSize(n: Lighting) -> f64 { manager(n).edit { d => d.options.tileSize } }
+pub fn Lighting.setTileSize(n: Lighting, value: f64) { manager(n).edit { d => d.options.tileSize = value } }
+pub fn Lighting.zSlices(n: Lighting) -> f64 { manager(n).edit { d => d.options.zSlices } }
+pub fn Lighting.setZSlices(n: Lighting, value: f64) { manager(n).edit { d => d.options.zSlices = value } }
+pub fn Lighting.maxLightsPerCluster(n: Lighting) -> f64 { manager(n).edit { d => d.options.maxLightsPerCluster } }
+pub fn Lighting.setMaxLightsPerCluster(n: Lighting, value: f64) { manager(n).edit { d => d.options.maxLightsPerCluster = value } }
+pub fn ClusteredLightsNode.maxLights(n: ClusteredLightsNode) -> f64 { clusterData(n).edit { d => d.options.maxLights } }
+pub fn ClusteredLightsNode.setMaxLights(n: ClusteredLightsNode, value: f64) { clusterData(n).edit { d => d.options.maxLights = value } }
+pub fn ClusteredLightsNode.tileSize(n: ClusteredLightsNode) -> f64 { clusterData(n).edit { d => d.options.tileSize } }
+pub fn ClusteredLightsNode.setTileSize(n: ClusteredLightsNode, value: f64) { clusterData(n).edit { d => d.options.tileSize = value } }
+pub fn ClusteredLightsNode.zSlices(n: ClusteredLightsNode) -> f64 { clusterData(n).edit { d => d.options.zSlices } }
+pub fn ClusteredLightsNode.setZSlices(n: ClusteredLightsNode, value: f64) { clusterData(n).edit { d => d.options.zSlices = value } }
+pub fn ClusteredLightsNode.maxLightsPerCluster(n: ClusteredLightsNode) -> f64 { clusterData(n).edit { d => d.options.maxLightsPerCluster } }
+pub fn ClusteredLightsNode.setMaxLightsPerCluster(n: ClusteredLightsNode, value: f64) { clusterData(n).edit { d => d.options.maxLightsPerCluster = value } }
+
+priv const CLUSTER_STORAGE: u32 = 0xfffffffa
+priv const V_CLUSTERED: u64 = 1 << 50
+@derive(Copy) priv struct SphereLight { node: Object3D, x: f32, y: f32, z: f32, radius: f32 }
+priv fn clusterable(node: Object3D, kind: u32) -> bool {
+    (kind == L_POINT || (kind == L_SPOT && node.map() is .None && pictureOf(node) == tsl.NONE)) && !node.castShadow() && node.colorNode() is .None
+}
+fn LightList.includeSphere(mut l: LightList, node: Object3D, kind: u32, view: Matrix4) {
+    if l.spheres.len() >= l.system.maxLights.to_u64() { return }
+    let center = worldPosition(node)
+    let radius = node.distance()
+    if radius <= 0.0 { radius = -1.0 }
+    else if kind == L_SPOT {
+        let angle = std.f64.min(node.angle(), std.f64.PI*0.5)
+        let wide = angle > std.f64.PI*0.25
+        let offset = if wide { radius*std.f64.cos(angle) } else { radius/(2.0*std.f64.cos(angle)) }
+        let direction = center.clone()
+        direction.sub(worldPosition(node.target()))
+        direction.normalize()
+        center.addScaledVector(direction, -offset)
+        radius = if wide { radius*std.f64.sin(angle) } else { offset }
+    }
+    center.applyMatrix4(view)
+    // Float order in the high word, original index in the low word for stable ties.
+    let bits = center.z.to_f32().to_bits()
+    let key = if bits >> 31 != 0 { ~bits } else { bits | 0x80000000u32 }
+    l.sorted.push(key.to_u64() << 32 | l.spheres.len())
+    l.spheres.push(SphereLight { node, x: center.x.to_f32(), y: center.y.to_f32(), z: center.z.to_f32(), radius: radius.to_f32() })
+}
+fn LightList.grid(mut l: LightList, camera: Object3D, projection: Matrix4) {
+    let tile = l.system.tileSize.to_u32()
+    let nx = (l.size[0]+tile-1)/tile
+    let ny = (l.size[1]+tile-1)/tile
+    let nz = l.system.zSlices.to_u32()
+    let stride = l.system.maxLightsPerCluster.to_u32()+1
+    l.cells = nx*ny*nz
+    l.data[11] = (l.data.len()/4).to_f32()
+    four(mut l.data, nx.to_f64(), ny.to_f64(), nz.to_f64(), tile.to_f64())
+    let near = camera.near()
+    let ratio = camera.far()/near
+    four(mut l.data, near, ratio, stride.to_f64(), l.spheres.len().to_f64())
+    four(mut l.data, 1.0/projection.elements[0], 1.0/projection.elements[5], 0.0, 0.0)
+    for z: u32 in 0..nz {
+        let a = -near*std.f64.pow(ratio, z.to_f64()/nz.to_f64())
+        let b = -near*std.f64.pow(ratio, (z+1).to_f64()/nz.to_f64())
+        let start = l.spheres.len()
+        let end = 0u64
+        for i: u64 in 0..l.spheres.len() {
+            let s = l.spheres[l.sorted[i] & 0xffffffff]
+            if s.radius < 0.0 || (s.z.to_f64()+s.radius.to_f64() >= b && s.z.to_f64()-s.radius.to_f64() <= a) {
+                start = std.num.min(start, i)
+                end = i+1
+            }
+        }
+        four(mut l.data, a, b, start.to_f64(), end.to_f64())
+    }
+    for key in l.sorted { let s = l.spheres[key & 0xffffffff]; l.data.push(s.x); l.data.push(s.y); l.data.push(s.z); l.data.push(s.radius) }
+}
+
+// One invocation owns the count and all indices for a cell. The indices address the existing light rows.
+priv const CLUSTER_PASS: str = r#"
+@group(0) @binding(0) var<storage, read> rows: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> lists: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    let base = u32(rows[2].w);
+    let grid = vec3u(rows[base].xyz);
+    let cell = id.x;
+    let z = cell / (grid.x * grid.y);
+    if (z >= grid.z) { return; }
+    let slice = rows[base + 3u + z];
+    let stepXY = 2.0 / vec2f(grid.xy);
+    let xy = vec2f(f32(cell % grid.x), f32(grid.y - 1u - (cell / grid.x) % grid.y));
+    let lo = xy * stepXY - 1.0;
+    let hi = lo + stepXY;
+    let focal = rows[base + 2u].xy;
+    let a = -slice.x * focal;
+    let b = -slice.y * focal;
+    let lower = vec3f(min(lo * a, lo * b), slice.y);
+    let upper = vec3f(max(hi * a, hi * b), slice.x);
+    let stride = u32(rows[base + 1u].z);
+    let at = cell * stride;
+    var n = 0u;
+    for (var i = u32(slice.z); i < u32(slice.w) && n + 1u < stride; i++) {
+        let s = rows[base + 3u + grid.z + i];
+        let d = s.xyz - clamp(s.xyz, lower, upper);
+        if (s.w < 0.0 || dot(d,d) <= s.w * s.w) {
+            n++;
+            lists[at + n] = u32(rows[1].x) + i;
+        }
+    }
+    lists[at] = n;
+}
+"#
+fn GpuCache.clusterPass(mut c: GpuCache, l: LightList, call: u64, changed: bool) {
+    if c.shadows.clusterPipeline.id == 0 {
+        c.shadows.clusterLayout = gpu.createBindGroupLayout([gpu.bufferEntry(0, gpu.ShaderStage.COMPUTE, "read-only-storage"), gpu.bufferEntry(1, gpu.ShaderStage.COMPUTE, "storage")])
+        let module = gpu.createShaderModule(CLUSTER_PASS)
+        c.shadows.clusterPipeline = gpu.createComputePipeline([c.shadows.clusterLayout], module)
+        module.destroy()
+    }
+    let bytes = l.cells*(l.system.maxLightsPerCluster.to_u32()+1)*4
+    let grow = c.shadows.lit[call].capacity < bytes
+    if grow {
+        if c.shadows.lit[call].capacity != 0 { c.shadows.lit[call].lists.destroy() }
+        c.shadows.lit[call].lists = gpu.createBuffer(gpu.BufferDescriptor { size: bytes, usage: gpu.BufferUsage.STORAGE })
+        c.shadows.lit[call].capacity = bytes
+    }
+    if grow || changed || c.shadows.lit[call].compute.id == 0 {
+        dropGroup(mut c.shadows.lit[call].compute)
+        c.shadows.lit[call].compute = gpu.createBindGroup(c.shadows.clusterLayout, [gpu.BindGroupEntry { binding: 0, resource: c.lightRows.id }, gpu.BindGroupEntry { binding: 1, resource: c.shadows.lit[call].lists.id }])
+    }
+    let slot = clusterData(l.node).edit { d => d.slot }
+    if slot != 0 { c.storages[(slot & ~HANDLE_BIT).to_u64()].borrowed = c.shadows.lit[call].lists }
+    gpu.beginComputePass(c.stamps())
+    gpu.setPipeline(c.shadows.clusterPipeline)
+    gpu.setBindGroup(0, c.shadows.lit[call].compute)
+    gpu.dispatchWorkgroups((l.cells+63)/64, 1, 1)
+    gpu.endPass()
+}
+priv fn clusterAt(place: tsl.Node) -> tsl.Node {
+    let base = tsl.uint(lightRow(number(2)).w()).toVar()
+    let grid = lightRow(base).toVar()
+    let params = lightRow(base, 1).toVar()
+    let xy = tsl.screenCoordinate().div(grid.w()).floor()
+    let z = place.z().negate().div(params.x()).log().div(params.y().log()).mul(grid.z()).floor().max(0f64).min(grid.z().sub(1f64))
+    tsl.uint(z.mul(grid.y()).add(xy.y()).mul(grid.x()).add(xy.x())).mul(tsl.uint(params.z())).toVar()
+}
+priv fn clusterIndex(at: tsl.Node) -> tsl.Node { tsl.storageRow(tsl.UINT, CLUSTER_STORAGE).element(at) }

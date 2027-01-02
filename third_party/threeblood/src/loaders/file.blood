@@ -1,0 +1,257 @@
+// Loader, LoaderUtils, Cache and FileLoader of r188.
+namespace three
+
+// The options of ImageBitmapLoader (r188 ImageBitmapOptions of the DOM).
+pub struct ImageBitmapOptions {
+    pub premultiplyAlpha: str = "none"
+    pub colorSpaceConversion: str = ""
+    pub imageOrientation: str = ""
+    pub resizeWidth: u32 = 0
+    pub resizeHeight: u32 = 0
+    pub resizeQuality: str = "low"
+}
+
+// What a loader holds. Every loader kind of this PRD shares one struct, as Material holds every material.
+priv struct LoaderState {
+    manager: LoadingManager = LoadingManager {}
+    crossOrigin: str = "anonymous"
+    withCredentials: bool = false
+    path: str = ""
+    resourcePath: str = ""
+    requestHeader: std.json.Value = std.json.Value.Null
+    priority: str = "auto"
+    cache: str = "default"
+    kind: u32 = 0
+    mimeType: str = ""
+    responseType: str = ""
+    options: ImageBitmapOptions = ImageBitmapOptions { premultiplyAlpha: "none" }
+    // The loaders of picture data, src/loaders/hdr.blood.
+    texelType: u32 = 0
+    inner: Loader = Loader {}
+    // The state of the JSON loaders (src/loaders/json/).
+    extra: u64 = 0
+}
+
+priv const LOADER_BASE: u32 = 0
+priv const LOADER_TEXTURE: u32 = 1
+priv const LOADER_CUBE: u32 = 2
+priv const LOADER_FILE: u32 = 3
+priv const LOADER_IMAGE: u32 = 4
+priv const LOADER_IMAGE_BITMAP: u32 = 5
+// These read a file and make the texels in Blood.
+priv const LOADER_DATA: u32 = 6
+priv const LOADER_HDR: u32 = 7
+priv const LOADER_HDR_CUBE: u32 = 8
+priv const LOADER_ULTRA_HDR: u32 = 9
+// The decoders of PRD-004: src/loaders/draco.blood, ktx2.blood and compressed.blood.
+priv const LOADER_DRACO: u32 = 10
+priv const LOADER_KTX2: u32 = 11
+priv const LOADER_COMPRESSED: u32 = 12
+
+// A loader handle. Two variables that hold one loader see the same state, as in r188.
+@derive(Copy, Eq) pub struct Loader { pub index: u32 = 0 }
+
+priv fn loaderState(l: Loader) -> std.web.Ref<LoaderState> {
+    assert l.index != 0
+    loaderTable().edit { t => t[l.index.to_u64() - 1u64].clone() }
+}
+priv fn newLoader(kind: u32, manager: Option<LoadingManager>) -> Loader {
+    let chosen = match manager { .Some(m) => m, .None => LoadingManager.DefaultLoadingManager() }
+    let index = loaderTable().edit { t => { t.push(std.web.Ref.new(LoaderState { manager: chosen, kind })); t.len().to_u32() } }
+    Loader { index }
+}
+priv fn loaderKind(l: Loader) -> u32 { loaderState(l).edit { s => s.kind } }
+
+pub fn Loader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }
+
+pub fn Loader.DEFAULT_MATERIAL_NAME() -> str { "__DEFAULT" }
+
+pub fn Loader.manager(l: Loader) -> LoadingManager { loaderState(l).edit { s => s.manager } }
+pub fn Loader.crossOrigin(l: Loader) -> str { loaderState(l).edit { s => s.crossOrigin.clone() } }
+pub fn Loader.setCrossOrigin(l: Loader, crossOrigin: str) -> Loader {
+    loaderState(l).edit { s => s.crossOrigin = crossOrigin.clone() }
+    l
+}
+pub fn Loader.withCredentials(l: Loader) -> bool { loaderState(l).edit { s => s.withCredentials } }
+pub fn Loader.setWithCredentials(l: Loader, value: bool) -> Loader {
+    loaderState(l).edit { s => s.withCredentials = value }
+    l
+}
+pub fn Loader.path(l: Loader) -> str { loaderState(l).edit { s => s.path.clone() } }
+pub fn Loader.setPath(l: Loader, path: str) -> Loader {
+    loaderState(l).edit { s => s.path = path.clone() }
+    l
+}
+pub fn Loader.resourcePath(l: Loader) -> str { loaderState(l).edit { s => s.resourcePath.clone() } }
+pub fn Loader.setResourcePath(l: Loader, resourcePath: str) -> Loader {
+    loaderState(l).edit { s => s.resourcePath = resourcePath.clone() }
+    l
+}
+pub fn Loader.requestHeader(l: Loader) -> std.json.Value {
+    let value = loaderState(l).edit { s => s.requestHeader.clone() }
+    if value is .Null { let o = std.json.object(); o.finish() } else { value }
+}
+pub fn Loader.setRequestHeader(l: Loader, requestHeader: std.json.Value) -> Loader {
+    loaderState(l).edit { s => s.requestHeader = requestHeader.clone() }
+    l
+}
+pub fn Loader.priority(l: Loader) -> str { loaderState(l).edit { s => s.priority.clone() } }
+pub fn Loader.setPriority(l: Loader, value: str) -> Loader {
+    loaderState(l).edit { s => s.priority = value.clone() }
+    l
+}
+pub fn Loader.cache(l: Loader) -> str { loaderState(l).edit { s => s.cache.clone() } }
+pub fn Loader.setCache(l: Loader, value: str) -> Loader {
+    loaderState(l).edit { s => s.cache = value.clone() }
+    l
+}
+// Stops the requests of a FileLoader or an ImageBitmapLoader: each one calls onError and never onLoad. r188 has no
+// abort signal in the other loaders, where this does nothing.
+pub fn Loader.abort(l: Loader) -> Loader { abortRequests(l.index, 0u32); l }
+
+// The worker limit and dispose of DRACOLoader and KTX2Loader. One Loader method selects the kind.
+pub fn Loader.workerLimit(l: Loader) -> f64 {
+    if loaderKind(l) == LOADER_DRACO { return dracoState(l).edit { s => s.workerLimit } }
+    ktx2State(l).edit { s => s.workerLimit }
+}
+pub fn Loader.setWorkerLimit(l: Loader, workerLimit: f64) -> Loader {
+    if loaderKind(l) == LOADER_DRACO { dracoState(l).edit { s => s.workerLimit = workerLimit } }
+    else { ktx2State(l).edit { s => s.workerLimit = workerLimit } }
+    l
+}
+// r188 frees the worker pool of a KTX2Loader here; Blood has none. The config and path stay, as they do in r188.
+pub fn Loader.dispose(l: Loader) -> Loader { let _ = l; l }
+
+// ---------- LoaderUtils ----------
+
+pub struct LoaderUtils {}
+
+pub fn LoaderUtils.new() -> LoaderUtils { LoaderUtils {} }
+
+pub fn LoaderUtils.extractUrlBase(url: str) -> str {
+    let index = url.len
+    let found = false
+    while index > 0 {
+        if std.text.byte(url, index - 1u64) == '/' { found = true; break }
+        index -= 1u64
+    }
+    if !found { return "./" }
+    url[0u64..index]
+}
+
+priv fn startsWithCI(text: str, prefix: str) -> bool {
+    if prefix.len > text.len { return false }
+    for i: u64 in 0..prefix.len {
+        if lowerByte(std.text.byte(text, i)) != lowerByte(std.text.byte(prefix, i)) { return false }
+    }
+    true
+}
+priv fn hasScheme(text: str, scheme: str) -> bool {
+    if !startsWithCI(text, scheme) { return false }
+    text[scheme.len..text.len].starts_with("://")
+}
+priv fn hostRelative(path: str, url: str) -> bool {
+    if !startsWithCI(path, "http://") && !startsWithCI(path, "https://") { return false }
+    url.starts_with("/")
+}
+priv fn originOnly(path: str) -> str {
+    let start: u64 = if startsWithCI(path, "https://") { 8u64 } else { 7u64 }
+    let end = start
+    while end < path.len && std.text.byte(path, end) != '/' { end += 1u64 }
+    path[0u64..end]
+}
+
+pub fn LoaderUtils.resolveURL(url: str, path: str) -> str {
+    if url.len == 0 { return "" }
+    let base = if hostRelative(path, url) {
+        let origin = originOnly(path)
+        origin.clone()
+    } else { path.clone() }
+    if hasScheme(url, "http") || hasScheme(url, "https") || url.starts_with("//") { return url.clone() }
+    if startsWithCI(url, "data:") && url.contains(",") { return url.clone() }
+    if url.starts_with("blob:") { return url.clone() }
+    let out = base.clone()
+    out.push(url)
+    out
+}
+
+// ---------- Cache ----------
+
+// r188 Cache is one global object. In Blood its fields are functions of the Cache type.
+pub struct Cache {}
+
+priv struct CacheEntry { key: str = "", bytes: Vec<u8> = Vec.new() }
+priv struct CacheState { enabled: bool = false, entries: Vec<CacheEntry> = Vec.new() }
+
+priv fn cacheState() -> std.web.Ref<CacheState> {
+    let s = loadStore()
+    if std.web.load<u64>(s + LS_CACHE) == 0 {
+        std.web.store<std.web.Ref<CacheState>>(s + LS_CACHE, std.web.Ref.new(CacheState {}))
+    }
+    std.web.load<std.web.Ref<CacheState>>(s + LS_CACHE)
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+pub fn Cache.enabled() -> bool { cacheState().edit { c => c.enabled } }
+pub fn Cache.setEnabled(value: bool) { cacheState().edit { c => c.enabled = value } }
+
+// r188 never caches a blob url.
+priv fn blobURL(key: str) -> bool {
+    let i: u64 = 0
+    while i < key.len {
+        if std.text.byte(key, i) == ':' {
+            return key[i + 1u64..key.len].starts_with("blob:")
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn Cache.add(key: str, file: Vec<u8>) {
+    if !Cache.enabled() || blobURL(key) { return }
+    cacheState().edit { c => {
+        for i: u64 in 0..c.entries.len() {
+            if c.entries[i].key == key {
+                c.entries[i].bytes = file.clone()
+                return
+            }
+        }
+        c.entries.push(CacheEntry { key: key.clone(), bytes: file.clone() })
+    } }
+}
+pub fn Cache.get(key: str) -> Option<Vec<u8>> {
+    if !Cache.enabled() || blobURL(key) { return .None }
+    cacheState().edit { c => {
+        for i: u64 in 0..c.entries.len() {
+            if c.entries[i].key == key { return .Some(c.entries[i].bytes.clone()) }
+        }
+        .None
+    } }
+}
+pub fn Cache.remove(key: str) {
+    cacheState().edit { c => {
+        for i: u64 in 0..c.entries.len() {
+            if c.entries[i].key == key { let _ = c.entries.try_remove(i); break }
+        }
+    } }
+}
+pub fn Cache.clear() { cacheState().edit { c => c.entries.clear() } }
+
+// ---------- FileLoader ----------
+
+pub fn FileLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_FILE, manager) }
+pub fn Loader.mimeType(l: Loader) -> str { loaderState(l).edit { s => s.mimeType.clone() } }
+pub fn Loader.setMimeType(l: Loader, value: str) -> Loader {
+    loaderState(l).edit { s => s.mimeType = value.clone() }
+    l
+}
+pub fn Loader.responseType(l: Loader) -> str { loaderState(l).edit { s => s.responseType.clone() } }
+pub fn Loader.setResponseType(l: Loader, value: str) -> Loader {
+    loaderState(l).edit { s => s.responseType = value.clone() }
+    l
+}
+
+// Loads the bytes of a url. r188 returns an ArrayBuffer, string or Blob by responseType; Blood gives bytes.
+pub fn FileLoader.load(l: Loader, url: str, onLoad: Option<fn(Vec<u8>) -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) {
+    requestFile(l, url, LoadRequest { fileLoad: onLoad, onProgress, onError })
+}

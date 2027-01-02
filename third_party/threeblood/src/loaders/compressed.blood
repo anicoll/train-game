@@ -1,0 +1,55 @@
+// CompressedTextureLoader of r188 (src/loaders/CompressedTextureLoader.js). See ../core/LICENSE-three.
+// The format loaders (DDS, KTX, PVR, ...) extend this class in r188 and give parse(); none is ported yet.
+namespace three
+
+// What parse() of a compressed format gives: r188's CompressedTextureLoader~TexData.
+pub struct CompressedTextureLoaderTexData {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub isCubemap: bool = false
+    pub mipmapCount: u64 = 0
+    pub mipmaps: Vec<Mipmap> = Vec.new()
+    pub format: u32 = 0
+}
+
+pub fn CompressedTextureLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_COMPRESSED, manager) }
+
+// r188 leaves parse() to the classes that extend CompressedTextureLoader.
+pub fn CompressedTextureLoader.parse(l: Loader, buffer: [u8], loadMipmaps: bool) -> CompressedTextureLoaderTexData fails { LoadError } {
+    let _ = l
+    let _ = buffer
+    let _ = loadMipmaps
+    fail .Failed { message: "THREE.CompressedTextureLoader: parse() is not implemented" }
+}
+
+// Starts loading a compressed texture file and returns the texture that its callback fills.
+// r188 also takes an array of six urls for a cube; that form waits for the format loaders of PRD-006.
+pub fn CompressedTextureLoader.load(l: Loader, url: str, onLoad: Option<fn(Texture) -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) -> Texture {
+    let texture = CompressedTexture.new()
+    requestFile(l, url, LoadRequest { texture, generation: nextGeneration(texture), onLoad, onProgress, onError, bytesLoad: .Some(compressedArrived) })
+    texture
+}
+
+priv fn compressedArrived(req: LoadRequest, buffer: [u8]) {
+    let result = try CompressedTextureLoader.parse(req.loader, buffer, true)
+    match result {
+        .Ok(td) => {
+            if td.isCubemap {
+                if req.onError is .Some(report) { report("THREE.CompressedTextureLoader: cube textures are not supported yet") }
+                return
+            }
+            let texture = req.texture
+            if textureDisposed(texture) || generationOf(texture) != req.generation { return }
+            texture.setImage(Image.empty(td.width, td.height))
+            texture.setMipmaps(td.mipmaps)
+            if td.mipmapCount == 1u64 { texture.setMinFilter(LinearFilter) }
+            texture.setFormat(td.format)
+            texture.setNeedsUpdate(true)
+            if req.onLoad is .Some(done) { done(texture) }
+        }
+        .Err(error) => {
+            let message = match error { .Failed { message } => message }
+            if req.onError is .Some(report) { report(message) }
+        }
+    }
+}

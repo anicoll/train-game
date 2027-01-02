@@ -1,0 +1,46 @@
+// Port of three r188 ArrayCamera. See LICENSE-three.
+// Every Object3D is one Blood type, so the r188 ArrayCamera members are Object3D functions and
+// ArrayCamera.name forwards them for the r188 spelling of a method call.
+namespace three
+
+pub fn ArrayCamera.new(array: Vec<Object3D> = Vec.new()) -> Object3D {
+    let camera = PerspectiveCamera.new()
+    setState(camera, ARRAY, true)
+    camera.setCameras(array)
+    camera
+}
+
+priv fn cameraList(camera: Object3D) -> std.web.Ref<Vec<Object3D>> {
+    let at = cameraAt(camera) + 75*8
+    if get64(at) == 0 { put64(at, std.web.Ref.new(Vec.new<Object3D>()).id()) }
+    std.web.Ref.from_id<Vec<Object3D>>(get64(at))
+}
+
+priv fn dropCamera(part: u64) {
+    let list = get64(part+75*8)
+    if list != 0 { std.web.Ref.from_id<Vec<Object3D>>(list).free() }
+    std.web.drop(part)
+}
+
+pub fn Object3D.isArrayCamera(camera: Object3D) -> bool { hasState(camera, ARRAY) }
+pub fn ArrayCamera.isArrayCamera(camera: Object3D) -> bool { camera.isArrayCamera() }
+// r188 starts ArrayCamera.isMultiViewCamera false and keeps it for the renderer.
+pub fn Object3D.isMultiViewCamera(camera: Object3D) -> bool { let _ = camera; false }
+pub fn ArrayCamera.isMultiViewCamera(camera: Object3D) -> bool { camera.isMultiViewCamera() }
+pub fn Object3D.cameras(camera: Object3D) -> Vec<Object3D> { cameraList(camera).edit { list => list.clone() } }
+pub fn ArrayCamera.cameras(camera: Object3D) -> Vec<Object3D> { camera.cameras() }
+pub fn Object3D.setCameras(camera: Object3D, cameras: Vec<Object3D>) {
+    cameraList(camera).edit { list =>
+        list.clear()
+        for item in cameras { list.push(item) }
+    }
+}
+pub fn ArrayCamera.setCameras(camera: Object3D, cameras: Vec<Object3D>) { camera.setCameras(cameras) }
+pub fn Object3D.perCameraFrustumCulled(camera: Object3D) -> bool { cameraValue(camera, 76) != 0.0 }
+pub fn ArrayCamera.perCameraFrustumCulled(camera: Object3D) -> bool { camera.perCameraFrustumCulled() }
+pub fn Object3D.setPerCameraFrustumCulled(camera: Object3D, perCameraFrustumCulled: bool) {
+    setCameraValue(camera, 76, if perCameraFrustumCulled { 1.0 } else { 0.0 })
+}
+pub fn ArrayCamera.setPerCameraFrustumCulled(camera: Object3D, perCameraFrustumCulled: bool) {
+    camera.setPerCameraFrustumCulled(perCameraFrustumCulled)
+}

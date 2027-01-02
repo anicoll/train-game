@@ -1,0 +1,306 @@
+// Port of three r188 examples/jsm/tsl/display/TRAANode.js, its helpers in tsl/utils/TAAUtils.js and utils/Reprojection.js,
+// and math/Halton.js. See ../core/LICENSE-three.
+// Temporal reprojection anti-aliasing: each frame jitters the projection of the camera by one Halton offset, the scene
+// renders with it, and the resolve pass blends the beauty of the frame into the history through the depth and velocity
+// of a pass rendered with the same jitter. The jitter of the camera and the projection the velocity uses run inside the
+// feed of the effect, around the passes it reads.
+namespace three
+
+priv const TRAA_HALTON: u32 = 32
+
+// Halton.js: the radical inverse of an index, from 1, in a base.
+priv fn halton(index: u32, base: u32) -> f64 {
+    let fraction = 1.0f64
+    let result = 0.0f64
+    let i = index.to_u64()
+    let b = base.to_u64()
+    while i > 0 {
+        fraction /= b.to_f64()
+        result += fraction * (i % b).to_f64()
+        i = i / b
+    }
+    result
+}
+
+priv struct TraaData {
+    beautyNode: tsl.Node, depthNode: tsl.Node, velocityNode: tsl.Node, camera: Object3D
+    depthThreshold: f64 = 0.0005, edgeDepthDiff: f64 = 0.001, maxVelocityLength: f64 = 128.0, useSubpixelCorrection: bool = true
+    jitterIndex: u32 = 0, offsets: Vec<[f64; 2]> = []
+    nearFar: tsl.Node
+    history: RenderTarget, resolve: RenderTarget
+    historyNode: tsl.Node, output: tsl.Node = tsl.NONE, historyPlace: u32 = 0, outputPlace: u32 = 0
+    prevDepth: Texture, prevDepthTarget: RenderTarget, prevDepthNode: tsl.Node
+    prevWorld: tsl.Node, prevProjInv: tsl.Node, camView: tsl.Node
+    quads: Vec<Object3D> = []
+    feed: u32 = 0
+}
+@derive(Copy, Eq) pub struct TRAANode { priv id: u64 }
+priv fn traaData(n: TRAANode) -> std.web.Ref<TraaData> { std.web.Ref.from_id<TraaData>(n.id) }
+
+pub fn TRAANode.new(beautyNode: tsl.Node, depthNode: tsl.Node, velocityNode: tsl.Node, camera: Object3D) -> TRAANode {
+    let offsets: Vec<[f64; 2]> = []
+    let k = 0u32
+    while k < TRAA_HALTON {
+        offsets.push([halton(k+1u32, 2u32), halton(k+1u32, 3u32)])
+        k += 1u32
+    }
+    let history = effectTarget("TRAA / History")
+    let resolve = effectTarget("TRAA / Resolve")
+    let prevDepth = DepthTexture.new(1, 1)
+    prevDepth.setName("Reprojection / Previous Depth")
+    let prevDepthTarget = RenderTarget.new(1, 1, RenderTargetOptions { depthBuffer: false, depthTexture: .Some(prevDepth), count: 0 })
+    let historyNode = tsl.textureSlot(history.texture())
+    let id = std.web.Ref.new(TraaData {
+        beautyNode, depthNode, velocityNode, camera, offsets
+        nearFar: tsl.uniform(Vector2.new(0.0, 0.0))
+        history, resolve, historyNode: historyNode.0, historyPlace: historyNode.1
+        prevDepth, prevDepthTarget, prevDepthNode: tsl.texture(prevDepth)
+        prevWorld: tsl.uniform(camera.matrixWorld().get()), prevProjInv: tsl.uniform(camera.projectionMatrixInverse().get())
+        camView: tsl.uniform(camera.matrixWorldInverse().get())
+    }).id()
+    let feed = openFeed(id, updateTraa)
+    let made = feedSlot(feed, resolve.texture())
+    let n = TRAANode { id }
+    traaData(n).edit { d => { d.feed = feed; d.output = made.0; d.outputPlace = made.1 } }
+    n
+}
+pub fn TRAANode.isTRAANode(n: TRAANode) -> bool { n.id != 0 }
+pub fn TRAANode.beautyNode(n: TRAANode) -> tsl.Node { traaData(n).edit { d => d.beautyNode } }
+pub fn TRAANode.depthNode(n: TRAANode) -> tsl.Node { traaData(n).edit { d => d.depthNode } }
+pub fn TRAANode.velocityNode(n: TRAANode) -> tsl.Node { traaData(n).edit { d => d.velocityNode } }
+pub fn TRAANode.camera(n: TRAANode) -> Object3D { traaData(n).edit { d => d.camera } }
+pub fn TRAANode.depthThreshold(n: TRAANode) -> f64 { traaData(n).edit { d => d.depthThreshold } }
+pub fn TRAANode.setDepthThreshold(n: TRAANode, value: f64) { traaData(n).edit { d => d.depthThreshold = value } }
+pub fn TRAANode.edgeDepthDiff(n: TRAANode) -> f64 { traaData(n).edit { d => d.edgeDepthDiff } }
+pub fn TRAANode.setEdgeDepthDiff(n: TRAANode, value: f64) { traaData(n).edit { d => d.edgeDepthDiff = value } }
+pub fn TRAANode.maxVelocityLength(n: TRAANode) -> f64 { traaData(n).edit { d => d.maxVelocityLength } }
+pub fn TRAANode.setMaxVelocityLength(n: TRAANode, value: f64) { traaData(n).edit { d => d.maxVelocityLength = value } }
+pub fn TRAANode.useSubpixelCorrection(n: TRAANode) -> bool { traaData(n).edit { d => d.useSubpixelCorrection } }
+pub fn TRAANode.setUseSubpixelCorrection(n: TRAANode, value: bool) { traaData(n).edit { d => d.useSubpixelCorrection = value } }
+pub fn TRAANode.getTextureNode(n: TRAANode) -> tsl.Node { traaData(n).edit { d => d.output } }
+pub fn TRAANode.setSize(n: TRAANode, width: u32, height: u32) {
+    traaData(n).edit { d =>
+        if d.history.width() != width || d.history.height() != height { d.history.setSize(width, height) }
+        if d.resolve.width() != width || d.resolve.height() != height { d.resolve.setSize(width, height) }
+    }
+}
+
+// ---------- the resolve shader ----------
+// TAAUtils.js clipAABB: the history color clipped into the box around the neighborhood of the frame.
+priv fn traaClipAABB(currentColor: tsl.Node, historyColor: tsl.Node, minColor: tsl.Node, maxColor: tsl.Node) -> tsl.Node {
+    let pClip = maxColor.rgb().add(minColor.rgb()).mul(0.5f64).toConst()
+    let eClip = maxColor.rgb().sub(minColor.rgb()).mul(0.5f64).add(1e-7f64).toConst()
+    let vClip = historyColor.sub(tsl.vec4(pClip, currentColor.a())).toConst()
+    let vUnit = vClip.xyz().div(eClip).toConst()
+    let absUnit = vUnit.abs().toConst()
+    let maxUnit = tsl.max(absUnit.x(), absUnit.y(), absUnit.z()).toConst()
+    maxUnit.greaterThan(1.0f64).select(tsl.vec4(pClip, currentColor.a()).add(vClip.div(maxUnit)), historyColor)
+}
+// TAAUtils.js flickerReduction: the blend of the current and the history color with a weight on luminance.
+priv fn traaFlicker(currentColor: tsl.Node, historyColor: tsl.Node, currentWeight: tsl.Node) -> tsl.Node {
+    let compressedCurrent = currentColor.mul(tsl.float(1.0f64).div(tsl.max(currentColor.r(), currentColor.g(), currentColor.b()).add(1.0f64))).toConst()
+    let compressedHistory = historyColor.mul(tsl.float(1.0f64).div(tsl.max(historyColor.r(), historyColor.g(), historyColor.b()).add(1.0f64))).toConst()
+    let luminanceCurrent = tsl.luminance(compressedCurrent.rgb()).toConst()
+    let luminanceHistory = tsl.luminance(compressedHistory.rgb()).toConst()
+    let weightCurrent = currentWeight.div(luminanceCurrent.add(1.0f64)).toConst()
+    let weightHistory = currentWeight.oneMinus().div(luminanceHistory.add(1.0f64)).toConst()
+    currentColor.mul(weightCurrent).add(historyColor.mul(weightHistory)).div(tsl.max(weightCurrent.add(weightHistory), tsl.float(0.00001f64)))
+}
+// TAAUtils.js sampleCurrentDepth: the closest and farthest depth of the 3x3 neighborhood, and the texel of the closest.
+priv fn traaSampleDepth(depthNode: tsl.Node, positionTexel: tsl.Node, nearFar: tsl.Node) -> (tsl.Node, tsl.Node, tsl.Node) {
+    let closestDepth = tsl.float(2.0f64).toVar()
+    let closestPositionTexel = tsl.vec2(0.0f64).toVar()
+    let farthestDepth = tsl.float(-1.0f64).toVar()
+    let maxTexel = tsl.vec2(tsl.textureSize(depthNode)).sub(1.0f64).toConst()
+    let reversed = tsl.outputMode().w().greaterThan(0.5f64)
+    for x: u64 in 0..3u64 {
+        for y: u64 in 0..3u64 {
+            let step = tsl.vec2(x.to_f64()-1.0, tsl.float(y.to_f64()-1.0))
+            // clamped since a load can read outside the image at the viewport edges
+            let neighbor = positionTexel.add(step).clamp(tsl.vec2(0.0f64), maxTexel).toConst()
+            let raw = depthNode.load(tsl.ivec2(neighbor))
+            let depth = tsl.projectionDepth(tsl.select(reversed, raw.oneMinus(), raw), nearFar.x(), nearFar.y()).toConst()
+            tsl.If(depth.lessThan(closestDepth)) { =>
+                closestDepth.assign(depth)
+                closestPositionTexel.assign(neighbor)
+            }
+            tsl.If(depth.greaterThan(farthestDepth)) { =>
+                farthestDepth.assign(depth)
+            }
+        }
+    }
+    (closestDepth, closestPositionTexel, farthestDepth)
+}
+// TRAANode.js subpixelCorrection: how far the velocity is from a whole texel, in [0, 1].
+priv fn traaSubpixel(velocityUV: tsl.Node, textureSize: tsl.Node) -> tsl.Node {
+    let velocityTexel = velocityUV.mul(textureSize)
+    let phase = velocityTexel.fract().abs()
+    let weight = tsl.max(phase, phase.oneMinus())
+    weight.x().mul(weight.y()).oneMinus().div(0.75f64)
+}
+// TRAANode.js varianceClipping: the history clipped into the box of the mean and the spread of the 3x3 neighborhood.
+// See https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf
+priv fn traaVariance(beauty: tsl.Node, positionTexel: tsl.Node, textureSize: tsl.Node, currentColor: tsl.Node, historyColor: tsl.Node, gamma: tsl.Node) -> tsl.Node {
+    let moment1 = currentColor.toVar()
+    let moment2 = currentColor.pow2().toVar()
+    let maxTexel = tsl.ivec2(textureSize).sub(tsl.ivec2(1.0f64, tsl.float(1.0f64))).toConst()
+    // The eight neighbors around the texel, in pairs.
+    let offsets: [f64; 16] = [-1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0, -1.0, 0.0]
+    let k = 0u64
+    while k < 16 {
+        let step = tsl.ivec2(tsl.float(offsets[k]), tsl.float(offsets[k+1]))
+        // The load is clamped since it can read outside the image at the viewport edges.
+        let neighborTexel = tsl.ivec2(positionTexel).add(step).clamp(tsl.ivec2(0.0f64, tsl.float(0.0f64)), maxTexel)
+        let neighbor = tsl.safeHalfFloat(beauty.load(neighborTexel))
+        moment1.addAssign(neighbor)
+        moment2.addAssign(neighbor.pow2())
+        k += 2
+    }
+    let N = tsl.float(9.0f64)
+    let mean = moment1.div(N)
+    let variance = moment2.div(N).sub(mean.pow2()).max(0.0f64).sqrt().mul(gamma)
+    let minColor = mean.sub(variance)
+    let maxColor = mean.add(variance)
+    traaClipAABB(mean.clamp(minColor, maxColor), historyColor, minColor, maxColor)
+}
+// The resolve pass of TRAANode.js: the color of the current frame blended into the history through the reprojected
+// depth and velocity.
+priv fn traaResolve(beauty: tsl.Node, depthNode: tsl.Node, velocityNode: tsl.Node, history: tsl.Node, prevDepth: tsl.Node,
+    nearFar: tsl.Node, camView: tsl.Node, prevWorld: tsl.Node, prevProjInv: tsl.Node,
+    depthThreshold: f64, edgeDepthDiff: f64, maxVelocityLength: f64, useSubpixel: bool, ortho: bool) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let uvNode = tsl.uv()
+        let textureSize = tsl.vec2(tsl.textureSize(beauty)).toConst()
+        let positionTexel = uvNode.mul(textureSize)
+        // sample the closest and farthest depths in the current buffer
+        let (closestDepth, closestPositionTexel, farthestDepth) = traaSampleDepth(depthNode, positionTexel, nearFar)
+        // sample the previous depth
+        let historyUV = uvNode.sub(velocityNode.load(tsl.ivec2(closestPositionTexel)).xy().mul(tsl.vec2(0.5f64, tsl.float(-0.5f64)))).toConst()
+        let prevRaw = prevDepth.sample(historyUV)
+        let prevProjection = tsl.projectionDepth(prevRaw, nearFar.x(), nearFar.y())
+        let positionView = tsl.getViewPosition(historyUV, prevProjection, prevProjInv)
+        let positionWorld = prevWorld.mul(tsl.vec4(positionView, tsl.float(1.0f64))).xyz()
+        let viewZ = camView.mul(tsl.vec4(positionWorld, tsl.float(1.0f64))).z()
+        let previousDepth = if ortho { tsl.viewZToOrthographicDepth(viewZ, nearFar.x(), nearFar.y()) } else { tsl.viewZToPerspectiveDepth(viewZ, nearFar.x(), nearFar.y()) }
+        // history is considered valid when the UV is in range and there's no disocclusion except on edges
+        let isValidUV = historyUV.greaterThanEqual(0.0f64).all().and(historyUV.lessThanEqual(1.0f64).all())
+        let isEdge = farthestDepth.sub(closestDepth).greaterThan(edgeDepthDiff)
+        let isDisocclusion = closestDepth.sub(previousDepth).greaterThan(depthThreshold)
+        let hasValidHistory = isValidUV.and(isEdge.or(isDisocclusion.not()))
+        // sample the current and previous colors, sanitized since a NaN or infinite value would never leave the history
+        let currentColor = tsl.safeHalfFloat(beauty.sample(uvNode))
+        let historyColor = tsl.safeHalfFloat(history.sample(historyUV))
+        // increase the weight towards the current frame under motion
+        let motionFactor = uvNode.sub(historyUV).mul(textureSize).length().div(maxVelocityLength).saturate()
+        let currentWeight = tsl.float(0.05f64).toVar()
+        if useSubpixel { currentWeight.addAssign(traaSubpixel(uvNode.sub(historyUV), textureSize).mul(0.25f64)) }
+        currentWeight.assign(hasValidHistory.select(currentWeight.add(motionFactor).saturate(), tsl.float(1.0f64)))
+        // Perform neighborhood clipping/clamping. We use variance clipping here.
+        let varianceGamma = tsl.mix(tsl.float(0.5f64), tsl.float(1.0f64), motionFactor.oneMinus().pow2())
+        let clippedHistoryColor = traaVariance(beauty, positionTexel, textureSize, currentColor, historyColor, varianceGamma)
+        // flicker reduction based on luminance weighing
+        traaFlicker(currentColor, clippedHistoryColor, currentWeight)
+    }).call()
+}
+
+// ---------- the frame ----------
+priv fn updateTraa(mut r: WebGPURenderer, id: u64, setup: bool) {
+    if setup { return }
+    let n = TRAANode { id }
+    let (camera, beautyNode, depthNode, quads) = traaData(n).edit { d => (d.camera, d.beautyNode, d.depthNode, d.quads.len()) }
+    let state = r.takeState()
+    // r188 registers the jitter callback of the camera while the shader of the pipeline builds, which happens within the
+    // first render, after the callbacks of that frame: the first frame renders without jitter and the jitter index stays.
+    let jitteredFrame = quads > 0
+    let (jitterIndex, jitter) = traaData(n).edit { d => (d.jitterIndex, d.offsets[d.jitterIndex.to_u64()]) }
+    let original = camera.projectionMatrix().get()
+    if jitteredFrame {
+        // r188 setViewOffset: jitter the projection of the camera, and keep the jitter out of the velocity.
+        let drawing = Vector2.new(0.0, 0.0)
+        let _ = r.getDrawingBufferSize(mut drawing)
+        let jitterMatrix = Matrix4.new()
+        let _ = jitterMatrix.makeTranslation(-2.0*(jitter[0]-0.5)/drawing.x, 2.0*(jitter[1]-0.5)/drawing.y, 0.0)
+        let jittered = original
+        let _ = jittered.premultiply(jitterMatrix)
+        camera.projectionMatrix().put(jittered)
+        let inverse = jittered
+        let _ = inverse.invert()
+        camera.projectionMatrixInverse().put(inverse)
+        setVelocityProjectionMatrix(.Some(original))
+    }
+    // The passes of the frame render with the jitter: the beauty pass, then the pass of the depth and the velocity.
+    let beautyTexture = drawSource(mut r, beautyNode)
+    let depthTexture = drawSource(mut r, depthNode)
+    let width = beautyTexture.image().width()
+    let height = beautyTexture.image().height()
+    let (history, prevDepth, prevDepthNode, nearFar) = traaData(n).edit { d =>
+        (d.history, d.prevDepth, d.prevDepthNode, d.nearFar) }
+    let needsReset = prevDepth.image().width() != depthTexture.image().width() || prevDepth.image().height() != depthTexture.image().height() ||
+        prevDepth.format() != depthTexture.format() || prevDepth.type() != depthTexture.type()
+    let needsRestart = needsReset || history.width() != width || history.height() != height
+    n.setSize(width, height)
+    // swap history and resolve
+    let (historyTexture, resolveTexture, historyPlace, outputPlace) = traaData(n).edit { d =>
+        let old = d.history
+        d.history = d.resolve
+        d.resolve = old
+        (d.history.texture(), d.resolve.texture(), d.historyPlace, d.outputPlace)
+    }
+    tsl.setTextureSlot(historyPlace, historyTexture)
+    tsl.setTextureSlot(outputPlace, resolveTexture)
+    // every time when the dimensions change we need fresh history data
+    if needsRestart { r.copyTextureToTexture(beautyTexture, historyTexture) }
+    nearFar.setValue(Vector2.new(camera.near(), camera.far()))
+    if quads == 0 {
+        let (velocityNode, historyNode, prevProjInv, prevWorld, camView, depthThreshold, edgeDepthDiff, maxVelocityLength, useSubpixel) = traaData(n).edit { d =>
+            (d.velocityNode, d.historyNode, d.prevProjInv, d.prevWorld, d.camView, d.depthThreshold, d.edgeDepthDiff, d.maxVelocityLength, d.useSubpixelCorrection) }
+        let shader = traaResolve(beautyNode, depthNode, velocityNode, historyNode, prevDepthNode, nearFar, camView, prevWorld, prevProjInv,
+            depthThreshold, edgeDepthDiff, maxVelocityLength, useSubpixel, camera.isOrthographicCamera())
+        let quad = quadOf("TRAA", shader)
+        traaData(n).edit { d => d.quads.push(quad) }
+    }
+    traaData(n).edit { d => d.camView }.setValue(camera.matrixWorldInverse().get())
+    let (quad, resolve) = traaData(n).edit { d => (d.quads[0], d.resolve) }
+    drawQuad(mut r, quad, resolve)
+    // store the depth and camera matrices for the next frame
+    let currentDepth = tsl.textureOf(depthNode)
+    if prevDepth.image().width() != currentDepth.image().width() || prevDepth.image().height() != currentDepth.image().height() ||
+       prevDepth.format() != currentDepth.format() || prevDepth.type() != currentDepth.type() {
+        resizeImage(prevDepth.image(), currentDepth.image().width(), currentDepth.image().height(), 1)
+        prevDepth.setFormat(currentDepth.format())
+        prevDepth.setType(currentDepth.type())
+        prevDepth.setNeedsUpdate(true)
+    }
+    r.copyTextureToTexture(currentDepth, prevDepth)
+    traaData(n).edit { d =>
+        d.prevWorld.setValue(camera.matrixWorld().get())
+        d.prevProjInv.setValue(camera.projectionMatrixInverse().get())
+    }
+    // r188 clearViewOffset: restore the projection of the camera and move to the next jitter index.
+    if jitteredFrame {
+        camera.projectionMatrix().put(original)
+        let restored = original
+        let _ = restored.invert()
+        camera.projectionMatrixInverse().put(restored)
+        setVelocityProjectionMatrix(.None)
+        traaData(n).edit { d => d.jitterIndex = (jitterIndex+1u32) % TRAA_HALTON }
+    }
+    r.putState(state)
+}
+pub fn TRAANode.dispose(n: TRAANode) {
+    closeFeed(traaData(n).edit { d => d.feed })
+    traaData(n).edit { d => d.history }.dispose()
+    traaData(n).edit { d => d.resolve }.dispose()
+    traaData(n).edit { d => d.prevDepthTarget }.dispose()
+    for quad in (traaData(n).edit { d => std.mem.take(mut d.quads) }) { dropQuad(quad) }
+}
+
+namespace tsl
+
+pub fn traa<N: IntoNode>(beautyNode: N, depthNode: tsl.Node, velocityNode: tsl.Node, camera: three.Object3D) -> three.TRAANode {
+    three.TRAANode.new(convertToTexture(beautyNode), depthNode, velocityNode, camera)
+}
+impl IntoNode for three.TRAANode {
+    fn node(v: three.TRAANode) -> Node { v.getTextureNode() }
+    fn value(v: three.TRAANode) -> Value { let _ = v; Value {} }
+}

@@ -1,0 +1,86 @@
+// Port of three r188 DirectRenderPipeline.js: the output of a render pipeline in the shaders of the materials, without the
+// target and the quad of RenderPipeline. See ../core/LICENSE-three.
+namespace three
+
+priv struct DirectData {
+    outputNode: tsl.Node, outputColorTransform: bool = true, needsUpdate: bool = true
+    state: OutputState, space: str
+    // The context node of the materials, and the renderer.contextNode it was made around.
+    contextNode: tsl.Node = tsl.NONE, rendererContext: tsl.Node = tsl.NONE
+    // The color of a solid background with its uniform, as the r188 _backgroundNodes cache.
+    background: Option<(Color, tsl.Node)> = .None
+}
+@derive(Copy, Eq) pub struct DirectRenderPipeline { priv id: u64 }
+priv fn directData(p: DirectRenderPipeline) -> std.web.Ref<DirectData> { std.web.Ref.from_id<DirectData>(p.id) }
+priv fn WebGPURenderer.directState(r: WebGPURenderer) -> OutputState { OutputState { toneMapping: r.toneMapping, srgb: r.outputColorSpace == SRGBColorSpace, dithering: r.dithering } }
+
+// The app owns the renderer, so render() takes it. Without an output node the pipeline shows the output of the material.
+pub fn DirectRenderPipeline.new(renderer: WebGPURenderer, outputNode: tsl.Node = tsl.NONE) -> DirectRenderPipeline {
+    let node = if outputNode == tsl.NONE { tsl.output } else { outputNode }
+    DirectRenderPipeline { id: std.web.Ref.new(DirectData { outputNode: node, state: renderer.directState(), space: renderer.outputColorSpace.clone() }).id() }
+}
+pub fn DirectRenderPipeline.isDirectRenderPipeline(p: DirectRenderPipeline) -> bool { p.id != 0 }
+pub fn DirectRenderPipeline.outputNode(p: DirectRenderPipeline) -> tsl.Node { directData(p).edit { d => d.outputNode } }
+pub fn DirectRenderPipeline.setOutputNode(p: DirectRenderPipeline, outputNode: tsl.Node) { directData(p).edit { d => d.outputNode = outputNode } }
+pub fn DirectRenderPipeline.outputColorTransform(p: DirectRenderPipeline) -> bool { directData(p).edit { d => d.outputColorTransform } }
+pub fn DirectRenderPipeline.setOutputColorTransform(p: DirectRenderPipeline, value: bool) { directData(p).edit { d => d.outputColorTransform = value } }
+pub fn DirectRenderPipeline.needsUpdate(p: DirectRenderPipeline) -> bool { directData(p).edit { d => d.needsUpdate } }
+pub fn DirectRenderPipeline.setNeedsUpdate(p: DirectRenderPipeline, value: bool) { directData(p).edit { d => d.needsUpdate = value } }
+pub fn DirectRenderPipeline.dispose(p: DirectRenderPipeline) { let _ = p }
+
+// r188 _update: the output of the pipeline follows the tone mapping, the color space and the dithering of the renderer, and
+// the context of the renderer.
+priv fn DirectRenderPipeline.update(p: DirectRenderPipeline, renderer: WebGPURenderer) {
+    let now = renderer.directState()
+    let space = renderer.outputColorSpace.clone()
+    let around = renderer.contextNode
+    let stale = directData(p).edit { d =>
+        if d.rendererContext != around { d.rendererContext = around; d.needsUpdate = true }
+        if d.state != now || d.space != space { d.state = now; d.space = space.clone(); d.needsUpdate = true }
+        let stale = d.needsUpdate
+        d.needsUpdate = false
+        stale
+    }
+    if stale { p.updateContext() }
+}
+// r188 _updateContext: the context node that holds getOutput.
+priv fn DirectRenderPipeline.updateContext(p: DirectRenderPipeline) {
+    let d = directData(p).edit { d => DirectData { outputNode: d.outputNode, outputColorTransform: d.outputColorTransform, needsUpdate: d.needsUpdate, state: d.state, space: d.space.clone(), rendererContext: d.rendererContext } }
+    let node = if d.outputColorTransform { tsl.renderOutput(d.outputNode, .Some(d.state.toneMapping), .Some(d.space), .Some(d.state.dithering)) } else { d.outputNode }
+    let made = tsl.outputContext(node, d.rendererContext)
+    directData(p).edit { d => d.contextNode = made }
+}
+// r188 _getBackgroundNode: a color background becomes a node, so that the background has the output of the materials too.
+priv fn DirectRenderPipeline.backgroundNode(p: DirectRenderPipeline, scene: Object3D) -> Option<tsl.Node> {
+    if !scene.isScene() || scene.backgroundNode() is .Some(_) { return .None }
+    let .Some(ref) = scene.background() else { return .None }
+    let color = ref.get()
+    let known = directData(p).edit { d => d.background }
+    if known is .Some(pair) { if pair.0.r == color.r && pair.0.g == color.g && pair.0.b == color.b { return .Some(pair.1) } }
+    let node = tsl.uniform(color)
+    directData(p).edit { d => d.background = .Some((color, node)) }
+    .Some(node)
+}
+
+pub fn DirectRenderPipeline.render(p: DirectRenderPipeline, mut renderer: WebGPURenderer, scene: Object3D, camera: Object3D) {
+    p.update(renderer)
+    let background = p.backgroundNode(scene)
+    let before = scene.backgroundNode()
+    let context = renderer.contextNode
+    let node = directData(p).edit { d => d.contextNode }
+    if background is .Some(b) { scene.setBackgroundNode(.Some(b)) }
+    renderer.contextNode = node
+    let toneMapping = renderer.toneMapping
+    let outputColorSpace = renderer.outputColorSpace.clone()
+    let dithering = renderer.dithering
+    renderer.toneMapping = NoToneMapping
+    renderer.outputColorSpace = ColorManagement.workingColorSpace()
+    renderer.dithering = false
+    renderer.render(scene, camera)
+    renderer.toneMapping = toneMapping
+    renderer.outputColorSpace = outputColorSpace
+    renderer.dithering = dithering
+    if background is .Some(b) { if scene.backgroundNode() is .Some(now) { if now == b { scene.setBackgroundNode(before) } } }
+    if renderer.contextNode == node { renderer.contextNode = context }
+}
+pub fn DirectRenderPipeline.renderAsync(p: DirectRenderPipeline, mut renderer: WebGPURenderer, scene: Object3D, camera: Object3D) { p.render(mut renderer, scene, camera) }

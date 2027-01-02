@@ -1,0 +1,285 @@
+// LoadingManager of r188, the shared loader state, and the GLB asset slot.
+namespace three
+
+// The shared state behind a LoadingManager handle. r188 keeps one object for all loaders of a manager.
+priv struct ManagerState {
+    onStart: Option<fn(str, u64, u64) -> ()> = .None
+    onLoad: Option<fn() -> ()> = .None
+    onProgress: Option<fn(str, u64, u64) -> ()> = .None
+    onError: Option<fn(str) -> ()> = .None
+    started: u64 = 0
+    loaded: u64 = 0
+    loading: bool = false
+    urlModifier: Option<fn(str) -> str> = .None
+    abortEpoch: u32 = 0
+    handlers: Vec<Handler> = Vec.new()
+}
+priv struct Handler { pattern: str = "", loader: Loader = Loader {} }
+
+// One load that the host is working on. The ticket is its generation.
+priv struct LoadRequest {
+    ticket: u32 = 0
+    kind: u32 = 0
+    texture: Texture = Texture {}
+    generation: u32 = 0
+    manager: LoadingManager = LoadingManager {}
+    epoch: u32 = 0
+    url: str = ""
+    face: u32 = 0
+    group: u32 = 0
+    onLoad: Option<fn(Texture) -> ()> = .None
+    onError: Option<fn(str) -> ()> = .None
+    onProgress: Option<fn(str, u64, u64) -> ()> = .None
+    fileLoad: Option<fn(Vec<u8>) -> ()> = .None
+    // A decoded geometry: the answer of DRACOLoader.load.
+    geometryLoad: Option<fn(BufferGeometry) -> ()> = .None
+    // A loader with its own decoder, such as KTX2Loader and DRACOLoader, gets the request and its bytes.
+    bytesLoad: Option<fn(LoadRequest, [u8]) -> ()> = .None
+    // The loadAsync that waits for this file. 0 for load.
+    request: u64 = 0
+    // The model that waits for this file.
+    model: Option<ModelLoad> = .None
+    // A file from the cache. It goes to the app when the app reads the answers of the host the next time.
+    cached: Option<Vec<u8>> = .None
+    managed: bool = true
+    loader: Loader = Loader {}
+    // r188 gives an abort signal to the requests of FileLoader and ImageBitmapLoader only.
+    stops: bool = false
+    aborted: bool = false
+    // One of the two pictures of an UltraHDR file.
+    ultra: Option<std.web.Ref<UltraLoad>> = .None
+}
+
+// The loader store on root 9. The texture store on root 3 belongs to src/textures.
+priv const LS_MANAGERS: u64 = 0
+priv const LS_DEFAULT: u64 = 8
+priv const LS_TICKET: u64 = 16
+priv const LS_PENDING: u64 = 24
+priv const LS_LOADERS: u64 = 32
+priv const LS_BLOCKS: u64 = 40
+priv const LS_CACHE: u64 = 48
+priv const LS_CUBES: u64 = 56
+priv const LS_HEADER: u64 = 72
+
+@cold priv fn openLoadStore() -> u64 {
+    let s = std.web.cells<u64>(LS_HEADER)
+    for i: u64 in 0..LS_HEADER { std.web.store<u64>(s + i*8, 0u64) }
+    std.web.store<std.web.Ref<Vec<std.web.Ref<ManagerState>>>>(s + LS_MANAGERS,
+        std.web.Ref.new(Vec.new<std.web.Ref<ManagerState>>()))
+    std.web.store<u64>(s + LS_DEFAULT, 0u64)
+    std.web.store<u64>(s + LS_TICKET, 1u64)
+    std.web.store<std.web.Ref<Vec<LoadRequest>>>(s + LS_PENDING, std.web.Ref.new(Vec.new<LoadRequest>()))
+    std.web.store<std.web.Ref<Vec<std.web.Ref<LoaderState>>>>(s + LS_LOADERS,
+        std.web.Ref.new(Vec.new<std.web.Ref<LoaderState>>()))
+    std.web.store<std.web.Ref<Vec<std.web.Ref<Vec<u32>>>>>(s + LS_BLOCKS,
+        std.web.Ref.new(Vec.new<std.web.Ref<Vec<u32>>>()))
+    std.web.store<u64>(s + LS_CACHE, 0u64)
+    std.web.store<std.web.Ref<Vec<std.web.Ref<CubeLoad>>>>(s + LS_CUBES, std.web.Ref.new(Vec.new<std.web.Ref<CubeLoad>>()))
+    std.web.setRoot(9, s)
+    s
+}
+@inline priv fn loadStore() -> u64 {
+    let s = std.web.root(9)
+    if s == 0 { openLoadStore() } else { s }
+}
+
+priv fn managerTable() -> std.web.Ref<Vec<std.web.Ref<ManagerState>>> {
+    std.web.load<std.web.Ref<Vec<std.web.Ref<ManagerState>>>>(loadStore() + LS_MANAGERS)
+}
+priv fn pendingTable() -> std.web.Ref<Vec<LoadRequest>> {
+    std.web.load<std.web.Ref<Vec<LoadRequest>>>(loadStore() + LS_PENDING)
+}
+priv fn loaderTable() -> std.web.Ref<Vec<std.web.Ref<LoaderState>>> {
+    std.web.load<std.web.Ref<Vec<std.web.Ref<LoaderState>>>>(loadStore() + LS_LOADERS)
+}
+priv fn nextTicket() -> u32 {
+    let s = loadStore()
+    let ticket = std.web.load<u64>(s + LS_TICKET)
+    std.web.store<u64>(s + LS_TICKET, ticket + 1u64)
+    ticket.to_u32()
+}
+
+// The manager of a handle. The empty handle is r188's DefaultLoadingManager.
+priv fn managerOf(m: LoadingManager) -> LoadingManager {
+    if m.index == 0 { LoadingManager.DefaultLoadingManager() } else { m }
+}
+priv fn managerState(m: LoadingManager) -> std.web.Ref<ManagerState> {
+    let index = managerOf(m).index.to_u64() - 1u64
+    managerTable().edit { t => t[index].clone() }
+}
+
+// The r188 LoadingManager. Two variables that hold one manager see the same state.
+@derive(Copy, Eq) pub struct LoadingManager { pub index: u32 = 0 }
+
+pub fn LoadingManager.new(onLoad: Option<fn() -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) -> LoadingManager {
+    let state = std.web.Ref.new(ManagerState { onLoad, onProgress, onError })
+    let index = managerTable().edit { t => { t.push(state); t.len().to_u32() } }
+    LoadingManager { index }
+}
+
+// r188 also exports the default manager at module level.
+pub fn DefaultLoadingManager() -> LoadingManager { LoadingManager.DefaultLoadingManager() }
+pub fn LoadingManager.DefaultLoadingManager() -> LoadingManager {
+    let s = loadStore()
+    let index = std.web.load<u64>(s + LS_DEFAULT)
+    if index != 0 { return LoadingManager { index: index.to_u32() } }
+    let m = LoadingManager.new()
+    std.web.store<u64>(s + LS_DEFAULT, m.index.to_u64())
+    m
+}
+
+pub fn LoadingManager.onStart(m: LoadingManager) -> Option<fn(str, u64, u64) -> ()> { managerState(m).edit { s => s.onStart } }
+pub fn LoadingManager.setOnStart(m: LoadingManager, value: Option<fn(str, u64, u64) -> ()>) { managerState(m).edit { s => s.onStart = value } }
+pub fn LoadingManager.onLoad(m: LoadingManager) -> Option<fn() -> ()> { managerState(m).edit { s => s.onLoad } }
+pub fn LoadingManager.setOnLoad(m: LoadingManager, value: Option<fn() -> ()>) { managerState(m).edit { s => s.onLoad = value } }
+pub fn LoadingManager.onProgress(m: LoadingManager) -> Option<fn(str, u64, u64) -> ()> { managerState(m).edit { s => s.onProgress } }
+pub fn LoadingManager.setOnProgress(m: LoadingManager, value: Option<fn(str, u64, u64) -> ()>) { managerState(m).edit { s => s.onProgress = value } }
+pub fn LoadingManager.onError(m: LoadingManager) -> Option<fn(str) -> ()> { managerState(m).edit { s => s.onError } }
+pub fn LoadingManager.setOnError(m: LoadingManager, value: Option<fn(str) -> ()>) { managerState(m).edit { s => s.onError = value } }
+
+// Callbacks run outside the edit, so that a callback can call the manager again.
+pub fn LoadingManager.itemStart(m: LoadingManager, url: str) {
+    let state = managerState(m)
+    let idle = state.edit { s => {
+        s.started += 1
+        let was = !s.loading
+        s.loading = true
+        was
+    } }
+    if idle {
+        let start = state.edit { s => s.onStart }
+        if start is .Some(callback) {
+            let counts = state.edit { s => [s.loaded, s.started] }
+            callback(url, counts[0], counts[1])
+        }
+    }
+}
+
+pub fn LoadingManager.itemEnd(m: LoadingManager, url: str) {
+    let state = managerState(m)
+    let done = state.edit { s => {
+        s.loaded += 1
+        if s.loaded == s.started { s.loading = false; true } else { false }
+    } }
+    let progress = state.edit { s => s.onProgress }
+    if progress is .Some(callback) {
+        let counts = state.edit { s => [s.loaded, s.started] }
+        callback(url, counts[0], counts[1])
+    }
+    if done {
+        let loaded = state.edit { s => s.onLoad }
+        if loaded is .Some(callback) { callback() }
+    }
+}
+
+pub fn LoadingManager.itemError(m: LoadingManager, url: str) {
+    let error = managerState(m).edit { s => s.onError }
+    if error is .Some(callback) { callback(url) }
+}
+
+// r188 normalizes the url to NFC here. Blood strings are bytes, so the url is passed as it is.
+pub fn LoadingManager.resolveURL(m: LoadingManager, url: str) -> str {
+    let modifier = managerState(m).edit { s => s.urlModifier }
+    if modifier is .Some(transform) {
+        let out = transform(url)
+        out.clone()
+    } else { url.clone() }
+}
+pub fn LoadingManager.setURLModifier(m: LoadingManager, transform: Option<fn(str) -> str>) -> LoadingManager {
+    managerState(m).edit { s => s.urlModifier = transform }
+    m
+}
+
+// r188 matches a regular expression against the file. Blood matches a suffix, ignoring ASCII case.
+pub fn LoadingManager.addHandler(m: LoadingManager, regex: str, loader: Loader) -> LoadingManager {
+    managerState(m).edit { s => s.handlers.push(Handler { pattern: regex.clone(), loader }) }
+    m
+}
+pub fn LoadingManager.removeHandler(m: LoadingManager, regex: str) -> LoadingManager {
+    managerState(m).edit { s => {
+        for i: u64 in 0..s.handlers.len() {
+            if s.handlers[i].pattern == regex {
+                let _ = s.handlers.try_remove(i)
+                break
+            }
+        }
+    } }
+    m
+}
+pub fn LoadingManager.getHandler(m: LoadingManager, file: str) -> Option<Loader> {
+    let patterns = managerState(m).edit { s => s.handlers.clone() }
+    for handler in patterns {
+        if suffixMatch(file, handler.pattern) { return .Some(handler.loader) }
+    }
+    .None
+}
+priv fn lowerByte(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+priv fn suffixMatch(text: str, suffix: str) -> bool {
+    if suffix.len > text.len { return false }
+    let offset = text.len - suffix.len
+    for i: u64 in 0..suffix.len {
+        if lowerByte(std.text.byte(text, offset + i)) != lowerByte(std.text.byte(suffix, i)) { return false }
+    }
+    true
+}
+
+// r188 returns an AbortController. Blood has no such object: abortController is the abort generation,
+// bumped by abort(). It stops the requests of FileLoader and ImageBitmapLoader, and the responses of other loads are ignored.
+pub fn LoadingManager.abortController(m: LoadingManager) -> u32 { managerState(m).edit { s => s.abortEpoch } }
+pub fn LoadingManager.abort(m: LoadingManager) -> LoadingManager {
+    managerState(m).edit { s => s.abortEpoch += 1u32 }
+    abortRequests(0u32, managerOf(m).index)
+    m
+}
+
+// The rules for an asset path: a relative url of plain characters that cannot leave its folder.
+priv fn validAssetPath(url: str) -> bool {
+    url.len != 0 && url.len <= 512 && !url.starts_with("/") && !url.contains("..")
+}
+priv fn plainPath(url: str) -> bool {
+    for i: u64 in 0..url.len {
+        let c = std.text.byte(url, i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
+             c == 40 || c == 41 || c == 45 || c == 46 || c == 47 || c == 95) { return false }
+    }
+    true
+}
+
+// A slot owns one pending load. A terminal response consumes its ticket before parsing.
+pub struct AssetSlot {
+    manager: LoadingManager = LoadingManager {}
+    priv generation: u32 = 0
+    priv pending: Option<str> = .None
+}
+
+pub fn AssetSlot.new() -> AssetSlot { AssetSlot {} }
+
+pub fn AssetSlot.dispose(mut slot: AssetSlot) {
+    if slot.pending is .Some(url) {
+        slot.manager.itemEnd(url)
+        slot.pending = .None
+    }
+}
+
+pub fn AssetSlot.begin(mut slot: AssetSlot, url: str) -> u32 fails { AssetError } {
+    if !validAssetPath(url) || !plainPath(url) || !url.ends_with(".glb") || slot.generation == 4294967295 { fail .Unsupported }
+    slot.dispose()
+    slot.generation += 1
+    slot.pending = .Some(url.clone())
+    slot.manager.itemStart(url)
+    slot.generation
+}
+
+pub fn AssetSlot.finish(mut slot: AssetSlot, generation: u32, data: [u8]) -> GLTF fails { AssetError } {
+    if generation != slot.generation { fail .Stale }
+    let url = slot.pending.clone() ?? fail .Stale
+    slot.pending = .None
+    let loader = GLTFLoader.new()
+    let result = try loader.parseAsync(data,"")
+    if result is .Err(_) { slot.manager.itemError(url) }
+    slot.manager.itemEnd(url)
+    match move result {
+        .Ok(asset) => move asset
+        .Err(error) => fail error
+    }
+}

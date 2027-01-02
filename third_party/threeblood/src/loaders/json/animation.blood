@@ -1,0 +1,122 @@
+// Port of three r188 AnimationLoader (src/loaders/AnimationLoader.js) and the JSON object to
+// AnimationClip.parse record conversion. See ../../core/LICENSE-three.
+namespace three
+
+priv fn animationNumList(v: std.json.Value) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let n = jsonListLen(v)
+    for i: u64 in 0..n { out.push(jsonListItem(v, i)) }
+    out
+}
+
+// Track values may hold booleans (BooleanKeyframeTrack): true is 1, as Blood stores them.
+priv fn animationValueList(v: std.json.Value) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let n = jsonListLen(v)
+    for i: u64 in 0..n {
+        let x = 0.0
+        if std.json.Value.at_view(v, i) is .Some(item) {
+            if item.as_f64() is .Some(f) { x = f }
+            else if item.as_bool() is .Some(b) { x = if b { 1.0 } else { 0.0 } }
+        }
+        out.push(x)
+    }
+    out
+}
+
+priv fn animationStrList(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = jsonListLen(v)
+    for i: u64 in 0..n {
+        let s = ""
+        if std.json.Value.at_view(v, i) is .Some(item) {
+            if item.as_str() is .Some(t) { s = t }
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn animationHasTangents(settings: std.json.Value) -> bool {
+    std.json.Value.get_view(settings, "inTangents") is .Some(_) && std.json.Value.get_view(settings, "outTangents") is .Some(_)
+}
+
+priv fn animationKey(json: std.json.Value) -> JSONKey {
+    let time = jNum(json, "time") ?? 0.0
+    if std.json.Value.get_view(json, "value") is .Some(v) {
+        if v is .List { items } {
+            let values = animationNumList(v)
+            return JSONKey { time, values, hasValue: true, isArray: true }
+        }
+        return JSONKey { time, value: jNum(json, "value") ?? 0.0, hasValue: true }
+    }
+    JSONKey { time, hasValue: false }
+}
+
+priv fn animationTrack(json: std.json.Value) -> KeyframeTrackJSON {
+    let typeName = jStr(json, "type") ?? ""
+    let out = KeyframeTrackJSON {
+        name: jStr(json, "name") ?? "",
+        type: typeName.clone(),
+    }
+    let hasTimes = false
+    if std.json.Value.get_view(json, "times") is .Some(times) { hasTimes = true; out.times = animationNumList(times) }
+    if std.json.Value.get_view(json, "values") is .Some(values) {
+        if lowerText(typeName) == "string" {
+            out.strings = animationStrList(values)
+        } else {
+            out.values = animationValueList(values)
+        }
+    }
+    if jU32(json, "interpolation") is .Some(v) { out.interpolation = .Some(v) }
+    if std.json.Value.get_view(json, "settings") is .Some(settings) {
+        if animationHasTangents(settings) {
+            let ins: Vec<f64> = if std.json.Value.get_view(settings, "inTangents") is .Some(v) { animationNumList(v) } else { Vec.new() }
+            let outs: Vec<f64> = if std.json.Value.get_view(settings, "outTangents") is .Some(v) { animationNumList(v) } else { Vec.new() }
+            out.settings = .Some(KeyframeTrackSettings { inTangents: ins, outTangents: outs })
+        }
+    }
+    if !hasTimes && std.json.Value.get_view(json, "keys") is .Some(keys) {
+        let n = jsonListLen(keys)
+        for i: u64 in 0..n {
+            if std.json.Value.at_view(keys, i) is .Some(item) { out.keys.push(animationKey(item)) }
+        }
+    }
+    out
+}
+
+priv fn clipFromJson(json: std.json.Value) -> ClipJSON {
+    let out = ClipJSON {
+        name: jStr(json, "name") ?? "",
+        duration: jNum(json, "duration") ?? -1.0,
+        uuid: jStr(json, "uuid") ?? "",
+        blendMode: jU32(json, "blendMode") ?? NormalAnimationBlendMode,
+    }
+    if jNum(json, "fps") is .Some(v) { out.fps = .Some(v) }
+    if std.json.Value.get_view(json, "userData") is .Some(user) {
+        if user.as_str() is .Some(text) { out.userData = text }
+        else { out.userData = std.json.Value.encode(user) }
+    }
+    if std.json.Value.get_view(json, "tracks") is .Some(tracks) {
+        let n = jsonListLen(tracks)
+        for i: u64 in 0..n {
+            if std.json.Value.at_view(tracks, i) is .Some(item) { out.tracks.push(animationTrack(item)) }
+        }
+    }
+    out
+}
+
+pub fn AnimationLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }
+
+pub fn AnimationLoader.parse(l: Loader, json: std.json.Value) -> Vec<AnimationClip> {
+    let _ = l
+    let clips: Vec<AnimationClip> = Vec.new()
+    let n = jsonListLen(json)
+    for i: u64 in 0..n {
+        if std.json.Value.at_view(json, i) is .Some(item) {
+            let clip = AnimationClip.parse(clipFromJson(item))
+            clips.push(clip)
+        }
+    }
+    clips
+}

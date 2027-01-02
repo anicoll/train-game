@@ -1,0 +1,4 @@
+namespace std.acl
+// shareable: the decoder reads the clip and writes only to out.
+pub shareable extern service Acl { fn pose(clip: u64, time: f64, out: u64) -> () = "acl_pose"; }
+pub fn pose(clip: u64, time: f64, out: u64) { provide { std.Unsafe } { provide { Acl } { Acl.pose(clip, time, out) } } }

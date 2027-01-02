@@ -1,0 +1,91 @@
+// Port of three r188 TorusKnotGeometry. See LICENSE-three.
+namespace three
+
+pub struct TorusKnotGeometryParameters {
+    radius: f64
+    tube: f64
+    tubularSegments: f64
+    radialSegments: f64
+    p: f64
+    q: f64
+}
+
+// Calculates the current position on the torus curve.
+priv fn torusKnotPoint(u: f64, p: f64, q: f64, radius: f64) -> (f64, f64, f64) {
+    let cu = std.f64.cos(u)
+    let su = std.f64.sin(u)
+    let quOverP = q / p * u
+    let cs = std.f64.cos(quOverP)
+    (radius * (2.0 + cs) * 0.5 * cu, radius * (2.0 + cs) * su * 0.5, radius * std.f64.sin(quOverP) * 0.5)
+}
+
+pub fn TorusKnotGeometry.new(radius: f64 = 1.0, tube: f64 = 0.4, tubularSegments: f64 = 64.0, radialSegments: f64 = 8.0, p: f64 = 2.0, q: f64 = 3.0) -> BufferGeometry {
+    let tubular = std.f64.floor(tubularSegments).to_u64()
+    let radial = std.f64.floor(radialSegments).to_u64()
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+
+    for i in 0..=tubular {
+        let u = i.to_f64() / tubular.to_f64() * p * std.f64.PI * 2.0
+
+        let p1 = torusKnotPoint(u, p, q, radius)
+        let p2 = torusKnotPoint(u + 0.01, p, q, radius)
+
+        // calculate orthonormal basis
+        let tx = p2.0 - p1.0
+        let ty = p2.1 - p1.1
+        let tz = p2.2 - p1.2
+        let nx0 = p2.0 + p1.0
+        let ny0 = p2.1 + p1.1
+        let nz0 = p2.2 + p1.2
+        let bx0 = ty * nz0 - tz * ny0
+        let by0 = tz * nx0 - tx * nz0
+        let bz0 = tx * ny0 - ty * nx0
+        let nx1 = by0 * tz - bz0 * ty
+        let ny1 = bz0 * tx - bx0 * tz
+        let nz1 = bx0 * ty - by0 * tx
+        let (bx, by, bz) = unit(bx0, by0, bz0)
+        let (nx, ny, nz) = unit(nx1, ny1, nz1)
+
+        for j in 0..=radial {
+            let v = j.to_f64() / radial.to_f64() * std.f64.PI * 2.0
+            let cx = -tube * std.f64.cos(v)
+            let cy = tube * std.f64.sin(v)
+
+            let vx = p1.0 + (cx * nx + cy * bx)
+            let vy = p1.1 + (cx * ny + cy * by)
+            let vz = p1.2 + (cx * nz + cy * bz)
+            shapeVertex(mut out, vx, vy, vz)
+
+            let (mnx, mny, mnz) = unit(vx - p1.0, vy - p1.1, vz - p1.2)
+            shapeNormal(mut out, mnx, mny, mnz)
+
+            shapeUV(mut out, i.to_f64() / tubular.to_f64(), j.to_f64() / radial.to_f64())
+        }
+    }
+
+    let stride = radial + 1
+    for j in 1..=tubular {
+        for i in 1..=radial {
+            let a = (stride * (j - 1) + (i - 1)).to_u32()
+            let b = (stride * j + (i - 1)).to_u32()
+            let c = (stride * j + i).to_u32()
+            let d = (stride * (j - 1) + i).to_u32()
+            shapeTriangle(mut out, a, b, d)
+            shapeTriangle(mut out, b, c, d)
+        }
+    }
+
+    let g = shapeToGeometry(move out, "TorusKnotGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.TorusKnot(TorusKnotGeometryParameters { radius, tube, tubularSegments, radialSegments, p, q })) }
+    g
+}
+
+pub fn TorusKnotGeometry.parameters(g: BufferGeometry) -> Option<TorusKnotGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .TorusKnot(v) => .Some(TorusKnotGeometryParameters { radius: v.radius, tube: v.tube, tubularSegments: v.tubularSegments, radialSegments: v.radialSegments, p: v.p, q: v.q }), _ => .None }, .None => .None } }
+}
+
+pub fn TorusKnotGeometry.fromJSON(data: TorusKnotGeometryParameters) -> BufferGeometry {
+    TorusKnotGeometry.new(data.radius, data.tube, data.tubularSegments, data.radialSegments, data.p, data.q)
+}

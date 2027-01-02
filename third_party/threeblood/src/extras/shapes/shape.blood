@@ -1,0 +1,488 @@
+// Port of three r188 Shape and ShapePath. See LICENSE-three.
+// A Shape is a Path (a Curve handle whose kind is PATH) with its own uuid and its own holes.
+// A ShapePath holds the sub paths it draws into and turns them into Shapes with toShapes().
+namespace three
+
+pub struct ShapePoints {
+    shape: Vec<Vector2>
+    holes: Vec<Vec<Vector2>>
+}
+
+priv struct ShapeExtra {
+    uuid: str
+    holes: Vec<Path>
+}
+
+// A Copy handle: every copy sees the same uuid and holes. dispose() frees the path, its made
+// segments, and each hole that no other shape has.
+@derive(Copy) pub struct Shape { priv path: Path, priv extra: u64 = 0 }
+
+priv fn shapeExtra(s: Shape) -> std.web.Ref<ShapeExtra> { refFrom<ShapeExtra>(s.extra) }
+priv fn shapeCurveAlive(s: Shape) -> bool { curveAlive(s.path.curve) }
+
+// Curve cells stay in the curve pool, so a released cell still reads its bumped generation.
+priv fn curveAlive(c: Curve) -> bool { c.cell != 0 && std.web.load<u64>(c.cell) == c.generation }
+
+// Every use of a disposed shape stops with use_after_free, also when its cell was reused.
+priv fn pathLive(p: Path) { let _ = dataOf(p.curve) }
+priv fn shapeLive(s: Shape) { pathLive(s.path) }
+
+// A path in shape.holes or shapePath.subPaths belongs to all owners that have it, and goes with the last one.
+priv fn holdPath(p: Path) { editCurve(p.curve) { mut d => { d.parents += 1; d.made = true } } }
+priv fn releasePaths(paths: Vec<Path>) { releaseCurves([p.curve for p in paths]) }
+
+pub fn Shape.new(points: Option<[Vector2]> = .None) -> Shape {
+    let path = Path.new(points)
+    editCurve(path.curve) { mut d => { d.type = "Shape" } }
+    let extra = std.web.Ref.new<ShapeExtra>(ShapeExtra { uuid: "", holes: Vec.new() })
+    Shape { path, extra: std.web.Ref.id(extra) }
+}
+
+pub fn Shape.dispose(s: Shape) {
+    shapeLive(s)
+    let extra = shapeExtra(s)
+    let holes = extra.edit { e => std.mem.take(mut e.holes) }
+    releasePaths(holes)
+    Path.dispose(s.path)
+    std.web.Ref.free(extra)
+}
+
+pub fn Shape.uuid(s: Shape) -> str {
+    shapeLive(s)
+    // Made at the first read, as for each object: an id takes numbers from the sequence of MathUtils.random.
+    shapeExtra(s).edit { e =>
+        if e.uuid == "" { e.uuid = MathUtils.generateUUID() }
+        e.uuid.clone()
+    }
+}
+
+pub fn Shape.type(s: Shape) -> str { Path.type(s.path) }
+pub fn Shape.curves(s: Shape) -> CurveList { Path.curves(s.path) }
+pub fn Shape.autoClose(s: Shape) -> bool { Path.autoClose(s.path) }
+pub fn Shape.setAutoClose(s: Shape, value: bool) -> Shape { Path.setAutoClose(s.path, value); s }
+pub fn Shape.arcLengthDivisions(s: Shape) -> f64 { Path.arcLengthDivisions(s.path) }
+pub fn Shape.setArcLengthDivisions(s: Shape, value: f64) -> Shape { Path.setArcLengthDivisions(s.path, value); s }
+pub fn Shape.needsUpdate(s: Shape) -> bool { Path.needsUpdate(s.path) }
+pub fn Shape.setNeedsUpdate(s: Shape, value: bool) -> Shape { Path.setNeedsUpdate(s.path, value); s }
+pub fn Shape.currentPoint(s: Shape) -> Vector2 { Path.currentPoint(s.path) }
+pub fn Shape.setCurrentPoint(s: Shape, value: Vector2) -> Shape { Path.setCurrentPoint(s.path, value); s }
+
+// The path methods of r188 Path, which a Shape inherits.
+pub fn Shape.moveTo(s: Shape, x: f64, y: f64) -> Shape { let _ = Path.moveTo(s.path, x, y); s }
+pub fn Shape.lineTo(s: Shape, x: f64, y: f64) -> Shape { let _ = Path.lineTo(s.path, x, y); s }
+pub fn Shape.quadraticCurveTo(s: Shape, aCPx: f64, aCPy: f64, aX: f64, aY: f64) -> Shape {
+    let _ = Path.quadraticCurveTo(s.path, aCPx, aCPy, aX, aY)
+    s
+}
+pub fn Shape.bezierCurveTo(s: Shape, aCP1x: f64, aCP1y: f64, aCP2x: f64, aCP2y: f64, aX: f64, aY: f64) -> Shape {
+    let _ = Path.bezierCurveTo(s.path, aCP1x, aCP1y, aCP2x, aCP2y, aX, aY)
+    s
+}
+pub fn Shape.splineThru(s: Shape, pts: [Vector2]) -> Shape { let _ = Path.splineThru(s.path, pts); s }
+pub fn Shape.arc(s: Shape, aX: f64 = std.f64.NAN, aY: f64 = std.f64.NAN, aRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false) -> Shape {
+    let _ = Path.arc(s.path, aX, aY, aRadius, aStartAngle, aEndAngle, aClockwise)
+    s
+}
+pub fn Shape.absarc(s: Shape, aX: f64 = 0.0, aY: f64 = 0.0, aRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false) -> Shape {
+    let _ = Path.absarc(s.path, aX, aY, aRadius, aStartAngle, aEndAngle, aClockwise)
+    s
+}
+pub fn Shape.ellipse(s: Shape, aX: f64 = std.f64.NAN, aY: f64 = std.f64.NAN, xRadius: f64 = 1.0, yRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false, aRotation: f64 = 0.0) -> Shape {
+    let _ = Path.ellipse(s.path, aX, aY, xRadius, yRadius, aStartAngle, aEndAngle, aClockwise, aRotation)
+    s
+}
+pub fn Shape.absellipse(s: Shape, aX: f64 = 0.0, aY: f64 = 0.0, xRadius: f64 = 1.0, yRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false, aRotation: f64 = 0.0) -> Shape {
+    let _ = Path.absellipse(s.path, aX, aY, xRadius, yRadius, aStartAngle, aEndAngle, aClockwise, aRotation)
+    s
+}
+pub fn Shape.closePath(s: Shape) -> Shape { let _ = Path.closePath(s.path); s }
+pub fn Shape.setFromPoints(s: Shape, points: [Vector2]) -> Shape { let _ = Path.setFromPoints(s.path, points); s }
+pub fn Shape.getPoint(s: Shape, t: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 { Path.getPoint(s.path, t, optionalTarget) }
+pub fn Shape.getPointAt(s: Shape, u: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 { Path.getPointAt(s.path, u, optionalTarget) }
+pub fn Shape.getPoints(s: Shape, divisions: f64 = -1.0) -> Vec<Vector2> { Path.getPoints(s.path, divisions) }
+pub fn Shape.getSpacedPoints(s: Shape, divisions: f64 = -1.0) -> Vec<Vector2> { Path.getSpacedPoints(s.path, divisions) }
+pub fn Shape.getLength(s: Shape) -> f64 { Path.getLength(s.path) }
+pub fn Shape.getLengths(s: Shape, divisions: f64 = -1.0) -> Vec<f64> { Path.getLengths(s.path, divisions) }
+pub fn Shape.updateArcLengths(s: Shape) { Path.updateArcLengths(s.path) }
+pub fn Shape.getCurveLengths(s: Shape) -> Vec<f64> { Path.getCurveLengths(s.path) }
+pub fn Shape.getTangent(s: Shape, t: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 { Path.getTangent(s.path, t, optionalTarget) }
+pub fn Shape.getTangentAt(s: Shape, u: f64, optionalTarget: Vector2 = Vector2 {}) -> Vector2 { Path.getTangentAt(s.path, u, optionalTarget) }
+pub fn Shape.computeFrenetFrames(s: Shape, segments: f64, closed: bool = false) -> FrenetFrames { Path.computeFrenetFrames(s.path, segments, closed) }
+pub fn Shape.add<T: CurveSource>(s: Shape, curve: T) { Path.add(s.path, curve) }
+
+pub fn Shape.copyFrom(s: Shape, source: Shape) -> Shape {
+    shapeLive(s)
+    shapeLive(source)
+    let _ = Path.copyFrom(s.path, source.path)
+    let sourceHoles = shapeExtra(source).edit { e => e.holes.clone() }
+    let copied: Vec<Path> = Vec.with_capacity(sourceHoles.len())
+    for hole in sourceHoles {
+        let own = Path.duplicate(hole)
+        holdPath(own)
+        copied.push(own)
+    }
+    let extra = shapeExtra(s)
+    let old = extra.edit { e => std.mem.take(mut e.holes) }
+    releasePaths(old)
+    extra.edit { mut e => { e.holes = copied.clone() } }
+    s
+}
+
+pub fn Shape.duplicate(s: Shape) -> Shape {
+    let copy = Shape.new()
+    let _ = Shape.copyFrom(copy, s)
+    copy
+}
+
+// shape.holes: the holes of a shape, live like geometry.attributes. Two shapes can have one hole.
+@derive(Copy) pub struct ShapeHoles { priv shape: Shape, priv next: u64 = 0 }
+
+pub fn Shape.holes(s: Shape) -> ShapeHoles { shapeLive(s); ShapeHoles { shape: s, next: 0 } }
+
+pub fn ShapeHoles.length(h: ShapeHoles) -> u64 {
+    shapeLive(h.shape)
+    shapeExtra(h.shape).edit { e => e.holes.len() }
+}
+
+pub fn ShapeHoles.at(h: ShapeHoles, index: u64) -> Path {
+    shapeLive(h.shape)
+    shapeExtra(h.shape).edit { e => if index < e.holes.len() { e.holes[index] } else { present<Path>(.None) } }
+}
+
+pub fn ShapeHoles.push(h: ShapeHoles, path: Path) {
+    shapeLive(h.shape)
+    holdPath(path)
+    let extra = shapeExtra(h.shape)
+    extra.edit { mut e => e.holes.push(path) }
+}
+
+pub fn ShapeHoles.clear(h: ShapeHoles) {
+    shapeLive(h.shape)
+    let extra = shapeExtra(h.shape)
+    let old = extra.edit { e => std.mem.take(mut e.holes) }
+    releasePaths(old)
+}
+
+impl std.Iter<Path> for ShapeHoles {
+    fn next(mut s: Self) -> Option<Path> {
+        if s.next >= s.length() { return .None }
+        s.next += 1
+        .Some(s.at(s.next - 1))
+    }
+}
+
+pub fn Shape.getPointsHoles(s: Shape, divisions: f64) -> Vec<Vec<Vector2>> {
+    let holes = Shape.holes(s)
+    let n = holes.length()
+    let out: Vec<Vec<Vector2>> = Vec.with_capacity(n)
+    for i: u64 in 0..n {
+        out.push(Path.getPoints(holes.at(i), divisions))
+    }
+    out
+}
+
+pub fn Shape.extractPoints(s: Shape, divisions: f64) -> ShapePoints {
+    ShapePoints { shape: Shape.getPoints(s, divisions), holes: Shape.getPointsHoles(s, divisions) }
+}
+
+// Copies the segments of a path into another path, as shape.curves = path.curves does. Each
+// child counts the new owner, so disposing either path keeps the segments the other needs.
+priv fn seedPathCurves(target: Path, source: Path) {
+    let list = Path.curves(source)
+    let count = list.length()
+    for i: u64 in 0..count { CurvePath.add(target.curve, list.at(i)) }
+}
+priv fn seedShapeCurves(s: Shape, source: Path) {
+    shapeLive(s)
+    seedPathCurves(s.path, source)
+}
+
+// ---------- ShapePath ----------
+
+priv struct ShapePathState {
+    typeName: str
+    color: Color
+    subPaths: Vec<Path>
+    currentPath: Option<Path>
+    userData: std.json.Value
+}
+
+// token is an empty Curve cell: it carries the generation that a disposed ShapePath fails.
+@derive(Copy) pub struct ShapePath { priv token: Curve, priv extra: u64 = 0 }
+
+priv fn spState(sp: ShapePath) -> std.web.Ref<ShapePathState> { refFrom<ShapePathState>(sp.extra) }
+priv fn spLive(sp: ShapePath) { let _ = dataOf(sp.token) }
+priv fn emptyUserData() -> std.json.Value {
+    try { std.json.Value.parse("{}")? } catch { _ => std.json.Value.Null }
+}
+
+pub fn ShapePath.new() -> ShapePath {
+    let token = newCurve()
+    let state = std.web.Ref.new<ShapePathState>(ShapePathState {
+        typeName: "ShapePath", color: Color {}, subPaths: Vec.new(), currentPath: .None, userData: emptyUserData()
+    })
+    ShapePath { token, extra: std.web.Ref.id(state) }
+}
+
+pub fn ShapePath.dispose(sp: ShapePath) {
+    spLive(sp)
+    let state = spState(sp)
+    let subs = state.edit { s => std.mem.take(mut s.subPaths) }
+    releasePaths(subs)
+    std.web.Ref.free(state)
+    Curve.dispose(sp.token)
+}
+
+pub fn ShapePath.type(sp: ShapePath) -> str { spLive(sp); spState(sp).edit { s => s.typeName.clone() } }
+pub fn ShapePath.color(sp: ShapePath) -> Color { spLive(sp); spState(sp).edit { s => s.color } }
+pub fn ShapePath.setColor(sp: ShapePath, value: Color) { spLive(sp); spState(sp).edit { mut s => { s.color = value } } }
+pub fn ShapePath.userData(sp: ShapePath) -> std.json.Value { spLive(sp); spState(sp).edit { s => s.userData.clone() } }
+pub fn ShapePath.setUserData(sp: ShapePath, value: std.json.Value) { spLive(sp); spState(sp).edit { mut s => { s.userData = value.clone() } } }
+
+pub fn ShapePath.currentPath(sp: ShapePath) -> Option<Path> {
+    spLive(sp)
+    spState(sp).edit { s => s.currentPath.clone() }
+}
+
+pub fn ShapePath.setCurrentPath(sp: ShapePath, value: Option<Path>) {
+    spLive(sp)
+    match value {
+        .None => spState(sp).edit { mut s => { s.currentPath = .None } }
+        .Some(p) => { shapePathCheckPath(p); spState(sp).edit { mut s => { s.currentPath = .Some(p) } } }
+    }
+}
+
+priv fn shapePathCheckPath(p: Path) { let _ = dataOf(p.curve) }
+
+// shapePath.subPaths: a live view of the paths of a ShapePath.
+@derive(Copy) pub struct ShapePathSubPaths { priv owner: ShapePath, priv next: u64 = 0 }
+
+pub fn ShapePath.subPaths(sp: ShapePath) -> ShapePathSubPaths { spLive(sp); ShapePathSubPaths { owner: sp, next: 0 } }
+pub fn ShapePathSubPaths.length(list: ShapePathSubPaths) -> u64 {
+    spLive(list.owner)
+    spState(list.owner).edit { s => s.subPaths.len() }
+}
+pub fn ShapePathSubPaths.at(list: ShapePathSubPaths, index: u64) -> Path {
+    spLive(list.owner)
+    spState(list.owner).edit { s => if index < s.subPaths.len() { s.subPaths[index] } else { present<Path>(.None) } }
+}
+pub fn ShapePathSubPaths.push(list: ShapePathSubPaths, path: Path) {
+    spLive(list.owner)
+    holdPath(path)
+    spState(list.owner).edit { mut s => s.subPaths.push(path) }
+}
+impl std.Iter<Path> for ShapePathSubPaths {
+    fn next(mut s: Self) -> Option<Path> {
+        if s.next >= s.length() { return .None }
+        s.next += 1
+        .Some(s.at(s.next - 1))
+    }
+}
+
+priv fn currentOf(sp: ShapePath) -> Path {
+    spLive(sp)
+    let current = spState(sp).edit { s => s.currentPath.clone() }
+    match current {
+        .Some(p) => p,
+        .None => present<Path>(.None),
+    }
+}
+
+pub fn ShapePath.moveTo(sp: ShapePath, x: f64, y: f64) -> ShapePath {
+    spLive(sp)
+    let p = Path.new()
+    let _ = Path.moveTo(p, x, y)
+    holdPath(p)
+    spState(sp).edit { mut s => {
+        s.currentPath = .Some(p)
+        s.subPaths.push(p)
+    }}
+    sp
+}
+
+pub fn ShapePath.lineTo(sp: ShapePath, x: f64, y: f64) -> ShapePath {
+    let _ = Path.lineTo(currentOf(sp), x, y)
+    sp
+}
+
+pub fn ShapePath.quadraticCurveTo(sp: ShapePath, aCPx: f64, aCPy: f64, aX: f64, aY: f64) -> ShapePath {
+    let _ = Path.quadraticCurveTo(currentOf(sp), aCPx, aCPy, aX, aY)
+    sp
+}
+
+pub fn ShapePath.bezierCurveTo(sp: ShapePath, aCP1x: f64, aCP1y: f64, aCP2x: f64, aCP2y: f64, aX: f64, aY: f64) -> ShapePath {
+    let _ = Path.bezierCurveTo(currentOf(sp), aCP1x, aCP1y, aCP2x, aCP2y, aX, aY)
+    sp
+}
+
+pub fn ShapePath.splineThru(sp: ShapePath, pts: [Vector2]) -> ShapePath {
+    let _ = Path.splineThru(currentOf(sp), pts)
+    sp
+}
+
+// ---------- ShapePath.toShapes ----------
+
+priv struct ShapePathEntry {
+    subPath: Path
+    points: Vec<Vector2>
+    box: Box2
+    interiorX: f64
+    interiorY: f64
+    absArea: f64
+    winding: i64
+    container: i64 = -1
+    exclude: bool = false
+    // 0 none, 1 outer shape, 2 hole
+    role: i32 = 0
+}
+
+priv fn pointInPolygon(px: f64, py: f64, polygon: [Vector2]) -> bool {
+    let inside = false
+    let n = polygon.len()
+    if n == 0 { return false }
+    let j = n - 1
+    let i: u64 = 0
+    while i < n {
+        let a = polygon[i]
+        let b = polygon[j]
+        if (a.y > py) != (b.y > py) && px < (b.x - a.x) * (py - a.y) / (b.y - a.y) + a.x {
+            inside = !inside
+        }
+        j = i
+        i += 1
+    }
+    inside
+}
+
+// A point strictly inside the polygon: the box center when it is inside, otherwise the midpoint
+// of the first two crossings of a horizontal ray through it. Port of paper.js getInteriorPoint.
+priv fn interiorPoint(polygon: [Vector2], box: Box2) -> Vector2 {
+    let target = Vector2 {}
+    let _ = Box2.getCenter(box, mut target)
+    let point = target
+    if pointInPolygon(point.x, point.y, polygon) { return point }
+    let y = point.y
+    let intercepts: Vec<f64> = Vec.new()
+    let n = polygon.len()
+    for i: u64 in 0..n {
+        let a = polygon[i]
+        let b = polygon[(i + 1) % n]
+        if (a.y > y) != (b.y > y) {
+            let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)
+            intercepts.push(x)
+        }
+    }
+    if intercepts.len() > 1 {
+        intercepts.sort()
+        point.x = (intercepts[0] + intercepts[1]) / 2.0
+    }
+    point
+}
+
+priv fn fillRuleOf(user: std.json.Value) -> str {
+    if std.json.Value.get_view(user, "style") is .Some(style) {
+        if std.json.Value.get_view(style, "fillRule") is .Some(rule) {
+            if rule.as_str_view() is .Some(text) { return text.to_owned() }
+        }
+    }
+    "nonzero".clone()
+}
+
+priv fn isInsideWinding(fillRule: str, w: i64) -> bool {
+    if fillRule == "evenodd" { w & 1 != 0 } else { w != 0 }
+}
+
+pub fn ShapePath.toShapes(sp: ShapePath) -> Vec<Shape> {
+    spLive(sp)
+    let subs = spState(sp).edit { s => s.subPaths.clone() }
+    let user = spState(sp).edit { s => s.userData.clone() }
+    let fillRule = fillRuleOf(user)
+    let entries: Vec<ShapePathEntry> = Vec.new()
+    for sub in subs {
+        let points = Path.getPoints(sub)
+        if points.len() < 3 { continue }
+        let area = ShapeUtils.area(points.view_of())
+        if area == 0.0 { continue }
+        let box = Box2.new()
+        for i: u64 in 0..points.len() { let _ = Box2.expandByPoint(mut box, points[i]) }
+        let inside = interiorPoint(points.view_of(), box)
+        entries.push(ShapePathEntry {
+            subPath: sub, points, box, interiorX: inside.x, interiorY: inside.y,
+            absArea: std.f64.abs(area), winding: if area < 0.0 { -1 } else { 1 }
+        })
+    }
+    if entries.len() == 0 { return Vec.new() }
+    let n = entries.len()
+    // Largest area first; equal areas keep the sub path order (r188 sorts stably). Every later
+    // loop walks these sorted positions.
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i: u64 in 0..n { order.push(i) }
+    let a: u64 = 1
+    while a < n {
+        let key = order[a]
+        let keyArea = entries[key].absArea
+        let b = a
+        while b > 0 {
+            let prev = order[b - 1]
+            if entries[prev].absArea < keyArea {
+                order[b] = prev
+                b -= 1
+            } else { break }
+        }
+        order[b] = key
+        a += 1
+    }
+    for i: u64 in 0..n {
+        let ei = order[i]
+        let containerWinding: i64 = 0
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 {
+            let cj = order[j.to_u64()]
+            if Box2.containsBox(entries[cj].box, entries[ei].box) &&
+                pointInPolygon(entries[ei].interiorX, entries[ei].interiorY, entries[cj].points.view_of()) {
+                entries[ei].container = if entries[cj].exclude { entries[cj].container } else { j }
+                containerWinding = entries[cj].winding
+                entries[ei].winding = entries[ei].winding + containerWinding
+                break
+            }
+            j -= 1
+        }
+        if isInsideWinding(fillRule, entries[ei].winding) == isInsideWinding(fillRule, containerWinding) {
+            entries[ei].exclude = true
+        }
+    }
+    for i: u64 in 0..n {
+        let ei = order[i]
+        if entries[ei].exclude { continue }
+        let c = entries[ei].container
+        entries[ei].role = if c < 0 || entries[order[c.to_u64()]].role == 2 { 1 } else { 2 }
+    }
+    let shapes: Vec<Shape> = Vec.new()
+    let shapesByEntry: Vec<Option<Shape>> = Vec.with_capacity(n)
+    for i: u64 in 0..n {
+        let ei = order[i]
+        if entries[ei].exclude || entries[ei].role != 1 {
+            shapesByEntry.push(.None)
+            continue
+        }
+        let shape = Shape.new()
+        seedShapeCurves(shape, entries[ei].subPath)
+        shapes.push(shape)
+        shapesByEntry.push(.Some(shape))
+    }
+    for i: u64 in 0..n {
+        let ei = order[i]
+        if entries[ei].exclude || entries[ei].role != 2 { continue }
+        let c = entries[ei].container
+        if c < 0 { continue }
+        match shapesByEntry[c.to_u64()] {
+            .None => {}
+            .Some(shape) => {
+                let hole = Path.new()
+                seedPathCurves(hole, entries[ei].subPath)
+                ShapeHoles.push(Shape.holes(shape), hole)
+            }
+        }
+    }
+    shapes
+}

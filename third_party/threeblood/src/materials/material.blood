@@ -1,0 +1,1845 @@
+// Ports of three r188 Material and its built-in material classes as data: one packed store holds
+// every material, as Object3D holds every node. See LICENSE-three.
+namespace three
+
+// ---------- store ----------
+// std.web.root(2) is the material store: 0 page table (1024 pointers), 8 rows used, 16 next id.
+// A page holds 32 rows in columns: kind, id, version, flags, one side record and the values.
+// A material is never freed: r188 dispose() leaves it usable, so a handle stays valid for its life.
+priv const MAT_PAGE: u64 = 32
+priv const MAT_SHIFT: u32 = 5
+priv const MAT_NO_ROW: u64 = 0xffffffffffffffff
+priv const MAT_TABLE: u64 = 0
+priv const MAT_USED: u64 = 8
+priv const MAT_NEXT_ID: u64 = 16
+priv const MAT_FREE: u64 = 24
+priv const MAT_TABLE_PAGES: u64 = 32
+priv const MAT_NONE: u32 = 0xffffffff
+// Grows with each change that can need another pipeline or another texture.
+priv const MAT_STAMP: u64 = 35968
+priv const MAT_PAGE_BYTES: u64 = 36096
+priv const MAT_KIND: u64 = 0
+priv const MAT_ID: u64 = 128
+priv const MAT_VERSION: u64 = 256
+priv const MAT_FLAGS: u64 = 384
+priv const MAT_EXTRA: u64 = 640
+
+// Column offsets in a page, one column per number, word, colour, pair, rotation and map handle.
+
+// num
+priv const C_ALPHA_TEST: u64 = 896
+priv const C_ANISOTROPY: u64 = 1152
+priv const C_ANISOTROPY_ROTATION: u64 = 1408
+priv const C_AO_MAP_INTENSITY: u64 = 1664
+priv const C_ATTENUATION_DISTANCE: u64 = 1920
+priv const C_BLEND_ALPHA: u64 = 2176
+priv const C_BUMP_SCALE: u64 = 2432
+priv const C_CLEARCOAT: u64 = 2688
+priv const C_CLEARCOAT_ROUGHNESS: u64 = 2944
+priv const C_DIFFUSE_ROUGHNESS: u64 = 3200
+priv const C_DISPERSION: u64 = 3456
+priv const C_DISPLACEMENT_BIAS: u64 = 3712
+priv const C_DISPLACEMENT_SCALE: u64 = 3968
+priv const C_EMISSIVE_INTENSITY: u64 = 4224
+priv const C_ENV_MAP_INTENSITY: u64 = 4480
+priv const C_IOR: u64 = 4736
+priv const C_IRIDESCENCE: u64 = 4992
+priv const C_IRIDESCENCE_IOR: u64 = 5248
+priv const C_IRIDESCENCE_THICKNESS_MAXIMUM: u64 = 5504
+priv const C_IRIDESCENCE_THICKNESS_MINIMUM: u64 = 5760
+priv const C_LIGHT_MAP_INTENSITY: u64 = 6016
+priv const C_METALNESS: u64 = 6272
+priv const C_OPACITY: u64 = 6528
+priv const C_POLYGON_OFFSET_FACTOR: u64 = 6784
+priv const C_POLYGON_OFFSET_UNITS: u64 = 7040
+priv const C_REFLECTIVITY: u64 = 7296
+priv const C_REFRACTION_RATIO: u64 = 7552
+priv const C_RETROREFLECTIVITY: u64 = 7808
+priv const C_ROUGHNESS: u64 = 8064
+priv const C_SHEEN: u64 = 8320
+priv const C_SHEEN_ROUGHNESS: u64 = 8576
+priv const C_SHININESS: u64 = 8832
+priv const C_SPECULAR_INTENSITY: u64 = 9088
+priv const C_STEPS: u64 = 9344
+priv const C_THICKNESS: u64 = 9600
+priv const C_TRANSMISSION: u64 = 9856
+priv const C_WIREFRAME_LINEWIDTH: u64 = 10112
+// line, points, sprite and fog-adjacent material columns (PRD-023)
+priv const C_LINEWIDTH: u64 = 10368
+priv const C_SCALE: u64 = 10624
+priv const C_DASH_SIZE: u64 = 10880
+priv const C_GAP_SIZE: u64 = 11136
+priv const C_DASH_OFFSET: u64 = 11392
+priv const C_ROTATION: u64 = 11648
+priv const C_SIZE: u64 = 11904
+// int
+priv const C_BLEND_DST: u64 = 12160
+priv const C_BLEND_EQUATION: u64 = 12288
+priv const C_BLENDING: u64 = 12416
+priv const C_BLEND_SRC: u64 = 12544
+priv const C_COMBINE: u64 = 12672
+priv const C_DEPTH_FUNC: u64 = 12800
+priv const C_DEPTH_PACKING: u64 = 12928
+priv const C_NORMAL_MAP_TYPE: u64 = 13056
+priv const C_SIDE: u64 = 13184
+priv const C_STENCIL_FAIL: u64 = 13312
+priv const C_STENCIL_FUNC: u64 = 13440
+priv const C_STENCIL_FUNC_MASK: u64 = 13568
+priv const C_STENCIL_REF: u64 = 13696
+priv const C_STENCIL_WRITE_MASK: u64 = 13824
+priv const C_STENCIL_Z_FAIL: u64 = 13952
+priv const C_STENCIL_Z_PASS: u64 = 14080
+// optint
+priv const C_BLEND_DST_ALPHA: u64 = 14208
+priv const C_BLEND_EQUATION_ALPHA: u64 = 14336
+priv const C_BLEND_SRC_ALPHA: u64 = 14464
+priv const C_SHADOW_SIDE: u64 = 14592
+// color
+priv const C_ATTENUATION_COLOR: u64 = 14720
+priv const C_BLEND_COLOR: u64 = 15488
+priv const C_COLOR: u64 = 16256
+priv const C_EMISSIVE: u64 = 17024
+priv const C_SHEEN_COLOR: u64 = 17792
+priv const C_SPECULAR: u64 = 18560
+priv const C_SPECULAR_COLOR: u64 = 19328
+// vec2
+priv const C_CLEARCOAT_NORMAL_SCALE: u64 = 20096
+priv const C_NORMAL_SCALE: u64 = 20608
+// euler
+priv const C_ENV_MAP_ROTATION: u64 = 21120
+// map
+priv const C_ALPHA_MAP: u64 = 22144
+priv const C_ANISOTROPY_MAP: u64 = 22656
+priv const C_AO_MAP: u64 = 23168
+priv const C_BUMP_MAP: u64 = 23680
+priv const C_CLEARCOAT_MAP: u64 = 24192
+priv const C_CLEARCOAT_NORMAL_MAP: u64 = 24704
+priv const C_CLEARCOAT_ROUGHNESS_MAP: u64 = 25216
+priv const C_DIFFUSE_ROUGHNESS_MAP: u64 = 25728
+priv const C_DISPLACEMENT_MAP: u64 = 26240
+priv const C_EMISSIVE_MAP: u64 = 26752
+priv const C_ENV_MAP: u64 = 27264
+priv const C_GRADIENT_MAP: u64 = 27776
+priv const C_IRIDESCENCE_MAP: u64 = 28288
+priv const C_IRIDESCENCE_THICKNESS_MAP: u64 = 28800
+priv const C_LIGHT_MAP: u64 = 29312
+priv const C_MAP: u64 = 29824
+priv const C_MATCAP: u64 = 30336
+priv const C_METALNESS_MAP: u64 = 30848
+priv const C_NORMAL_MAP: u64 = 31360
+priv const C_ROUGHNESS_MAP: u64 = 31872
+priv const C_SHEEN_COLOR_MAP: u64 = 32384
+priv const C_SHEEN_ROUGHNESS_MAP: u64 = 32896
+priv const C_SPECULAR_COLOR_MAP: u64 = 33408
+priv const C_SPECULAR_INTENSITY_MAP: u64 = 33920
+priv const C_SPECULAR_MAP: u64 = 34432
+priv const C_THICKNESS_MAP: u64 = 34944
+priv const C_TRANSMISSION_MAP: u64 = 35456
+
+// MAT_FLAGS bits: the boolean members, then a presence bit for each property that can be null.
+priv const FLAG_ALLOW_OVERRIDE: u64 = 1
+priv const FLAG_ALPHA_HASH: u64 = 2
+priv const FLAG_ALPHA_TO_COVERAGE: u64 = 4
+priv const FLAG_CLIP_INTERSECTION: u64 = 8
+priv const FLAG_CLIP_SHADOWS: u64 = 16
+priv const FLAG_COLOR_WRITE: u64 = 32
+priv const FLAG_DEPTH_TEST: u64 = 64
+priv const FLAG_DEPTH_WRITE: u64 = 128
+priv const FLAG_DITHERING: u64 = 256
+priv const FLAG_FLAT_SHADING: u64 = 512
+priv const FLAG_FOG: u64 = 1024
+priv const FLAG_FORCE_SINGLE_PASS: u64 = 2048
+priv const FLAG_POLYGON_OFFSET: u64 = 4096
+priv const FLAG_PREMULTIPLIED_ALPHA: u64 = 8192
+priv const FLAG_STENCIL_WRITE: u64 = 16384
+priv const FLAG_TONE_MAPPED: u64 = 32768
+priv const FLAG_TRANSPARENT: u64 = 65536
+priv const FLAG_VERTEX_COLORS: u64 = 131072
+priv const FLAG_VISIBLE: u64 = 262144
+priv const FLAG_WIREFRAME: u64 = 524288
+priv const OPT_BLEND_DST_ALPHA: u64 = 1048576
+priv const OPT_BLEND_EQUATION_ALPHA: u64 = 2097152
+priv const OPT_BLEND_SRC_ALPHA: u64 = 4194304
+priv const OPT_SHADOW_SIDE: u64 = 8388608
+priv const FLAG_DASHED: u64 = 16777216
+priv const FLAG_WORLD_UNITS: u64 = 33554432
+priv const FLAG_SIZE_ATTENUATION: u64 = 67108864
+priv const FLAG_DASHED_DEFINED: u64 = 134217728
+priv const FLAG_LIGHTS: u64 = 268435456
+
+// The class of a material, in work-list order.
+priv const K_MATERIAL: u32 = 0
+priv const K_NODE_MATERIAL: u32 = 1
+priv const K_MESH_BASIC_MATERIAL: u32 = 2
+priv const K_MESH_BASIC_NODE_MATERIAL: u32 = 3
+priv const K_MESH_STANDARD_MATERIAL: u32 = 4
+priv const K_MESH_STANDARD_NODE_MATERIAL: u32 = 5
+priv const K_MESH_PHONG_MATERIAL: u32 = 6
+priv const K_MESH_PHONG_NODE_MATERIAL: u32 = 7
+priv const K_MESH_PHYSICAL_MATERIAL: u32 = 8
+priv const K_MESH_PHYSICAL_NODE_MATERIAL: u32 = 9
+priv const K_MESH_LAMBERT_MATERIAL: u32 = 10
+priv const K_MESH_LAMBERT_NODE_MATERIAL: u32 = 11
+priv const K_MESH_TOON_MATERIAL: u32 = 12
+priv const K_MESH_TOON_NODE_MATERIAL: u32 = 13
+priv const K_MESH_NORMAL_MATERIAL: u32 = 14
+priv const K_MESH_NORMAL_NODE_MATERIAL: u32 = 15
+priv const K_MESH_MATCAP_MATERIAL: u32 = 16
+priv const K_MESH_MATCAP_NODE_MATERIAL: u32 = 17
+priv const K_MESH_DEPTH_MATERIAL: u32 = 18
+priv const K_SHADOW_MATERIAL: u32 = 19
+priv const K_SHADOW_NODE_MATERIAL: u32 = 20
+priv const K_MESH_SSS_NODE_MATERIAL: u32 = 21
+priv const K_VOLUME_NODE_MATERIAL: u32 = 22
+priv const K_LINE_BASIC_MATERIAL: u32 = 23
+priv const K_LINE_DASHED_MATERIAL: u32 = 24
+priv const K_POINTS_MATERIAL: u32 = 25
+priv const K_SPRITE_MATERIAL: u32 = 26
+priv const K_LINE_BASIC_NODE_MATERIAL: u32 = 27
+priv const K_LINE_DASHED_NODE_MATERIAL: u32 = 28
+priv const K_POINTS_NODE_MATERIAL: u32 = 29
+priv const K_SPRITE_NODE_MATERIAL: u32 = 30
+priv const K_LINE2_NODE_MATERIAL: u32 = 31
+// r188 accepts an array of materials for the groups of a geometry. It is a Material handle whose
+// extra record holds the entries, so Object3D.material() keeps its type.
+priv const K_MATERIAL_LIST: u32 = 32
+
+@cold priv fn matOpenStore() -> u64 {
+    let s = std.web.cells<u64>(8)
+    put64(s+MAT_TABLE, std.web.cells<u64>(1024))
+    put64(s+MAT_USED, 0)
+    put64(s+MAT_NEXT_ID, 0)
+    put64(s+MAT_FREE, MAT_NONE.to_u64())
+    put64(s+MAT_TABLE_PAGES, 1024)
+    std.web.setRoot(2, s)
+    s
+}
+// The page table starts with 1,024 pages (32,768 materials) and doubles when a row needs a new
+// page. Rows keep their index, so every handle stays valid.
+@cold priv fn growTable(s: u64) {
+    let cap = get64(s+MAT_TABLE_PAGES)
+    let grown = cap * 2
+    let table = std.web.cells<u64>(grown)
+    let old = get64(s+MAT_TABLE)
+    for i: u64 in 0..cap { put64(table + i*8, get64(old + i*8)) }
+    std.web.drop(old)
+    put64(s+MAT_TABLE, table)
+    put64(s+MAT_TABLE_PAGES, grown)
+}
+@inline priv fn matStore() -> u64 {
+    let s = std.web.root(2)
+    if s == 0 { matOpenStore() } else { s }
+}
+
+// A material is a Copy handle: the row of its values in the store. Two handles with one row are one
+// material, as two variables naming one Material are in r188.
+@derive(Copy, Eq) pub struct Material { priv row: u64 }
+// The placeholder of a call that has no material, as r188 passes null to the scene callbacks.
+pub fn Material.none() -> Material { Material { row: MAT_NO_ROW } }
+
+@inline(always) @overflow(wrap) priv fn matCell(m: Material, column: u64, size: u64) -> u64 {
+    if m.row == MAT_NO_ROW { std.web.stale() }
+    let page = get64(get64(matStore()+MAT_TABLE) + (m.row >> MAT_SHIFT) * 8)
+    page + column + (m.row & (MAT_PAGE - 1)) * size
+}
+@inline(always) @overflow(wrap) priv fn matKindOf(m: Material) -> u32 { get32(matCell(m, MAT_KIND, 4)) }
+@inline(always) @overflow(wrap) priv fn matRowOf(m: Material) -> u64 { m.row }
+@inline(always) @overflow(wrap) priv fn matBumpVersion(m: Material) {
+    let at = matCell(m, MAT_VERSION, 4)
+    put32(at, get32(at) + 1)
+    matTouch(m)
+}
+@inline(always) @overflow(wrap) fn matTouch(m: Material) {
+    drawsChanged()
+    let at = matCell(m, MAT_STAMP, 4)
+    put32(at, get32(at) + 1)
+}
+@inline(always) @overflow(wrap) fn matStamp(m: Material) -> u32 { get32(matCell(m, MAT_STAMP, 4)) }
+@inline(always) priv fn matPut32(m: Material, column: u64, value: u32) { put32(matCell(m, column, 4), value); matTouch(m) }
+priv fn matMap(m: Material, column: u64) -> Option<Texture> {
+    let map = std.web.load<Texture>(matCell(m, column, 16))
+    if map.page == 0 { .None } else { .Some(map) }
+}
+priv fn matSetMap(m: Material, column: u64, map: Option<Texture>) {
+    std.web.store<Texture>(matCell(m, column, 16), map ?? Texture {})
+    matTouch(m)
+}
+// The number of each map in a shader, see ../render/look.blood.
+const MAPS: u32 = 27
+const M_ALPHA_MAP: u32 = 0
+const M_ANISOTROPY_MAP: u32 = 1
+const M_AO_MAP: u32 = 2
+const M_BUMP_MAP: u32 = 3
+const M_CLEARCOAT_MAP: u32 = 4
+const M_CLEARCOAT_NORMAL_MAP: u32 = 5
+const M_CLEARCOAT_ROUGHNESS_MAP: u32 = 6
+const M_DIFFUSE_ROUGHNESS_MAP: u32 = 7
+const M_DISPLACEMENT_MAP: u32 = 8
+const M_EMISSIVE_MAP: u32 = 9
+const M_ENV_MAP: u32 = 10
+const M_GRADIENT_MAP: u32 = 11
+const M_IRIDESCENCE_MAP: u32 = 12
+const M_IRIDESCENCE_THICKNESS_MAP: u32 = 13
+const M_LIGHT_MAP: u32 = 14
+const M_MAP: u32 = 15
+const M_MATCAP: u32 = 16
+const M_METALNESS_MAP: u32 = 17
+const M_NORMAL_MAP: u32 = 18
+const M_ROUGHNESS_MAP: u32 = 19
+const M_SHEEN_COLOR_MAP: u32 = 20
+const M_SHEEN_ROUGHNESS_MAP: u32 = 21
+const M_SPECULAR_COLOR_MAP: u32 = 22
+const M_SPECULAR_INTENSITY_MAP: u32 = 23
+const M_SPECULAR_MAP: u32 = 24
+const M_THICKNESS_MAP: u32 = 25
+const M_TRANSMISSION_MAP: u32 = 26
+// The map with a number.
+fn matMapAt(m: Material, number: u32) -> Texture { std.web.load<Texture>(matCell(m, C_ALPHA_MAP+number.to_u64()*512, 16)) }
+@inline(always) @overflow(wrap) priv fn matHasFlag(m: Material, flag: u64) -> bool { get64(matCell(m, MAT_FLAGS, 8)) & flag != 0 }
+@inline(always) @overflow(wrap) priv fn matSetFlag(m: Material, flag: u64, on: bool) {
+    let at = matCell(m, MAT_FLAGS, 8)
+    put64(at, if on { get64(at) | flag } else { get64(at) & ~flag })
+    matTouch(m)
+}
+@inline(always) @overflow(wrap) priv fn matColor3(m: Material, column: u64, r: f64, g: f64, b: f64) {
+    let at = matCell(m, column, 24)
+    std.web.store<f64>(at, r)
+    std.web.store<f64>(at+8, g)
+    std.web.store<f64>(at+16, b)
+}
+@inline(always) @overflow(wrap) priv fn matVec2(m: Material, column: u64, x: f64, y: f64) {
+    let at = matCell(m, column, 16)
+    std.web.store<f64>(at, x)
+    std.web.store<f64>(at+8, y)
+}
+@inline(always) @overflow(wrap) priv fn matEuler(m: Material, column: u64, x: f64, y: f64, z: f64, order: str) {
+    let at = matCell(m, column, 32)
+    std.web.store<f64>(at, x)
+    std.web.store<f64>(at+8, y)
+    std.web.store<f64>(at+16, z)
+    // Index of rotation.order in the ORDERS list of refs.blood.
+    let index: u32 = 0
+    if order == "YZX" { index = 1 } else if order == "ZXY" { index = 2 } else if order == "XZY" { index = 3 }
+    else if order == "YXZ" { index = 4 } else if order == "ZYX" { index = 5 }
+    put32(at+24, index)
+}
+priv fn matOrderName(index: u32) -> str {
+    if index == 1 { "YZX" } else if index == 2 { "ZXY" } else if index == 3 { "XZY" }
+    else if index == 4 { "YXZ" } else if index == 5 { "ZYX" } else { "XYZ" }
+}
+
+// The name of a class, as r188 type reports it. A NodeMaterial type is the name of its own class.
+priv fn matKindName(kind: u32) -> str {
+
+    if kind == K_VOLUME_NODE_MATERIAL { return "VolumeNodeMaterial" }
+    if kind == K_MATERIAL_LIST { return "MaterialList" }
+    if kind == K_LINE2_NODE_MATERIAL { return "Line2NodeMaterial" }
+    if kind == K_SPRITE_NODE_MATERIAL { return "SpriteNodeMaterial" }
+    if kind == K_POINTS_NODE_MATERIAL { return "PointsNodeMaterial" }
+    if kind == K_LINE_DASHED_NODE_MATERIAL { return "LineDashedNodeMaterial" }
+    if kind == K_LINE_BASIC_NODE_MATERIAL { return "LineBasicNodeMaterial" }
+    if kind == K_SPRITE_MATERIAL { return "SpriteMaterial" }
+    if kind == K_POINTS_MATERIAL { return "PointsMaterial" }
+    if kind == K_LINE_DASHED_MATERIAL { return "LineDashedMaterial" }
+    if kind == K_LINE_BASIC_MATERIAL { return "LineBasicMaterial" }
+    if kind == K_MESH_SSS_NODE_MATERIAL { return "MeshSSSNodeMaterial" }
+    if kind == K_SHADOW_NODE_MATERIAL { return "ShadowNodeMaterial" }
+    if kind == K_SHADOW_MATERIAL { return "ShadowMaterial" }
+    if kind == K_MESH_DEPTH_MATERIAL { return "MeshDepthMaterial" }
+    if kind == K_MESH_MATCAP_NODE_MATERIAL { return "MeshMatcapNodeMaterial" }
+    if kind == K_MESH_MATCAP_MATERIAL { return "MeshMatcapMaterial" }
+    if kind == K_MESH_NORMAL_NODE_MATERIAL { return "MeshNormalNodeMaterial" }
+    if kind == K_MESH_NORMAL_MATERIAL { return "MeshNormalMaterial" }
+    if kind == K_MESH_TOON_NODE_MATERIAL { return "MeshToonNodeMaterial" }
+    if kind == K_MESH_TOON_MATERIAL { return "MeshToonMaterial" }
+    if kind == K_MESH_LAMBERT_NODE_MATERIAL { return "MeshLambertNodeMaterial" }
+    if kind == K_MESH_LAMBERT_MATERIAL { return "MeshLambertMaterial" }
+    if kind == K_MESH_PHYSICAL_NODE_MATERIAL { return "MeshPhysicalNodeMaterial" }
+    if kind == K_MESH_PHYSICAL_MATERIAL { return "MeshPhysicalMaterial" }
+    if kind == K_MESH_PHONG_NODE_MATERIAL { return "MeshPhongNodeMaterial" }
+    if kind == K_MESH_PHONG_MATERIAL { return "MeshPhongMaterial" }
+    if kind == K_MESH_STANDARD_NODE_MATERIAL { return "MeshStandardNodeMaterial" }
+    if kind == K_MESH_STANDARD_MATERIAL { return "MeshStandardMaterial" }
+    if kind == K_MESH_BASIC_NODE_MATERIAL { return "MeshBasicNodeMaterial" }
+    if kind == K_MESH_BASIC_MATERIAL { return "MeshBasicMaterial" }
+    if kind == K_NODE_MATERIAL { return "NodeMaterial" }
+    if kind == K_MATERIAL { return "Material" }
+    "Material"
+}
+priv fn matIsNode(kind: u32) -> bool { kind == K_NODE_MATERIAL || kind == K_MESH_BASIC_NODE_MATERIAL || kind == K_MESH_STANDARD_NODE_MATERIAL || kind == K_MESH_PHONG_NODE_MATERIAL || kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_LAMBERT_NODE_MATERIAL || kind == K_MESH_TOON_NODE_MATERIAL || kind == K_MESH_NORMAL_NODE_MATERIAL || kind == K_MESH_MATCAP_NODE_MATERIAL || kind == K_SHADOW_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL || kind == K_VOLUME_NODE_MATERIAL || kind == K_LINE_BASIC_NODE_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_POINTS_NODE_MATERIAL || kind == K_SPRITE_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL }
+priv fn matIsPhysical(kind: u32) -> bool { kind == K_MESH_PHYSICAL_MATERIAL || kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL }
+
+// r188 Material's boolean defaults, with the classes that differ.
+priv fn matDefaultFlags(kind: u32) -> u64 {
+
+    if kind == K_MATERIAL || kind == K_MESH_NORMAL_MATERIAL || kind == K_MESH_DEPTH_MATERIAL { return 0u64 | FLAG_ALLOW_OVERRIDE | FLAG_COLOR_WRITE | FLAG_DEPTH_TEST | FLAG_DEPTH_WRITE | FLAG_TONE_MAPPED | FLAG_VISIBLE }
+    if kind == K_NODE_MATERIAL || kind == K_MESH_NORMAL_NODE_MATERIAL || kind == K_MESH_MATCAP_MATERIAL || kind == K_MESH_MATCAP_NODE_MATERIAL { return 0u64 | FLAG_ALLOW_OVERRIDE | FLAG_COLOR_WRITE | FLAG_DEPTH_TEST | FLAG_DEPTH_WRITE | FLAG_FOG | FLAG_TONE_MAPPED | FLAG_VISIBLE }
+    if kind == K_MESH_BASIC_MATERIAL || kind == K_MESH_BASIC_NODE_MATERIAL || kind == K_MESH_STANDARD_MATERIAL || kind == K_MESH_STANDARD_NODE_MATERIAL || kind == K_MESH_PHONG_MATERIAL || kind == K_MESH_PHONG_NODE_MATERIAL || kind == K_MESH_PHYSICAL_MATERIAL || kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_LAMBERT_MATERIAL || kind == K_MESH_LAMBERT_NODE_MATERIAL || kind == K_MESH_TOON_MATERIAL || kind == K_MESH_TOON_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL { return FLAG_LIGHTS | FLAG_ALLOW_OVERRIDE | FLAG_COLOR_WRITE | FLAG_DEPTH_TEST | FLAG_DEPTH_WRITE | FLAG_FOG | FLAG_TONE_MAPPED | FLAG_VISIBLE }
+    if kind == K_SHADOW_MATERIAL || kind == K_SHADOW_NODE_MATERIAL { return FLAG_LIGHTS | FLAG_ALLOW_OVERRIDE | FLAG_COLOR_WRITE | FLAG_DEPTH_TEST | FLAG_DEPTH_WRITE | FLAG_FOG | FLAG_TONE_MAPPED | FLAG_TRANSPARENT | FLAG_VISIBLE }
+    if kind == K_VOLUME_NODE_MATERIAL { return FLAG_LIGHTS | FLAG_ALLOW_OVERRIDE | FLAG_COLOR_WRITE | FLAG_FOG | FLAG_PREMULTIPLIED_ALPHA | FLAG_TONE_MAPPED | FLAG_TRANSPARENT | FLAG_VISIBLE }
+    let lineDefault = FLAG_ALLOW_OVERRIDE | FLAG_COLOR_WRITE | FLAG_DEPTH_TEST | FLAG_DEPTH_WRITE | FLAG_FOG | FLAG_TONE_MAPPED | FLAG_VISIBLE
+    if kind == K_LINE_BASIC_MATERIAL || kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_BASIC_NODE_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL { return lineDefault }
+    if kind == K_POINTS_MATERIAL { return lineDefault | FLAG_SIZE_ATTENUATION }
+    if kind == K_SPRITE_MATERIAL || kind == K_POINTS_NODE_MATERIAL || kind == K_SPRITE_NODE_MATERIAL { return lineDefault | FLAG_SIZE_ATTENUATION | FLAG_TRANSPARENT }
+    if kind == K_LINE2_NODE_MATERIAL { return lineDefault | FLAG_ALPHA_TO_COVERAGE }
+    0
+}
+
+// The r188 defaults of every column. A new page is zeroed, so only values that are not zero are
+// written here.
+priv fn matWriteDefaults(m: Material, kind: u32) {
+    put64(matCell(m, MAT_FLAGS, 8), matDefaultFlags(kind))
+
+    std.web.store<f64>(matCell(m, C_ALPHA_TEST, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_ANISOTROPY, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_ANISOTROPY_ROTATION, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_AO_MAP_INTENSITY, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_ATTENUATION_DISTANCE, 8), std.f64.INFINITY)
+    std.web.store<f64>(matCell(m, C_BLEND_ALPHA, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_BUMP_SCALE, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_CLEARCOAT, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_CLEARCOAT_ROUGHNESS, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_DIFFUSE_ROUGHNESS, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_DISPERSION, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_DISPLACEMENT_BIAS, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_DISPLACEMENT_SCALE, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_EMISSIVE_INTENSITY, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_ENV_MAP_INTENSITY, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_IOR, 8), 1.5)
+    std.web.store<f64>(matCell(m, C_IRIDESCENCE, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_IRIDESCENCE_IOR, 8), 1.3)
+    std.web.store<f64>(matCell(m, C_IRIDESCENCE_THICKNESS_MAXIMUM, 8), 400.0)
+    std.web.store<f64>(matCell(m, C_IRIDESCENCE_THICKNESS_MINIMUM, 8), 100.0)
+    std.web.store<f64>(matCell(m, C_LIGHT_MAP_INTENSITY, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_METALNESS, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_OPACITY, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_POLYGON_OFFSET_FACTOR, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_POLYGON_OFFSET_UNITS, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_REFLECTIVITY, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_REFRACTION_RATIO, 8), 0.98)
+    std.web.store<f64>(matCell(m, C_RETROREFLECTIVITY, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_ROUGHNESS, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_SHEEN, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_SHEEN_ROUGHNESS, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_SHININESS, 8), 30.0)
+    std.web.store<f64>(matCell(m, C_SPECULAR_INTENSITY, 8), 1.0)
+    std.web.store<f64>(matCell(m, C_STEPS, 8), 25.0)
+    std.web.store<f64>(matCell(m, C_THICKNESS, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_TRANSMISSION, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_WIREFRAME_LINEWIDTH, 8), 1.0)
+    put32(matCell(m, C_BLEND_DST, 4), 205u32)
+    put32(matCell(m, C_BLEND_EQUATION, 4), 100u32)
+    put32(matCell(m, C_BLENDING, 4), 1u32)
+    put32(matCell(m, C_BLEND_SRC, 4), 204u32)
+    put32(matCell(m, C_COMBINE, 4), 0u32)
+    put32(matCell(m, C_DEPTH_FUNC, 4), 3u32)
+    put32(matCell(m, C_DEPTH_PACKING, 4), 3200u32)
+    put32(matCell(m, C_NORMAL_MAP_TYPE, 4), 0u32)
+    put32(matCell(m, C_SIDE, 4), 0u32)
+    put32(matCell(m, C_STENCIL_FAIL, 4), 7680u32)
+    put32(matCell(m, C_STENCIL_FUNC, 4), 519u32)
+    put32(matCell(m, C_STENCIL_FUNC_MASK, 4), 255u32)
+    put32(matCell(m, C_STENCIL_REF, 4), 0u32)
+    put32(matCell(m, C_STENCIL_WRITE_MASK, 4), 255u32)
+    put32(matCell(m, C_STENCIL_Z_FAIL, 4), 7680u32)
+    put32(matCell(m, C_STENCIL_Z_PASS, 4), 7680u32)
+    matColor3(m, C_ATTENUATION_COLOR, 1.0, 1.0, 1.0)
+    matColor3(m, C_BLEND_COLOR, 0.0, 0.0, 0.0)
+    matColor3(m, C_COLOR, 1.0, 1.0, 1.0)
+    matColor3(m, C_EMISSIVE, 0.0, 0.0, 0.0)
+    matColor3(m, C_SHEEN_COLOR, 0.0, 0.0, 0.0)
+    matColor3(m, C_SPECULAR, 0.005605391621829107, 0.005605391621829107, 0.005605391621829107)
+    matColor3(m, C_SPECULAR_COLOR, 1.0, 1.0, 1.0)
+    matVec2(m, C_CLEARCOAT_NORMAL_SCALE, 1.0, 1.0)
+    matVec2(m, C_NORMAL_SCALE, 1.0, 1.0)
+    matEuler(m, C_ENV_MAP_ROTATION, 0.0, 0.0, 0.0, "XYZ")
+    // Classes that differ from the base Material.
+    if kind == K_NODE_MATERIAL || kind == K_SHADOW_MATERIAL || kind == K_SHADOW_NODE_MATERIAL {
+        matColor3(m, C_COLOR, 0.0, 0.0, 0.0)
+    }
+    // Classes that differ from the base Material.
+    if kind == K_VOLUME_NODE_MATERIAL {
+    put32(matCell(m, C_SIDE, 4), 1u32)
+    }
+    let lineKind = kind == K_LINE_BASIC_MATERIAL || kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_BASIC_NODE_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL
+    let dashedKind = kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL
+    let pointsKind = kind == K_POINTS_MATERIAL || kind == K_POINTS_NODE_MATERIAL
+    std.web.store<f64>(matCell(m, C_LINEWIDTH, 8), if lineKind { 1.0 } else { 0.0 })
+    std.web.store<f64>(matCell(m, C_SCALE, 8), if dashedKind { 1.0 } else { 0.0 })
+    std.web.store<f64>(matCell(m, C_DASH_SIZE, 8), if dashedKind { 3.0 } else { 0.0 })
+    std.web.store<f64>(matCell(m, C_GAP_SIZE, 8), if dashedKind { 1.0 } else { 0.0 })
+    std.web.store<f64>(matCell(m, C_DASH_OFFSET, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_ROTATION, 8), 0.0)
+    std.web.store<f64>(matCell(m, C_SIZE, 8), if pointsKind { 1.0 } else { 0.0 })
+    if kind == K_LINE2_NODE_MATERIAL { put32(matCell(m, C_BLENDING, 4), 0u32) }
+}
+
+priv fn openMaterial(kind: u32) -> Material {
+    let s = matStore()
+    let free = get64(s+MAT_FREE).to_u32()
+    let row: u64 = 0
+    if free != MAT_NONE {
+        row = free.to_u64()
+        put64(s+MAT_FREE, get32(matCell(Material { row }, MAT_KIND, 4)).to_u64())
+    } else {
+        row = get64(s+MAT_USED)
+        put64(s+MAT_USED, row + 1)
+        if row & (MAT_PAGE - 1) == 0 {
+            let number = row >> MAT_SHIFT
+            if number >= get64(s+MAT_TABLE_PAGES) { growTable(s) }
+            let page = std.web.cells<u8>(MAT_PAGE_BYTES)
+            for i: u64 in 0..MAT_PAGE_BYTES/8 { put64(page+i*8, 0) }
+            put64(get64(s+MAT_TABLE) + number*8, page)
+        }
+    }
+    let m = Material { row }
+    put32(matCell(m, MAT_KIND, 4), kind)
+    put32(matCell(m, MAT_ID, 4), get64(s+MAT_NEXT_ID).to_u32())
+    put64(s+MAT_NEXT_ID, get64(s+MAT_NEXT_ID) + 1)
+    put32(matCell(m, MAT_VERSION, 4), 0)
+    matTouch(m)
+    put64(matCell(m, MAT_EXTRA, 8), 0)
+    matWriteDefaults(m, kind)
+    m
+}
+
+// Strings, json and clipping planes: the fields that are not numbers. They live in one record per
+// material, made on the first write, as Object3D keeps its name and listeners.
+pub struct ClipPlane { normalX: f64 = 0.0, normalY: f64 = 0.0, normalZ: f64 = 0.0, constant: f64 = 0.0 }
+
+priv struct MaterialExtra {
+    // NodeMaterialInstance: its node material. And the instances of a node material.
+    instanceOf: Option<Material> = .None
+    instances: Vec<Material> = []
+    name: str
+    uuid: str
+    type: Option<str>
+    linecap: str
+    linejoin: str
+    precision: Option<str>
+    userData: std.json.Value
+    defines: Option<std.json.Value>
+    planes: Option<Vec<ClipPlane>>
+    // The node of each property of ./nodes.blood, or no entry.
+    nodes: Vec<tsl.Node>
+    // K_MATERIAL_LIST: the materials of the groups. A missing entry of a loaded list is .none().
+    list: Vec<Material> = []
+}
+priv fn matEmptyObject() -> std.json.Value { try { std.json.Value.parse("{}")? } catch { _ => std.json.Value.Null } }
+priv fn matJsonOf(text: str) -> Option<std.json.Value> { try { .Some(std.json.Value.parse(text)?) } catch { _ => .None } }
+
+// r188 gives MeshStandardMaterial, MeshPhysicalMaterial, MeshMatcapMaterial and MeshToonMaterial a
+// defines record, and every node material copies it from its classic pendant.
+priv fn matDefinesOf(kind: u32) -> Option<std.json.Value> {
+
+    if kind == K_MESH_STANDARD_MATERIAL || kind == K_MESH_STANDARD_NODE_MATERIAL || kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL { return matJsonOf("{\"STANDARD\":\"\"}") }
+    if kind == K_MESH_PHYSICAL_MATERIAL { return matJsonOf("{\"STANDARD\":\"\",\"PHYSICAL\":\"\"}") }
+    if kind == K_MESH_TOON_MATERIAL || kind == K_MESH_TOON_NODE_MATERIAL { return matJsonOf("{\"TOON\":\"\"}") }
+    if kind == K_MESH_MATCAP_MATERIAL || kind == K_MESH_MATCAP_NODE_MATERIAL { return matJsonOf("{\"MATCAP\":\"\"}") }
+    .None
+}
+
+priv fn matResetDefines(m: Material) {
+    if matHasExtra(m) { matExtra(m).edit { e => e.defines = matDefinesOf(matKindOf(m)) } }
+}
+priv fn matMakeExtra(kind: u32) -> MaterialExtra {
+    MaterialExtra { name: "", uuid: "", type: .None, linecap: "round", linejoin: "round", precision: .None,
+        userData: matEmptyObject(), defines: matDefinesOf(kind), planes: .None, nodes: [], list: [] }
+}
+priv fn matHasExtra(m: Material) -> bool { get64(matCell(m, MAT_EXTRA, 8)) != 0 }
+priv fn matExtra(m: Material) -> std.web.Ref<MaterialExtra> {
+    let at = matCell(m, MAT_EXTRA, 8)
+    if get64(at) == 0 { std.web.store<std.web.Ref<MaterialExtra>>(at, std.web.Ref.new(matMakeExtra(matKindOf(m)))) }
+    std.web.load<std.web.Ref<MaterialExtra>>(at)
+}
+
+// A MaterialParameters record holds every property a constructor or setValues can take. A field is
+// .None when the caller did not give it, so setValues leaves that property alone, as r188 skips a
+// missing key. A property r188 can set to null (a map, clippingPlanes, precision, defines, shadowSide
+// and the blend modes) holds an Option inside the Option: .Some(.None) clears it, as null does in r188.
+pub struct MaterialParameters {
+    allowOverride: Option<bool> = .None,
+    alphaHash: Option<bool> = .None,
+    alphaMap: Option<Option<Texture>> = .None,
+    alphaTest: Option<f64> = .None,
+    alphaToCoverage: Option<bool> = .None,
+    anisotropy: Option<f64> = .None,
+    anisotropyMap: Option<Option<Texture>> = .None,
+    anisotropyRotation: Option<f64> = .None,
+    aoMap: Option<Option<Texture>> = .None,
+    aoMapIntensity: Option<f64> = .None,
+    attenuationColor: Option<ColorInput> = .None,
+    attenuationDistance: Option<f64> = .None,
+    blendAlpha: Option<f64> = .None,
+    blendColor: Option<ColorInput> = .None,
+    blendDst: Option<u32> = .None,
+    blendDstAlpha: Option<Option<u32>> = .None,
+    blendEquation: Option<u32> = .None,
+    blendEquationAlpha: Option<Option<u32>> = .None,
+    blending: Option<u32> = .None,
+    blendSrc: Option<u32> = .None,
+    blendSrcAlpha: Option<Option<u32>> = .None,
+    bumpMap: Option<Option<Texture>> = .None,
+    bumpScale: Option<f64> = .None,
+    clearcoat: Option<f64> = .None,
+    clearcoatMap: Option<Option<Texture>> = .None,
+    clearcoatNormalMap: Option<Option<Texture>> = .None,
+    clearcoatNormalScale: Option<Vector2> = .None,
+    clearcoatRoughness: Option<f64> = .None,
+    clearcoatRoughnessMap: Option<Option<Texture>> = .None,
+    clipIntersection: Option<bool> = .None,
+    clippingPlanes: Option<Option<Vec<ClipPlane>>> = .None,
+    clipShadows: Option<bool> = .None,
+    color: Option<ColorInput> = .None,
+    colorWrite: Option<bool> = .None,
+    combine: Option<u32> = .None,
+    defines: Option<Option<std.json.Value>> = .None,
+    depthFunc: Option<u32> = .None,
+    depthPacking: Option<u32> = .None,
+    depthTest: Option<bool> = .None,
+    depthWrite: Option<bool> = .None,
+    diffuseRoughness: Option<f64> = .None,
+    diffuseRoughnessMap: Option<Option<Texture>> = .None,
+    dispersion: Option<f64> = .None,
+    displacementBias: Option<f64> = .None,
+    displacementMap: Option<Option<Texture>> = .None,
+    displacementScale: Option<f64> = .None,
+    dithering: Option<bool> = .None,
+    emissive: Option<ColorInput> = .None,
+    emissiveIntensity: Option<f64> = .None,
+    emissiveMap: Option<Option<Texture>> = .None,
+    envMap: Option<Option<Texture>> = .None,
+    envMapIntensity: Option<f64> = .None,
+    envMapRotation: Option<Euler> = .None,
+    flatShading: Option<bool> = .None,
+    fog: Option<bool> = .None,
+    forceSinglePass: Option<bool> = .None,
+    gradientMap: Option<Option<Texture>> = .None,
+    ior: Option<f64> = .None,
+    iridescence: Option<f64> = .None,
+    iridescenceIOR: Option<f64> = .None,
+    iridescenceMap: Option<Option<Texture>> = .None,
+    iridescenceThicknessMap: Option<Option<Texture>> = .None,
+    iridescenceThicknessMaximum: Option<f64> = .None,
+    iridescenceThicknessMinimum: Option<f64> = .None,
+    iridescenceThicknessRange: Option<[f64; 2]> = .None,
+    lightMap: Option<Option<Texture>> = .None,
+    lightMapIntensity: Option<f64> = .None,
+    map: Option<Option<Texture>> = .None,
+    matcap: Option<Option<Texture>> = .None,
+    metalness: Option<f64> = .None,
+    metalnessMap: Option<Option<Texture>> = .None,
+    name: Option<str> = .None,
+    normalMap: Option<Option<Texture>> = .None,
+    normalMapType: Option<u32> = .None,
+    normalScale: Option<Vector2> = .None,
+    opacity: Option<f64> = .None,
+    polygonOffset: Option<bool> = .None,
+    polygonOffsetFactor: Option<f64> = .None,
+    polygonOffsetUnits: Option<f64> = .None,
+    precision: Option<Option<str>> = .None,
+    premultipliedAlpha: Option<bool> = .None,
+    reflectivity: Option<f64> = .None,
+    refractionRatio: Option<f64> = .None,
+    retroreflectivity: Option<f64> = .None,
+    roughness: Option<f64> = .None,
+    roughnessMap: Option<Option<Texture>> = .None,
+    shadowSide: Option<Option<u32>> = .None,
+    sheen: Option<f64> = .None,
+    sheenColor: Option<ColorInput> = .None,
+    sheenColorMap: Option<Option<Texture>> = .None,
+    sheenRoughness: Option<f64> = .None,
+    sheenRoughnessMap: Option<Option<Texture>> = .None,
+    shininess: Option<f64> = .None,
+    side: Option<u32> = .None,
+    specular: Option<ColorInput> = .None,
+    specularColor: Option<ColorInput> = .None,
+    specularColorMap: Option<Option<Texture>> = .None,
+    specularIntensity: Option<f64> = .None,
+    specularIntensityMap: Option<Option<Texture>> = .None,
+    specularMap: Option<Option<Texture>> = .None,
+    stencilFail: Option<u32> = .None,
+    stencilFunc: Option<u32> = .None,
+    stencilFuncMask: Option<u32> = .None,
+    stencilRef: Option<u32> = .None,
+    stencilWrite: Option<bool> = .None,
+    stencilWriteMask: Option<u32> = .None,
+    stencilZFail: Option<u32> = .None,
+    stencilZPass: Option<u32> = .None,
+    steps: Option<f64> = .None,
+    thickness: Option<f64> = .None,
+    thicknessMap: Option<Option<Texture>> = .None,
+    toneMapped: Option<bool> = .None,
+    transmission: Option<f64> = .None,
+    transmissionMap: Option<Option<Texture>> = .None,
+    transparent: Option<bool> = .None,
+    userData: Option<std.json.Value> = .None,
+    vertexColors: Option<bool> = .None,
+    visible: Option<bool> = .None,
+    wireframe: Option<bool> = .None,
+    wireframeLinecap: Option<str> = .None,
+    wireframeLinejoin: Option<str> = .None,
+    wireframeLinewidth: Option<f64> = .None,
+    dashed: Option<bool> = .None,
+    dashOffset: Option<f64> = .None,
+    dashSize: Option<f64> = .None,
+    gapSize: Option<f64> = .None,
+    linecap: Option<str> = .None,
+    linejoin: Option<str> = .None,
+    linewidth: Option<f64> = .None,
+    rotation: Option<f64> = .None,
+    scale: Option<f64> = .None,
+    size: Option<f64> = .None,
+    sizeAttenuation: Option<bool> = .None,
+    worldUnits: Option<bool> = .None,
+    // The nodes of a node material, and NodeMaterial.lights.
+    lights: Option<bool> = .None,
+    colorNode: Option<Option<tsl.Node>> = .None,
+    opacityNode: Option<Option<tsl.Node>> = .None,
+    alphaTestNode: Option<Option<tsl.Node>> = .None,
+    maskNode: Option<Option<tsl.Node>> = .None,
+    normalNode: Option<Option<tsl.Node>> = .None,
+    positionNode: Option<Option<tsl.Node>> = .None,
+    vertexNode: Option<Option<tsl.Node>> = .None,
+    fragmentNode: Option<Option<tsl.Node>> = .None,
+    outputNode: Option<Option<tsl.Node>> = .None,
+    aoNode: Option<Option<tsl.Node>> = .None,
+    lightMapNode: Option<Option<tsl.Node>> = .None,
+    depthNode: Option<Option<tsl.Node>> = .None,
+    backdropNode: Option<Option<tsl.Node>> = .None,
+    backdropAlphaNode: Option<Option<tsl.Node>> = .None,
+    envNode: Option<Option<tsl.Node>> = .None,
+    contextNode: Option<Option<tsl.Node>> = .None,
+    receivedShadowNode: Option<Option<tsl.FnNode>> = .None,
+    mrtNode: Option<Option<MRTNode>> = .None,
+    lightsNode: Option<Option<LightsNode>> = .None,
+    geometryNode: Option<Option<tsl.Node>> = .None,
+    castShadowNode: Option<Option<tsl.Node>> = .None,
+    castShadowPositionNode: Option<Option<tsl.Node>> = .None,
+    maskShadowNode: Option<Option<tsl.Node>> = .None,
+    receivedShadowPositionNode: Option<Option<tsl.Node>> = .None,
+    emissiveNode: Option<Option<tsl.Node>> = .None,
+    metalnessNode: Option<Option<tsl.Node>> = .None,
+    roughnessNode: Option<Option<tsl.Node>> = .None,
+    shininessNode: Option<Option<tsl.Node>> = .None,
+    specularNode: Option<Option<tsl.Node>> = .None,
+    clearcoatNode: Option<Option<tsl.Node>> = .None,
+    clearcoatRoughnessNode: Option<Option<tsl.Node>> = .None,
+    clearcoatNormalNode: Option<Option<tsl.Node>> = .None,
+    sheenNode: Option<Option<tsl.Node>> = .None,
+    sheenRoughnessNode: Option<Option<tsl.Node>> = .None,
+    iridescenceNode: Option<Option<tsl.Node>> = .None,
+    iridescenceIORNode: Option<Option<tsl.Node>> = .None,
+    iridescenceThicknessNode: Option<Option<tsl.Node>> = .None,
+    specularIntensityNode: Option<Option<tsl.Node>> = .None,
+    specularColorNode: Option<Option<tsl.Node>> = .None,
+    iorNode: Option<Option<tsl.Node>> = .None,
+    transmissionNode: Option<Option<tsl.Node>> = .None,
+    thicknessNode: Option<Option<tsl.Node>> = .None,
+    attenuationDistanceNode: Option<Option<tsl.Node>> = .None,
+    attenuationColorNode: Option<Option<tsl.Node>> = .None,
+    dispersionNode: Option<Option<tsl.Node>> = .None,
+    anisotropyNode: Option<Option<tsl.Node>> = .None,
+    diffuseRoughnessNode: Option<Option<tsl.Node>> = .None,
+    retroreflectivityNode: Option<Option<tsl.Node>> = .None,
+    thicknessColorNode: Option<Option<tsl.Node>> = .None,
+    thicknessDistortionNode: Option<Option<tsl.Node>> = .None,
+    thicknessAmbientNode: Option<Option<tsl.Node>> = .None,
+    thicknessAttenuationNode: Option<Option<tsl.Node>> = .None,
+    thicknessPowerNode: Option<Option<tsl.Node>> = .None,
+    thicknessScaleNode: Option<Option<tsl.Node>> = .None,
+    offsetNode: Option<Option<tsl.Node>> = .None,
+    scatteringNode: Option<Option<tsl.FnNode>> = .None,
+    scatteringEmissiveNode: Option<Option<tsl.FnNode>> = .None,
+    scatteringAnisotropyNode: Option<Option<tsl.Node>> = .None,
+    rotationNode: Option<Option<tsl.Node>> = .None,
+    scaleNode: Option<Option<tsl.Node>> = .None,
+    sizeNode: Option<Option<tsl.Node>> = .None,
+    dashScaleNode: Option<Option<tsl.Node>> = .None,
+    dashSizeNode: Option<Option<tsl.Node>> = .None,
+    gapSizeNode: Option<Option<tsl.Node>> = .None,
+    lineColorNode: Option<Option<tsl.Node>> = .None,
+}
+
+// ---------- properties ----------
+// The getter of property name is name() and the setter is setName(value), so the build step turns
+// material.opacity = 0.5 into material.setOpacity(0.5).
+
+pub fn Material.allowOverride(material: Material) -> bool { matHasFlag(material, FLAG_ALLOW_OVERRIDE) }
+pub fn Material.setAllowOverride(material: Material, allowOverride: bool) { matSetFlag(material, FLAG_ALLOW_OVERRIDE, allowOverride) }
+pub fn Material.alphaHash(material: Material) -> bool { matHasFlag(material, FLAG_ALPHA_HASH) }
+pub fn Material.setAlphaHash(material: Material, alphaHash: bool) { matSetFlag(material, FLAG_ALPHA_HASH, alphaHash) }
+pub fn Material.alphaMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_ALPHA_MAP)
+}
+pub fn Material.setAlphaMap(material: Material, alphaMap: Option<Texture>) {
+    matSetMap(material, C_ALPHA_MAP, alphaMap)
+}
+pub fn Material.alphaTest(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_ALPHA_TEST, 8)) }
+pub fn Material.setAlphaTest(material: Material, alphaTest: f64) {
+    let at = matCell(material, C_ALPHA_TEST, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != alphaTest > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, alphaTest)
+}
+pub fn Material.alphaToCoverage(material: Material) -> bool { matHasFlag(material, FLAG_ALPHA_TO_COVERAGE) }
+pub fn Material.setAlphaToCoverage(material: Material, alphaToCoverage: bool) {
+    let kind = matKindOf(material)
+    let old = matHasFlag(material, FLAG_ALPHA_TO_COVERAGE)
+    if (kind == K_POINTS_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL) && old != alphaToCoverage { matBumpVersion(material) }
+    matSetFlag(material, FLAG_ALPHA_TO_COVERAGE, alphaToCoverage)
+}
+pub fn Material.anisotropy(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_ANISOTROPY, 8)) }
+pub fn Material.setAnisotropy(material: Material, anisotropy: f64) {
+    let at = matCell(material, C_ANISOTROPY, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != anisotropy > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, anisotropy)
+}
+pub fn Material.anisotropyMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_ANISOTROPY_MAP)
+}
+pub fn Material.setAnisotropyMap(material: Material, anisotropyMap: Option<Texture>) {
+    matSetMap(material, C_ANISOTROPY_MAP, anisotropyMap)
+}
+pub fn Material.anisotropyRotation(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_ANISOTROPY_ROTATION, 8)) }
+pub fn Material.setAnisotropyRotation(material: Material, anisotropyRotation: f64) { std.web.store<f64>(matCell(material, C_ANISOTROPY_ROTATION, 8), anisotropyRotation) }
+pub fn Material.aoMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_AO_MAP)
+}
+pub fn Material.setAoMap(material: Material, aoMap: Option<Texture>) {
+    matSetMap(material, C_AO_MAP, aoMap)
+}
+pub fn Material.aoMapIntensity(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_AO_MAP_INTENSITY, 8)) }
+pub fn Material.setAoMapIntensity(material: Material, aoMapIntensity: f64) { std.web.store<f64>(matCell(material, C_AO_MAP_INTENSITY, 8), aoMapIntensity) }
+pub fn Material.attenuationColor(material: Material) -> ColorRef { ColorRef { at: matCell(material, C_ATTENUATION_COLOR, 24), node: .None } }
+pub fn Material.setAttenuationColor(material: Material, attenuationColor: Color) { material.attenuationColor().put(attenuationColor) }
+pub fn Material.attenuationDistance(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_ATTENUATION_DISTANCE, 8)) }
+pub fn Material.setAttenuationDistance(material: Material, attenuationDistance: f64) { std.web.store<f64>(matCell(material, C_ATTENUATION_DISTANCE, 8), attenuationDistance) }
+pub fn Material.blendAlpha(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_BLEND_ALPHA, 8)) }
+pub fn Material.setBlendAlpha(material: Material, blendAlpha: f64) { std.web.store<f64>(matCell(material, C_BLEND_ALPHA, 8), blendAlpha) }
+pub fn Material.blendColor(material: Material) -> ColorRef { ColorRef { at: matCell(material, C_BLEND_COLOR, 24), node: .None } }
+pub fn Material.setBlendColor(material: Material, blendColor: Color) { material.blendColor().put(blendColor) }
+pub fn Material.blendDst(material: Material) -> u32 { get32(matCell(material, C_BLEND_DST, 4)) }
+pub fn Material.setBlendDst(material: Material, blendDst: u32) { matPut32(material, C_BLEND_DST, blendDst) }
+pub fn Material.blendDstAlpha(material: Material) -> Option<u32> {
+    if matHasFlag(material, OPT_BLEND_DST_ALPHA) { .Some(get32(matCell(material, C_BLEND_DST_ALPHA, 4))) } else { .None }
+}
+pub fn Material.setBlendDstAlpha(material: Material, blendDstAlpha: Option<u32>) {
+    if blendDstAlpha is .Some(value) {
+        matPut32(material, C_BLEND_DST_ALPHA, value)
+        matSetFlag(material, OPT_BLEND_DST_ALPHA, true)
+    } else { matSetFlag(material, OPT_BLEND_DST_ALPHA, false) }
+}
+pub fn Material.blendEquation(material: Material) -> u32 { get32(matCell(material, C_BLEND_EQUATION, 4)) }
+pub fn Material.setBlendEquation(material: Material, blendEquation: u32) { matPut32(material, C_BLEND_EQUATION, blendEquation) }
+pub fn Material.blendEquationAlpha(material: Material) -> Option<u32> {
+    if matHasFlag(material, OPT_BLEND_EQUATION_ALPHA) { .Some(get32(matCell(material, C_BLEND_EQUATION_ALPHA, 4))) } else { .None }
+}
+pub fn Material.setBlendEquationAlpha(material: Material, blendEquationAlpha: Option<u32>) {
+    if blendEquationAlpha is .Some(value) {
+        matPut32(material, C_BLEND_EQUATION_ALPHA, value)
+        matSetFlag(material, OPT_BLEND_EQUATION_ALPHA, true)
+    } else { matSetFlag(material, OPT_BLEND_EQUATION_ALPHA, false) }
+}
+pub fn Material.blending(material: Material) -> u32 { get32(matCell(material, C_BLENDING, 4)) }
+pub fn Material.setBlending(material: Material, blending: u32) { matPut32(material, C_BLENDING, blending) }
+pub fn Material.blendSrc(material: Material) -> u32 { get32(matCell(material, C_BLEND_SRC, 4)) }
+pub fn Material.setBlendSrc(material: Material, blendSrc: u32) { matPut32(material, C_BLEND_SRC, blendSrc) }
+pub fn Material.blendSrcAlpha(material: Material) -> Option<u32> {
+    if matHasFlag(material, OPT_BLEND_SRC_ALPHA) { .Some(get32(matCell(material, C_BLEND_SRC_ALPHA, 4))) } else { .None }
+}
+pub fn Material.setBlendSrcAlpha(material: Material, blendSrcAlpha: Option<u32>) {
+    if blendSrcAlpha is .Some(value) {
+        matPut32(material, C_BLEND_SRC_ALPHA, value)
+        matSetFlag(material, OPT_BLEND_SRC_ALPHA, true)
+    } else { matSetFlag(material, OPT_BLEND_SRC_ALPHA, false) }
+}
+pub fn Material.bumpMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_BUMP_MAP)
+}
+pub fn Material.setBumpMap(material: Material, bumpMap: Option<Texture>) {
+    matSetMap(material, C_BUMP_MAP, bumpMap)
+}
+pub fn Material.bumpScale(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_BUMP_SCALE, 8)) }
+pub fn Material.setBumpScale(material: Material, bumpScale: f64) { std.web.store<f64>(matCell(material, C_BUMP_SCALE, 8), bumpScale) }
+pub fn Material.clearcoat(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_CLEARCOAT, 8)) }
+pub fn Material.setClearcoat(material: Material, clearcoat: f64) {
+    let at = matCell(material, C_CLEARCOAT, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != clearcoat > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, clearcoat)
+}
+pub fn Material.clearcoatMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_CLEARCOAT_MAP)
+}
+pub fn Material.setClearcoatMap(material: Material, clearcoatMap: Option<Texture>) {
+    matSetMap(material, C_CLEARCOAT_MAP, clearcoatMap)
+}
+pub fn Material.clearcoatNormalMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_CLEARCOAT_NORMAL_MAP)
+}
+pub fn Material.setClearcoatNormalMap(material: Material, clearcoatNormalMap: Option<Texture>) {
+    matSetMap(material, C_CLEARCOAT_NORMAL_MAP, clearcoatNormalMap)
+}
+pub fn Material.clearcoatNormalScale(material: Material) -> three.Vector2Ref { Vector2Ref { at: matCell(material, C_CLEARCOAT_NORMAL_SCALE, 16) } }
+pub fn Material.setClearcoatNormalScale(material: Material, clearcoatNormalScale: Vector2) { material.clearcoatNormalScale().put(clearcoatNormalScale) }
+pub fn Material.clearcoatRoughness(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_CLEARCOAT_ROUGHNESS, 8)) }
+pub fn Material.setClearcoatRoughness(material: Material, clearcoatRoughness: f64) { std.web.store<f64>(matCell(material, C_CLEARCOAT_ROUGHNESS, 8), clearcoatRoughness) }
+pub fn Material.clearcoatRoughnessMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_CLEARCOAT_ROUGHNESS_MAP)
+}
+pub fn Material.setClearcoatRoughnessMap(material: Material, clearcoatRoughnessMap: Option<Texture>) {
+    matSetMap(material, C_CLEARCOAT_ROUGHNESS_MAP, clearcoatRoughnessMap)
+}
+pub fn Material.clipIntersection(material: Material) -> bool { matHasFlag(material, FLAG_CLIP_INTERSECTION) }
+pub fn Material.setClipIntersection(material: Material, clipIntersection: bool) { matSetFlag(material, FLAG_CLIP_INTERSECTION, clipIntersection) }
+pub fn Material.clipShadows(material: Material) -> bool { matHasFlag(material, FLAG_CLIP_SHADOWS) }
+pub fn Material.setClipShadows(material: Material, clipShadows: bool) { matSetFlag(material, FLAG_CLIP_SHADOWS, clipShadows) }
+pub fn Material.color(material: Material) -> ColorRef { ColorRef { at: matCell(material, C_COLOR, 24), node: .None } }
+pub fn Material.setColor(material: Material, color: Color) { material.color().put(color) }
+pub fn Material.colorWrite(material: Material) -> bool { matHasFlag(material, FLAG_COLOR_WRITE) }
+pub fn Material.setColorWrite(material: Material, colorWrite: bool) { matSetFlag(material, FLAG_COLOR_WRITE, colorWrite) }
+pub fn Material.combine(material: Material) -> u32 { get32(matCell(material, C_COMBINE, 4)) }
+pub fn Material.setCombine(material: Material, combine: u32) { matPut32(material, C_COMBINE, combine) }
+pub fn Material.depthFunc(material: Material) -> u32 { get32(matCell(material, C_DEPTH_FUNC, 4)) }
+pub fn Material.setDepthFunc(material: Material, depthFunc: u32) { matPut32(material, C_DEPTH_FUNC, depthFunc) }
+pub fn Material.depthPacking(material: Material) -> u32 { get32(matCell(material, C_DEPTH_PACKING, 4)) }
+pub fn Material.setDepthPacking(material: Material, depthPacking: u32) { matPut32(material, C_DEPTH_PACKING, depthPacking) }
+pub fn Material.depthTest(material: Material) -> bool { matHasFlag(material, FLAG_DEPTH_TEST) }
+pub fn Material.setDepthTest(material: Material, depthTest: bool) { matSetFlag(material, FLAG_DEPTH_TEST, depthTest) }
+pub fn Material.depthWrite(material: Material) -> bool { matHasFlag(material, FLAG_DEPTH_WRITE) }
+pub fn Material.setDepthWrite(material: Material, depthWrite: bool) { matSetFlag(material, FLAG_DEPTH_WRITE, depthWrite) }
+pub fn Material.diffuseRoughness(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_DIFFUSE_ROUGHNESS, 8)) }
+pub fn Material.setDiffuseRoughness(material: Material, diffuseRoughness: f64) {
+    let at = matCell(material, C_DIFFUSE_ROUGHNESS, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != diffuseRoughness > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, diffuseRoughness)
+}
+pub fn Material.diffuseRoughnessMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_DIFFUSE_ROUGHNESS_MAP)
+}
+pub fn Material.setDiffuseRoughnessMap(material: Material, diffuseRoughnessMap: Option<Texture>) {
+    matSetMap(material, C_DIFFUSE_ROUGHNESS_MAP, diffuseRoughnessMap)
+}
+pub fn Material.dispersion(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_DISPERSION, 8)) }
+pub fn Material.setDispersion(material: Material, dispersion: f64) {
+    let at = matCell(material, C_DISPERSION, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != dispersion > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, dispersion)
+}
+pub fn Material.displacementBias(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_DISPLACEMENT_BIAS, 8)) }
+pub fn Material.setDisplacementBias(material: Material, displacementBias: f64) { std.web.store<f64>(matCell(material, C_DISPLACEMENT_BIAS, 8), displacementBias) }
+pub fn Material.displacementMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_DISPLACEMENT_MAP)
+}
+pub fn Material.setDisplacementMap(material: Material, displacementMap: Option<Texture>) {
+    matSetMap(material, C_DISPLACEMENT_MAP, displacementMap)
+}
+pub fn Material.displacementScale(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_DISPLACEMENT_SCALE, 8)) }
+pub fn Material.setDisplacementScale(material: Material, displacementScale: f64) { std.web.store<f64>(matCell(material, C_DISPLACEMENT_SCALE, 8), displacementScale) }
+pub fn Material.dithering(material: Material) -> bool { matHasFlag(material, FLAG_DITHERING) }
+pub fn Material.setDithering(material: Material, dithering: bool) { matSetFlag(material, FLAG_DITHERING, dithering) }
+pub fn Material.emissive(material: Material) -> ColorRef { ColorRef { at: matCell(material, C_EMISSIVE, 24), node: .None } }
+pub fn Material.setEmissive(material: Material, emissive: Color) { material.emissive().put(emissive) }
+pub fn Material.emissiveIntensity(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_EMISSIVE_INTENSITY, 8)) }
+pub fn Material.setEmissiveIntensity(material: Material, emissiveIntensity: f64) { std.web.store<f64>(matCell(material, C_EMISSIVE_INTENSITY, 8), emissiveIntensity) }
+pub fn Material.emissiveMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_EMISSIVE_MAP)
+}
+pub fn Material.setEmissiveMap(material: Material, emissiveMap: Option<Texture>) {
+    matSetMap(material, C_EMISSIVE_MAP, emissiveMap)
+}
+pub fn Material.envMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_ENV_MAP)
+}
+pub fn Material.setEnvMap(material: Material, envMap: Option<Texture>) {
+    if envMap is .Some(_) { let _ = openSkies() }
+    matSetMap(material, C_ENV_MAP, envMap)
+}
+pub fn Material.envMapIntensity(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_ENV_MAP_INTENSITY, 8)) }
+pub fn Material.setEnvMapIntensity(material: Material, envMapIntensity: f64) { std.web.store<f64>(matCell(material, C_ENV_MAP_INTENSITY, 8), envMapIntensity) }
+pub fn Material.envMapRotation(material: Material) -> RotationRef { RotationRef { at: matCell(material, C_ENV_MAP_ROTATION, 32) } }
+pub fn Material.setEnvMapRotation(material: Material, envMapRotation: Euler) { material.envMapRotation().put(envMapRotation) }
+pub fn Material.flatShading(material: Material) -> bool { matHasFlag(material, FLAG_FLAT_SHADING) }
+pub fn Material.setFlatShading(material: Material, flatShading: bool) { matSetFlag(material, FLAG_FLAT_SHADING, flatShading) }
+pub fn Material.fog(material: Material) -> bool { matHasFlag(material, FLAG_FOG) }
+pub fn Material.setFog(material: Material, fog: bool) { matSetFlag(material, FLAG_FOG, fog) }
+// NodeMaterial.lights: false gives the color of the material without light.
+pub fn Material.lights(material: Material) -> bool { matHasFlag(material, FLAG_LIGHTS) }
+pub fn Material.setLights(material: Material, lights: bool) { matSetFlag(material, FLAG_LIGHTS, lights) }
+pub fn Material.forceSinglePass(material: Material) -> bool { matHasFlag(material, FLAG_FORCE_SINGLE_PASS) }
+pub fn Material.setForceSinglePass(material: Material, forceSinglePass: bool) { matSetFlag(material, FLAG_FORCE_SINGLE_PASS, forceSinglePass) }
+pub fn Material.gradientMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_GRADIENT_MAP)
+}
+pub fn Material.setGradientMap(material: Material, gradientMap: Option<Texture>) {
+    matSetMap(material, C_GRADIENT_MAP, gradientMap)
+}
+pub fn Material.ior(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_IOR, 8)) }
+pub fn Material.setIor(material: Material, ior: f64) { std.web.store<f64>(matCell(material, C_IOR, 8), ior) }
+pub fn Material.iridescence(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_IRIDESCENCE, 8)) }
+pub fn Material.setIridescence(material: Material, iridescence: f64) {
+    let at = matCell(material, C_IRIDESCENCE, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != iridescence > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, iridescence)
+}
+pub fn Material.iridescenceIOR(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_IRIDESCENCE_IOR, 8)) }
+pub fn Material.setIridescenceIOR(material: Material, iridescenceIOR: f64) { std.web.store<f64>(matCell(material, C_IRIDESCENCE_IOR, 8), iridescenceIOR) }
+pub fn Material.iridescenceMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_IRIDESCENCE_MAP)
+}
+pub fn Material.setIridescenceMap(material: Material, iridescenceMap: Option<Texture>) {
+    matSetMap(material, C_IRIDESCENCE_MAP, iridescenceMap)
+}
+pub fn Material.iridescenceThicknessMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_IRIDESCENCE_THICKNESS_MAP)
+}
+pub fn Material.setIridescenceThicknessMap(material: Material, iridescenceThicknessMap: Option<Texture>) {
+    matSetMap(material, C_IRIDESCENCE_THICKNESS_MAP, iridescenceThicknessMap)
+}
+pub fn Material.iridescenceThicknessMaximum(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_IRIDESCENCE_THICKNESS_MAXIMUM, 8)) }
+pub fn Material.setIridescenceThicknessMaximum(material: Material, iridescenceThicknessMaximum: f64) { std.web.store<f64>(matCell(material, C_IRIDESCENCE_THICKNESS_MAXIMUM, 8), iridescenceThicknessMaximum) }
+pub fn Material.iridescenceThicknessMinimum(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_IRIDESCENCE_THICKNESS_MINIMUM, 8)) }
+pub fn Material.setIridescenceThicknessMinimum(material: Material, iridescenceThicknessMinimum: f64) { std.web.store<f64>(matCell(material, C_IRIDESCENCE_THICKNESS_MINIMUM, 8), iridescenceThicknessMinimum) }
+pub fn Material.lightMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_LIGHT_MAP)
+}
+pub fn Material.setLightMap(material: Material, lightMap: Option<Texture>) {
+    matSetMap(material, C_LIGHT_MAP, lightMap)
+}
+pub fn Material.lightMapIntensity(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_LIGHT_MAP_INTENSITY, 8)) }
+pub fn Material.setLightMapIntensity(material: Material, lightMapIntensity: f64) { std.web.store<f64>(matCell(material, C_LIGHT_MAP_INTENSITY, 8), lightMapIntensity) }
+pub fn Material.map(material: Material) -> Option<three.Texture> {
+    matMap(material, C_MAP)
+}
+pub fn Material.setMap(material: Material, map: Option<Texture>) {
+    matSetMap(material, C_MAP, map)
+}
+pub fn Material.matcap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_MATCAP)
+}
+pub fn Material.setMatcap(material: Material, matcap: Option<Texture>) {
+    matSetMap(material, C_MATCAP, matcap)
+}
+pub fn Material.metalness(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_METALNESS, 8)) }
+pub fn Material.setMetalness(material: Material, metalness: f64) { std.web.store<f64>(matCell(material, C_METALNESS, 8), metalness) }
+pub fn Material.metalnessMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_METALNESS_MAP)
+}
+pub fn Material.setMetalnessMap(material: Material, metalnessMap: Option<Texture>) {
+    matSetMap(material, C_METALNESS_MAP, metalnessMap)
+}
+pub fn Material.normalMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_NORMAL_MAP)
+}
+pub fn Material.setNormalMap(material: Material, normalMap: Option<Texture>) {
+    matSetMap(material, C_NORMAL_MAP, normalMap)
+}
+pub fn Material.normalMapType(material: Material) -> u32 { get32(matCell(material, C_NORMAL_MAP_TYPE, 4)) }
+pub fn Material.setNormalMapType(material: Material, normalMapType: u32) { matPut32(material, C_NORMAL_MAP_TYPE, normalMapType) }
+pub fn Material.normalScale(material: Material) -> three.Vector2Ref { Vector2Ref { at: matCell(material, C_NORMAL_SCALE, 16) } }
+pub fn Material.setNormalScale(material: Material, normalScale: Vector2) { material.normalScale().put(normalScale) }
+pub fn Material.opacity(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_OPACITY, 8)) }
+pub fn Material.setOpacity(material: Material, opacity: f64) { std.web.store<f64>(matCell(material, C_OPACITY, 8), opacity) }
+pub fn Material.polygonOffset(material: Material) -> bool { matHasFlag(material, FLAG_POLYGON_OFFSET) }
+pub fn Material.setPolygonOffset(material: Material, polygonOffset: bool) { matSetFlag(material, FLAG_POLYGON_OFFSET, polygonOffset) }
+pub fn Material.polygonOffsetFactor(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_POLYGON_OFFSET_FACTOR, 8)) }
+pub fn Material.setPolygonOffsetFactor(material: Material, polygonOffsetFactor: f64) { std.web.store<f64>(matCell(material, C_POLYGON_OFFSET_FACTOR, 8), polygonOffsetFactor); matTouch(material) }
+pub fn Material.polygonOffsetUnits(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_POLYGON_OFFSET_UNITS, 8)) }
+pub fn Material.setPolygonOffsetUnits(material: Material, polygonOffsetUnits: f64) { std.web.store<f64>(matCell(material, C_POLYGON_OFFSET_UNITS, 8), polygonOffsetUnits); matTouch(material) }
+pub fn Material.premultipliedAlpha(material: Material) -> bool { matHasFlag(material, FLAG_PREMULTIPLIED_ALPHA) }
+pub fn Material.setPremultipliedAlpha(material: Material, premultipliedAlpha: bool) { matSetFlag(material, FLAG_PREMULTIPLIED_ALPHA, premultipliedAlpha) }
+pub fn Material.refractionRatio(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_REFRACTION_RATIO, 8)) }
+pub fn Material.setRefractionRatio(material: Material, refractionRatio: f64) { std.web.store<f64>(matCell(material, C_REFRACTION_RATIO, 8), refractionRatio) }
+pub fn Material.retroreflectivity(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_RETROREFLECTIVITY, 8)) }
+pub fn Material.setRetroreflectivity(material: Material, retroreflectivity: f64) {
+    let at = matCell(material, C_RETROREFLECTIVITY, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != retroreflectivity > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, retroreflectivity)
+}
+pub fn Material.roughness(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_ROUGHNESS, 8)) }
+pub fn Material.setRoughness(material: Material, roughness: f64) { std.web.store<f64>(matCell(material, C_ROUGHNESS, 8), roughness) }
+pub fn Material.roughnessMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_ROUGHNESS_MAP)
+}
+pub fn Material.setRoughnessMap(material: Material, roughnessMap: Option<Texture>) {
+    matSetMap(material, C_ROUGHNESS_MAP, roughnessMap)
+}
+pub fn Material.shadowSide(material: Material) -> Option<u32> {
+    if matHasFlag(material, OPT_SHADOW_SIDE) { .Some(get32(matCell(material, C_SHADOW_SIDE, 4))) } else { .None }
+}
+pub fn Material.setShadowSide(material: Material, shadowSide: Option<u32>) {
+    if shadowSide is .Some(value) {
+        matPut32(material, C_SHADOW_SIDE, value)
+        matSetFlag(material, OPT_SHADOW_SIDE, true)
+    } else { matSetFlag(material, OPT_SHADOW_SIDE, false) }
+}
+pub fn Material.sheen(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_SHEEN, 8)) }
+pub fn Material.setSheen(material: Material, sheen: f64) {
+    let at = matCell(material, C_SHEEN, 8)
+    // r188 bumps version when the value crosses zero.
+    if (std.web.load<f64>(at) > 0.0 != sheen > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, sheen)
+}
+pub fn Material.sheenColor(material: Material) -> ColorRef { ColorRef { at: matCell(material, C_SHEEN_COLOR, 24), node: .None } }
+pub fn Material.setSheenColor(material: Material, sheenColor: Color) { material.sheenColor().put(sheenColor) }
+pub fn Material.sheenColorMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_SHEEN_COLOR_MAP)
+}
+pub fn Material.setSheenColorMap(material: Material, sheenColorMap: Option<Texture>) {
+    matSetMap(material, C_SHEEN_COLOR_MAP, sheenColorMap)
+}
+pub fn Material.sheenRoughness(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_SHEEN_ROUGHNESS, 8)) }
+pub fn Material.setSheenRoughness(material: Material, sheenRoughness: f64) { std.web.store<f64>(matCell(material, C_SHEEN_ROUGHNESS, 8), sheenRoughness) }
+pub fn Material.sheenRoughnessMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_SHEEN_ROUGHNESS_MAP)
+}
+pub fn Material.setSheenRoughnessMap(material: Material, sheenRoughnessMap: Option<Texture>) {
+    matSetMap(material, C_SHEEN_ROUGHNESS_MAP, sheenRoughnessMap)
+}
+pub fn Material.shininess(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_SHININESS, 8)) }
+pub fn Material.setShininess(material: Material, shininess: f64) { std.web.store<f64>(matCell(material, C_SHININESS, 8), shininess) }
+pub fn Material.side(material: Material) -> u32 { get32(matCell(material, C_SIDE, 4)) }
+pub fn Material.setSide(material: Material, side: u32) { matPut32(material, C_SIDE, side) }
+pub fn Material.specular(material: Material) -> ColorRef { ColorRef { at: matCell(material, C_SPECULAR, 24), node: .None } }
+pub fn Material.setSpecular(material: Material, specular: Color) { material.specular().put(specular) }
+pub fn Material.specularColor(material: Material) -> ColorRef { ColorRef { at: matCell(material, C_SPECULAR_COLOR, 24), node: .None } }
+pub fn Material.setSpecularColor(material: Material, specularColor: Color) { material.specularColor().put(specularColor) }
+pub fn Material.specularColorMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_SPECULAR_COLOR_MAP)
+}
+pub fn Material.setSpecularColorMap(material: Material, specularColorMap: Option<Texture>) {
+    matSetMap(material, C_SPECULAR_COLOR_MAP, specularColorMap)
+}
+pub fn Material.specularIntensity(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_SPECULAR_INTENSITY, 8)) }
+pub fn Material.setSpecularIntensity(material: Material, specularIntensity: f64) { std.web.store<f64>(matCell(material, C_SPECULAR_INTENSITY, 8), specularIntensity) }
+pub fn Material.specularIntensityMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_SPECULAR_INTENSITY_MAP)
+}
+pub fn Material.setSpecularIntensityMap(material: Material, specularIntensityMap: Option<Texture>) {
+    matSetMap(material, C_SPECULAR_INTENSITY_MAP, specularIntensityMap)
+}
+pub fn Material.specularMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_SPECULAR_MAP)
+}
+pub fn Material.setSpecularMap(material: Material, specularMap: Option<Texture>) {
+    matSetMap(material, C_SPECULAR_MAP, specularMap)
+}
+pub fn Material.stencilFail(material: Material) -> u32 { get32(matCell(material, C_STENCIL_FAIL, 4)) }
+pub fn Material.setStencilFail(material: Material, stencilFail: u32) { matPut32(material, C_STENCIL_FAIL, stencilFail) }
+pub fn Material.stencilFunc(material: Material) -> u32 { get32(matCell(material, C_STENCIL_FUNC, 4)) }
+pub fn Material.setStencilFunc(material: Material, stencilFunc: u32) { matPut32(material, C_STENCIL_FUNC, stencilFunc) }
+pub fn Material.stencilFuncMask(material: Material) -> u32 { get32(matCell(material, C_STENCIL_FUNC_MASK, 4)) }
+pub fn Material.setStencilFuncMask(material: Material, stencilFuncMask: u32) { matPut32(material, C_STENCIL_FUNC_MASK, stencilFuncMask) }
+pub fn Material.stencilRef(material: Material) -> u32 { get32(matCell(material, C_STENCIL_REF, 4)) }
+pub fn Material.setStencilRef(material: Material, stencilRef: u32) { matPut32(material, C_STENCIL_REF, stencilRef) }
+pub fn Material.stencilWrite(material: Material) -> bool { matHasFlag(material, FLAG_STENCIL_WRITE) }
+pub fn Material.setStencilWrite(material: Material, stencilWrite: bool) { matSetFlag(material, FLAG_STENCIL_WRITE, stencilWrite) }
+pub fn Material.stencilWriteMask(material: Material) -> u32 { get32(matCell(material, C_STENCIL_WRITE_MASK, 4)) }
+pub fn Material.setStencilWriteMask(material: Material, stencilWriteMask: u32) { matPut32(material, C_STENCIL_WRITE_MASK, stencilWriteMask) }
+pub fn Material.stencilZFail(material: Material) -> u32 { get32(matCell(material, C_STENCIL_Z_FAIL, 4)) }
+pub fn Material.setStencilZFail(material: Material, stencilZFail: u32) { matPut32(material, C_STENCIL_Z_FAIL, stencilZFail) }
+pub fn Material.stencilZPass(material: Material) -> u32 { get32(matCell(material, C_STENCIL_Z_PASS, 4)) }
+pub fn Material.setStencilZPass(material: Material, stencilZPass: u32) { matPut32(material, C_STENCIL_Z_PASS, stencilZPass) }
+pub fn Material.steps(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_STEPS, 8)) }
+pub fn Material.setSteps(material: Material, steps: f64) { std.web.store<f64>(matCell(material, C_STEPS, 8), steps) }
+pub fn Material.thickness(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_THICKNESS, 8)) }
+pub fn Material.setThickness(material: Material, thickness: f64) { std.web.store<f64>(matCell(material, C_THICKNESS, 8), thickness) }
+pub fn Material.thicknessMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_THICKNESS_MAP)
+}
+pub fn Material.setThicknessMap(material: Material, thicknessMap: Option<Texture>) {
+    matSetMap(material, C_THICKNESS_MAP, thicknessMap)
+}
+pub fn Material.toneMapped(material: Material) -> bool { matHasFlag(material, FLAG_TONE_MAPPED) }
+pub fn Material.setToneMapped(material: Material, toneMapped: bool) { matSetFlag(material, FLAG_TONE_MAPPED, toneMapped) }
+pub fn Material.transmission(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_TRANSMISSION, 8)) }
+pub fn Material.setTransmission(material: Material, transmission: f64) {
+    let at = matCell(material, C_TRANSMISSION, 8)
+    // r188 bumps version when the value crosses zero.
+    if transmission > 0.0 { openGlass() }
+    if (std.web.load<f64>(at) > 0.0 != transmission > 0.0) { matBumpVersion(material) }
+    std.web.store<f64>(at, transmission)
+}
+pub fn Material.transmissionMap(material: Material) -> Option<three.Texture> {
+    matMap(material, C_TRANSMISSION_MAP)
+}
+pub fn Material.setTransmissionMap(material: Material, transmissionMap: Option<Texture>) {
+    matSetMap(material, C_TRANSMISSION_MAP, transmissionMap)
+}
+pub fn Material.transparent(material: Material) -> bool { matHasFlag(material, FLAG_TRANSPARENT) }
+pub fn Material.setTransparent(material: Material, transparent: bool) { matSetFlag(material, FLAG_TRANSPARENT, transparent) }
+pub fn Material.vertexColors(material: Material) -> bool { matHasFlag(material, FLAG_VERTEX_COLORS) }
+pub fn Material.setVertexColors(material: Material, vertexColors: bool) { matSetFlag(material, FLAG_VERTEX_COLORS, vertexColors) }
+pub fn Material.visible(material: Material) -> bool { matHasFlag(material, FLAG_VISIBLE) }
+pub fn Material.setVisible(material: Material, visible: bool) { matSetFlag(material, FLAG_VISIBLE, visible) }
+pub fn Material.wireframe(material: Material) -> bool { matHasFlag(material, FLAG_WIREFRAME) }
+pub fn Material.setWireframe(material: Material, wireframe: bool) { matSetFlag(material, FLAG_WIREFRAME, wireframe) }
+pub fn Material.wireframeLinewidth(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_WIREFRAME_LINEWIDTH, 8)) }
+pub fn Material.setWireframeLinewidth(material: Material, wireframeLinewidth: f64) { std.web.store<f64>(matCell(material, C_WIREFRAME_LINEWIDTH, 8), wireframeLinewidth) }
+// ---------- color, pair and texture handles ----------
+// A material colour is live: material.color.r = 0.5 writes the material's own column. r188 calls the
+// Color methods below on that object; Color itself is a value of PRD-013.
+pub fn ColorRef.setHex(c: ColorRef, hex: u32, colorSpace: str = "srgb") { let value = Color {}; value.setHex(hex, colorSpace); c.put(value) }
+pub fn ColorRef.setRGB(c: ColorRef, r: f64, g: f64, b: f64, colorSpace: str = "") { let value = Color {}; value.setRGB(r, g, b, colorSpace); c.put(value) }
+pub fn ColorRef.setHSL(c: ColorRef, h: f64, s: f64, l: f64, colorSpace: str = "") { let value = Color {}; value.setHSL(h, s, l, colorSpace); c.put(value) }
+
+// r188 ColorRepresentation: a material parameter colour is a hex number, a CSS style string or a
+// Color value. The build step turns color: 0xff0000, color: "red" and color: someColor into the
+// matching variant, so a constructor or setValues takes any of the r188 forms.
+pub enum ColorInput {
+    Hex { value: u32 },
+    Style { value: str },
+    Value { color: Color },
+}
+pub fn ColorRef.setInput(c: ColorRef, input: ColorInput) {
+    match input {
+        .Hex { value } => c.setHex(value)
+        .Style { value } => c.setStyle(value)
+        .Value { color } => c.put(color)
+    }
+}
+
+// r188 Color.setStyle. An unknown style leaves the color unchanged.
+pub fn ColorRef.setStyle(c: ColorRef, style: str) { let value = c.get(); value.setStyle(style); c.put(value) }
+
+// envMapRotation is a live Euler in r188. It sits in the material's own column, not on an Object3D,
+// so it has its own ref: x, y, z and the order word.
+@derive(Copy, Eq) pub struct RotationRef { priv at: u64 }
+pub fn RotationRef.x(r: RotationRef) -> f64 { std.web.load<f64>(r.at) }
+pub fn RotationRef.y(r: RotationRef) -> f64 { std.web.load<f64>(r.at+8) }
+pub fn RotationRef.z(r: RotationRef) -> f64 { std.web.load<f64>(r.at+16) }
+pub fn RotationRef.order(r: RotationRef) -> str { matOrderName(get32(r.at+24)) }
+pub fn RotationRef.setX(r: RotationRef, x: f64) { std.web.store<f64>(r.at, x) }
+pub fn RotationRef.setY(r: RotationRef, y: f64) { std.web.store<f64>(r.at+8, y) }
+pub fn RotationRef.setZ(r: RotationRef, z: f64) { std.web.store<f64>(r.at+16, z) }
+pub fn RotationRef.setOrder(r: RotationRef, order: str) {
+    // r188 warns about an unknown order and keeps the rotation.
+    if order == "XYZ" || order == "YZX" || order == "ZXY" || order == "XZY" || order == "YXZ" || order == "ZYX" {
+        let index: u32 = if order == "YZX" { 1 } else if order == "ZXY" { 2 } else if order == "XZY" { 3 } else if order == "YXZ" { 4 } else if order == "ZYX" { 5 } else { 0 }
+        put32(r.at+24, index)
+    }
+}
+pub fn RotationRef.get(r: RotationRef) -> Euler { Euler { x: r.x(), y: r.y(), z: r.z(), order: r.order() } }
+pub fn RotationRef.put(r: RotationRef, value: Euler) { let _ = r.set(value.x, value.y, value.z, value.order) }
+pub fn RotationRef.set(r: RotationRef, x: f64, y: f64, z: f64, order: str = "") -> RotationRef {
+    std.web.store<Xyz>(r.at, Xyz { x, y, z })
+    if order.len != 0 { r.setOrder(order) }
+    r
+}
+
+// normalScale and clearcoatNormalScale are live Vector2 objects in r188. PRD-013 owns Vector2; the
+// ref below reads and writes the two numbers in the material's column.
+@derive(Copy, Eq) pub struct Vector2Ref { priv at: u64 }
+pub fn Vector2Ref.x(v: Vector2Ref) -> f64 { std.web.load<f64>(v.at) }
+pub fn Vector2Ref.y(v: Vector2Ref) -> f64 { std.web.load<f64>(v.at+8) }
+pub fn Vector2Ref.setX(v: Vector2Ref, x: f64) { std.web.store<f64>(v.at, x) }
+pub fn Vector2Ref.setY(v: Vector2Ref, y: f64) { std.web.store<f64>(v.at+8, y) }
+pub fn Vector2Ref.set(v: Vector2Ref, x: f64, y: f64) -> three.Vector2Ref {
+    std.web.store<f64>(v.at, x)
+    std.web.store<f64>(v.at+8, y)
+    v
+}
+pub fn Vector2Ref.get(v: Vector2Ref) -> Vector2 { Vector2 { x: v.x(), y: v.y() } }
+pub fn Vector2Ref.put(v: Vector2Ref, value: Vector2) { let _ = v.set(value.x, value.y) }
+
+// A map holds the handle of a texture in PRD-015's store on std.web.root(3). Texture is that
+// lane's class; until it lands a material keeps the handle's address, 0 for null.
+pub fn Material.name(material: Material) -> str { if matHasExtra(material) { matExtra(material).edit { e => e.name.clone() } } else { "" } }
+pub fn Material.setName(material: Material, name: str) { matExtra(material).edit { e => e.name = name.clone() } }
+pub fn Material.wireframeLinecap(material: Material) -> str { if matHasExtra(material) { matExtra(material).edit { e => e.linecap.clone() } } else { "round" } }
+pub fn Material.setWireframeLinecap(material: Material, wireframeLinecap: str) { matExtra(material).edit { e => e.linecap = wireframeLinecap.clone() } }
+pub fn Material.wireframeLinejoin(material: Material) -> str { if matHasExtra(material) { matExtra(material).edit { e => e.linejoin.clone() } } else { "round" } }
+pub fn Material.setWireframeLinejoin(material: Material, wireframeLinejoin: str) { matExtra(material).edit { e => e.linejoin = wireframeLinejoin.clone() } }
+pub fn Material.precision(material: Material) -> Option<str> { if matHasExtra(material) { matExtra(material).edit { e => e.precision.clone() } } else { .None } }
+pub fn Material.setPrecision(material: Material, precision: Option<str>) { matExtra(material).edit { e => e.precision = precision.clone() } }
+pub fn Material.userData(material: Material) -> std.json.Value { if matHasExtra(material) { matExtra(material).edit { e => e.userData.clone() } } else { matEmptyObject() } }
+pub fn Material.setUserData(material: Material, userData: std.json.Value) { matExtra(material).edit { e => e.userData = userData.clone() } }
+pub fn Material.defines(material: Material) -> Option<std.json.Value> {
+    if matHasExtra(material) { matExtra(material).edit { e => e.defines.clone() } } else { matDefinesOf(matKindOf(material)) }
+}
+pub fn Material.setDefines(material: Material, defines: Option<std.json.Value>) { matExtra(material).edit { e => e.defines = defines.clone() } }
+pub fn Material.clippingPlanes(material: Material) -> Option<Vec<ClipPlane>> {
+    if matHasExtra(material) { matExtra(material).edit { e => e.planes.clone() } } else { .None }
+}
+pub fn Material.setClippingPlanes(material: Material, clippingPlanes: Option<Vec<ClipPlane>>) {
+    matExtra(material).edit { e => e.planes = clippingPlanes.clone() }
+}
+
+// iridescenceThicknessRange is the deprecated r187 pair of iridescenceThicknessMinimum and Maximum.
+pub fn Material.iridescenceThicknessRange(material: Material) -> [f64; 2] {
+    [material.iridescenceThicknessMinimum(), material.iridescenceThicknessMaximum()]
+}
+pub fn Material.setIridescenceThicknessRange(material: Material, iridescenceThicknessRange: [f64; 2]) {
+    material.setIridescenceThicknessMinimum(iridescenceThicknessRange[0])
+    material.setIridescenceThicknessMaximum(iridescenceThicknessRange[1])
+}
+
+// ---------- identity, type and version ----------
+pub fn Material.id(material: Material) -> u32 { get32(matCell(material, MAT_ID, 4)) }
+pub fn Material.version(material: Material) -> u32 { get32(matCell(material.nodeMaterial() ?? material, MAT_VERSION, 4)) }
+pub fn Material.setVersion(material: Material, version: u32) { if !material.isNodeMaterialInstance() { put32(matCell(material, MAT_VERSION, 4), version) } }
+
+// r188 type is the own class name of a classic material and the static type of a node material,
+// whose setter does nothing.
+pub fn Material.type(material: Material) -> str {
+    if matHasExtra(material) {
+        let own = matExtra(material).edit { e => e.type.clone() }
+        if own is .Some(name) { return name }
+    }
+    matKindName(matKindOf(material))
+}
+pub fn Material.setType(material: Material, type: str) {
+    if matIsNode(matKindOf(material)) { return }
+    matExtra(material).edit { e => e.type = .Some(type.clone()) }
+}
+
+pub fn Material.uuid(material: Material) -> str {
+    if matHasExtra(material) {
+        let own = matExtra(material).edit { e => e.uuid.clone() }
+        if own.len != 0 { return own }
+    }
+    let random = std.rand.seeded(material.id().to_u64()+0x9e3779b97f4a7c15)
+    let words = [random.next(), random.next()]
+    let digits: [u8] = "0123456789abcdef"
+    let out = ""
+    for i: u64 in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let digit = (words[i/16] >> (i%16*4)) & 15
+        // RFC 4122 version 4: the version digit is 4 and the variant digit is 8 to b.
+        if i == 12 { digit = 4 }
+        if i == 16 { digit = 8+digit%4 }
+        out.push_byte(digits[digit])
+    }
+    out
+}
+pub fn Material.setUuid(material: Material, uuid: str) { matExtra(material).edit { e => e.uuid = uuid.clone() } }
+
+// r188 needsUpdate has only a setter: true bumps version. The work list names the member
+// needsUpdate, and the build step looks for the setter under its set name.
+pub fn Material.needsUpdate(material: Material, needsUpdate: bool) { material.setNeedsUpdate(needsUpdate) }
+// An instance has the version of its node material, so this does nothing there.
+pub fn Material.setNeedsUpdate(material: Material, needsUpdate: bool) { if needsUpdate && !material.isNodeMaterialInstance() { matBumpVersion(material); touchInstances(material) } }
+
+pub fn Material.new() -> Material { openMaterial(K_MATERIAL) }
+pub fn NodeMaterial.new() -> Material { openMaterial(K_NODE_MATERIAL) }
+
+// A material list: the material of a mesh with several geometry groups. The entries stay the
+// app's handles; disposing the list leaves them usable, as an array in r188 has no dispose.
+pub fn Material.list(items: Vec<Material>) -> Material {
+    let m = openMaterial(K_MATERIAL_LIST)
+    matExtra(m).edit { e => e.list = items.clone() }
+    m
+}
+pub fn Material.isMaterialList(material: Material) -> bool { material.row != MAT_NO_ROW && matKindOf(material) == K_MATERIAL_LIST }
+pub fn Material.length(material: Material) -> u64 {
+    if material.row == MAT_NO_ROW || matKindOf(material) != K_MATERIAL_LIST { return 0 }
+    matExtra(material).edit { e => e.list.len() }
+}
+pub fn Material.at(material: Material, index: u64) -> Material {
+    if material.row == MAT_NO_ROW || matKindOf(material) != K_MATERIAL_LIST { std.web.stale() }
+    let list = matExtra(material).edit { e => e.list.clone() }
+    if index >= list.len() { std.web.stale() }
+    list[index]
+}
+// r188 accepts a Material or an array of materials for mesh.material and the constructors.
+pub trait IntoMaterial {
+    fn toMaterial(v: Self) -> Material
+}
+impl IntoMaterial for Material {
+    fn toMaterial(v: Material) -> Material { v }
+}
+impl IntoMaterial for Vec<Material> {
+    fn toMaterial(v: Vec<Material>) -> Material { Material.list(v) }
+}
+// Fixed-size literals such as [a, b] and [a, b, c, d, e, f] reach a generic parameter as an array.
+impl IntoMaterial for [Material; 1] { fn toMaterial(v: [Material; 1]) -> Material { Material.list([v[0]]) } }
+impl IntoMaterial for [Material; 2] { fn toMaterial(v: [Material; 2]) -> Material { Material.list([v[0], v[1]]) } }
+impl IntoMaterial for [Material; 3] { fn toMaterial(v: [Material; 3]) -> Material { Material.list([v[0], v[1], v[2]]) } }
+impl IntoMaterial for [Material; 4] { fn toMaterial(v: [Material; 4]) -> Material { Material.list([v[0], v[1], v[2], v[3]]) } }
+impl IntoMaterial for [Material; 5] { fn toMaterial(v: [Material; 5]) -> Material { Material.list([v[0], v[1], v[2], v[3], v[4]]) } }
+impl IntoMaterial for [Material; 6] { fn toMaterial(v: [Material; 6]) -> Material { Material.list([v[0], v[1], v[2], v[3], v[4], v[5]]) } }
+impl IntoMaterial for [Material; 7] { fn toMaterial(v: [Material; 7]) -> Material { Material.list([v[0], v[1], v[2], v[3], v[4], v[5], v[6]]) } }
+impl IntoMaterial for [Material; 8] { fn toMaterial(v: [Material; 8]) -> Material { Material.list([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]) } }
+
+// ---------- NodeMaterialInstance ----------
+// A material with the nodes and the shader of `nodeMaterial`, and with values of its own. Its nodes are read-only.
+// In r188 the instance has the same Color objects as its node material until the app sets new ones. Here it has its own from the start.
+pub struct NodeMaterialInstance {}
+pub fn NodeMaterialInstance.new(nodeMaterial: Material) -> Material {
+    // r188 THREE.NodeMaterialInstance: The parameter must be a NodeMaterial.
+    assert nodeMaterial.isNodeMaterial()
+    let source = nodeMaterial.nodeMaterial() ?? nodeMaterial
+    let instance = openMaterial(matKindOf(source))
+    joinInstance(instance, source)
+    instance.copyFrom(nodeMaterial)
+}
+fn joinInstance(instance: Material, source: Material) {
+    assert matKindOf(instance) == matKindOf(source)
+    if instance.nodeMaterial() is .Some(old) { matExtra(old).edit { e => e.instances = [m for m in e.instances if m != instance] } }
+    matExtra(instance).edit { e => { e.instanceOf = .Some(source); e.type = .Some("NodeMaterialInstance") } }
+    matExtra(source).edit { e => e.instances.push(instance) }
+    matTouch(instance)
+}
+pub fn Material.nodeMaterial(material: Material) -> Option<Material> { if matHasExtra(material) { matExtra(material).edit { e => e.instanceOf } } else { .None } }
+pub fn Material.setNodeMaterial(material: Material, value: Option<Material>) {
+    if !matHasExtra(material) { return }
+    if material.nodeMaterial() is .Some(old) { matExtra(old).edit { e => e.instances = [m for m in e.instances if m != material] } }
+    matExtra(material).edit { e => e.instanceOf = value }
+    if value is .Some(source) { matExtra(source).edit { e => e.instances.push(material) } }
+}
+pub fn Material.isNodeMaterialInstance(material: Material) -> bool { material.nodeMaterial() is .Some(_) }
+fn touchInstances(material: Material) {
+    if !matHasExtra(material) { return }
+    let list = matExtra(material).edit { e => e.instances.clone() }
+    for instance in list { matTouch(instance) }
+}
+
+// ---------- class flags ----------
+pub fn Material.isMaterial(material: Material) -> bool { let _ = matKindOf(material); true }
+
+pub fn Material.isMeshBasicMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_BASIC_MATERIAL || kind == K_MESH_BASIC_NODE_MATERIAL }
+pub fn Material.isMeshBasicNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_BASIC_NODE_MATERIAL }
+pub fn Material.isMeshDepthMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_DEPTH_MATERIAL }
+pub fn Material.isMeshLambertMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_LAMBERT_MATERIAL || kind == K_MESH_LAMBERT_NODE_MATERIAL }
+pub fn Material.isMeshLambertNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_LAMBERT_NODE_MATERIAL }
+pub fn Material.isMeshMatcapMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_MATCAP_MATERIAL || kind == K_MESH_MATCAP_NODE_MATERIAL }
+pub fn Material.isMeshMatcapNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_MATCAP_NODE_MATERIAL }
+pub fn Material.isMeshNormalMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_NORMAL_MATERIAL || kind == K_MESH_NORMAL_NODE_MATERIAL }
+pub fn Material.isMeshNormalNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_NORMAL_NODE_MATERIAL }
+pub fn Material.isMeshPhongMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_PHONG_MATERIAL || kind == K_MESH_PHONG_NODE_MATERIAL }
+pub fn Material.isMeshPhongNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_PHONG_NODE_MATERIAL }
+pub fn Material.isMeshPhysicalMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_PHYSICAL_MATERIAL || kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL }
+pub fn Material.isMeshPhysicalNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL }
+pub fn Material.isMeshStandardMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_STANDARD_MATERIAL || kind == K_MESH_STANDARD_NODE_MATERIAL || kind == K_MESH_PHYSICAL_MATERIAL || kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL }
+pub fn Material.isMeshStandardNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_STANDARD_NODE_MATERIAL || kind == K_MESH_PHYSICAL_NODE_MATERIAL || kind == K_MESH_SSS_NODE_MATERIAL }
+pub fn Material.isMeshToonMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_TOON_MATERIAL || kind == K_MESH_TOON_NODE_MATERIAL }
+pub fn Material.isMeshToonNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_MESH_TOON_NODE_MATERIAL }
+pub fn Material.isNodeMaterial(material: Material) -> bool { matIsNode(matKindOf(material)) }
+pub fn Material.isShadowMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_SHADOW_MATERIAL || kind == K_SHADOW_NODE_MATERIAL }
+pub fn Material.isShadowNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_SHADOW_NODE_MATERIAL }
+pub fn Material.isVolumeNodeMaterial(material: Material) -> bool { let kind = matKindOf(material); kind == K_VOLUME_NODE_MATERIAL }
+// Whether a lighting feature of MeshPhysicalNodeMaterial is on. Its node pendants are not in this
+// store: until the node graph lands, a value above zero is the only way to turn one on.
+
+pub fn Material.useAnisotropy(material: Material) -> bool { material.anisotropy() > 0.0 }
+pub fn Material.useClearcoat(material: Material) -> bool { material.clearcoat() > 0.0 }
+pub fn Material.useDiffuseRoughness(material: Material) -> bool { material.diffuseRoughness() > 0.0 }
+pub fn Material.useDispersion(material: Material) -> bool { material.dispersion() > 0.0 }
+pub fn Material.useIridescence(material: Material) -> bool { material.iridescence() > 0.0 }
+pub fn Material.useRetroreflection(material: Material) -> bool { material.retroreflectivity() > 0.0 }
+pub fn Material.useSheen(material: Material) -> bool { material.sheen() > 0.0 }
+pub fn Material.useTransmission(material: Material) -> bool { material.transmission() > 0.0 }
+// r188 MeshSSSNodeMaterial.useSSS is thicknessColorNode != null.
+pub fn Material.useSSS(material: Material) -> bool { material.thicknessColorNode() is .Some(_) }
+
+// ---------- reflectivity ----------
+// MeshPhysicalMaterial derives reflectivity from ior; the other classes keep their own number.
+pub fn Material.reflectivity(material: Material) -> f64 {
+    if matIsPhysical(matKindOf(material)) {
+        let ior = material.ior()
+        return std.f64.clamp(2.5*(ior-1.0)/(ior+1.0), 0.0, 1.0)
+    }
+    std.web.load<f64>(matCell(material, C_REFLECTIVITY, 8))
+}
+pub fn Material.setReflectivity(material: Material, reflectivity: f64) {
+    if matIsPhysical(matKindOf(material)) { material.setIor((1.0+0.4*reflectivity)/(1.0-0.4*reflectivity)) }
+    else { std.web.store<f64>(matCell(material, C_REFLECTIVITY, 8), reflectivity) }
+}
+
+// ---------- setValues, copy, clone, dispose ----------
+pub fn Material.setValues(material: Material, values: MaterialParameters = MaterialParameters {}) {
+    if matIsNode(matKindOf(material)) { setNodeValues(material, values) }
+    if values.allowOverride is .Some(value) { material.setAllowOverride(value) }
+    if values.alphaHash is .Some(value) { material.setAlphaHash(value) }
+    if values.alphaMap is .Some(value) { material.setAlphaMap(value) }
+    if values.alphaTest is .Some(value) { material.setAlphaTest(value) }
+    if values.alphaToCoverage is .Some(value) { material.setAlphaToCoverage(value) }
+    if values.anisotropy is .Some(value) { material.setAnisotropy(value) }
+    if values.anisotropyMap is .Some(value) { material.setAnisotropyMap(value) }
+    if values.anisotropyRotation is .Some(value) { material.setAnisotropyRotation(value) }
+    if values.aoMap is .Some(value) { material.setAoMap(value) }
+    if values.aoMapIntensity is .Some(value) { material.setAoMapIntensity(value) }
+    if values.attenuationColor is .Some(value) { material.attenuationColor().setInput(value) }
+    if values.attenuationDistance is .Some(value) { material.setAttenuationDistance(value) }
+    if values.blendAlpha is .Some(value) { material.setBlendAlpha(value) }
+    if values.blendColor is .Some(value) { material.blendColor().setInput(value) }
+    if values.blendDst is .Some(value) { material.setBlendDst(value) }
+    if values.blendDstAlpha is .Some(value) { material.setBlendDstAlpha(value) }
+    if values.blendEquation is .Some(value) { material.setBlendEquation(value) }
+    if values.blendEquationAlpha is .Some(value) { material.setBlendEquationAlpha(value) }
+    if values.blending is .Some(value) { material.setBlending(value) }
+    if values.blendSrc is .Some(value) { material.setBlendSrc(value) }
+    if values.blendSrcAlpha is .Some(value) { material.setBlendSrcAlpha(value) }
+    if values.bumpMap is .Some(value) { material.setBumpMap(value) }
+    if values.bumpScale is .Some(value) { material.setBumpScale(value) }
+    if values.clearcoat is .Some(value) { material.setClearcoat(value) }
+    if values.clearcoatMap is .Some(value) { material.setClearcoatMap(value) }
+    if values.clearcoatNormalMap is .Some(value) { material.setClearcoatNormalMap(value) }
+    if values.clearcoatNormalScale is .Some(value) { material.clearcoatNormalScale().put(value) }
+    if values.clearcoatRoughness is .Some(value) { material.setClearcoatRoughness(value) }
+    if values.clearcoatRoughnessMap is .Some(value) { material.setClearcoatRoughnessMap(value) }
+    if values.clipIntersection is .Some(value) { material.setClipIntersection(value) }
+    if values.clippingPlanes is .Some(value) { material.setClippingPlanes(value) }
+    if values.clipShadows is .Some(value) { material.setClipShadows(value) }
+    if values.color is .Some(value) { material.color().setInput(value) }
+    if values.colorWrite is .Some(value) { material.setColorWrite(value) }
+    if values.combine is .Some(value) { material.setCombine(value) }
+    if values.defines is .Some(value) { material.setDefines(value) }
+    if values.depthFunc is .Some(value) { material.setDepthFunc(value) }
+    if values.depthPacking is .Some(value) { material.setDepthPacking(value) }
+    if values.depthTest is .Some(value) { material.setDepthTest(value) }
+    if values.depthWrite is .Some(value) { material.setDepthWrite(value) }
+    if values.diffuseRoughness is .Some(value) { material.setDiffuseRoughness(value) }
+    if values.diffuseRoughnessMap is .Some(value) { material.setDiffuseRoughnessMap(value) }
+    if values.dispersion is .Some(value) { material.setDispersion(value) }
+    if values.displacementBias is .Some(value) { material.setDisplacementBias(value) }
+    if values.displacementMap is .Some(value) { material.setDisplacementMap(value) }
+    if values.displacementScale is .Some(value) { material.setDisplacementScale(value) }
+    if values.dithering is .Some(value) { material.setDithering(value) }
+    if values.emissive is .Some(value) { material.emissive().setInput(value) }
+    if values.emissiveIntensity is .Some(value) { material.setEmissiveIntensity(value) }
+    if values.emissiveMap is .Some(value) { material.setEmissiveMap(value) }
+    if values.envMap is .Some(value) { material.setEnvMap(value) }
+    if values.envMapIntensity is .Some(value) { material.setEnvMapIntensity(value) }
+    if values.envMapRotation is .Some(value) { material.envMapRotation().put(value) }
+    if values.flatShading is .Some(value) { material.setFlatShading(value) }
+    if values.fog is .Some(value) { material.setFog(value) }
+    if values.forceSinglePass is .Some(value) { material.setForceSinglePass(value) }
+    if values.gradientMap is .Some(value) { material.setGradientMap(value) }
+    if values.ior is .Some(value) { material.setIor(value) }
+    if values.iridescence is .Some(value) { material.setIridescence(value) }
+    if values.iridescenceIOR is .Some(value) { material.setIridescenceIOR(value) }
+    if values.iridescenceMap is .Some(value) { material.setIridescenceMap(value) }
+    if values.iridescenceThicknessMap is .Some(value) { material.setIridescenceThicknessMap(value) }
+    if values.iridescenceThicknessMaximum is .Some(value) { material.setIridescenceThicknessMaximum(value) }
+    if values.iridescenceThicknessMinimum is .Some(value) { material.setIridescenceThicknessMinimum(value) }
+    if values.iridescenceThicknessRange is .Some(value) { material.setIridescenceThicknessRange(value) }
+    if values.lightMap is .Some(value) { material.setLightMap(value) }
+    if values.lightMapIntensity is .Some(value) { material.setLightMapIntensity(value) }
+    if values.map is .Some(value) { material.setMap(value) }
+    if values.matcap is .Some(value) { material.setMatcap(value) }
+    if values.metalness is .Some(value) { material.setMetalness(value) }
+    if values.metalnessMap is .Some(value) { material.setMetalnessMap(value) }
+    if values.name is .Some(value) { material.setName(value) }
+    if values.normalMap is .Some(value) { material.setNormalMap(value) }
+    if values.normalMapType is .Some(value) { material.setNormalMapType(value) }
+    if values.normalScale is .Some(value) { material.normalScale().put(value) }
+    if values.opacity is .Some(value) { material.setOpacity(value) }
+    if values.polygonOffset is .Some(value) { material.setPolygonOffset(value) }
+    if values.polygonOffsetFactor is .Some(value) { material.setPolygonOffsetFactor(value) }
+    if values.polygonOffsetUnits is .Some(value) { material.setPolygonOffsetUnits(value) }
+    if values.precision is .Some(value) { material.setPrecision(value) }
+    if values.premultipliedAlpha is .Some(value) { material.setPremultipliedAlpha(value) }
+    if values.reflectivity is .Some(value) { material.setReflectivity(value) }
+    if values.refractionRatio is .Some(value) { material.setRefractionRatio(value) }
+    if values.retroreflectivity is .Some(value) { material.setRetroreflectivity(value) }
+    if values.roughness is .Some(value) { material.setRoughness(value) }
+    if values.roughnessMap is .Some(value) { material.setRoughnessMap(value) }
+    if values.shadowSide is .Some(value) { material.setShadowSide(value) }
+    if values.sheen is .Some(value) { material.setSheen(value) }
+    if values.sheenColor is .Some(value) { material.sheenColor().setInput(value) }
+    if values.sheenColorMap is .Some(value) { material.setSheenColorMap(value) }
+    if values.sheenRoughness is .Some(value) { material.setSheenRoughness(value) }
+    if values.sheenRoughnessMap is .Some(value) { material.setSheenRoughnessMap(value) }
+    if values.shininess is .Some(value) { material.setShininess(value) }
+    if values.side is .Some(value) { material.setSide(value) }
+    if values.specular is .Some(value) { material.specular().setInput(value) }
+    if values.specularColor is .Some(value) { material.specularColor().setInput(value) }
+    if values.specularColorMap is .Some(value) { material.setSpecularColorMap(value) }
+    if values.specularIntensity is .Some(value) { material.setSpecularIntensity(value) }
+    if values.specularIntensityMap is .Some(value) { material.setSpecularIntensityMap(value) }
+    if values.specularMap is .Some(value) { material.setSpecularMap(value) }
+    if values.stencilFail is .Some(value) { material.setStencilFail(value) }
+    if values.stencilFunc is .Some(value) { material.setStencilFunc(value) }
+    if values.stencilFuncMask is .Some(value) { material.setStencilFuncMask(value) }
+    if values.stencilRef is .Some(value) { material.setStencilRef(value) }
+    if values.stencilWrite is .Some(value) { material.setStencilWrite(value) }
+    if values.stencilWriteMask is .Some(value) { material.setStencilWriteMask(value) }
+    if values.stencilZFail is .Some(value) { material.setStencilZFail(value) }
+    if values.stencilZPass is .Some(value) { material.setStencilZPass(value) }
+    if values.steps is .Some(value) { material.setSteps(value) }
+    if values.thickness is .Some(value) { material.setThickness(value) }
+    if values.thicknessMap is .Some(value) { material.setThicknessMap(value) }
+    if values.toneMapped is .Some(value) { material.setToneMapped(value) }
+    if values.transmission is .Some(value) { material.setTransmission(value) }
+    if values.transmissionMap is .Some(value) { material.setTransmissionMap(value) }
+    if values.transparent is .Some(value) { material.setTransparent(value) }
+    if values.userData is .Some(value) { material.setUserData(value.clone()) }
+    if values.vertexColors is .Some(value) { material.setVertexColors(value) }
+    if values.visible is .Some(value) { material.setVisible(value) }
+    if values.wireframe is .Some(value) { material.setWireframe(value) }
+    if values.wireframeLinecap is .Some(value) { material.setWireframeLinecap(value) }
+    if values.wireframeLinejoin is .Some(value) { material.setWireframeLinejoin(value) }
+    if values.wireframeLinewidth is .Some(value) { material.setWireframeLinewidth(value) }
+    // r188 Line2NodeMaterial keeps _useDash undefined until parameters.dashed seeds it, and
+    // setValues skips a property whose current value is undefined.
+    if values.dashed is .Some(value) {
+        if matKindOf(material) == K_LINE2_NODE_MATERIAL && matHasFlag(material, FLAG_DASHED_DEFINED) { material.setDashed(value) }
+    }
+    // r188 classic LineDashedMaterial has no dashOffset property, so setValues skips it.
+    if values.dashOffset is .Some(value) {
+        let kind = matKindOf(material)
+        if kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL { material.setDashOffset(value) }
+    }
+    if values.dashSize is .Some(value) { material.setDashSize(value) }
+    if values.gapSize is .Some(value) { material.setGapSize(value) }
+    if values.linecap is .Some(value) { material.setLinecap(value) }
+    if values.linejoin is .Some(value) { material.setLinejoin(value) }
+    if values.linewidth is .Some(value) { material.setLinewidth(value) }
+    if values.rotation is .Some(value) { material.setRotation(value) }
+    if values.scale is .Some(value) { material.setScale(value) }
+    if values.size is .Some(value) { material.setSize(value) }
+    if values.sizeAttenuation is .Some(value) { material.setSizeAttenuation(value) }
+    if values.worldUnits is .Some(value) { material.setWorldUnits(value) }
+}
+
+// r188 Material.clone. Blood reserves that name, so it is duplicate here; the build step accepts
+// both spellings.
+pub fn Material.duplicate(material: Material) -> Material {
+    if matKindOf(material) == K_MATERIAL_LIST { return Material.list(matExtra(material).edit { e => e.list.clone() }) }
+    if material.nodeMaterial() is .Some(source) { return NodeMaterialInstance.new(source).copyFrom(material) }
+    let copy = openMaterial(matKindOf(material))
+    copy.copyFrom(material)
+}
+
+priv fn kindFields(kind: u32) -> (u64, u64) {
+    if kind == K_MATERIAL { return (0x8040d2e01ff01bu64, 0x1e47f81020fc40u64) }
+    if kind == K_NODE_MATERIAL { return (0xc040d2e01ff01bu64, 0x1e47f81020fc40u64) }
+    if kind == K_MESH_BASIC_MATERIAL { return (0xd440d7e01ff31fu64, 0x1fe47fc1023fc47u64) }
+    if kind == K_MESH_BASIC_NODE_MATERIAL { return (0xd440d7e01ff31fu64, 0x1fe47fc1023fc47u64) }
+    if kind == K_MESH_STANDARD_MATERIAL { return (0xfff8dbe07ff31fu64, 0x1fe47f81038fff7u64) }
+    if kind == K_MESH_STANDARD_NODE_MATERIAL { return (0xfff8dbe07ff31fu64, 0x1fe47f81038fff7u64) }
+    if kind == K_MESH_PHONG_MATERIAL { return (0xfff8d7e07ff31fu64, 0x1fe47fc3823ffc7u64) }
+    if kind == K_MESH_PHONG_NODE_MATERIAL { return (0xfff8d7e07ff31fu64, 0x1fe47fc3823ffc7u64) }
+    if kind == K_MESH_PHYSICAL_MATERIAL { return (0xfeffffdbffffffffu64, 0x1fff7fbd7fdfff7u64) }
+    if kind == K_MESH_PHYSICAL_NODE_MATERIAL { return (0xfeffffdbffffffffu64, 0x1fff7fbd7fdfff7u64) }
+    if kind == K_MESH_LAMBERT_MATERIAL { return (0xfff8d7e07ff31fu64, 0x1fe47fc1023ffc7u64) }
+    if kind == K_MESH_LAMBERT_NODE_MATERIAL { return (0xfff8d7e07ff31fu64, 0x1fe47fc1023ffc7u64) }
+    if kind == K_MESH_TOON_MATERIAL { return (0x1c3f8dbe07ff31fu64, 0x1fe47f81020ffc7u64) }
+    if kind == K_MESH_TOON_NODE_MATERIAL { return (0x1c3f8dbe07ff31fu64, 0x1fe47f81020ffc7u64) }
+    if kind == K_MESH_NORMAL_MATERIAL { return (0xa078d2e07ff01bu64, 0x13e47f81020ffc0u64) }
+    if kind == K_MESH_NORMAL_NODE_MATERIAL { return (0xe078d2e07ff01bu64, 0x13e47f81020ffc0u64) }
+    if kind == K_MESH_MATCAP_MATERIAL { return (0xe078dbe07ff01fu64, 0x13e47f81020ffccu64) }
+    if kind == K_MESH_MATCAP_NODE_MATERIAL { return (0xe078dbe07ff01fu64, 0x13e47f81020ffccu64) }
+    if kind == K_MESH_DEPTH_MATERIAL { return (0x8078f2e01ff01fu64, 0x13e47f81020fc44u64) }
+    if kind == K_SHADOW_MATERIAL { return (0xc040d3e01ff01bu64, 0x1e47f81020fc40u64) }
+    if kind == K_SHADOW_NODE_MATERIAL { return (0xc040d3e01ff01bu64, 0x1e47f81020fc40u64) }
+    if kind == K_MESH_SSS_NODE_MATERIAL { return (0xfeffffdbffffffffu64, 0x1fff7fbd7fdfff7u64) }
+    if kind == K_VOLUME_NODE_MATERIAL { return (0xc040d2e01ff01bu64, 0x1e4ff81020fc40u64) }
+    if kind == K_LINE_BASIC_MATERIAL || kind == K_LINE_DASHED_MATERIAL || kind == K_LINE_BASIC_NODE_MATERIAL || kind == K_LINE_DASHED_NODE_MATERIAL || kind == K_LINE2_NODE_MATERIAL { return (0xc040d3e01ff01bu64, 0x1e47f81020fc44u64) }
+    if kind == K_POINTS_MATERIAL || kind == K_SPRITE_MATERIAL || kind == K_POINTS_NODE_MATERIAL || kind == K_SPRITE_NODE_MATERIAL { return (0xc040d3e01ff01fu64, 0x1e47f81020fc44u64) }
+    (0x0u64, 0x0u64)
+}
+priv fn classicFields(kind: u32) -> (u64, u64) {
+    if kind == K_MATERIAL { return (0x8040d2e01ff01bu64, 0x1e47f81020fc40u64) }
+    if kind == K_MESH_BASIC_MATERIAL { return (0xd440d7e01ff31fu64, 0x1fe47fc1023fc47u64) }
+    if kind == K_MESH_STANDARD_MATERIAL { return (0xfff8d3e07ff31fu64, 0x1fe47f81038fff7u64) }
+    if kind == K_MESH_PHONG_MATERIAL { return (0xfff8d7e07ff31fu64, 0x1fe47fc3823ffc7u64) }
+    if kind == K_MESH_PHYSICAL_MATERIAL { return (0xfeffffd3ffffffffu64, 0x1fff7fbd7fcfff7u64) }
+    if kind == K_MESH_LAMBERT_MATERIAL { return (0xfff8d7e07ff31fu64, 0x1fe47fc1023ffc7u64) }
+    if kind == K_MESH_TOON_MATERIAL { return (0x1c3f8d3e07ff31fu64, 0x1fe47f81020ffc7u64) }
+    if kind == K_MESH_NORMAL_MATERIAL { return (0xa078d2e07ff01bu64, 0x13e47f81020ffc0u64) }
+    if kind == K_MESH_MATCAP_MATERIAL { return (0xe078d3e07ff01fu64, 0x13e47f81020ffccu64) }
+    if kind == K_MESH_DEPTH_MATERIAL { return (0x8078f2e01ff01fu64, 0x13e47f81020fc44u64) }
+    if kind == K_SHADOW_MATERIAL { return (0xc040d3e01ff01bu64, 0x1e47f81020fc40u64) }
+    if kind == K_LINE_BASIC_MATERIAL || kind == K_LINE_DASHED_MATERIAL { return (0xc040d3e01ff01bu64, 0x1e47f81020fc44u64) }
+    if kind == K_POINTS_MATERIAL || kind == K_SPRITE_MATERIAL { return (0xc040d3e01ff01fu64, 0x1e47f81020fc44u64) }
+    (0x0u64, 0x0u64)
+}
+priv fn fieldBit(bits: (u64, u64), word: u32, mask: u64) -> bool {
+    let at = if word == 0 { bits.0 } else { bits.1 }
+    at & mask != 0
+}
+pub fn Material.copyFrom(material: Material, source: Material) -> Material {
+    let targetKind = matKindOf(material)
+    let targetFields = kindFields(targetKind)
+    let sourceFields = kindFields(matKindOf(source))
+    let targetClassic = classicFields(targetKind)
+
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x8u64) && fieldBit(sourceFields, 0u32, 0x8u64) } else { fieldBit(targetClassic, 0u32, 0x8u64) }) { material.setAlphaTest(source.alphaTest()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x20u64) && fieldBit(sourceFields, 0u32, 0x20u64) } else { fieldBit(targetClassic, 0u32, 0x20u64) }) { material.setAnisotropy(source.anisotropy()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x800000u64) && fieldBit(sourceFields, 0u32, 0x800000u64) } else { fieldBit(targetClassic, 0u32, 0x800000u64) }) { material.setClearcoat(source.clearcoat()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x10000000000u64) && fieldBit(sourceFields, 0u32, 0x10000000000u64) } else { fieldBit(targetClassic, 0u32, 0x10000000000u64) }) { material.setDiffuseRoughness(source.diffuseRoughness()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x40000000000u64) && fieldBit(sourceFields, 0u32, 0x40000000000u64) } else { fieldBit(targetClassic, 0u32, 0x40000000000u64) }) { material.setDispersion(source.dispersion()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x400000000000000u64) && fieldBit(sourceFields, 0u32, 0x400000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x400000000000000u64) }) { material.setIridescence(source.iridescence()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x10000u64) && fieldBit(sourceFields, 1u32, 0x10000u64) } else { fieldBit(targetClassic, 1u32, 0x10000u64) }) { material.setReflectivity(source.reflectivity()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x40000u64) && fieldBit(sourceFields, 1u32, 0x40000u64) } else { fieldBit(targetClassic, 1u32, 0x40000u64) }) { material.setRetroreflectivity(source.retroreflectivity()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x400000u64) && fieldBit(sourceFields, 1u32, 0x400000u64) } else { fieldBit(targetClassic, 1u32, 0x400000u64) }) { material.setSheen(source.sheen()) }
+    // r188 NodeMaterial.copy runs the prototype setters first.
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x800000000000u64) && fieldBit(sourceFields, 1u32, 0x800000000000u64) } else { fieldBit(targetClassic, 1u32, 0x800000000000u64) }) { material.setTransmission(source.transmission()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x1u64) && fieldBit(sourceFields, 0u32, 0x1u64) } else { fieldBit(targetClassic, 0u32, 0x1u64) }) { material.setAllowOverride(source.allowOverride()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x2u64) && fieldBit(sourceFields, 0u32, 0x2u64) } else { fieldBit(targetClassic, 0u32, 0x2u64) }) { material.setAlphaHash(source.alphaHash()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x4u64) && fieldBit(sourceFields, 0u32, 0x4u64) } else { fieldBit(targetClassic, 0u32, 0x4u64) }) { material.setAlphaMap(source.alphaMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x10u64) && fieldBit(sourceFields, 0u32, 0x10u64) } else { fieldBit(targetClassic, 0u32, 0x10u64) }) { material.setAlphaToCoverage(source.alphaToCoverage()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x40u64) && fieldBit(sourceFields, 0u32, 0x40u64) } else { fieldBit(targetClassic, 0u32, 0x40u64) }) { material.setAnisotropyMap(source.anisotropyMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x80u64) && fieldBit(sourceFields, 0u32, 0x80u64) } else { fieldBit(targetClassic, 0u32, 0x80u64) }) { material.setAnisotropyRotation(source.anisotropyRotation()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x100u64) && fieldBit(sourceFields, 0u32, 0x100u64) } else { fieldBit(targetClassic, 0u32, 0x100u64) }) { material.setAoMap(source.aoMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x200u64) && fieldBit(sourceFields, 0u32, 0x200u64) } else { fieldBit(targetClassic, 0u32, 0x200u64) }) { material.setAoMapIntensity(source.aoMapIntensity()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x400u64) && fieldBit(sourceFields, 0u32, 0x400u64) } else { fieldBit(targetClassic, 0u32, 0x400u64) }) { material.setAttenuationColor(source.attenuationColor().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x800u64) && fieldBit(sourceFields, 0u32, 0x800u64) } else { fieldBit(targetClassic, 0u32, 0x800u64) }) { material.setAttenuationDistance(source.attenuationDistance()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x1000u64) && fieldBit(sourceFields, 0u32, 0x1000u64) } else { fieldBit(targetClassic, 0u32, 0x1000u64) }) { material.setBlendAlpha(source.blendAlpha()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x2000u64) && fieldBit(sourceFields, 0u32, 0x2000u64) } else { fieldBit(targetClassic, 0u32, 0x2000u64) }) { material.setBlendColor(source.blendColor().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x4000u64) && fieldBit(sourceFields, 0u32, 0x4000u64) } else { fieldBit(targetClassic, 0u32, 0x4000u64) }) { material.setBlendDst(source.blendDst()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x8000u64) && fieldBit(sourceFields, 0u32, 0x8000u64) } else { fieldBit(targetClassic, 0u32, 0x8000u64) }) { material.setBlendDstAlpha(source.blendDstAlpha()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x10000u64) && fieldBit(sourceFields, 0u32, 0x10000u64) } else { fieldBit(targetClassic, 0u32, 0x10000u64) }) { material.setBlendEquation(source.blendEquation()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x20000u64) && fieldBit(sourceFields, 0u32, 0x20000u64) } else { fieldBit(targetClassic, 0u32, 0x20000u64) }) { material.setBlendEquationAlpha(source.blendEquationAlpha()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x40000u64) && fieldBit(sourceFields, 0u32, 0x40000u64) } else { fieldBit(targetClassic, 0u32, 0x40000u64) }) { material.setBlending(source.blending()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x80000u64) && fieldBit(sourceFields, 0u32, 0x80000u64) } else { fieldBit(targetClassic, 0u32, 0x80000u64) }) { material.setBlendSrc(source.blendSrc()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x100000u64) && fieldBit(sourceFields, 0u32, 0x100000u64) } else { fieldBit(targetClassic, 0u32, 0x100000u64) }) { material.setBlendSrcAlpha(source.blendSrcAlpha()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x200000u64) && fieldBit(sourceFields, 0u32, 0x200000u64) } else { fieldBit(targetClassic, 0u32, 0x200000u64) }) { material.setBumpMap(source.bumpMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x400000u64) && fieldBit(sourceFields, 0u32, 0x400000u64) } else { fieldBit(targetClassic, 0u32, 0x400000u64) }) { material.setBumpScale(source.bumpScale()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x1000000u64) && fieldBit(sourceFields, 0u32, 0x1000000u64) } else { fieldBit(targetClassic, 0u32, 0x1000000u64) }) { material.setClearcoatMap(source.clearcoatMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x2000000u64) && fieldBit(sourceFields, 0u32, 0x2000000u64) } else { fieldBit(targetClassic, 0u32, 0x2000000u64) }) { material.setClearcoatNormalMap(source.clearcoatNormalMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x4000000u64) && fieldBit(sourceFields, 0u32, 0x4000000u64) } else { fieldBit(targetClassic, 0u32, 0x4000000u64) }) { material.clearcoatNormalScale().put(source.clearcoatNormalScale().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x8000000u64) && fieldBit(sourceFields, 0u32, 0x8000000u64) } else { fieldBit(targetClassic, 0u32, 0x8000000u64) }) { material.setClearcoatRoughness(source.clearcoatRoughness()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x10000000u64) && fieldBit(sourceFields, 0u32, 0x10000000u64) } else { fieldBit(targetClassic, 0u32, 0x10000000u64) }) { material.setClearcoatRoughnessMap(source.clearcoatRoughnessMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x20000000u64) && fieldBit(sourceFields, 0u32, 0x20000000u64) } else { fieldBit(targetClassic, 0u32, 0x20000000u64) }) { material.setClipIntersection(source.clipIntersection()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x40000000u64) && fieldBit(sourceFields, 0u32, 0x40000000u64) } else { fieldBit(targetClassic, 0u32, 0x40000000u64) }) { material.setClippingPlanes(source.clippingPlanes()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x80000000u64) && fieldBit(sourceFields, 0u32, 0x80000000u64) } else { fieldBit(targetClassic, 0u32, 0x80000000u64) }) { material.setClipShadows(source.clipShadows()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x100000000u64) && fieldBit(sourceFields, 0u32, 0x100000000u64) } else { fieldBit(targetClassic, 0u32, 0x100000000u64) }) { material.setColor(source.color().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x200000000u64) && fieldBit(sourceFields, 0u32, 0x200000000u64) } else { fieldBit(targetClassic, 0u32, 0x200000000u64) }) { material.setColorWrite(source.colorWrite()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x400000000u64) && fieldBit(sourceFields, 0u32, 0x400000000u64) } else { fieldBit(targetClassic, 0u32, 0x400000000u64) }) { material.setCombine(source.combine()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x800000000u64) && fieldBit(sourceFields, 0u32, 0x800000000u64) } else { fieldBit(targetClassic, 0u32, 0x800000000u64) }) { material.setDefines(source.defines()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x1000000000u64) && fieldBit(sourceFields, 0u32, 0x1000000000u64) } else { fieldBit(targetClassic, 0u32, 0x1000000000u64) }) { material.setDepthFunc(source.depthFunc()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x2000000000u64) && fieldBit(sourceFields, 0u32, 0x2000000000u64) } else { fieldBit(targetClassic, 0u32, 0x2000000000u64) }) { material.setDepthPacking(source.depthPacking()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x4000000000u64) && fieldBit(sourceFields, 0u32, 0x4000000000u64) } else { fieldBit(targetClassic, 0u32, 0x4000000000u64) }) { material.setDepthTest(source.depthTest()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x8000000000u64) && fieldBit(sourceFields, 0u32, 0x8000000000u64) } else { fieldBit(targetClassic, 0u32, 0x8000000000u64) }) { material.setDepthWrite(source.depthWrite()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x20000000000u64) && fieldBit(sourceFields, 0u32, 0x20000000000u64) } else { fieldBit(targetClassic, 0u32, 0x20000000000u64) }) { material.setDiffuseRoughnessMap(source.diffuseRoughnessMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x80000000000u64) && fieldBit(sourceFields, 0u32, 0x80000000000u64) } else { fieldBit(targetClassic, 0u32, 0x80000000000u64) }) { material.setDisplacementBias(source.displacementBias()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x100000000000u64) && fieldBit(sourceFields, 0u32, 0x100000000000u64) } else { fieldBit(targetClassic, 0u32, 0x100000000000u64) }) { material.setDisplacementMap(source.displacementMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x200000000000u64) && fieldBit(sourceFields, 0u32, 0x200000000000u64) } else { fieldBit(targetClassic, 0u32, 0x200000000000u64) }) { material.setDisplacementScale(source.displacementScale()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x400000000000u64) && fieldBit(sourceFields, 0u32, 0x400000000000u64) } else { fieldBit(targetClassic, 0u32, 0x400000000000u64) }) { material.setDithering(source.dithering()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x800000000000u64) && fieldBit(sourceFields, 0u32, 0x800000000000u64) } else { fieldBit(targetClassic, 0u32, 0x800000000000u64) }) { material.setEmissive(source.emissive().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x1000000000000u64) && fieldBit(sourceFields, 0u32, 0x1000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x1000000000000u64) }) { material.setEmissiveIntensity(source.emissiveIntensity()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x2000000000000u64) && fieldBit(sourceFields, 0u32, 0x2000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x2000000000000u64) }) { material.setEmissiveMap(source.emissiveMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x4000000000000u64) && fieldBit(sourceFields, 0u32, 0x4000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x4000000000000u64) }) { material.setEnvMap(source.envMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x8000000000000u64) && fieldBit(sourceFields, 0u32, 0x8000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x8000000000000u64) }) { material.setEnvMapIntensity(source.envMapIntensity()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x10000000000000u64) && fieldBit(sourceFields, 0u32, 0x10000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x10000000000000u64) }) { material.envMapRotation().put(source.envMapRotation().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x20000000000000u64) && fieldBit(sourceFields, 0u32, 0x20000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x20000000000000u64) }) { material.setFlatShading(source.flatShading()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x40000000000000u64) && fieldBit(sourceFields, 0u32, 0x40000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x40000000000000u64) }) { material.setFog(source.fog()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x80000000000000u64) && fieldBit(sourceFields, 0u32, 0x80000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x80000000000000u64) }) { material.setForceSinglePass(source.forceSinglePass()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x100000000000000u64) && fieldBit(sourceFields, 0u32, 0x100000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x100000000000000u64) }) { material.setGradientMap(source.gradientMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x200000000000000u64) && fieldBit(sourceFields, 0u32, 0x200000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x200000000000000u64) }) { material.setIor(source.ior()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x800000000000000u64) && fieldBit(sourceFields, 0u32, 0x800000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x800000000000000u64) }) { material.setIridescenceIOR(source.iridescenceIOR()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x1000000000000000u64) && fieldBit(sourceFields, 0u32, 0x1000000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x1000000000000000u64) }) { material.setIridescenceMap(source.iridescenceMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x2000000000000000u64) && fieldBit(sourceFields, 0u32, 0x2000000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x2000000000000000u64) }) { material.setIridescenceThicknessMap(source.iridescenceThicknessMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x4000000000000000u64) && fieldBit(sourceFields, 0u32, 0x4000000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x4000000000000000u64) }) { material.setIridescenceThicknessMaximum(source.iridescenceThicknessMaximum()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 0u32, 0x8000000000000000u64) && fieldBit(sourceFields, 0u32, 0x8000000000000000u64) } else { fieldBit(targetClassic, 0u32, 0x8000000000000000u64) }) { material.setIridescenceThicknessMinimum(source.iridescenceThicknessMinimum()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x1u64) && fieldBit(sourceFields, 1u32, 0x1u64) } else { fieldBit(targetClassic, 1u32, 0x1u64) }) { material.setLightMap(source.lightMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x2u64) && fieldBit(sourceFields, 1u32, 0x2u64) } else { fieldBit(targetClassic, 1u32, 0x2u64) }) { material.setLightMapIntensity(source.lightMapIntensity()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x4u64) && fieldBit(sourceFields, 1u32, 0x4u64) } else { fieldBit(targetClassic, 1u32, 0x4u64) }) { material.setMap(source.map()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x8u64) && fieldBit(sourceFields, 1u32, 0x8u64) } else { fieldBit(targetClassic, 1u32, 0x8u64) }) { material.setMatcap(source.matcap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x10u64) && fieldBit(sourceFields, 1u32, 0x10u64) } else { fieldBit(targetClassic, 1u32, 0x10u64) }) { material.setMetalness(source.metalness()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x20u64) && fieldBit(sourceFields, 1u32, 0x20u64) } else { fieldBit(targetClassic, 1u32, 0x20u64) }) { material.setMetalnessMap(source.metalnessMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x40u64) && fieldBit(sourceFields, 1u32, 0x40u64) } else { fieldBit(targetClassic, 1u32, 0x40u64) }) { material.setName(source.name()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x80u64) && fieldBit(sourceFields, 1u32, 0x80u64) } else { fieldBit(targetClassic, 1u32, 0x80u64) }) { material.setNormalMap(source.normalMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x100u64) && fieldBit(sourceFields, 1u32, 0x100u64) } else { fieldBit(targetClassic, 1u32, 0x100u64) }) { material.setNormalMapType(source.normalMapType()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x200u64) && fieldBit(sourceFields, 1u32, 0x200u64) } else { fieldBit(targetClassic, 1u32, 0x200u64) }) { material.normalScale().put(source.normalScale().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x400u64) && fieldBit(sourceFields, 1u32, 0x400u64) } else { fieldBit(targetClassic, 1u32, 0x400u64) }) { material.setOpacity(source.opacity()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x800u64) && fieldBit(sourceFields, 1u32, 0x800u64) } else { fieldBit(targetClassic, 1u32, 0x800u64) }) { material.setPolygonOffset(source.polygonOffset()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x1000u64) && fieldBit(sourceFields, 1u32, 0x1000u64) } else { fieldBit(targetClassic, 1u32, 0x1000u64) }) { material.setPolygonOffsetFactor(source.polygonOffsetFactor()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x2000u64) && fieldBit(sourceFields, 1u32, 0x2000u64) } else { fieldBit(targetClassic, 1u32, 0x2000u64) }) { material.setPolygonOffsetUnits(source.polygonOffsetUnits()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x4000u64) && fieldBit(sourceFields, 1u32, 0x4000u64) } else { fieldBit(targetClassic, 1u32, 0x4000u64) }) { material.setPrecision(source.precision()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x8000u64) && fieldBit(sourceFields, 1u32, 0x8000u64) } else { fieldBit(targetClassic, 1u32, 0x8000u64) }) { material.setPremultipliedAlpha(source.premultipliedAlpha()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x20000u64) && fieldBit(sourceFields, 1u32, 0x20000u64) } else { fieldBit(targetClassic, 1u32, 0x20000u64) }) { material.setRefractionRatio(source.refractionRatio()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x80000u64) && fieldBit(sourceFields, 1u32, 0x80000u64) } else { fieldBit(targetClassic, 1u32, 0x80000u64) }) { material.setRoughness(source.roughness()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x100000u64) && fieldBit(sourceFields, 1u32, 0x100000u64) } else { fieldBit(targetClassic, 1u32, 0x100000u64) }) { material.setRoughnessMap(source.roughnessMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x200000u64) && fieldBit(sourceFields, 1u32, 0x200000u64) } else { fieldBit(targetClassic, 1u32, 0x200000u64) }) { material.setShadowSide(source.shadowSide()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x800000u64) && fieldBit(sourceFields, 1u32, 0x800000u64) } else { fieldBit(targetClassic, 1u32, 0x800000u64) }) { material.setSheenColor(source.sheenColor().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x1000000u64) && fieldBit(sourceFields, 1u32, 0x1000000u64) } else { fieldBit(targetClassic, 1u32, 0x1000000u64) }) { material.setSheenColorMap(source.sheenColorMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x2000000u64) && fieldBit(sourceFields, 1u32, 0x2000000u64) } else { fieldBit(targetClassic, 1u32, 0x2000000u64) }) { material.setSheenRoughness(source.sheenRoughness()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x4000000u64) && fieldBit(sourceFields, 1u32, 0x4000000u64) } else { fieldBit(targetClassic, 1u32, 0x4000000u64) }) { material.setSheenRoughnessMap(source.sheenRoughnessMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x8000000u64) && fieldBit(sourceFields, 1u32, 0x8000000u64) } else { fieldBit(targetClassic, 1u32, 0x8000000u64) }) { material.setShininess(source.shininess()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x10000000u64) && fieldBit(sourceFields, 1u32, 0x10000000u64) } else { fieldBit(targetClassic, 1u32, 0x10000000u64) }) { material.setSide(source.side()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x20000000u64) && fieldBit(sourceFields, 1u32, 0x20000000u64) } else { fieldBit(targetClassic, 1u32, 0x20000000u64) }) { material.setSpecular(source.specular().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x40000000u64) && fieldBit(sourceFields, 1u32, 0x40000000u64) } else { fieldBit(targetClassic, 1u32, 0x40000000u64) }) { material.setSpecularColor(source.specularColor().get()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x80000000u64) && fieldBit(sourceFields, 1u32, 0x80000000u64) } else { fieldBit(targetClassic, 1u32, 0x80000000u64) }) { material.setSpecularColorMap(source.specularColorMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x100000000u64) && fieldBit(sourceFields, 1u32, 0x100000000u64) } else { fieldBit(targetClassic, 1u32, 0x100000000u64) }) { material.setSpecularIntensity(source.specularIntensity()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x200000000u64) && fieldBit(sourceFields, 1u32, 0x200000000u64) } else { fieldBit(targetClassic, 1u32, 0x200000000u64) }) { material.setSpecularIntensityMap(source.specularIntensityMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x400000000u64) && fieldBit(sourceFields, 1u32, 0x400000000u64) } else { fieldBit(targetClassic, 1u32, 0x400000000u64) }) { material.setSpecularMap(source.specularMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x800000000u64) && fieldBit(sourceFields, 1u32, 0x800000000u64) } else { fieldBit(targetClassic, 1u32, 0x800000000u64) }) { material.setStencilFail(source.stencilFail()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x1000000000u64) && fieldBit(sourceFields, 1u32, 0x1000000000u64) } else { fieldBit(targetClassic, 1u32, 0x1000000000u64) }) { material.setStencilFunc(source.stencilFunc()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x2000000000u64) && fieldBit(sourceFields, 1u32, 0x2000000000u64) } else { fieldBit(targetClassic, 1u32, 0x2000000000u64) }) { material.setStencilFuncMask(source.stencilFuncMask()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x4000000000u64) && fieldBit(sourceFields, 1u32, 0x4000000000u64) } else { fieldBit(targetClassic, 1u32, 0x4000000000u64) }) { material.setStencilRef(source.stencilRef()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x8000000000u64) && fieldBit(sourceFields, 1u32, 0x8000000000u64) } else { fieldBit(targetClassic, 1u32, 0x8000000000u64) }) { material.setStencilWrite(source.stencilWrite()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x10000000000u64) && fieldBit(sourceFields, 1u32, 0x10000000000u64) } else { fieldBit(targetClassic, 1u32, 0x10000000000u64) }) { material.setStencilWriteMask(source.stencilWriteMask()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x20000000000u64) && fieldBit(sourceFields, 1u32, 0x20000000000u64) } else { fieldBit(targetClassic, 1u32, 0x20000000000u64) }) { material.setStencilZFail(source.stencilZFail()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x40000000000u64) && fieldBit(sourceFields, 1u32, 0x40000000000u64) } else { fieldBit(targetClassic, 1u32, 0x40000000000u64) }) { material.setStencilZPass(source.stencilZPass()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x80000000000u64) && fieldBit(sourceFields, 1u32, 0x80000000000u64) } else { fieldBit(targetClassic, 1u32, 0x80000000000u64) }) { material.setSteps(source.steps()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x100000000000u64) && fieldBit(sourceFields, 1u32, 0x100000000000u64) } else { fieldBit(targetClassic, 1u32, 0x100000000000u64) }) { material.setThickness(source.thickness()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x200000000000u64) && fieldBit(sourceFields, 1u32, 0x200000000000u64) } else { fieldBit(targetClassic, 1u32, 0x200000000000u64) }) { material.setThicknessMap(source.thicknessMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x400000000000u64) && fieldBit(sourceFields, 1u32, 0x400000000000u64) } else { fieldBit(targetClassic, 1u32, 0x400000000000u64) }) { material.setToneMapped(source.toneMapped()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x1000000000000u64) && fieldBit(sourceFields, 1u32, 0x1000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x1000000000000u64) }) { material.setTransmissionMap(source.transmissionMap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x2000000000000u64) && fieldBit(sourceFields, 1u32, 0x2000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x2000000000000u64) }) { material.setTransparent(source.transparent()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x4000000000000u64) && fieldBit(sourceFields, 1u32, 0x4000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x4000000000000u64) }) { material.setUserData(source.userData()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x8000000000000u64) && fieldBit(sourceFields, 1u32, 0x8000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x8000000000000u64) }) { material.setVertexColors(source.vertexColors()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x10000000000000u64) && fieldBit(sourceFields, 1u32, 0x10000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x10000000000000u64) }) { material.setVisible(source.visible()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x20000000000000u64) && fieldBit(sourceFields, 1u32, 0x20000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x20000000000000u64) }) { material.setWireframe(source.wireframe()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x40000000000000u64) && fieldBit(sourceFields, 1u32, 0x40000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x40000000000000u64) }) { material.setWireframeLinecap(source.wireframeLinecap()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x80000000000000u64) && fieldBit(sourceFields, 1u32, 0x80000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x80000000000000u64) }) { material.setWireframeLinejoin(source.wireframeLinejoin()) }
+    if (if matIsNode(targetKind) { fieldBit(targetFields, 1u32, 0x100000000000000u64) && fieldBit(sourceFields, 1u32, 0x100000000000000u64) } else { fieldBit(targetClassic, 1u32, 0x100000000000000u64) }) { material.setWireframeLinewidth(source.wireframeLinewidth()) }
+    if matIsNode(targetKind) && matIsNode(matKindOf(source)) { copyNodes(material, source); material.setLights(source.lights()) }
+    let sourceKind = matKindOf(source)
+    copyLineExtras(material, source, targetKind, sourceKind)
+    copyPointsExtras(material, source, targetKind, sourceKind)
+    copySpriteExtras(material, source, targetKind, sourceKind)
+    // MeshStandardMaterial, MeshMatcapMaterial and MeshPhysicalMaterial reset defines in copy;
+    // the other classic classes have no defines property for copy to touch.
+    if targetKind == K_MESH_STANDARD_MATERIAL || targetKind == K_MESH_MATCAP_MATERIAL || targetKind == K_MESH_PHYSICAL_MATERIAL { matResetDefines(material) }
+    material
+}
+
+// r188 dispose fires a dispose event and leaves the material usable, so its row stays. A material
+// has no listener list: Material.addEventListener is not in the work list of this part.
+pub fn Material.dispose(material: Material) {
+    if material.row == MAT_NO_ROW { return }
+    // Disposing a list frees the list itself and leaves its materials; r188 arrays have no dispose.
+    if matKindOf(material) == K_MATERIAL_LIST { freeMaterial(material); return }
+    release(MATERIAL_GONE, material.row)
+}
+
+// A material made for work that failed, such as a model load that returns an error, goes back to
+// the store and its row is given to the next new material. The model loader is its only caller,
+// for rows it made and never gave to the app: a published material is never freed.
+priv fn freeMaterial(material: Material) {
+    let s = matStore()
+    if matHasExtra(material) { matExtra(material).free() }
+    put32(matCell(material, MAT_KIND, 4), get64(s+MAT_FREE).to_u32())
+    put64(s+MAT_FREE, material.row)
+}
+
+// r188 customProgramCacheKey returns the source text of onBeforeCompile. Blood has no shader text
+// callback, so the key is the text of the r188 default hook.
+pub fn Material.customProgramCacheKey(material: Material) -> str {
+    if material.nodeMaterial() is .Some(source) { return "${source.uuid()},${source.version()}" }
+    "onBeforeCompile( /* shaderobject, renderer */ ) {}"
+}
+
+// r188 Material.onBeforeRender is an empty hook; the WebGPU renderer calls object.onBeforeRender.
+pub fn Material.onBeforeRender(material: Material, mut renderer: WebGPURenderer, scene: Object3D, camera: Object3D, geometry: BufferGeometry, object: Object3D, group: Option<GeometryGroup>) { let _ = material }
+
+// A material kept in another store's word is one past its row, so 0 still means none: the first
+// material has row 0 and is not none. Scene.overrideMaterial uses these.
+priv fn storedMaterial(material: Material) -> u64 { material.row + 1 }
+priv fn materialFromStored(stored: u64) -> Option<Material> {
+    if stored == 0 { .None } else { .Some(Material { row: stored - 1 }) }
+}
+priv fn cloneStoredMaterial(stored: u64) -> u64 {
+    let found = materialFromStored(stored)
+    if found is .Some(material) { storedMaterial(material.duplicate()) } else { 0 }
+}

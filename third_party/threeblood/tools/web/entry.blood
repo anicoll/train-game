@@ -1,0 +1,22 @@
+namespace web
+pub fn root() {}
+
+@export("start")
+pub fn start() -> u32 {
+    provide { std.Unsafe } { std.web.pin(probe.start()) }
+}
+
+@export("frame")
+pub fn frame(app: u32, input: [u32], mut output: [u32]) -> u32 {
+    if input.len != 3 || input[2] > 240 { return 0 }
+    provide { std.Unsafe } {
+        std.web.step<three.Object3D, u32>(app) { scene =>
+            three.pack(input, mut output, probe.marker(mut scene, input[2].to_f64()))
+        }
+    }
+}
+
+@export("seed_math")
+pub fn seed_math(a: u32, b: u32, c: u32, d: u32) {
+    three.MathUtils.seedHostRandom(a, b, c, d)
+}

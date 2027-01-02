@@ -1,0 +1,64 @@
+// Port of three r188 EllipseCurve and ArcCurve. See LICENSE-three.
+namespace three
+
+pub struct EllipseCurve {
+    aX: f64, aY: f64, xRadius: f64, yRadius: f64, aStartAngle: f64, aEndAngle: f64,
+    aClockwise: bool, aRotation: f64, isEllipseCurve: bool
+}
+
+pub fn EllipseCurve.new(aX: f64 = 0.0, aY: f64 = 0.0, xRadius: f64 = 1.0, yRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false, aRotation: f64 = 0.0) -> Curve {
+    let c = newCurve()
+    editCurve(c) { mut d => {
+        d.type = "EllipseCurve"
+        d.kind = CURVE_KIND_ELLIPSE
+        d.aX = aX
+        d.aY = aY
+        d.xRadius = xRadius
+        d.yRadius = yRadius
+        d.aStartAngle = aStartAngle
+        d.aEndAngle = aEndAngle
+        d.aClockwise = aClockwise
+        d.aRotation = aRotation
+        d.isEllipseCurve = true
+    }}
+    c
+}
+
+pub struct ArcCurve { isArcCurve: bool }
+
+pub fn ArcCurve.new(aX: f64 = 0.0, aY: f64 = 0.0, aRadius: f64 = 1.0, aStartAngle: f64 = 0.0, aEndAngle: f64 = 6.283185307179586, aClockwise: bool = false) -> Curve {
+    let c = EllipseCurve.new(aX, aY, aRadius, aRadius, aStartAngle, aEndAngle, aClockwise)
+    editCurve(c) { mut d => {
+        d.type = "ArcCurve"
+        d.kind = CURVE_KIND_ARC
+        d.isArcCurve = true
+    }}
+    c
+}
+
+priv fn ellipsePoint(d: view CurveData, t: f64, mut target: Vector3) -> Vector3 {
+    let twoPi = 6.283185307179586
+    let deltaAngle = d.aEndAngle - d.aStartAngle
+    let samePoints = std.f64.abs(deltaAngle) < std.f64.EPSILON
+    while deltaAngle < 0.0 { deltaAngle += twoPi }
+    while deltaAngle > twoPi { deltaAngle -= twoPi }
+    if deltaAngle < std.f64.EPSILON {
+        if samePoints { deltaAngle = 0.0 } else { deltaAngle = twoPi }
+    }
+    if d.aClockwise && !samePoints {
+        if deltaAngle == twoPi { deltaAngle = -twoPi } else { deltaAngle = deltaAngle - twoPi }
+    }
+    let angle = d.aStartAngle + t * deltaAngle
+    let x = d.aX + d.xRadius * std.f64.cos(angle)
+    let y = d.aY + d.yRadius * std.f64.sin(angle)
+    if d.aRotation != 0.0 {
+        let cos = std.f64.cos(d.aRotation)
+        let sin = std.f64.sin(d.aRotation)
+        let tx = x - d.aX
+        let ty = y - d.aY
+        x = tx * cos - ty * sin + d.aX
+        y = tx * sin + ty * cos + d.aY
+    }
+    target.set(x, y, 0.0)
+    target
+}

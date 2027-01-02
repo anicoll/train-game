@@ -1,0 +1,10 @@
+#!/bin/bash
+# hidden-display <command...>   Runs a test that opens a window on an invisible screen with the real graphics card.
+# Nothing shows on the monitor and nothing takes the focus. Exits with the code of the command (gamescope itself always gives 0).
+[ $# -gt 0 ] || { echo "usage: hidden-display <command...>" >&2; exit 2; }
+[ -z "${HIDDEN_DISPLAY:-}" ] || exec "$@"   # already inside
+code=$(mktemp); trap 'rm -f "$code"' EXIT
+# The gamescope Vulkan layer has no uncapped present mode, so the speed tests run without it.
+HIDDEN_DISPLAY=1 DISABLE_GAMESCOPE_WSI=1 HIDDEN_CODE=$code gamescope --backend headless -W 1920 -H 1080 -- \
+    bash -c 'WAYLAND_DISPLAY= "$@"; echo $? > "$HIDDEN_CODE"' sh "$@"
+exit "$(cat "$code" 2>/dev/null | grep . || echo 1)"

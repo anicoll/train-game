@@ -1,0 +1,118 @@
+// Port of three r188 CubeCamera. See LICENSE-three.
+namespace three
+
+// r188 CubeCamera extends Object3D, so it has its own record: 0 renderTarget,
+// 1 coordinateSystem (0 is null), 2 activeMipmapLevel.
+priv const CUBE_WORDS: u64 = 3
+
+pub fn CubeCamera.new(near: f64, far: f64, renderTarget: RenderTarget) -> Object3D {
+    let camera = openNode(CUBE)
+    openCube(camera)
+    camera.setRenderTarget(renderTarget)
+    for _i: u64 in 0..6 { camera.add(face(camera, near, far)) }
+    camera
+}
+priv fn openCube(o: Object3D) {
+    let at = std.web.cells<f64>(CUBE_WORDS)
+    for i: u64 in 0..CUBE_WORDS { std.web.store<f64>(at+i*8, 0.0) }
+    put64(cell(o, PART, 8), at)
+}
+priv fn copyCube(to: u64, from: u64) { for i: u64 in 0..CUBE_WORDS { put64(to+i*8, get64(from+i*8)) } }
+priv fn cubeAt(o: Object3D) -> u64 { partOf(o, CUBE) }
+// r188 gives the six face cameras the layers of the cube camera itself.
+priv fn face(camera: Object3D, near: f64, far: f64) -> Object3D {
+    let child = PerspectiveCamera.new(-90.0, 1.0, near, far)
+    child.layers().setMask(camera.layers().mask())
+    child
+}
+priv fn syncLayers(camera: Object3D) {
+    let mask = camera.layers().mask()
+    for child in camera.children() { child.layers().setMask(mask) }
+}
+
+pub fn Object3D.renderTarget(camera: Object3D) -> RenderTarget { RenderTarget { id: get64(cubeAt(camera)) } }
+pub fn CubeCamera.renderTarget(camera: Object3D) -> RenderTarget { camera.renderTarget() }
+pub fn Object3D.setRenderTarget(camera: Object3D, renderTarget: RenderTarget) { put64(cubeAt(camera), renderTarget.id) }
+pub fn CubeCamera.setRenderTarget(camera: Object3D, renderTarget: RenderTarget) { camera.setRenderTarget(renderTarget) }
+pub fn Object3D.activeMipmapLevel(camera: Object3D) -> f64 { std.web.load<f64>(cubeAt(camera)+16) }
+pub fn CubeCamera.activeMipmapLevel(camera: Object3D) -> f64 { camera.activeMipmapLevel() }
+pub fn Object3D.setActiveMipmapLevel(camera: Object3D, activeMipmapLevel: f64) {
+    std.web.store<f64>(cubeAt(camera)+16, activeMipmapLevel)
+}
+pub fn CubeCamera.setActiveMipmapLevel(camera: Object3D, activeMipmapLevel: f64) { camera.setActiveMipmapLevel(activeMipmapLevel) }
+pub fn CubeCamera.coordinateSystem(camera: Object3D) -> Option<u32> { camera.coordinateSystem() }
+
+pub fn Object3D.updateCoordinateSystem(camera: Object3D) {
+    let coordinateSystem = camera.coordinateSystem() ?? 0u32
+    assert coordinateSystem == WebGLCoordinateSystem || coordinateSystem == WebGPUCoordinateSystem
+    let list: Vec<Object3D> = Vec.new()
+    for child in camera.children() { list.push(child) }
+    syncLayers(camera)
+    for child in list { camera.remove(child) }
+    let px = list[0]
+    let nx = list[1]
+    let py = list[2]
+    let ny = list[3]
+    let pz = list[4]
+    let nz = list[5]
+    if coordinateSystem == WebGLCoordinateSystem {
+        px.up().set(0.0, 1.0, 0.0)
+        px.lookAt(Vector3.new(1.0, 0.0, 0.0))
+        nx.up().set(0.0, 1.0, 0.0)
+        nx.lookAt(Vector3.new(-1.0, 0.0, 0.0))
+        py.up().set(0.0, 0.0, -1.0)
+        py.lookAt(Vector3.new(0.0, 1.0, 0.0))
+        ny.up().set(0.0, 0.0, 1.0)
+        ny.lookAt(Vector3.new(0.0, -1.0, 0.0))
+        pz.up().set(0.0, 1.0, 0.0)
+        pz.lookAt(Vector3.new(0.0, 0.0, 1.0))
+        nz.up().set(0.0, 1.0, 0.0)
+        nz.lookAt(Vector3.new(0.0, 0.0, -1.0))
+    } else {
+        px.up().set(0.0, -1.0, 0.0)
+        px.lookAt(Vector3.new(-1.0, 0.0, 0.0))
+        nx.up().set(0.0, -1.0, 0.0)
+        nx.lookAt(Vector3.new(1.0, 0.0, 0.0))
+        py.up().set(0.0, 0.0, 1.0)
+        py.lookAt(Vector3.new(0.0, 1.0, 0.0))
+        ny.up().set(0.0, 0.0, -1.0)
+        ny.lookAt(Vector3.new(0.0, -1.0, 0.0))
+        pz.up().set(0.0, -1.0, 0.0)
+        pz.lookAt(Vector3.new(0.0, 0.0, 1.0))
+        nz.up().set(0.0, -1.0, 0.0)
+        nz.lookAt(Vector3.new(0.0, 0.0, -1.0))
+    }
+    for child in list {
+        camera.add(child)
+        child.updateMatrixWorld()
+    }
+}
+pub fn CubeCamera.updateCoordinateSystem(camera: Object3D) { camera.updateCoordinateSystem() }
+
+// Object3D.update belongs to LOD, so tools/lower writes updateCube for the r188 call cubeCamera.update(renderer, scene).
+pub fn Object3D.updateCube(camera: Object3D, mut renderer: WebGPURenderer, scene: Object3D) { CubeCamera.update(camera, mut renderer, scene) }
+pub fn CubeCamera.update(camera: Object3D, mut renderer: WebGPURenderer, scene: Object3D) {
+    if camera.parent() is .None { camera.updateMatrixWorld() }
+    if camera.coordinateSystem() != .Some(WebGPUCoordinateSystem) {
+        camera.setCoordinateSystem(.Some(WebGPUCoordinateSystem))
+        camera.updateCoordinateSystem()
+    } else { syncLayers(camera) }
+    let target = camera.renderTarget()
+    let level = camera.activeMipmapLevel().to_u32()
+    let into = renderer.getRenderTarget()
+    let face = renderer.getActiveCubeFace()
+    let mip = renderer.getActiveMipmapLevel()
+    // The last face makes the mipmaps.
+    let automatic = target.texture().mipmapsAutoUpdate()
+    target.texture().setMipmapsAutoUpdate(false)
+    let cameras: Vec<Object3D> = []
+    for child in camera.children() { cameras.push(child) }
+    for i: u32 in 0..6 {
+        if i == 5 { target.texture().setMipmapsAutoUpdate(automatic) }
+        renderer.setRenderTarget(.Some(target), i, level)
+        if renderer.reversedDepthBuffer && !renderer.autoClear { renderer.clearDepth() }
+        renderer.render(scene, cameras[i.to_u64()])
+    }
+    renderer.setRenderTarget(into, face, mip)
+    target.texture().setNeedsPMREMUpdate(true)
+}

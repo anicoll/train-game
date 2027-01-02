@@ -1,0 +1,234 @@
+namespace host
+
+// Puts the address and word count of a stream into the header at word.
+fn putStream(mut header: Vec<u32>, word: u64, stream: [u32]) {
+    let at = std.web.address(stream)
+    header[word] = (at & 0xffffffffu64).to_u32()
+    header[word + 1] = (at >> 32).to_u32()
+    header[word + 2] = stream.len().to_u32()
+}
+
+// Writes a value to every word of a slice.
+fn overwrite(words: [u32], value: u32) {
+    let at = std.web.address(words)
+    for i: u64 in 0..words.len() { std.web.store<u32>(at + i * 4, value) }
+}
+
+fn loadAddress(at: u64) -> u64 {
+    std.web.load<u32>(at).to_u64() | (std.web.load<u32>(at + 4).to_u64() << 32)
+}
+
+test "fillPacket copies the header, streams and command data" {
+    let data16: Vec<u32> = [0x11223344u32, 0x55667788u32]
+    let data17: Vec<u32> = [0x0a0b0c0du32, 0x01020304u32]
+    let data65: Vec<u32> = [0xa1b2c3d4u32, 0x01020304u32]
+    let a16 = std.web.address(data16.view_of())
+    let a17 = std.web.address(data17.view_of())
+    let a65 = std.web.address(data65.view_of())
+    let creates: Vec<u32> = [0x0c0ffee1u32, 0x0c0ffee2u32, 0x0c0ffee3u32]
+    let destroys: Vec<u32> = [0xdead0001u32, 0xdead0002u32]
+    let commands: Vec<u32> = [
+        (6u32 << 8u32) | 16u32, 4u32, 8u32, (a16 & 0xffffffffu64).to_u32(), (a16 >> 32).to_u32(), 5u32,
+        (14u32 << 8u32) | 17u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32,
+        (a17 & 0xffffffffu64).to_u32(), (a17 >> 32).to_u32(), 7u32, 19u32, 20u32,
+        (4u32 << 8u32) | 65u32, (a65 & 0xffffffffu64).to_u32(), (a65 >> 32).to_u32(), 2u32,
+    ]
+    let header: Vec<u32> = Vec.filled(16, 0u32)
+    let marks: [u32; 7] = [4u32, 0x11111111u32, 0x22222222u32, 0x33333333u32, 0x44444444u32, 0x55555555u32, 0x66666666u32]
+    for i: u64 in 0..7 { header[i] = marks[i] }
+    putStream(mut header, 7, creates.view_of())
+    putStream(mut header, 10, commands.view_of())
+    putStream(mut header, 13, destroys.view_of())
+    let srcCreates = std.web.address(creates.view_of())
+    let srcCommands = std.web.address(commands.view_of())
+    let srcDestroys = std.web.address(destroys.view_of())
+    let packet: Vec<u32> = []
+    fillPacket(mut packet, header.view_of())
+    let base = std.web.address(packet.view_of())
+    overwrite(header.view_of(), 0xffffffffu32)
+    overwrite(creates.view_of(), 0xffffffffu32)
+    overwrite(commands.view_of(), 0xffffffffu32)
+    overwrite(destroys.view_of(), 0xffffffffu32)
+    overwrite(data16.view_of(), 0xffffffffu32)
+    overwrite(data17.view_of(), 0xffffffffu32)
+    overwrite(data65.view_of(), 0xffffffffu32)
+    for i: u64 in 0..7 { assert std.web.load<u32>(base + i * 4) == marks[i] }
+    assert std.web.load<u32>(base + 9 * 4) == 3u32
+    assert std.web.load<u32>(base + 12 * 4) == 24u32
+    assert std.web.load<u32>(base + 15 * 4) == 2u32
+    let createsAt = loadAddress(base + 7 * 4)
+    let commandsAt = loadAddress(base + 10 * 4)
+    let destroysAt = loadAddress(base + 13 * 4)
+    assert createsAt != srcCreates && commandsAt != srcCommands && destroysAt != srcDestroys
+    assert std.web.load<u32>(createsAt) == 0x0c0ffee1u32
+    assert std.web.load<u32>(createsAt + 4) == 0x0c0ffee2u32
+    assert std.web.load<u32>(createsAt + 8) == 0x0c0ffee3u32
+    assert std.web.load<u32>(destroysAt) == 0xdead0001u32
+    assert std.web.load<u32>(destroysAt + 4) == 0xdead0002u32
+    let expected: [u32; 24] = [
+        1552u32, 4u32, 8u32, 0u32, 0u32, 5u32,
+        3601u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 0u32, 0u32, 7u32, 19u32, 20u32,
+        1089u32, 0u32, 0u32, 2u32,
+    ]
+    for i: u64 in 0..24 {
+        let addressWord = i == 3 || i == 4 || i == 15 || i == 16 || i == 21 || i == 22
+        if !addressWord { assert std.web.load<u32>(commandsAt + i * 4) == expected[i] }
+    }
+    let at16 = loadAddress(commandsAt + 3 * 4)
+    let at17 = loadAddress(commandsAt + 15 * 4)
+    let at65 = loadAddress(commandsAt + 21 * 4)
+    assert at16 != a16 && at17 != a17 && at65 != a65
+    assert std.web.load<u32>(at16) == 0x11223344u32 && std.web.load<u32>(at16 + 4) == 0x00000088u32
+    assert std.web.load<u32>(at17) == 0x0a0b0c0du32 && std.web.load<u32>(at17 + 4) == 0x00020304u32
+    assert std.web.load<u32>(at65) == 0xa1b2c3d4u32 && std.web.load<u32>(at65 + 4) == 0x01020304u32
+    keep(data16)
+    keep(data17)
+    keep(data65)
+    keep(creates)
+    keep(destroys)
+    keep(commands)
+    keep(header)
+    keep(packet)
+}
+
+test "fillPacket reuses a big packet for a smaller frame" {
+    let bigData: Vec<u32> = [0x10101010u32, 0x20202020u32, 0x30303030u32, 0x40404040u32]
+    let bigAt = std.web.address(bigData.view_of())
+    let bigCreates: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    let bigDestroys: Vec<u32> = [5u32, 6u32]
+    let bigCommands: Vec<u32> = [
+        (4u32 << 8u32) | 65u32, (bigAt & 0xffffffffu64).to_u32(), (bigAt >> 32).to_u32(), 4u32,
+    ]
+    let bigHeader: Vec<u32> = Vec.filled(16, 0u32)
+    bigHeader[0] = 4u32
+    putStream(mut bigHeader, 7, bigCreates.view_of())
+    putStream(mut bigHeader, 10, bigCommands.view_of())
+    putStream(mut bigHeader, 13, bigDestroys.view_of())
+    let packet: Vec<u32> = []
+    fillPacket(mut packet, bigHeader.view_of())
+    let base = std.web.address(packet.view_of())
+    let length = packet.len()
+    let data: Vec<u32> = [0xabcdef01u32]
+    let at = std.web.address(data.view_of())
+    let creates: Vec<u32> = [9u32]
+    let destroys: Vec<u32> = [8u32]
+    let commands: Vec<u32> = [
+        (6u32 << 8u32) | 16u32, 4u32, 0u32, (at & 0xffffffffu64).to_u32(), (at >> 32).to_u32(), 4u32,
+    ]
+    let header: Vec<u32> = Vec.filled(16, 0u32)
+    header[0] = 4u32
+    header[6] = 0x12345678u32
+    putStream(mut header, 7, creates.view_of())
+    putStream(mut header, 10, commands.view_of())
+    putStream(mut header, 13, destroys.view_of())
+    fillPacket(mut packet, header.view_of())
+    assert std.web.address(packet.view_of()) == base && packet.len() == length
+    assert std.web.load<u32>(base) == 4u32 && std.web.load<u32>(base + 6 * 4) == 0x12345678u32
+    assert std.web.load<u32>(base + 9 * 4) == 1u32 && std.web.load<u32>(base + 12 * 4) == 6u32 && std.web.load<u32>(base + 15 * 4) == 1u32
+    let createsAt = loadAddress(base + 7 * 4)
+    let commandsAt = loadAddress(base + 10 * 4)
+    let destroysAt = loadAddress(base + 13 * 4)
+    assert std.web.load<u32>(createsAt) == 9u32
+    assert std.web.load<u32>(destroysAt) == 8u32
+    assert std.web.load<u32>(commandsAt) == 1552u32
+    let dataAt = loadAddress(commandsAt + 3 * 4)
+    assert std.web.load<u32>(dataAt) == 0xabcdef01u32
+    keep(bigData)
+    keep(bigCreates)
+    keep(bigDestroys)
+    keep(bigCommands)
+    keep(bigHeader)
+    keep(data)
+    keep(creates)
+    keep(destroys)
+    keep(commands)
+    keep(header)
+    keep(packet)
+}
+
+test "fillPacket copies an empty frame and bad commands as they are" {
+    let emptyHeader: Vec<u32> = Vec.filled(16, 0u32)
+    emptyHeader[0] = 4u32
+    let emptyPacket: Vec<u32> = []
+    fillPacket(mut emptyPacket, emptyHeader.view_of())
+    let emptyBase = std.web.address(emptyPacket.view_of())
+    assert std.web.load<u32>(emptyBase) == 4u32
+    assert std.web.load<u32>(emptyBase + 9 * 4) == 0u32
+    assert std.web.load<u32>(emptyBase + 12 * 4) == 0u32
+    assert std.web.load<u32>(emptyBase + 15 * 4) == 0u32
+    let zeroCommands: Vec<u32> = [16u32]
+    let zeroHeader: Vec<u32> = Vec.filled(16, 0u32)
+    putStream(mut zeroHeader, 10, zeroCommands.view_of())
+    let zeroPacket: Vec<u32> = []
+    fillPacket(mut zeroPacket, zeroHeader.view_of())
+    let zeroBase = std.web.address(zeroPacket.view_of())
+    let zeroAt = loadAddress(zeroBase + 10 * 4)
+    assert std.web.load<u32>(zeroAt) == 16u32
+    let pastCommands: Vec<u32> = [(4u32 << 8u32) | 16u32, 0x12345678u32]
+    let pastHeader: Vec<u32> = Vec.filled(16, 0u32)
+    putStream(mut pastHeader, 10, pastCommands.view_of())
+    let pastPacket: Vec<u32> = []
+    fillPacket(mut pastPacket, pastHeader.view_of())
+    let pastBase = std.web.address(pastPacket.view_of())
+    let pastAt = loadAddress(pastBase + 10 * 4)
+    assert std.web.load<u32>(pastAt) == 1040u32
+    assert std.web.load<u32>(pastAt + 4) == 0x12345678u32
+    keep(emptyHeader)
+    keep(emptyPacket)
+    keep(zeroCommands)
+    keep(zeroHeader)
+    keep(zeroPacket)
+    keep(pastCommands)
+    keep(pastHeader)
+    keep(pastPacket)
+}
+
+test "cancelReads clears the target of a destroyed buffer" {
+    provide { std.Unsafe } { provide { Sdl, Vulkan, wgpu.Gpu, Wgpu, SoundLibrary, std.sys.Stdio.Capture } {
+        let gpu = execTestOpen()?
+        let inbox = Inbox.new()
+        let exec = Exec.new(move gpu, move inbox, wgpu.TextureFormat.RGBA8Unorm, "")
+        let data4: Vec<u32> = [3u32, 3u32, 3u32, 3u32]
+        let data5: Vec<u32> = [7u32, 7u32, 7u32, 7u32]
+        let target4: Vec<u32> = Vec.filled(8, 1u32)
+        let target5: Vec<u32> = [1u32, 1u32, 1u32, 1u32]
+        let from4 = std.web.address(data4.view_of())
+        let from5 = std.web.address(data5.view_of())
+        let to4 = std.web.address(target4.view_of())
+        let to5 = std.web.address(target5.view_of())
+        let creates: Vec<u32> = [
+            (4u32 << 8u32) | 1u32, 4u32, 16u32, 12u32,
+            (4u32 << 8u32) | 1u32, 5u32, 16u32, 12u32,
+        ]
+        let commands: Vec<u32> = [
+            (6u32 << 8u32) | 16u32, 4u32, 0u32, (from4 & 0xffffffffu64).to_u32(), (from4 >> 32).to_u32(), 16u32,
+            (6u32 << 8u32) | 16u32, 5u32, 0u32, (from5 & 0xffffffffu64).to_u32(), (from5 >> 32).to_u32(), 16u32,
+        ]
+        execTestPushRead(mut commands, 5, 0, 16, to5)
+        execTestPushRead(mut commands, 4, 0, 16, to4)
+        execTestPushRead(mut commands, 4, 0, 16, to4 + 16)
+        execTestFrame(mut exec, creates.view_of(), commands.view_of(), [], Canvas {})?
+        assert exec.reads.len() == 3
+        let destroys: Vec<u32> = [4u32]
+        let header: Vec<u32> = Vec.filled(16, 0u32)
+        putStream(mut header, 13, destroys.view_of())
+        exec.cancelReads(header.view_of())
+        assert exec.reads.len() == 3
+        assert exec.reads[0].id == 5u32 && exec.reads[0].target == to5
+        assert exec.reads[1].id == 4u32 && exec.reads[1].target == 0u64
+        assert exec.reads[2].id == 4u32 && exec.reads[2].target == 0u64
+        exec.collect(true)
+        for i: u64 in 0..8 { assert std.web.load<u32>(to4 + i * 4) == 1u32 }
+        for i: u64 in 0..4 { assert std.web.load<u32>(to5 + i * 4) == 7u32 }
+        keep(data4)
+        keep(data5)
+        keep(target4)
+        keep(target5)
+        keep(creates)
+        keep(commands)
+        keep(destroys)
+        keep(header)
+    } }
+}
+
+// The app thread test needs the real app: a fake loop with two channels would only test std.sync.Channel.

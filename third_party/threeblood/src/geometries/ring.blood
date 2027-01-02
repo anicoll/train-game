@@ -1,0 +1,67 @@
+// Port of three r188 RingGeometry. See LICENSE-three.
+namespace three
+
+pub struct RingGeometryParameters {
+    innerRadius: f64
+    outerRadius: f64
+    thetaSegments: f64
+    phiSegments: f64
+    thetaStart: f64
+    thetaLength: f64
+}
+
+pub fn RingGeometry.new(innerRadius: f64 = 0.5, outerRadius: f64 = 1.0, thetaSegments: f64 = 32.0, phiSegments: f64 = 1.0, thetaStart: f64 = 0.0, thetaLength: f64 = 6.283185307179586) -> BufferGeometry {
+    let thetaSeg = std.f64.max(3.0, thetaSegments)
+    let phiSeg = std.f64.max(1.0, phiSegments)
+
+    let out = ShapeData.new()
+    shapeWithNormals(mut out)
+    shapeWithIndex(mut out)
+    let mut_radius: f64 = innerRadius
+    let radiusStep = (outerRadius - innerRadius) / phiSeg
+
+    let j: f64 = 0.0
+    while j <= phiSeg {
+        let i: f64 = 0.0
+        while i <= thetaSeg {
+            let segment = thetaStart + i / thetaSeg * thetaLength
+            let x = mut_radius * std.f64.cos(segment)
+            let y = mut_radius * std.f64.sin(segment)
+            shapeVertex(mut out, x, y, 0.0)
+            shapeNormal(mut out, 0.0, 0.0, 1.0)
+            shapeUV(mut out, (x / outerRadius + 1.0) / 2.0, (y / outerRadius + 1.0) / 2.0)
+            i += 1.0
+        }
+        mut_radius += radiusStep
+        j += 1.0
+    }
+
+    let jj: f64 = 0.0
+    while jj < phiSeg {
+        let thetaSegmentLevel = jj * (thetaSeg + 1.0)
+        let ii: f64 = 0.0
+        while ii < thetaSeg {
+            let segment = ii + thetaSegmentLevel
+            let a = segment
+            let b = segment + thetaSeg + 1.0
+            let c = segment + thetaSeg + 2.0
+            let d = segment + 1.0
+            shapeTriangle(mut out, a.to_u32(), b.to_u32(), d.to_u32())
+            shapeTriangle(mut out, b.to_u32(), c.to_u32(), d.to_u32())
+            ii += 1.0
+        }
+        jj += 1.0
+    }
+
+    let g = shapeToGeometry(move out, "RingGeometry")
+    geomEdit(g) { s => s.shapeParameters = .Some(ShapeParameters.Ring(RingGeometryParameters { innerRadius, outerRadius, thetaSegments, phiSegments, thetaStart, thetaLength })) }
+    g
+}
+
+pub fn RingGeometry.parameters(g: BufferGeometry) -> Option<RingGeometryParameters> {
+    geomEdit(g) { s => match s.shapeParameters { .Some(p) => match p { .Ring(v) => .Some(RingGeometryParameters { innerRadius: v.innerRadius, outerRadius: v.outerRadius, thetaSegments: v.thetaSegments, phiSegments: v.phiSegments, thetaStart: v.thetaStart, thetaLength: v.thetaLength }), _ => .None }, .None => .None } }
+}
+
+pub fn RingGeometry.fromJSON(data: RingGeometryParameters) -> BufferGeometry {
+    RingGeometry.new(data.innerRadius, data.outerRadius, data.thetaSegments, data.phiSegments, data.thetaStart, data.thetaLength)
+}

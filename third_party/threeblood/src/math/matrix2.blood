@@ -1,0 +1,28 @@
+// Port of three r188 Matrix2. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Matrix2 { elements: [f64; 4] }
+
+pub fn Matrix2.new(n11: f64 = 1.0, n12: f64 = 0.0, n21: f64 = 0.0, n22: f64 = 1.0) -> Matrix2 {
+    Matrix2 { elements: [n11, n21, n12, n22] }
+}
+
+pub fn Matrix2.isMatrix2(m: Matrix2) -> bool { let _ = m; true }
+
+pub fn Matrix2.identity(mut m: Matrix2) -> view Matrix2 from { m } {
+    m.set(1.0, 0.0, 0.0, 1.0)
+}
+
+pub fn Matrix2.fromArray(mut m: Matrix2, array: [f64], offset: u64 = 0) -> view Matrix2 from { m } {
+    for i: u64 in 0..4 { m.elements[i] = array[i + offset] }
+    m
+}
+
+pub fn Matrix2.set(mut m: Matrix2, n11: f64, n12: f64, n21: f64, n22: f64) -> view Matrix2 from { m } {
+    m.elements[0] = n11
+    m.elements[2] = n12
+    m.elements[1] = n21
+    m.elements[3] = n22
+    m
+}

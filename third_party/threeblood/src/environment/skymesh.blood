@@ -1,0 +1,459 @@
+// SkyMesh and SkyNode of r188 (examples/jsm/objects/SkyMesh.js): the sky of Preetham with clouds. See ../core/LICENSE-three.
+namespace three
+
+// The noise of the clouds is a texture of NOISE_SIZE texels that repeats over NOISE_CELLS cells.
+priv const NOISE_SIZE: u32 = 512
+priv const NOISE_CELLS: f64 = 32.0
+// log2(2.08), the mip levels between two octaves.
+priv const OCTAVE_LEVEL: f64 = 1.0566
+
+priv struct SkyNodeData {
+    directionNode: tsl.Node, noise: RTTNode, color: tsl.Node = tsl.NONE
+    turbidity: tsl.Node, rayleigh: tsl.Node, mieCoefficient: tsl.Node, mieDirectionalG: tsl.Node, mieDirectionalGSpread: tsl.Node, mieColor: tsl.Node, mieAlbedo: tsl.Node, absorptionScale: tsl.Node, absorptionColor: tsl.Node, sunPosition: tsl.Node, sunSize: tsl.Node, cloudScale: tsl.Node, cloudSpeed: tsl.Node, cloudCoverage: tsl.Node, cloudDensity: tsl.Node, cloudElevation: tsl.Node, showSunDisc: tsl.Node
+}
+// The members of SkyNode are uniform nodes: sky.rayleigh.value = 3.0
+@derive(Copy, Eq) pub struct SkyNode { priv id: u64 }
+priv fn skyData(s: SkyNode) -> std.web.Ref<SkyNodeData> { std.web.Ref.from_id<SkyNodeData>(s.id) }
+pub fn SkyNode.new(directionNode: tsl.Node) -> SkyNode {
+    let noise = RTTNode.new(.Some(skyNoise().call(tsl.uv().mul(NOISE_CELLS))), .Some(NOISE_SIZE), .Some(NOISE_SIZE),
+        RTTOptions { format: .Some(RedFormat), depthBuffer: false, generateMipmaps: true, minFilter: LinearMipmapLinearFilter, magFilter: .Some(LinearFilter), autoUpdate: false })
+    noise.renderTarget().texture().setWrapS(RepeatWrapping)
+    noise.renderTarget().texture().setWrapT(RepeatWrapping)
+    let s = SkyNode { id: std.web.Ref.new(SkyNodeData { directionNode, noise
+        turbidity: tsl.uniform(2f64)
+        rayleigh: tsl.uniform(1f64)
+        mieCoefficient: tsl.uniform(0.005f64)
+        mieDirectionalG: tsl.uniform(0.8f64)
+        mieDirectionalGSpread: tsl.uniform(0f64)
+        mieColor: tsl.uniform(Color.new(0.451084, 0.681483, 1.0))
+        mieAlbedo: tsl.uniform(Color.new(1.0, 1.0, 1.0))
+        absorptionScale: tsl.uniform(1f64)
+        absorptionColor: tsl.uniform(Color.new(0.3125, 1.0, 0.04375))
+        sunPosition: tsl.uniform(Vector3.new(0.0, 0.0, 0.0))
+        sunSize: tsl.uniform(1f64)
+        cloudScale: tsl.uniform(0.0002f64)
+        cloudSpeed: tsl.uniform(0.00002f64)
+        cloudCoverage: tsl.uniform(0.4f64)
+        cloudDensity: tsl.uniform(0.4f64)
+        cloudElevation: tsl.uniform(0.5f64)
+        showSunDisc: tsl.uniform(1f64) }).id() }
+    let color = tsl.Fn({ _ => skyColor(s) }).call()
+    skyData(s).edit { d => d.color = color }
+    s
+}
+pub fn SkyNode.directionNode(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.directionNode } }
+pub fn SkyNode.turbidity(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.turbidity } }
+pub fn SkyNode.rayleigh(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.rayleigh } }
+pub fn SkyNode.mieCoefficient(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.mieCoefficient } }
+pub fn SkyNode.mieDirectionalG(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.mieDirectionalG } }
+pub fn SkyNode.mieDirectionalGSpread(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.mieDirectionalGSpread } }
+pub fn SkyNode.mieColor(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.mieColor } }
+pub fn SkyNode.mieAlbedo(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.mieAlbedo } }
+pub fn SkyNode.absorptionScale(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.absorptionScale } }
+pub fn SkyNode.absorptionColor(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.absorptionColor } }
+pub fn SkyNode.sunPosition(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.sunPosition } }
+pub fn SkyNode.sunSize(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.sunSize } }
+pub fn SkyNode.cloudScale(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.cloudScale } }
+pub fn SkyNode.cloudSpeed(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.cloudSpeed } }
+pub fn SkyNode.cloudCoverage(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.cloudCoverage } }
+pub fn SkyNode.cloudDensity(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.cloudDensity } }
+pub fn SkyNode.cloudElevation(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.cloudElevation } }
+pub fn SkyNode.showSunDisc(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.showSunDisc } }
+fn SkyNode.color(s: SkyNode) -> tsl.Node { skyData(s).edit { d => d.color } }
+pub fn SkyNode.dispose(s: SkyNode) { skyData(s).edit { d => d.noise }.dispose() }
+
+// ---------- SkyMesh ----------
+pub fn SkyMesh.new() -> Object3D {
+    let node = SkyNode.new(tsl.positionWorld.sub(tsl.cameraPosition))
+    let material = NodeMaterial.new()
+    material.setSide(BackSide)
+    material.setDepthWrite(false)
+    material.setFog(false)
+    // The depth of camera.far. The projection of a reversed depth buffer has a positive value here.
+    let projection = tsl.cameraProjectionMatrix
+    let clip = projection.mul(tsl.vec4(tsl.positionView, tsl.float(1f64)))
+    let far = projection.element(number(2)).element(number(2)).greaterThan(0f64).select(tsl.float(0f64), clip.w())
+    material.setVertexNode(.Some(tsl.vec4(clip.xy(), far, clip.w())))
+    material.setColorNode(.Some(skyData(node).edit { d => d.color }))
+    let mesh = Mesh.new(BoxGeometry.new(1.0, 1.0, 1.0), .Some(material))
+    openSkies().edit { s => s.meshes.push(SkyOwner { mesh, node }) }
+    // r188 has its own dispose(). Here Object3D.dispose() tells this listener.
+    mesh.addEventListener("dispose", endSky)
+    mesh
+}
+priv struct SkyOwner { mesh: Object3D, node: SkyNode }
+priv fn skyOf(mesh: Object3D) -> Option<SkyNode> {
+    if !hasSkies() { return .None }
+    openSkies().edit { s => { for o in s.meshes { if o.mesh == mesh { return .Some(o.node) } }; .None } }
+}
+priv fn endSky(event: Event) {
+    let mesh = event.target ?? return
+    let node = skyOf(mesh) ?? return
+    openSkies().edit { s => s.meshes = [o.clone() for o in s.meshes if o.mesh != mesh] }
+    mesh.geometry().dispose()
+    mesh.material().dispose()
+    node.dispose()
+}
+pub fn Object3D.isSkyMesh(mesh: Object3D) -> bool { skyOf(mesh) is .Some(_) }
+pub fn Object3D.isSky(mesh: Object3D) -> bool { mesh.isSkyMesh() }
+pub fn Object3D.skyNode(mesh: Object3D) -> SkyNode { skyOf(mesh) ?? SkyNode { id: 0 } }
+pub fn Object3D.setSkyNode(mesh: Object3D, value: SkyNode) {
+    if !hasSkies() { return }
+    openSkies().edit { s => {
+        for i: u64 in 0..s.meshes.len() {
+            if s.meshes[i].mesh == mesh { s.meshes[i].node = value }
+        }
+    } }
+}
+pub fn Object3D.turbidity(mesh: Object3D) -> tsl.Node { mesh.skyNode().turbidity() }
+pub fn Object3D.setTurbidity(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.turbidity = value } }
+}
+pub fn Object3D.rayleigh(mesh: Object3D) -> tsl.Node { mesh.skyNode().rayleigh() }
+pub fn Object3D.setRayleigh(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.rayleigh = value } }
+}
+pub fn Object3D.mieCoefficient(mesh: Object3D) -> tsl.Node { mesh.skyNode().mieCoefficient() }
+pub fn Object3D.setMieCoefficient(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.mieCoefficient = value } }
+}
+pub fn Object3D.mieDirectionalG(mesh: Object3D) -> tsl.Node { mesh.skyNode().mieDirectionalG() }
+pub fn Object3D.setMieDirectionalG(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.mieDirectionalG = value } }
+}
+pub fn Object3D.mieDirectionalGSpread(mesh: Object3D) -> tsl.Node { mesh.skyNode().mieDirectionalGSpread() }
+pub fn Object3D.setMieDirectionalGSpread(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.mieDirectionalGSpread = value } }
+}
+pub fn Object3D.mieColor(mesh: Object3D) -> tsl.Node { mesh.skyNode().mieColor() }
+pub fn Object3D.setMieColor(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.mieColor = value } }
+}
+pub fn Object3D.mieAlbedo(mesh: Object3D) -> tsl.Node { mesh.skyNode().mieAlbedo() }
+pub fn Object3D.setMieAlbedo(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.mieAlbedo = value } }
+}
+pub fn Object3D.absorptionScale(mesh: Object3D) -> tsl.Node { mesh.skyNode().absorptionScale() }
+pub fn Object3D.setAbsorptionScale(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.absorptionScale = value } }
+}
+pub fn Object3D.absorptionColor(mesh: Object3D) -> tsl.Node { mesh.skyNode().absorptionColor() }
+pub fn Object3D.setAbsorptionColor(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.absorptionColor = value } }
+}
+pub fn Object3D.sunPosition(mesh: Object3D) -> tsl.Node { mesh.skyNode().sunPosition() }
+pub fn Object3D.setSunPosition(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.sunPosition = value } }
+}
+pub fn Object3D.sunSize(mesh: Object3D) -> tsl.Node { mesh.skyNode().sunSize() }
+pub fn Object3D.setSunSize(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.sunSize = value } }
+}
+pub fn Object3D.cloudScale(mesh: Object3D) -> tsl.Node { mesh.skyNode().cloudScale() }
+pub fn Object3D.setCloudScale(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.cloudScale = value } }
+}
+pub fn Object3D.cloudSpeed(mesh: Object3D) -> tsl.Node { mesh.skyNode().cloudSpeed() }
+pub fn Object3D.setCloudSpeed(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.cloudSpeed = value } }
+}
+pub fn Object3D.cloudCoverage(mesh: Object3D) -> tsl.Node { mesh.skyNode().cloudCoverage() }
+pub fn Object3D.setCloudCoverage(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.cloudCoverage = value } }
+}
+pub fn Object3D.cloudDensity(mesh: Object3D) -> tsl.Node { mesh.skyNode().cloudDensity() }
+pub fn Object3D.setCloudDensity(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.cloudDensity = value } }
+}
+pub fn Object3D.cloudElevation(mesh: Object3D) -> tsl.Node { mesh.skyNode().cloudElevation() }
+pub fn Object3D.setCloudElevation(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.cloudElevation = value } }
+}
+pub fn Object3D.showSunDisc(mesh: Object3D) -> tsl.Node { mesh.skyNode().showSunDisc() }
+pub fn Object3D.setShowSunDisc(mesh: Object3D, value: tsl.Node) {
+    let node = mesh.skyNode()
+    if node.id != 0u64 { skyData(node).edit { d => d.showSunDisc = value } }
+}
+// ---------- the color of the sky ----------
+priv fn tsl3(x: f64, y: f64, z: f64) -> tsl.Node { tsl.vec3(x, tsl.float(y), tsl.float(z)) }
+priv fn tsl2(x: f64, y: f64) -> tsl.Node { tsl.vec2(x, tsl.float(y)) }
+priv fn less1(x: tsl.Node) -> tsl.Node { tsl.sub(1.0f64, x) }
+priv fn toUnit(x: tsl.Node) -> tsl.Node { x.clamp() }
+
+// The gradient at a corner of a cell. It repeats with the texture, and a hash without a sine is the same on every GPU.
+priv fn gradientNoise() -> tsl.FnNode {
+    tsl.Fn({ a =>
+        let p = tsl.fract(a[0].mod(NOISE_CELLS).xyx().mul(tsl3(0.1031f64, 0.1030f64, 0.0973f64))).toVar()
+        p.addAssign(p.dot(p.yzx().add(33.33f64)))
+        tsl.fract(p.xx().add(p.yz()).mul(p.zy())).mul(2.0f64).sub(1.0f64)
+    }, tsl.FnLayout { type: "vec2", inputs: [tsl.FnInput { name: "i", type: "vec2" }] })
+}
+priv fn skyNoise() -> tsl.FnNode {
+    let gradient = gradientNoise()
+    tsl.Fn({ q =>
+        let i = tsl.floor(q[0])
+        let f = tsl.fract(q[0])
+        let u = f.mul(f).mul(f).mul(f.mul(f.mul(6.0f64).sub(15.0f64)).add(10.0f64))
+        let a = gradient.call(i).dot(f)
+        let b = gradient.call(i.add(tsl2(1.0f64, 0.0f64))).dot(f.sub(tsl2(1.0f64, 0.0f64)))
+        let c = gradient.call(i.add(tsl2(0.0f64, 1.0f64))).dot(f.sub(tsl2(0.0f64, 1.0f64)))
+        let d = gradient.call(i.add(tsl2(1.0f64, 1.0f64))).dot(f.sub(tsl2(1.0f64, 1.0f64)))
+        tsl.mix(tsl.mix(a, b, u.x()), tsl.mix(c, d, u.x()), u.y()).mul(1.6f64)
+    }, tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "p", type: "vec2" }] })
+}
+priv fn cellHash() -> tsl.FnNode {
+    tsl.Fn({ a =>
+        let p = tsl.fract(a[0].xyx().mul(0.1031f64)).toVar()
+        p.addAssign(p.dot(p.yzx().add(33.33f64)))
+        tsl.fract(p.x().add(p.y()).mul(p.z()))
+    }, tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "i", type: "vec2" }] })
+}
+// The slow noise that changes the amount of clouds over a large area.
+priv fn weatherNoise() -> tsl.FnNode {
+    let hash = cellHash()
+    tsl.Fn({ q =>
+        let i = tsl.floor(q[0])
+        let f = tsl.fract(q[0])
+        let u = f.mul(f).mul(tsl.sub(3.0f64, f.mul(2.0f64)))
+        let a = hash.call(i)
+        let b = hash.call(i.add(tsl2(1.0f64, 0.0f64)))
+        let c = hash.call(i.add(tsl2(0.0f64, 1.0f64)))
+        let d = hash.call(i.add(tsl2(1.0f64, 1.0f64)))
+        tsl.mix(tsl.mix(a, b, u.x()), tsl.mix(c, d, u.x()), u.y()).mul(2.0f64).sub(1.0f64)
+    }, tsl.FnLayout { type: "float", inputs: [tsl.FnInput { name: "p", type: "vec2" }] })
+}
+priv fn noiseAt(noise: tsl.Node, p: tsl.Node, level: tsl.Node) -> tsl.Node { noise.sample(p.div(NOISE_CELLS)).level(level).r() }
+// One octave more: a turn of a 3-4-5 triangle and a scale.
+priv fn octave(p: tsl.Node, drift: tsl.Node) -> tsl.Node {
+    tsl.vec2(p.x().mul(0.8f64).add(p.y().mul(0.6f64)), p.y().mul(0.8f64).sub(p.x().mul(0.6f64))).mul(2.08f64).add(drift)
+}
+// 1 / x^(3/2), of the Henyey-Greenstein phase.
+priv fn phaseOf(x: tsl.Node, scale: tsl.Node) -> tsl.Node { let r = tsl.inverseSqrt(x); r.mul(r).mul(r).mul(scale) }
+
+// What the clouds take from the sky around them.
+@derive(Copy) priv struct Air {
+    direction: tsl.Node, cosTheta: tsl.Node, sun: tsl.Node, sunLight: tsl.Node, sunPath: tsl.Node, betaR: tsl.Node, betaM: tsl.Node, betaMExt: tsl.Node
+    sR: tsl.Node, sM: tsl.Node, extinction: tsl.Node, inscatter: tsl.Node
+}
+
+priv fn skyColor(s: SkyNode) -> tsl.Node {
+    let up = tsl.normalize(s.sunPosition()).y()
+    let sun = tsl.varying(tsl.normalize(s.sunPosition()))
+    // The strength of the sun, with the shadow of the earth and the ozone on its path.
+    let sunIntensity = tsl.mul(1000.0f64, tsl.max(0.0f64, less1(tsl.exp(tsl.sub(1.6110731556870734f64, tsl.acos(up.clamp(tsl.float(-1.0f64)))).div(1.5f64).negate()))))
+    let sunCos = tsl.max(0.0f64, up)
+    let ozoneMass = tsl.div(1.0f64, tsl.sqrt(sunCos.mul(sunCos).add(0.004f64)))
+    let ozone = s.absorptionColor().mul(s.absorptionScale().mul(0.016f64))
+    let sunLight = tsl.varying(tsl.exp(ozone.mul(ozoneMass).negate()).mul(sunIntensity))
+    let sunfade = less1(toUnit(less1(tsl.exp(up))))
+    let rayleigh = tsl.max(0.0f64, s.rayleigh().sub(less1(sunfade)))
+    let betaRAll = tsl3(5.804542996261093e-6f64, 1.3562911419845635e-5f64, 3.0265902468824876e-5f64).mul(rayleigh)
+    let betaR = tsl.varying(betaRAll)
+    // The aerosols scatter mieAlbedo of the light that they take.
+    let totalMie = tsl.mul(0.434f64, tsl.mul(0.2f64, s.turbidity()).mul(10.0e-18f64)).mul(4.0790479543861094e14f64)
+    let betaMAll = totalMie.mul(s.mieCoefficient()).mul(s.mieColor())
+    let betaM = tsl.varying(betaMAll.mul(s.mieAlbedo()))
+    let betaMExt = tsl.varying(betaMAll)
+    let cloudCos = tsl.max(0.0f64, up.add(0.03f64))
+    let cloudMass = tsl.div(2.0f64, cloudCos.add(tsl.sqrt(cloudCos.mul(cloudCos).add(0.012f64))))
+    let sunPath = tsl.varying(tsl.exp(betaRAll.mul(4600.0f64).add(betaMAll.mul(190.0f64)).mul(cloudMass).negate()))
+
+    // The fragment stage.
+    let direction = tsl.normalize(s.directionNode())
+    let cosZenith = tsl.max(0.0f64, direction.y())
+    let inverse = tsl.div(1.0f64, cosZenith.add(tsl.div(0.02739f64, cosZenith.mul(cosZenith.mul(26.0f64).add(18.6f64)).add(1.0f64))))
+    let sR = tsl.mul(8400.0f64, inverse)
+    let sM = tsl.mul(1250.0f64, inverse)
+    let extinction = tsl.exp(betaR.mul(sR).add(betaMExt.mul(sM)).negate())
+    let cosTheta = direction.dot(sun)
+    let c = cosTheta.mul(tsl.smoothstep(-0.15f64, 0.0f64, direction.y())).mul(0.5f64).add(0.5f64)
+    let scatterR = betaR.mul(tsl.mul(0.05968310365946075f64, tsl.add(1.0f64, c.mul(c))))
+    let g = s.mieDirectionalG().add(s.mieDirectionalGSpread().mul(tsl3(-1.0f64, 0.0f64, 1.0f64))).clamp(tsl.float(-0.99f64), tsl.float(0.99f64))
+    let g2 = g.mul(g)
+    let phaseM = phaseOf(tsl.max(tsl.vec3(1.0e-4f64), less1(tsl.mul(2.0f64, g).mul(cosTheta)).add(g2)), tsl.mul(0.07957747154594767f64, less1(g2)))
+        .mul(tsl.smoothstep(-0.06f64, 0.0f64, direction.y()))
+    let share = scatterR.add(betaM.mul(phaseM)).div(betaR.add(betaMExt))
+    let base = tsl.max(tsl.vec3(0.0f64), sunLight.mul(share).mul(less1(extinction)))
+    let light = base.mul(tsl.sqrt(base)).toVar()
+    let low = toUnit(less1(sun.y()))
+    let low2 = low.mul(low)
+    light.mulAssign(tsl.mix(tsl.vec3(1.0f64), tsl.sqrt(tsl.max(tsl.vec3(0.0f64), sunLight.mul(share).mul(extinction))), low2.mul(low2).mul(low)))
+    // The sun is darker at its edge: a linear law for each channel.
+    let radius = tsl.mul(0.009308389071322325f64, s.sunSize())
+    let mu2 = toUnit(less1(less1(cosTheta).mul(2.0f64).div(radius.mul(radius))))
+    let disc = tsl.smoothstep(0.0f64, 0.1f64, mu2).mul(tsl3(0.561f64, 0.479f64, 0.3568f64).add(tsl3(0.6585f64, 0.7815f64, 0.9648f64).mul(tsl.sqrt(mu2)))).mul(s.showSunDisc()).mul(tsl.smoothstep(-0.002f64, 0.002f64, direction.y()))
+    let sunColor = tsl.min(sunLight.mul(extinction), 80.0f64).mul(760.0f64).mul(disc)
+    let inscatter = light.mul(0.04f64).add(tsl3(0.0f64, 0.0003f64, 0.00075f64)).toVar()
+    let color = inscatter.add(tsl.vec3(0.1f64).mul(extinction).mul(0.04f64)).add(sunColor).toVar()
+    tsl.If(direction.y().greaterThan(0.0f64).and(s.cloudCoverage().greaterThan(0.0f64))) { =>
+        addClouds(s, Air { direction, cosTheta, sun, sunLight, sunPath, betaR, betaM, betaMExt, sR, sM, extinction, inscatter }, color)
+    }
+    tsl.vec4(color, tsl.float(1.0f64))
+}
+
+// A slab of clouds with a curved base and top.
+priv fn addClouds(s: SkyNode, a: Air, color: tsl.Node) {
+    let up = a.direction.y()
+    let noise = skyData(s).edit { d => d.noise }.textureNode()
+    let coverage = s.cloudCoverage()
+    let elevation = tsl.mix(1.0f64, 0.1f64, s.cloudElevation())
+    let thickness = tsl.mix(0.45f64, 1.0f64, tsl.smoothstep(0.02f64, 0.20f64, up)).mul(0.26f64)
+    let shell = tsl.sqrt(up.mul(up).add(0.015f64))
+    let shellBase = tsl.div(2.0f64, shell.add(up))
+    let topScale = tsl.add(1.0f64, thickness)
+    let shellTop = topScale.mul(2.0f64).div(tsl.sqrt(up.mul(up).add(tsl.mul(0.015f64, topScale))).add(up))
+    let drift = tsl.vec2(tsl.time.mul(s.cloudSpeed()))
+    let uvBase = a.direction.xz().mul(shellBase.div(elevation)).mul(s.cloudScale()).add(drift)
+    let uvTop = a.direction.xz().mul(shellTop.div(elevation)).mul(s.cloudScale()).add(drift).add(tsl2(0.75f64, 0.3f64).mul(s.cloudScale()))
+    // The mip level of the noise, from the size of one pixel on the clouds.
+    let pixelAngle = tsl.div(2.0f64, tsl.cameraProjectionMatrix.element(number(1)).element(number(1)).mul(tsl.viewportSize().y()))
+    let forward = tsl.cameraWorldMatrix().element(number(2)).xyz().negate()
+    let across = shellBase.mul(0.5f64)
+    let along = up.mul(across).add(less1(up.mul(up)).mul(across).mul(across).mul(up.div(shell).add(1.0f64)))
+    let footprint = pixelAngle.mul(tsl.max(a.direction.dot(forward), 0.05f64)).mul(tsl.max(across, along))
+    let level = tsl.log2(footprint.mul(s.cloudScale()).mul(1200.0f64*NOISE_SIZE.to_f64()/NOISE_CELLS).div(elevation).add(1.0e-8f64)).toVar()
+    let evolve = tsl.time.mul(s.cloudSpeed()).mul(200.0f64)
+    let edge = coverage.mul(less1(coverage))
+    let lowest = less1(tsl.min(1.0f64, coverage.add(edge.mul(0.75f64))))
+    // Two octaves at the base tell most of the clear sky.
+    let pBase = uvBase.mul(600.0f64).toVar()
+    let macroBase = noiseAt(noise, pBase, level).mul(0.55f64).toVar()
+    pBase.assign(octave(pBase, evolve))
+    macroBase.assign(macroBase.add(noiseAt(noise, pBase, level.add(OCTAVE_LEVEL)).mul(0.275f64)).mul(0.72f64).add(0.5f64))
+    let _ = tsl.If(macroBase.add(0.34f64).greaterThan(lowest)) { =>
+        let cover = tsl.float(coverage).toVar()
+        tsl.If(edge.greaterThan(0.005f64)) { =>
+            let weather = weatherNoise().call(uvBase.add(uvTop).mul(75.0f64).add(tsl2(2.1f64, 1.3f64)))
+            cover.assign(toUnit(coverage.add(weather.mul(edge).mul(0.65f64))))
+        }
+        let threshold = less1(cover)
+        tsl.If(cover.greaterThan(0.005f64).and(macroBase.add(0.34f64).greaterThan(threshold))) { =>
+            let pTop = uvTop.mul(600.0f64).toVar()
+            let macroTop = noiseAt(noise, pTop, level).mul(0.55f64).toVar()
+            pTop.assign(octave(pTop, evolve))
+            macroTop.assign(macroTop.add(noiseAt(noise, pTop, level.add(OCTAVE_LEVEL)).mul(0.275f64)).mul(0.72f64).add(0.5f64))
+            tsl.If(tsl.max(macroBase, macroTop).add(0.24f64).greaterThan(threshold)) { =>
+                // The height where the ray meets the cloud, so that the detail needs one place only.
+                let baseHit = tsl.smoothstep(threshold.sub(0.12f64), threshold.add(0.18f64), macroBase)
+                let slope = macroTop.sub(macroBase)
+                let peak = tsl.add(0.5f64, slope.mul(0.45f64).div(tsl.abs(slope).add(0.12f64))).clamp(tsl.float(0.15f64), tsl.float(0.82f64))
+                let probe = tsl.mix(peak, 0.18f64, baseHit.mul(0.80f64))
+                let pHit = octave(tsl.mix(pBase, pTop, probe), evolve).toVar()
+                let n3 = noiseAt(noise, pHit, level.add(2.0f64*OCTAVE_LEVEL)).toVar()
+                pHit.assign(octave(pHit, evolve))
+                let n4 = noiseAt(noise, pHit, level.add(3.0f64*OCTAVE_LEVEL)).toVar()
+                let fade = tsl.smoothstep(0.025f64, 0.24f64, up).toVar()
+                let micro = tsl.float(0.0f64).toVar()
+                let middle = tsl.max(macroBase, macroTop).add(n3.mul(0.12f64)).add(n4.mul(0.06f64).mul(fade)).toVar()
+                tsl.If(fade.greaterThan(0.01f64).and(middle.add(0.10f64).greaterThan(threshold))) { =>
+                    pHit.assign(octave(pHit, evolve))
+                    let n5 = noiseAt(noise, pHit, level.add(4.0f64*OCTAVE_LEVEL)).toVar()
+                    let ep = tsl.vec2(pHit.x().mul(0.8f64).add(pHit.y().mul(0.6f64)), pHit.y().mul(0.8f64).sub(pHit.x().mul(0.6f64))).mul(2.15f64).sub(evolve.mul(0.7f64))
+                    let n6 = noiseAt(noise, ep, level.add(4.0f64*OCTAVE_LEVEL+1.1043f64)).toVar()
+                    let wispy = n5.mul(0.65f64).add(n6.mul(0.35f64))
+                    let billow = tsl.abs(n5).mul(0.66f64).add(tsl.abs(n6).mul(0.34f64)).sub(0.46f64).mul(1.45f64)
+                    let bodyMask = tsl.smoothstep(threshold.sub(0.01f64), threshold.add(0.15f64), middle)
+                    micro.assign(tsl.mix(wispy.mul(0.09f64), billow.mul(0.16f64), bodyMask))
+                }
+                let sculpt = n3.mul(0.12f64).add(n4.mul(0.06f64).add(micro).mul(fade)).toVar()
+                let fieldBase = toUnit(macroBase.add(sculpt.mul(tsl.mix(0.90f64, 0.60f64, toUnit(macroBase))))).toVar()
+                let fieldTop = toUnit(macroTop.add(sculpt.mul(tsl.mix(1.20f64, 0.80f64, toUnit(macroTop))))).toVar()
+                tsl.If(tsl.max(fieldBase, fieldTop).greaterThan(threshold)) { =>
+                    lightClouds(s, a, color, CloudField { threshold, fieldBase, fieldTop, uvBase, uvTop, elevation, evolve, level, noise })
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy) priv struct CloudField {
+    threshold: tsl.Node, fieldBase: tsl.Node, fieldTop: tsl.Node, uvBase: tsl.Node, uvTop: tsl.Node, elevation: tsl.Node, evolve: tsl.Node, level: tsl.Node, noise: tsl.Node
+}
+priv fn lightClouds(s: SkyNode, a: Air, color: tsl.Node, f: CloudField) {
+    let up = a.direction.y()
+    let sunUp = tsl.max(0.0f64, a.sun.y())
+    let density = s.cloudDensity()
+    let depth = tsl.max(0.18f64, tsl.sub(0.88f64, f.threshold.mul(0.88f64)))
+    let stretch = tsl.div(1.0f64, tsl.max(up, 0.28f64))
+    let sigma = density.mul(22.0f64/4.0f64).mul(tsl.mix(1.0f64, stretch, 0.55f64))
+    let vis = tsl.float(1.0f64).toVar()
+    let densitySum = tsl.float(0.0f64).toVar()
+    let sumH = tsl.float(0.0f64).toVar()
+    let sumTower = tsl.float(0.0f64).toVar()
+    let sumField = tsl.float(0.0f64).toVar()
+    // Four steps through the slab, without a texture read.
+    tsl.Loop(4f64) { i =>
+        let h = tsl.float(i).add(0.5f64).mul(0.25f64).toVar()
+        let here = tsl.mix(f.fieldBase, f.fieldTop, h).toVar()
+        let column = toUnit(here.sub(f.threshold).div(depth)).toVar()
+        let tower = column.mul(2.25f64).div(tsl.add(1.0f64, column.mul(1.25f64))).toVar()
+        let shape = tsl.smoothstep(0.0f64, 0.13f64, h)
+        let crown = tsl.smoothstep(0.0f64, 0.32f64, tower.sub(h).add(0.07f64))
+        let local = column.mul(tsl.add(0.45f64, shape.mul(0.75f64))).mul(crown).toVar()
+        let x = local.mul(sigma).toVar()
+        let through = tsl.div(1.0f64, tsl.add(1.0f64, x.add(x.mul(x).mul(0.5f64)))).toVar()
+        let w = vis.mul(less1(through)).toVar()
+        sumH.addAssign(w.mul(h))
+        sumTower.addAssign(w.mul(tower))
+        sumField.addAssign(w.mul(here))
+        vis.mulAssign(through)
+        densitySum.addAssign(local)
+    }
+    let horizon = tsl.smoothstep(0.0f64, tsl.add(0.015f64, tsl.mul(0.03f64, s.cloudElevation())), up)
+    let alpha = less1(tsl.exp(densitySum.mul(sigma).negate())).mul(horizon)
+    let _ = tsl.If(alpha.greaterThan(0.001f64)) { =>
+        let all = tsl.div(1.0f64, tsl.max(less1(vis), 1.0e-4f64))
+        let height = sumH.mul(all)
+        let towerHere = sumTower.mul(all)
+        let fieldHere = sumField.mul(all)
+        // The shadow of the cloud on itself, from the noise some way toward the sun.
+        let uvHit = tsl.mix(f.uvBase, f.uvTop, height)
+        let sunWay = tsl.mix(0.95f64, 0.50f64, sunUp).mul(tsl.sub(1.15f64, height.mul(0.50f64)))
+        let p = uvHit.add(a.sun.xz().mul(sunWay.div(f.elevation).mul(s.cloudScale()))).mul(600.0f64).toVar()
+        let sum = noiseAt(f.noise, p, f.level).mul(0.58f64).toVar()
+        p.assign(octave(p, f.evolve))
+        sum.addAssign(noiseAt(f.noise, p, f.level.add(OCTAVE_LEVEL)).mul(0.32f64))
+        let sunRaw = sum.mul(0.72f64).add(0.5f64).toVar()
+        let sunColumn = toUnit(sunRaw.sub(f.threshold).div(depth)).toVar()
+        let sunTower = sunColumn.mul(2.25f64).div(tsl.add(1.0f64, sunColumn.mul(1.25f64)))
+        let shadow = tsl.max(0.0f64, sunTower.sub(height.add(sunUp.mul(0.26f64))))
+        let slopeShadow = tsl.max(0.0f64, sunRaw.sub(fieldHere))
+        let above = tsl.max(0.0f64, towerHere.sub(height))
+        let tau = density.mul(tsl.add(0.70f64, density.mul(1.30f64))).mul(shadow.mul(3.8f64).add(slopeShadow.mul(6.0f64)).add(above.mul(tsl.mix(0.8f64, 3.0f64, sunUp))).add(sunColumn.mul(0.8f64)))
+        // Two lobes of Henyey-Greenstein, and more than one scattering.
+        let ahead = tsl.min(phaseOf(tsl.sub(1.5184f64, a.cosTheta.mul(1.44f64)), tsl.float(0.4816f64)), 4.5f64)
+        let back = phaseOf(tsl.add(1.0625f64, a.cosTheta.mul(0.5f64)), tsl.float(0.9375f64))
+        let phase = tsl.mix(back, ahead, 0.6f64)
+        let powder = tsl.mix(less1(tsl.exp(densitySum.mul(sigma).mul(-1.3f64)).mul(0.36f64)), 1.0f64, tsl.max(0.0f64, a.cosTheta))
+        let scatter = tsl.exp(tau.negate()).mul(phase).mul(powder).add(tsl.div(0.48f64, tau.mul(0.32f64).add(1.0f64)).mul(tsl.mix(1.0f64, tsl.min(phase, 1.3f64), 0.28f64)))
+        let day = tsl.max(tsl.smoothstep(-0.1f64, 0.02f64, a.sun.y()), 0.03f64)
+        let sunColor = a.sunLight.mul(a.sunPath).mul(tsl.mix(0.011f64, 0.028f64, tsl.smoothstep(0.0f64, 0.5f64, a.sun.y())))
+        let ambientShare = a.betaR.mul(0.05968310365946075f64*1.5f64).add(a.betaM.mul(0.07957747154594767f64)).div(a.betaR.add(a.betaMExt))
+        let ambient = tsl.max(tsl.vec3(0.0f64), a.sunLight.mul(ambientShare).mul(less1(a.extinction)))
+        let ambientTop = ambient.mul(tsl.sqrt(ambient)).mul(0.04f64).add(tsl3(0.0f64, 0.0003f64, 0.00075f64))
+        let albedo = tsl.mix(0.42f64, 0.20f64, density)
+        let open = tsl.exp(above.mul(tsl.add(0.65f64, density.mul(1.65f64))).negate())
+        let bounce = albedo.add(tsl.sub(1.08f64, albedo).mul(open).mul(tsl.mix(0.72f64, 1.0f64, height)))
+        let cloud = ambientTop.mul(bounce).add(sunColor.mul(scatter)).mul(day)
+        // The air in front of the clouds.
+        let air = tsl.mix(0.35f64, 0.08f64, s.cloudElevation())
+        let airDepth = a.betaR.mul(a.sR).mul(air).add(a.betaMExt.mul(a.sM).mul(tsl.min(1.0f64, air.mul(2.5f64)))).dot(tsl3(0.2126f64, 0.7152f64, 0.0722f64))
+        color.assign(tsl.mix(color, tsl.mix(a.inscatter, cloud, tsl.exp(airDepth.negate())), alpha))
+    }
+}

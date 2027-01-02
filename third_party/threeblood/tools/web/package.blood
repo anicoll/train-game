@@ -1,0 +1,8 @@
+Package {
+    name: "web"
+    src: "."
+    entry: "web.root"
+    deps: [Dep { name: "probe", caps: [] }, Dep { name: "threeblood", caps: [] }]
+    caps: []
+    ffi: Ffi { symbols: ["seed_math", "start", "frame"] }
+}

@@ -1,0 +1,377 @@
+// Port of three r188 TeapotGeometry (examples/jsm/geometries/TeapotGeometry.js). See LICENSE-three.
+// 32 * 4 * 4 Bezier spline patches of the Utah teapot by Martin Newell.
+namespace three
+
+priv const TP_PATCHES: [u64; 512] = [
+    0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64,
+    3u64, 16u64, 17u64, 18u64, 7u64, 19u64, 20u64, 21u64, 11u64, 22u64, 23u64, 24u64, 15u64, 25u64, 26u64, 27u64,
+    18u64, 28u64, 29u64, 30u64, 21u64, 31u64, 32u64, 33u64, 24u64, 34u64, 35u64, 36u64, 27u64, 37u64, 38u64, 39u64,
+    30u64, 40u64, 41u64, 0u64, 33u64, 42u64, 43u64, 4u64, 36u64, 44u64, 45u64, 8u64, 39u64, 46u64, 47u64, 12u64,
+    12u64, 13u64, 14u64, 15u64, 48u64, 49u64, 50u64, 51u64, 52u64, 53u64, 54u64, 55u64, 56u64, 57u64, 58u64, 59u64,
+    15u64, 25u64, 26u64, 27u64, 51u64, 60u64, 61u64, 62u64, 55u64, 63u64, 64u64, 65u64, 59u64, 66u64, 67u64, 68u64,
+    27u64, 37u64, 38u64, 39u64, 62u64, 69u64, 70u64, 71u64, 65u64, 72u64, 73u64, 74u64, 68u64, 75u64, 76u64, 77u64,
+    39u64, 46u64, 47u64, 12u64, 71u64, 78u64, 79u64, 48u64, 74u64, 80u64, 81u64, 52u64, 77u64, 82u64, 83u64, 56u64,
+    56u64, 57u64, 58u64, 59u64, 84u64, 85u64, 86u64, 87u64, 88u64, 89u64, 90u64, 91u64, 92u64, 93u64, 94u64, 95u64,
+    59u64, 66u64, 67u64, 68u64, 87u64, 96u64, 97u64, 98u64, 91u64, 99u64, 100u64, 101u64, 95u64, 102u64, 103u64, 104u64,
+    68u64, 75u64, 76u64, 77u64, 98u64, 105u64, 106u64, 107u64, 101u64, 108u64, 109u64, 110u64, 104u64, 111u64, 112u64, 113u64,
+    77u64, 82u64, 83u64, 56u64, 107u64, 114u64, 115u64, 84u64, 110u64, 116u64, 117u64, 88u64, 113u64, 118u64, 119u64, 92u64,
+    120u64, 121u64, 122u64, 123u64, 124u64, 125u64, 126u64, 127u64, 128u64, 129u64, 130u64, 131u64, 132u64, 133u64, 134u64, 135u64,
+    123u64, 136u64, 137u64, 120u64, 127u64, 138u64, 139u64, 124u64, 131u64, 140u64, 141u64, 128u64, 135u64, 142u64, 143u64, 132u64,
+    132u64, 133u64, 134u64, 135u64, 144u64, 145u64, 146u64, 147u64, 148u64, 149u64, 150u64, 151u64, 68u64, 152u64, 153u64, 154u64,
+    135u64, 142u64, 143u64, 132u64, 147u64, 155u64, 156u64, 144u64, 151u64, 157u64, 158u64, 148u64, 154u64, 159u64, 160u64, 68u64,
+    161u64, 162u64, 163u64, 164u64, 165u64, 166u64, 167u64, 168u64, 169u64, 170u64, 171u64, 172u64, 173u64, 174u64, 175u64, 176u64,
+    164u64, 177u64, 178u64, 161u64, 168u64, 179u64, 180u64, 165u64, 172u64, 181u64, 182u64, 169u64, 176u64, 183u64, 184u64, 173u64,
+    173u64, 174u64, 175u64, 176u64, 185u64, 186u64, 187u64, 188u64, 189u64, 190u64, 191u64, 192u64, 193u64, 194u64, 195u64, 196u64,
+    176u64, 183u64, 184u64, 173u64, 188u64, 197u64, 198u64, 185u64, 192u64, 199u64, 200u64, 189u64, 196u64, 201u64, 202u64, 193u64,
+    203u64, 203u64, 203u64, 203u64, 204u64, 205u64, 206u64, 207u64, 208u64, 208u64, 208u64, 208u64, 209u64, 210u64, 211u64, 212u64,
+    203u64, 203u64, 203u64, 203u64, 207u64, 213u64, 214u64, 215u64, 208u64, 208u64, 208u64, 208u64, 212u64, 216u64, 217u64, 218u64,
+    203u64, 203u64, 203u64, 203u64, 215u64, 219u64, 220u64, 221u64, 208u64, 208u64, 208u64, 208u64, 218u64, 222u64, 223u64, 224u64,
+    203u64, 203u64, 203u64, 203u64, 221u64, 225u64, 226u64, 204u64, 208u64, 208u64, 208u64, 208u64, 224u64, 227u64, 228u64, 209u64,
+    209u64, 210u64, 211u64, 212u64, 229u64, 230u64, 231u64, 232u64, 233u64, 234u64, 235u64, 236u64, 237u64, 238u64, 239u64, 240u64,
+    212u64, 216u64, 217u64, 218u64, 232u64, 241u64, 242u64, 243u64, 236u64, 244u64, 245u64, 246u64, 240u64, 247u64, 248u64, 249u64,
+    218u64, 222u64, 223u64, 224u64, 243u64, 250u64, 251u64, 252u64, 246u64, 253u64, 254u64, 255u64, 249u64, 256u64, 257u64, 258u64,
+    224u64, 227u64, 228u64, 209u64, 252u64, 259u64, 260u64, 229u64, 255u64, 261u64, 262u64, 233u64, 258u64, 263u64, 264u64, 237u64,
+    265u64, 265u64, 265u64, 265u64, 266u64, 267u64, 268u64, 269u64, 270u64, 271u64, 272u64, 273u64, 92u64, 119u64, 118u64, 113u64,
+    265u64, 265u64, 265u64, 265u64, 269u64, 274u64, 275u64, 276u64, 273u64, 277u64, 278u64, 279u64, 113u64, 112u64, 111u64, 104u64,
+    265u64, 265u64, 265u64, 265u64, 276u64, 280u64, 281u64, 282u64, 279u64, 283u64, 284u64, 285u64, 104u64, 103u64, 102u64, 95u64,
+    265u64, 265u64, 265u64, 265u64, 282u64, 286u64, 287u64, 266u64, 285u64, 288u64, 289u64, 270u64, 95u64, 94u64, 93u64, 92u64,
+]
+
+priv const TP_VERTICES: [f64; 870] = [
+    1.4, 0.0, 2.4, 1.4, -0.784, 2.4, 0.784, -1.4, 2.4,
+    0.0, -1.4, 2.4, 1.3375, 0.0, 2.53125, 1.3375, -0.749, 2.53125,
+    0.749, -1.3375, 2.53125, 0.0, -1.3375, 2.53125, 1.4375, 0.0, 2.53125,
+    1.4375, -0.805, 2.53125, 0.805, -1.4375, 2.53125, 0.0, -1.4375, 2.53125,
+    1.5, 0.0, 2.4, 1.5, -0.84, 2.4, 0.84, -1.5, 2.4,
+    0.0, -1.5, 2.4, -0.784, -1.4, 2.4, -1.4, -0.784, 2.4,
+    -1.4, 0.0, 2.4, -0.749, -1.3375, 2.53125, -1.3375, -0.749, 2.53125,
+    -1.3375, 0.0, 2.53125, -0.805, -1.4375, 2.53125, -1.4375, -0.805, 2.53125,
+    -1.4375, 0.0, 2.53125, -0.84, -1.5, 2.4, -1.5, -0.84, 2.4,
+    -1.5, 0.0, 2.4, -1.4, 0.784, 2.4, -0.784, 1.4, 2.4,
+    0.0, 1.4, 2.4, -1.3375, 0.749, 2.53125, -0.749, 1.3375, 2.53125,
+    0.0, 1.3375, 2.53125, -1.4375, 0.805, 2.53125, -0.805, 1.4375, 2.53125,
+    0.0, 1.4375, 2.53125, -1.5, 0.84, 2.4, -0.84, 1.5, 2.4,
+    0.0, 1.5, 2.4, 0.784, 1.4, 2.4, 1.4, 0.784, 2.4,
+    0.749, 1.3375, 2.53125, 1.3375, 0.749, 2.53125, 0.805, 1.4375, 2.53125,
+    1.4375, 0.805, 2.53125, 0.84, 1.5, 2.4, 1.5, 0.84, 2.4,
+    1.75, 0.0, 1.875, 1.75, -0.98, 1.875, 0.98, -1.75, 1.875,
+    0.0, -1.75, 1.875, 2.0, 0.0, 1.35, 2.0, -1.12, 1.35,
+    1.12, -2.0, 1.35, 0.0, -2.0, 1.35, 2.0, 0.0, 0.9,
+    2.0, -1.12, 0.9, 1.12, -2.0, 0.9, 0.0, -2.0, 0.9,
+    -0.98, -1.75, 1.875, -1.75, -0.98, 1.875, -1.75, 0.0, 1.875,
+    -1.12, -2.0, 1.35, -2.0, -1.12, 1.35, -2.0, 0.0, 1.35,
+    -1.12, -2.0, 0.9, -2.0, -1.12, 0.9, -2.0, 0.0, 0.9,
+    -1.75, 0.98, 1.875, -0.98, 1.75, 1.875, 0.0, 1.75, 1.875,
+    -2.0, 1.12, 1.35, -1.12, 2.0, 1.35, 0.0, 2.0, 1.35,
+    -2.0, 1.12, 0.9, -1.12, 2.0, 0.9, 0.0, 2.0, 0.9,
+    0.98, 1.75, 1.875, 1.75, 0.98, 1.875, 1.12, 2.0, 1.35,
+    2.0, 1.12, 1.35, 1.12, 2.0, 0.9, 2.0, 1.12, 0.9,
+    2.0, 0.0, 0.45, 2.0, -1.12, 0.45, 1.12, -2.0, 0.45,
+    0.0, -2.0, 0.45, 1.5, 0.0, 0.225, 1.5, -0.84, 0.225,
+    0.84, -1.5, 0.225, 0.0, -1.5, 0.225, 1.5, 0.0, 0.15,
+    1.5, -0.84, 0.15, 0.84, -1.5, 0.15, 0.0, -1.5, 0.15,
+    -1.12, -2.0, 0.45, -2.0, -1.12, 0.45, -2.0, 0.0, 0.45,
+    -0.84, -1.5, 0.225, -1.5, -0.84, 0.225, -1.5, 0.0, 0.225,
+    -0.84, -1.5, 0.15, -1.5, -0.84, 0.15, -1.5, 0.0, 0.15,
+    -2.0, 1.12, 0.45, -1.12, 2.0, 0.45, 0.0, 2.0, 0.45,
+    -1.5, 0.84, 0.225, -0.84, 1.5, 0.225, 0.0, 1.5, 0.225,
+    -1.5, 0.84, 0.15, -0.84, 1.5, 0.15, 0.0, 1.5, 0.15,
+    1.12, 2.0, 0.45, 2.0, 1.12, 0.45, 0.84, 1.5, 0.225,
+    1.5, 0.84, 0.225, 0.84, 1.5, 0.15, 1.5, 0.84, 0.15,
+    -1.6, 0.0, 2.025, -1.6, -0.3, 2.025, -1.5, -0.3, 2.25,
+    -1.5, 0.0, 2.25, -2.3, 0.0, 2.025, -2.3, -0.3, 2.025,
+    -2.5, -0.3, 2.25, -2.5, 0.0, 2.25, -2.7, 0.0, 2.025,
+    -2.7, -0.3, 2.025, -3.0, -0.3, 2.25, -3.0, 0.0, 2.25,
+    -2.7, 0.0, 1.8, -2.7, -0.3, 1.8, -3.0, -0.3, 1.8,
+    -3.0, 0.0, 1.8, -1.5, 0.3, 2.25, -1.6, 0.3, 2.025,
+    -2.5, 0.3, 2.25, -2.3, 0.3, 2.025, -3.0, 0.3, 2.25,
+    -2.7, 0.3, 2.025, -3.0, 0.3, 1.8, -2.7, 0.3, 1.8,
+    -2.7, 0.0, 1.575, -2.7, -0.3, 1.575, -3.0, -0.3, 1.35,
+    -3.0, 0.0, 1.35, -2.5, 0.0, 1.125, -2.5, -0.3, 1.125,
+    -2.65, -0.3, 0.9375, -2.65, 0.0, 0.9375, -2.0, -0.3, 0.9,
+    -1.9, -0.3, 0.6, -1.9, 0.0, 0.6, -3.0, 0.3, 1.35,
+    -2.7, 0.3, 1.575, -2.65, 0.3, 0.9375, -2.5, 0.3, 1.125,
+    -1.9, 0.3, 0.6, -2.0, 0.3, 0.9, 1.7, 0.0, 1.425,
+    1.7, -0.66, 1.425, 1.7, -0.66, 0.6, 1.7, 0.0, 0.6,
+    2.6, 0.0, 1.425, 2.6, -0.66, 1.425, 3.1, -0.66, 0.825,
+    3.1, 0.0, 0.825, 2.3, 0.0, 2.1, 2.3, -0.25, 2.1,
+    2.4, -0.25, 2.025, 2.4, 0.0, 2.025, 2.7, 0.0, 2.4,
+    2.7, -0.25, 2.4, 3.3, -0.25, 2.4, 3.3, 0.0, 2.4,
+    1.7, 0.66, 0.6, 1.7, 0.66, 1.425, 3.1, 0.66, 0.825,
+    2.6, 0.66, 1.425, 2.4, 0.25, 2.025, 2.3, 0.25, 2.1,
+    3.3, 0.25, 2.4, 2.7, 0.25, 2.4, 2.8, 0.0, 2.475,
+    2.8, -0.25, 2.475, 3.525, -0.25, 2.49375, 3.525, 0.0, 2.49375,
+    2.9, 0.0, 2.475, 2.9, -0.15, 2.475, 3.45, -0.15, 2.5125,
+    3.45, 0.0, 2.5125, 2.8, 0.0, 2.4, 2.8, -0.15, 2.4,
+    3.2, -0.15, 2.4, 3.2, 0.0, 2.4, 3.525, 0.25, 2.49375,
+    2.8, 0.25, 2.475, 3.45, 0.15, 2.5125, 2.9, 0.15, 2.475,
+    3.2, 0.15, 2.4, 2.8, 0.15, 2.4, 0.0, 0.0, 3.15,
+    0.8, 0.0, 3.15, 0.8, -0.45, 3.15, 0.45, -0.8, 3.15,
+    0.0, -0.8, 3.15, 0.0, 0.0, 2.85, 0.2, 0.0, 2.7,
+    0.2, -0.112, 2.7, 0.112, -0.2, 2.7, 0.0, -0.2, 2.7,
+    -0.45, -0.8, 3.15, -0.8, -0.45, 3.15, -0.8, 0.0, 3.15,
+    -0.112, -0.2, 2.7, -0.2, -0.112, 2.7, -0.2, 0.0, 2.7,
+    -0.8, 0.45, 3.15, -0.45, 0.8, 3.15, 0.0, 0.8, 3.15,
+    -0.2, 0.112, 2.7, -0.112, 0.2, 2.7, 0.0, 0.2, 2.7,
+    0.45, 0.8, 3.15, 0.8, 0.45, 3.15, 0.112, 0.2, 2.7,
+    0.2, 0.112, 2.7, 0.4, 0.0, 2.55, 0.4, -0.224, 2.55,
+    0.224, -0.4, 2.55, 0.0, -0.4, 2.55, 1.3, 0.0, 2.55,
+    1.3, -0.728, 2.55, 0.728, -1.3, 2.55, 0.0, -1.3, 2.55,
+    1.3, 0.0, 2.4, 1.3, -0.728, 2.4, 0.728, -1.3, 2.4,
+    0.0, -1.3, 2.4, -0.224, -0.4, 2.55, -0.4, -0.224, 2.55,
+    -0.4, 0.0, 2.55, -0.728, -1.3, 2.55, -1.3, -0.728, 2.55,
+    -1.3, 0.0, 2.55, -0.728, -1.3, 2.4, -1.3, -0.728, 2.4,
+    -1.3, 0.0, 2.4, -0.4, 0.224, 2.55, -0.224, 0.4, 2.55,
+    0.0, 0.4, 2.55, -1.3, 0.728, 2.55, -0.728, 1.3, 2.55,
+    0.0, 1.3, 2.55, -1.3, 0.728, 2.4, -0.728, 1.3, 2.4,
+    0.0, 1.3, 2.4, 0.224, 0.4, 2.55, 0.4, 0.224, 2.55,
+    0.728, 1.3, 2.55, 1.3, 0.728, 2.55, 0.728, 1.3, 2.4,
+    1.3, 0.728, 2.4, 0.0, 0.0, 0.0, 1.425, 0.0, 0.0,
+    1.425, 0.798, 0.0, 0.798, 1.425, 0.0, 0.0, 1.425, 0.0,
+    1.5, 0.0, 0.075, 1.5, 0.84, 0.075, 0.84, 1.5, 0.075,
+    0.0, 1.5, 0.075, -0.798, 1.425, 0.0, -1.425, 0.798, 0.0,
+    -1.425, 0.0, 0.0, -0.84, 1.5, 0.075, -1.5, 0.84, 0.075,
+    -1.5, 0.0, 0.075, -1.425, -0.798, 0.0, -0.798, -1.425, 0.0,
+    0.0, -1.425, 0.0, -1.5, -0.84, 0.075, -0.84, -1.5, 0.075,
+    0.0, -1.5, 0.075, 0.798, -1.425, 0.0, 1.425, -0.798, 0.0,
+    0.84, -1.5, 0.075, 1.5, -0.84, 0.075,
+]
+
+// r188 notDegenerate: a triangle with two matching vertices adds nothing.
+priv fn tpNotDegenerate(vertices: Vec<f32>, vtx1: u64, vtx2: u64, vtx3: u64) -> bool {
+    let a = vtx1 * 3u64
+    let b = vtx2 * 3u64
+    let c = vtx3 * 3u64
+    let ab = vertices[a] == vertices[b] && vertices[a + 1u64] == vertices[b + 1u64] && vertices[a + 2u64] == vertices[b + 2u64]
+    let ac = vertices[a] == vertices[c] && vertices[a + 1u64] == vertices[c + 1u64] && vertices[a + 2u64] == vertices[c + 2u64]
+    let bc = vertices[b] == vertices[c] && vertices[b + 1u64] == vertices[c + 1u64] && vertices[b + 2u64] == vertices[c + 2u64]
+    !(ab || ac || bc)
+}
+
+pub fn TeapotGeometry.new(size: f64 = 50.0, segments: f64 = 10.0, bottom: bool = true, lid: bool = true, body: bool = true, fitLid: bool = true, blinn: bool = true) -> BufferGeometry {
+    // number of segments per patch
+    let seg = std.f64.max(2.0, std.f64.floor(segments)).to_u64()
+
+    // Jim Blinn scaled the teapot down in size by about 1.3 for some rendering tests.
+    let blinnScale: f64 = 1.3
+    // scale the size to be the real scaling factor
+    let maxHeight = 3.15 * (if blinn { 1.0 } else { blinnScale })
+    let maxHeight2 = maxHeight / 2.0
+    let trueSize = size / maxHeight2
+
+    // Number of elements depends on what is needed. Subtract degenerate triangles at tip of bottom and lid out in advance.
+    let numTriangles: u64 = if bottom { (8u64 * seg - 4u64) * seg } else { 0u64 }
+    if lid { numTriangles += (16u64 * seg - 4u64) * seg }
+    if body { numTriangles += 40u64 * seg * seg }
+
+    let indices: Vec<u32> = Vec.filled(numTriangles * 3u64, 0u32)
+
+    let numVertices: u64 = (if bottom { 4u64 } else { 0u64 }) + (if lid { 8u64 } else { 0u64 }) + (if body { 20u64 } else { 0u64 })
+    numVertices *= (seg + 1u64) * (seg + 1u64)
+
+    let vertices: Vec<f32> = Vec.filled(numVertices * 3u64, 0.0f32)
+    let normals: Vec<f32> = Vec.filled(numVertices * 3u64, 0.0f32)
+    let uvs: Vec<f32> = Vec.filled(numVertices * 2u64, 0.0f32)
+
+    // Bezier form
+    let ms = Matrix4.new()
+    let _ = ms.set(
+        -1.0, 3.0, -3.0, 1.0,
+        3.0, -6.0, 3.0, 0.0,
+        -3.0, 3.0, 0.0, 0.0,
+        1.0, 0.0, 0.0, 0.0)
+    let mst = Matrix4.new()
+    for i: u64 in 0..16u64 { mst.elements[i] = ms.elements[i] }
+    let _ = mst.transpose()
+
+    let g: [f64; 16] = [0.0; 16]
+    let sp: [f64; 4] = [0.0; 4]
+    let tp: [f64; 4] = [0.0; 4]
+    let dsp: [f64; 4] = [0.0; 4]
+    let dtp: [f64; 4] = [0.0; 4]
+    let vert: [f64; 3] = [0.0; 3]
+    let sdir: [f64; 3] = [0.0; 3]
+    let tdir: [f64; 3] = [0.0; 3]
+    let norm = Vector3 {}
+    let normOut = Vector3 {}
+    let gmx = Matrix4.new()
+    let tmtx = Matrix4.new()
+    let vsp = Vector4 {}
+    let vtp = Vector4 {}
+    let vdsp = Vector4 {}
+    let vdtp = Vector4 {}
+    let vsdir = Vector3 {}
+    let vtdir = Vector3 {}
+
+    let mgm: [Matrix4; 3] = [Matrix4.new(), Matrix4.new(), Matrix4.new()]
+
+    let minPatches: u64 = if body { 0u64 } else { 20u64 }
+    let maxPatches: u64 = if bottom { 32u64 } else { 28u64 }
+
+    let vertPerRow = seg + 1u64
+
+    let surfCount: u64 = 0u64
+    let vertCount: u64 = 0u64
+    let normCount: u64 = 0u64
+    let uvCount: u64 = 0u64
+    let indexCount: u64 = 0u64
+
+    for surf in minPatches..maxPatches {
+        // lid is in the middle of the data, patches 20-27, so ignore it for this part of the loop if the lid is not desired
+        if lid || (surf < 20u64 || surf >= 28u64) {
+            // get M * G * M matrix for x,y,z
+            for i: u64 in 0..3u64 {
+                // get control patches
+                for r: u64 in 0..4u64 {
+                    for c: u64 in 0..4u64 {
+                        // transposed
+                        let value = TP_VERTICES[TP_PATCHES[surf * 16u64 + r * 4u64 + c] * 3u64 + i]
+                        // is the lid to be made larger, and is this a point on the lid that is X or Y?
+                        if fitLid && (surf >= 20u64 && surf < 28u64) && (i != 2u64) {
+                            // increase XY size by 7.7%, found empirically.
+                            value *= 1.077
+                        }
+                        // Blinn "fixed" the teapot by dividing Z by blinnScale; the original teapot is taller. Fix it:
+                        if !blinn && (i == 2u64) {
+                            value *= blinnScale
+                        }
+                        g[c * 4u64 + r] = value
+                    }
+                }
+                let _ = gmx.set(g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15])
+                let _ = tmtx.multiplyMatrices(gmx, ms)
+                let _ = mgm[i].multiplyMatrices(mst, tmtx)
+            }
+
+            // step along, get points, and output
+            for sstep: u64 in 0..seg + 1u64 {
+                let s = sstep.to_f64() / seg.to_f64()
+                for tstep: u64 in 0..seg + 1u64 {
+                    let t = tstep.to_f64() / seg.to_f64()
+                    // point from basis: get power vectors and their derivatives
+                    let sval: f64 = 1.0
+                    let tval: f64 = 1.0
+                    let dsval: f64 = 0.0
+                    let dtval: f64 = 0.0
+                    let p: i64 = 3i64
+                    while p >= 0i64 {
+                        let pu = p.to_u64()
+                        sp[pu] = sval
+                        tp[pu] = tval
+                        sval *= s
+                        tval *= t
+                        if p == 3i64 {
+                            dsp[pu] = 0.0
+                            dtp[pu] = 0.0
+                            dsval = 1.0
+                            dtval = 1.0
+                        } else {
+                            let factor = (3i64 - p).to_f64()
+                            dsp[pu] = dsval * factor
+                            dtp[pu] = dtval * factor
+                            dsval *= s
+                            dtval *= t
+                        }
+                        p -= 1i64
+                    }
+                    let _ = vsp.set(sp[0], sp[1], sp[2], sp[3])
+                    let _ = vtp.set(tp[0], tp[1], tp[2], tp[3])
+                    let _ = vdsp.set(dsp[0], dsp[1], dsp[2], dsp[3])
+                    let _ = vdtp.set(dtp[0], dtp[1], dtp[2], dtp[3])
+
+                    // do for x,y,z
+                    for i: u64 in 0..3u64 {
+                        // multiply power vectors times matrix to get value
+                        let t1 = Vector4 { x: vsp.x, y: vsp.y, z: vsp.z, w: vsp.w }
+                        let _ = t1.applyMatrix4(mgm[i])
+                        vert[i] = t1.dot(vtp)
+
+                        // get s and t tangent vectors
+                        let t2 = Vector4 { x: vdsp.x, y: vdsp.y, z: vdsp.z, w: vdsp.w }
+                        let _ = t2.applyMatrix4(mgm[i])
+                        sdir[i] = t2.dot(vtp)
+
+                        let t3 = Vector4 { x: vsp.x, y: vsp.y, z: vsp.z, w: vsp.w }
+                        let _ = t3.applyMatrix4(mgm[i])
+                        tdir[i] = t3.dot(vdtp)
+                    }
+
+                    // find normal
+                    let _ = vsdir.set(sdir[0], sdir[1], sdir[2])
+                    let _ = vtdir.set(tdir[0], tdir[1], tdir[2])
+                    let _ = norm.crossVectors(vtdir, vsdir)
+                    let _ = norm.normalize()
+
+                    // if X and Z length is 0, at the cusp, so point the normal up or down, depending on patch number
+                    if vert[0] == 0.0 && vert[1] == 0.0 {
+                        // if above the middle of the teapot, normal points up, else down
+                        let _ = normOut.set(0.0, if vert[2] > maxHeight2 { 1.0 } else { -1.0 }, 0.0)
+                    } else {
+                        // standard output: rotate on X axis
+                        let _ = normOut.set(norm.x, norm.z, -norm.y)
+                    }
+
+                    // store it all
+                    vertices[vertCount] = (trueSize * vert[0]).to_f32()
+                    vertCount += 1u64
+                    vertices[vertCount] = (trueSize * (vert[2] - maxHeight2)).to_f32()
+                    vertCount += 1u64
+                    vertices[vertCount] = (-trueSize * vert[1]).to_f32()
+                    vertCount += 1u64
+
+                    normals[normCount] = normOut.x.to_f32()
+                    normCount += 1u64
+                    normals[normCount] = normOut.y.to_f32()
+                    normCount += 1u64
+                    normals[normCount] = normOut.z.to_f32()
+                    normCount += 1u64
+
+                    uvs[uvCount] = (1.0 - t).to_f32()
+                    uvCount += 1u64
+                    uvs[uvCount] = (1.0 - s).to_f32()
+                    uvCount += 1u64
+                }
+            }
+
+            // save the faces
+            for sstep: u64 in 0..seg {
+                for tstep: u64 in 0..seg {
+                    let v1 = surfCount * vertPerRow * vertPerRow + sstep * vertPerRow + tstep
+                    let v2 = v1 + 1u64
+                    let v3 = v2 + vertPerRow
+                    let v4 = v1 + vertPerRow
+
+                    // Normals and UVs cannot be shared.
+                    if tpNotDegenerate(vertices, v1, v2, v3) {
+                        indices[indexCount] = v1.to_u32()
+                        indexCount += 1u64
+                        indices[indexCount] = v2.to_u32()
+                        indexCount += 1u64
+                        indices[indexCount] = v3.to_u32()
+                        indexCount += 1u64
+                    }
+
+                    if tpNotDegenerate(vertices, v1, v3, v4) {
+                        indices[indexCount] = v1.to_u32()
+                        indexCount += 1u64
+                        indices[indexCount] = v3.to_u32()
+                        indexCount += 1u64
+                        indices[indexCount] = v4.to_u32()
+                        indexCount += 1u64
+                    }
+                }
+            }
+
+            // increment only if a surface was used
+            surfCount += 1u64
+        }
+    }
+
+    let geometry = BufferGeometry.new()
+    let _ = geometry.setIndex(BufferAttribute.new(move indices, 1.0))
+    let _ = geometry.setAttribute("position", Float32BufferAttribute.new(move vertices, 3.0, false))
+    let _ = geometry.setAttribute("normal", Float32BufferAttribute.new(move normals, 3.0, false))
+    let _ = geometry.setAttribute("uv", Float32BufferAttribute.new(move uvs, 2.0, false))
+    geometry.computeBoundingSphere()
+    geometry
+}

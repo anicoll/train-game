@@ -1,0 +1,200 @@
+// The TSL functions of r188 src/nodes/utils, and the free functions of r188 src/nodes/core that Blood has as methods.
+// r188 sources: src/nodes/utils/*.js, src/nodes/core/*.js. See ../core/LICENSE-three.
+namespace tsl
+
+// r188 MathNode: oneMinus is 1 - x, reciprocal is 1 / x, saturate is clamp(x), and atan(y, x) is atan2(y, x).
+priv fn call1(name: str, x: Node) -> Node { math(name, FLOATS, SAME, x) }
+priv fn call2(name: str, x: Node, y: Node) -> Node { math(name, FLOATS, SAME, x, y) }
+priv fn num(x: f64) -> Node { x.node() }
+priv fn default_uv() -> Node { uv() }
+
+// ---------- free functions of the node core ----------
+// r188 assign(targetNode, sourceNode): the same as targetNode.assign(sourceNode).
+pub fn assign(targetNode: Node, sourceNode: Node) -> Node { targetNode.assign(sourceNode) }
+// r188 Var(node, name?, addressSpace?): a variable that holds the node. `addressSpace` is not used.
+pub fn Var(node: Node, name: str = "", addressSpace: str = "") -> Node { node.toVar(name) }
+// r188 Const(node, name?): a named value of the node. Blood has no const declarations; toConst is toVar.
+pub fn Const(node: Node, name: str = "") -> Node { node.toConst(name) }
+
+// ---------- oscillators ----------
+pub fn oscSine(timeNode: Node = time) -> Node {
+    timeNode.add(0.75f64).mul(6.283185307179586f64).sin().mul(0.5f64).add(0.5f64)
+}
+pub fn oscSquare(timeNode: Node = time) -> Node { call1("round", call1("fract", timeNode)) }
+pub fn oscTriangle(timeNode: Node = time) -> Node { call1("abs", call1("fract", timeNode.add(0.5f64)).mul(2f64).sub(1f64)) }
+pub fn oscSawtooth(timeNode: Node = time) -> Node { call1("fract", timeNode) }
+
+// ---------- packing ----------
+pub fn packNormalToRGB<X: IntoNode>(node: X) -> Node { node.node().mul(0.5f64).add(0.5f64) }
+pub fn unpackRGBToNormal<X: IntoNode>(node: X) -> Node { node.node().mul(2f64).sub(1f64) }
+pub fn directionToColor<X: IntoNode>(node: X) -> Node { packNormalToRGB(node) }
+pub fn colorToDirection<X: IntoNode>(node: X) -> Node { unpackRGBToNormal(node) }
+pub fn packNormalToOctahedral<X: IntoNode>(normal: X) -> Node {
+    let v = normal.node()
+    let p = v.xy().div(v.x().abs().add(v.y().abs()).add(v.z().abs()))
+    let signNotZero = vec2(p.x().greaterThanEqual(0f64).select(1f64, num(-1.0)), p.y().greaterThanEqual(0f64).select(1f64, num(-1.0)))
+    v.z().lessThan(0f64).select(oneMinus(p.yx().abs()).mul(signNotZero), p)
+}
+pub fn unpackOctahedralToNormal<X: IntoNode>(encoded: X) -> Node {
+    // Expressions without assign(), so that a graph without Fn() can call it.
+    let e = encoded.node()
+    let z = oneMinus(e.x().abs()).sub(e.y().abs())
+    let t = z.mul(-1f64).max(0f64)
+    let x = e.x().add(e.x().greaterThanEqual(0f64).select(t.mul(-1f64), t))
+    let y = e.y().add(e.y().greaterThanEqual(0f64).select(t.mul(-1f64), t))
+    vec3(x, y, z).normalize()
+}
+pub fn unpackNormal<X: IntoNode>(xy: X) -> Node {
+    let v = xy.node()
+    vec3(v, call1("sqrt", clamp(oneMinus(v.dot(v)))))
+}
+
+// ---------- remap ----------
+pub fn remap<A: IntoNode, B: IntoNode, C: IntoNode>(node: A, inLowNode: B, inHighNode: C, outLowNode: Node = NONE, outHighNode: Node = NONE, doClamp: bool = false) -> Node {
+    let low = if outLowNode == NONE { num(0.0) } else { outLowNode }
+    let high = if outHighNode == NONE { num(1.0) } else { outHighNode }
+    let t = node.node().sub(inLowNode).div(sub(inHighNode, inLowNode))
+    let clamped = if doClamp { t.clamp() } else { t }
+    clamped.mul(high.sub(low)).add(low)
+}
+pub fn remapClamp<A: IntoNode, B: IntoNode, C: IntoNode>(node: A, inLowNode: B, inHighNode: C, outLowNode: Node = NONE, outHighNode: Node = NONE) -> Node {
+    remap(node, inLowNode, inHighNode, outLowNode, outHighNode, true)
+}
+
+// ---------- rotation and uv ----------
+// r188 rotate(positionNode, rotationNode, order?): a vec2 position turns by its angle, a vec3 position by the
+// three Euler angles of the order. The type of the position picks the path when the builder resolves it.
+pub fn rotate(positionNode: Node, rotationNode: Node, order: str = "XYZ") -> Node {
+    push(Row { op: .Rotate, a: positionNode.id, b: rotationNode.id, d: edit { g => g.name(order) } })
+}
+pub fn rotateUV<A: IntoNode, B: IntoNode>(uv: A, rotation: B, center: Node = NONE) -> Node {
+    let c = if center == NONE { vec2(0.5f64, num(0.5)) } else { center }
+    let angle = rotation.node()
+    let cosAngle = angle.cos()
+    let sinAngle = angle.sin()
+    let m = mat2(cosAngle, sinAngle, sinAngle.mul(-1f64), cosAngle)
+    m.mul(uv.node().sub(c)).add(c)
+}
+pub fn spherizeUV<A: IntoNode, B: IntoNode>(uv: A, strength: B, center: Node = NONE) -> Node {
+    let c = if center == NONE { vec2(0.5f64, num(0.5)) } else { center }
+    let point = uv.node()
+    let delta = point.sub(c)
+    let delta2 = delta.dot(delta)
+    point.add(delta.mul(delta2.mul(delta2).mul(strength)))
+}
+
+// ---------- equirect ----------
+// The default is r188 positionWorldDirection: normalized at each vertex and again after the interpolation.
+pub fn equirectUV(direction: Node = NONE) -> Node {
+    let d = if direction == NONE { modelWorldMatrix.mul(vec4(positionLocal, num(0.0))).xyz().normalize().toVarying().normalize() } else { direction }
+    let u = call2("atan2", d.z(), d.x()).mul(0.15915494309189535f64).add(0.5f64)
+    let v = call1("asin", d.y().clamp(num(-1.0), num(1.0))).mul(0.3183098861837907f64).add(0.5f64)
+    vec2(u, v)
+}
+pub fn equirectDirection(uv: Node = NONE) -> Node {
+    let at = if uv == NONE { default_uv() } else { uv }
+    let theta = at.x().sub(0.5f64).mul(6.283185307179586f64)
+    let phi = at.y().sub(0.5f64).mul(3.141592653589793f64)
+    let cosPhi = phi.cos()
+    vec3(cosPhi.mul(theta.cos()), phi.sin(), cosPhi.mul(theta.sin()))
+}
+
+// ---------- sprite sheet ----------
+pub fn spritesheetUV<C: IntoNode>(countNode: C, uvNode: Node = NONE, frameNode: Node = NONE) -> Node {
+    let count = countNode.node()
+    let at = if uvNode == NONE { default_uv() } else { uvNode }
+    let frame = if frameNode == NONE { num(0.0) } else { frameNode }
+    let width = count.x()
+    let height = count.y()
+    let frameNum = call1("floor", frame.mod(width.mul(height)))
+    let column = frameNum.mod(width)
+    let row = height.sub(call1("ceil", frameNum.add(1f64).div(width)))
+    let scale = reciprocal(count)
+    at.add(vec2(column, row)).mul(scale)
+}
+
+// ---------- post processing ----------
+pub fn isBackgroundDepth<X: IntoNode>(depth: X) -> Node { depth.node().greaterThanEqual(1f64) }
+pub fn isDepthInFront<A: IntoNode, B: IntoNode>(depth: A, referenceDepth: B) -> Node { depth.node().lessThan(referenceDepth) }
+pub fn getViewPosition<S: IntoNode, D: IntoNode>(screenPosition: S, depth: D, projectionMatrixInverse: Node) -> Node {
+    // WebGPU clip space: y goes up and the depth is not remapped.
+    let point = vec2(screenPosition.node().x(), oneMinus(screenPosition.node().y())).mul(2f64).sub(1f64)
+    let clip = vec4(vec3(point, depth.node()), num(1.0))
+    let view = projectionMatrixInverse.mul(clip)
+    view.xyz().div(view.w())
+}
+pub fn getScreenPosition<A: IntoNode>(viewPosition: A, projectionMatrix: Node) -> Node {
+    let clip = projectionMatrix.mul(vec4(viewPosition, num(1.0)))
+    let at = clip.xy().div(clip.w()).mul(0.5f64).add(0.5f64)
+    vec2(at.x(), oneMinus(at.y()))
+}
+pub fn getScreenPositionFromClip<X: IntoNode>(clipPosition: X) -> Node {
+    let clip = clipPosition.node()
+    let at = clip.xy().div(clip.w()).mul(0.5f64).add(0.5f64)
+    vec2(at.x(), oneMinus(at.y()))
+}
+pub fn getScreenPositionAndDepth<A: IntoNode>(viewPosition: A, projectionMatrix: Node) -> Node {
+    let clip = projectionMatrix.mul(vec4(viewPosition, num(1.0)))
+    vec3(getScreenPositionFromClip(clip), clip.z().div(clip.w()))
+}
+pub fn interleavedGradientNoise<P: IntoNode>(position: P) -> Node {
+    call1("fract", num(52.9829189).mul(call1("fract", dot(position, vec2(0.06711056f64, num(0.00583715))))))
+}
+pub fn safeHalfFloat<C: IntoNode>(color: C) -> Node {
+    let c = color.node()
+    c.greaterThan(0f64).select(c.min(65504f64), num(0.0))
+}
+pub fn vogelDiskSample<I: IntoNode, N: IntoNode, P: IntoNode>(sampleIndex: I, samplesCount: N, phi: P) -> Node {
+    let index = float(sampleIndex)
+    let count = float(samplesCount)
+    let r = call1("sqrt", index.add(0.5f64).div(count))
+    let theta = index.mul(2.399963229728653f64).add(phi)
+    vec2(theta.cos(), theta.sin()).mul(r)
+}
+
+// ---------- light attenuation ----------
+// r188 LightUtils.getDistanceAttenuation({ lightDistance, cutoffDistance, decayExponent }): the Frostbite window.
+pub fn getDistanceAttenuation(lightDistance: Node, cutoffDistance: Node, decayExponent: Node) -> Node {
+    let falloff = reciprocal(lightDistance.pow(decayExponent).max(0.01f64))
+    let ratio = lightDistance.div(cutoffDistance)
+    // pow4(ratio) then oneMinus, clamp and pow2, in the r188 order.
+    let c = oneMinus(ratio.mul(ratio, ratio, ratio)).clamp()
+    cutoffDistance.greaterThan(0f64).select(falloff.mul(c.mul(c)), falloff)
+}
+
+// ---------- property nodes ----------
+// r188 PropertyNode.js: a material property is a node value in r188; in Blood each one is a function that
+// returns its property node. The material (PRD-018) writes the value under this name.
+pub fn diffuseColor() -> Node { property("vec4", "DiffuseColor") }
+pub fn diffuseContribution() -> Node { property("vec3", "DiffuseContribution") }
+pub fn diffuseRoughness() -> Node { property("float", "DiffuseRoughness") }
+pub fn emissive() -> Node { property("vec3", "EmissiveColor") }
+pub fn roughness() -> Node { property("float", "Roughness") }
+pub fn metalness() -> Node { property("float", "Metalness") }
+pub fn clearcoat() -> Node { property("float", "Clearcoat") }
+pub fn clearcoatRoughness() -> Node { property("float", "ClearcoatRoughness") }
+pub fn sheen() -> Node { property("vec3", "Sheen") }
+pub fn sheenRoughness() -> Node { property("float", "SheenRoughness") }
+pub fn iridescence() -> Node { property("float", "Iridescence") }
+pub fn iridescenceIOR() -> Node { property("float", "IridescenceIOR") }
+pub fn iridescenceThickness() -> Node { property("float", "IridescenceThickness") }
+pub fn alphaT() -> Node { property("float", "AlphaT") }
+pub fn anisotropy() -> Node { property("float", "Anisotropy") }
+pub fn anisotropyT() -> Node { property("vec3", "AnisotropyT") }
+pub fn anisotropyB() -> Node { property("vec3", "AnisotropyB") }
+pub fn specularColor() -> Node { property("color", "SpecularColor") }
+pub fn specularColorBlended() -> Node { property("color", "SpecularColorBlended") }
+pub fn specularF90() -> Node { property("float", "SpecularF90") }
+pub fn shininess() -> Node { property("float", "Shininess") }
+pub fn dashSize() -> Node { property("float", "dashSize") }
+pub fn gapSize() -> Node { property("float", "gapSize") }
+pub fn pointWidth() -> Node { property("float", "pointWidth") }
+pub fn ior() -> Node { property("float", "IOR") }
+pub fn transmission() -> Node { property("float", "Transmission") }
+pub fn thickness() -> Node { property("float", "Thickness") }
+pub fn attenuationDistance() -> Node { property("float", "AttenuationDistance") }
+pub fn attenuationColor() -> Node { property("color", "AttenuationColor") }
+pub fn dispersion() -> Node { property("float", "Dispersion") }
+pub fn retroreflectivity() -> Node { property("float", "Retroreflectivity") }
+// r188: the placeholder value 1 when no material writes it.
+pub fn ambientOcclusion() -> Node { property("float", "AmbientOcclusion", num(1.0)) }

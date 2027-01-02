@@ -1,0 +1,299 @@
+// glTF 2.0 JSON schema of r188 GLTFLoader. See ../core/LICENSE-three.
+// Unknown keys are skipped, as r188 reads properties of a plain JSON object. `extensions` and `extras`
+// stay JSON values, so that known extensions are read from them and unknown ones reach
+// userData.gltfExtensions unchanged.
+namespace three
+
+@derive(std.Json)
+pub struct GLBAsset {
+    version: str = ""
+    minVersion: str = ""
+    generator: str = ""
+    copyright: str = ""
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBBuffer {
+    byteLength: u64 = 0
+    uri: Option<str> = .None
+    @std.Json(rename: "type")
+    bufferType: Option<str> = .None
+    name: str = ""
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBView {
+    buffer: u64 = 0
+    byteOffset: Option<u64> = .None
+    byteLength: u64 = 0
+    byteStride: Option<u64> = .None
+    target: Option<u64> = .None
+    name: str = ""
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBSparseIndices {
+    bufferView: u64 = 0
+    byteOffset: Option<u64> = .None
+    componentType: u64 = 5123
+}
+
+@derive(std.Json)
+pub struct GLBSparseValues {
+    bufferView: u64 = 0
+    byteOffset: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct GLBSparse {
+    count: u64 = 0
+    indices: GLBSparseIndices = GLBSparseIndices {}
+    values: GLBSparseValues = GLBSparseValues {}
+}
+
+@derive(std.Json)
+pub struct GLBAccessor {
+    bufferView: Option<u64> = .None
+    byteOffset: Option<u64> = .None
+    componentType: u64 = 5126
+    normalized: bool = false
+    count: u64 = 0
+    @std.Json(rename: "type")
+    shape: str = "SCALAR"
+    max: Vec<f64> = []
+    min: Vec<f64> = []
+    sparse: Option<GLBSparse> = .None
+    name: str = ""
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBPrimitive {
+    attributes: Map<str, u64> = Map.new()
+    indices: Option<u64> = .None
+    material: Option<u64> = .None
+    mode: Option<u64> = .None
+    targets: Vec<Map<str, u64>> = []
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBMesh {
+    name: str = ""
+    primitives: Vec<GLBPrimitive> = []
+    weights: Vec<f64> = []
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBSkin {
+    name: str = ""
+    joints: Vec<u64> = []
+    inverseBindMatrices: Option<u64> = .None
+    skeleton: Option<u64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBNode {
+    name: str = ""
+    mesh: Option<u64> = .None
+    skin: Option<u64> = .None
+    camera: Option<u64> = .None
+    children: Vec<u64> = []
+    matrix: Vec<f64> = []
+    translation: Vec<f64> = []
+    rotation: Vec<f64> = []
+    scale: Vec<f64> = []
+    weights: Option<Vec<f64>> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBImage {
+    name: str = ""
+    uri: Option<str> = .None
+    mimeType: Option<str> = .None
+    bufferView: Option<u64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBTexture {
+    name: str = ""
+    sampler: Option<u64> = .None
+    source: Option<u64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBSampler {
+    name: str = ""
+    magFilter: Option<u64> = .None
+    minFilter: Option<u64> = .None
+    wrapS: Option<u64> = .None
+    wrapT: Option<u64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBTextureInfo {
+    index: u64 = 0
+    texCoord: Option<u64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBNormalTextureInfo {
+    index: u64 = 0
+    texCoord: Option<u64> = .None
+    scale: Option<f64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBOcclusionTextureInfo {
+    index: u64 = 0
+    texCoord: Option<u64> = .None
+    strength: Option<f64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBPbr {
+    baseColorFactor: Vec<f64> = []
+    baseColorTexture: Option<GLBTextureInfo> = .None
+    metallicFactor: Option<f64> = .None
+    roughnessFactor: Option<f64> = .None
+    metallicRoughnessTexture: Option<GLBTextureInfo> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBMaterial {
+    name: str = ""
+    pbrMetallicRoughness: Option<GLBPbr> = .None
+    normalTexture: Option<GLBNormalTextureInfo> = .None
+    occlusionTexture: Option<GLBOcclusionTextureInfo> = .None
+    emissiveTexture: Option<GLBTextureInfo> = .None
+    emissiveFactor: Vec<f64> = []
+    alphaMode: Option<str> = .None
+    alphaCutoff: Option<f64> = .None
+    doubleSided: bool = false
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBPerspective {
+    yfov: f64 = 0.0
+    aspectRatio: Option<f64> = .None
+    znear: Option<f64> = .None
+    zfar: Option<f64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBOrthographic {
+    xmag: Option<f64> = .None
+    ymag: Option<f64> = .None
+    znear: Option<f64> = .None
+    zfar: Option<f64> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBCamera {
+    name: str = ""
+    @std.Json(rename: "type")
+    cameraType: str = ""
+    perspective: Option<GLBPerspective> = .None
+    orthographic: Option<GLBOrthographic> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBTarget {
+    node: Option<u64> = .None
+    path: str = ""
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBChannel {
+    sampler: u64 = 0
+    target: GLBTarget = GLBTarget {}
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBAnimSampler {
+    input: u64 = 0
+    output: u64 = 0
+    interpolation: Option<str> = .None
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBAnimation {
+    name: str = ""
+    channels: Vec<GLBChannel> = []
+    samplers: Vec<GLBAnimSampler> = []
+    extras: Option<std.json.Value> = .None
+    extensions: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLBScene {
+    name: str = ""
+    nodes: Vec<u64> = []
+    extras: Option<std.json.Value> = .None
+    extensions: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct GLB {
+    asset: GLBAsset = GLBAsset {}
+    scene: Option<u64> = .None
+    scenes: Vec<GLBScene> = []
+    nodes: Vec<GLBNode> = []
+    meshes: Vec<GLBMesh> = []
+    skins: Vec<GLBSkin> = []
+    cameras: Vec<GLBCamera> = []
+    materials: Vec<GLBMaterial> = []
+    textures: Vec<GLBTexture> = []
+    images: Vec<GLBImage> = []
+    samplers: Vec<GLBSampler> = []
+    accessors: Vec<GLBAccessor> = []
+    bufferViews: Vec<GLBView> = []
+    buffers: Vec<GLBBuffer> = []
+    animations: Vec<GLBAnimation> = []
+    extensionsUsed: Vec<str> = []
+    extensionsRequired: Vec<str> = []
+    extensions: Option<std.json.Value> = .None
+    extras: Option<std.json.Value> = .None
+}

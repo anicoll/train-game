@@ -1,0 +1,304 @@
+// Port of three r188 Box3. See LICENSE-three.
+namespace three
+
+@derive(Copy)
+pub struct Box3 {
+    min: Vector3 = Vector3 { x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY }
+    max: Vector3 = Vector3 { x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY }
+}
+
+pub fn Box3.new(min: Vector3 = Vector3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY), max: Vector3 = Vector3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)) -> Box3 {
+    Box3 { min, max }
+}
+
+pub fn Box3.isBox3(b: Box3) -> bool { let _ = b; true }
+
+// Structural object view for expandByObject and setFromObject. PRD-014's Object3D and geometry
+// bounds implement it once they exist; Blood has no inheritance-based Object3D yet.
+pub trait BoundedObject {
+    fn updateWorld(o: Self) -> () from {}
+    fn localBounds(o: Self) -> Option<Box3> from {}
+    fn preciseCount(o: Self) -> Option<u64> from {}
+    fn precisePoint(o: Self, index: u64) -> Vector3 from {}
+    fn worldMatrixOf(o: Self) -> Matrix4 from {}
+    fn childCount(o: Self) -> u64 from {}
+    fn childAt(o: Self, index: u64) -> Self from {}
+}
+
+pub fn Box3.set(mut b: Box3, min: Vector3, max: Vector3) -> view Box3 from { b } {
+    b.min = min
+    b.max = max
+    b
+}
+
+pub fn Box3.setFromArray(mut b: Box3, array: [f64]) -> view Box3 from { b } {
+    b.makeEmpty()
+    let il = array.len()
+    let i: u64 = 0
+    while i < il {
+        let p = Vector3 { x: array[i], y: array[i + 1], z: array[i + 2] }
+        let _ = b.expandByPoint(p)
+        i += 3
+    }
+    b
+}
+
+pub fn Box3.setFromBufferAttribute<T: BufferAttributeLike>(mut b: Box3, attribute: T) -> view Box3 from { b } {
+    b.makeEmpty()
+    let il = attribute.count()
+    for i: u64 in 0..il {
+        let p = Vector3 { x: attribute.getX(i), y: attribute.getY(i), z: attribute.getZ(i) }
+        let _ = b.expandByPoint(p)
+    }
+    b
+}
+
+pub fn Box3.setFromPoints(mut b: Box3, points: [Vector3]) -> view Box3 from { b } {
+    b.makeEmpty()
+    for p in points { let _ = b.expandByPoint(p) }
+    b
+}
+
+pub fn Box3.setFromCenterAndSize(mut b: Box3, center: Vector3, size: Vector3) -> view Box3 from { b } {
+    let halfSize = Vector3 { x: size.x * 0.5, y: size.y * 0.5, z: size.z * 0.5 }
+    b.min.set(center.x - halfSize.x, center.y - halfSize.y, center.z - halfSize.z)
+    b.max.set(center.x + halfSize.x, center.y + halfSize.y, center.z + halfSize.z)
+    b
+}
+
+pub fn Box3.setFromObject<T: BoundedObject>(mut b: Box3, object: T, precise: bool = false) -> view Box3 from { b } {
+    b.makeEmpty()
+    b.expandByObject(object, precise)
+}
+
+pub fn Box3.makeEmpty(mut b: Box3) -> view Box3 from { b } {
+    b.min.x = std.f64.INFINITY
+    b.min.y = std.f64.INFINITY
+    b.min.z = std.f64.INFINITY
+    b.max.x = std.f64.NEG_INFINITY
+    b.max.y = std.f64.NEG_INFINITY
+    b.max.z = std.f64.NEG_INFINITY
+    b
+}
+
+pub fn Box3.isEmpty(b: Box3) -> bool {
+    b.max.x < b.min.x || b.max.y < b.min.y || b.max.z < b.min.z
+}
+
+pub fn Box3.getCenter(b: Box3, mut target: Vector3) -> view Vector3 from { target } {
+    if b.isEmpty() { return target.set(0.0, 0.0, 0.0) }
+    target.addVectors(b.min, b.max)
+    target.multiplyScalar(0.5)
+}
+
+pub fn Box3.getSize(b: Box3, mut target: Vector3) -> view Vector3 from { target } {
+    if b.isEmpty() { return target.set(0.0, 0.0, 0.0) }
+    target.subVectors(b.max, b.min)
+}
+
+pub fn Box3.expandByPoint(mut b: Box3, point: Vector3) -> view Box3 from { b } {
+    b.min.min(point)
+    b.max.max(point)
+    b
+}
+
+pub fn Box3.expandByVector(mut b: Box3, vector: Vector3) -> view Box3 from { b } {
+    b.min.sub(vector)
+    b.max.add(vector)
+    b
+}
+
+pub fn Box3.expandByScalar(mut b: Box3, scalar: f64) -> view Box3 from { b } {
+    b.min.addScalar(-scalar)
+    b.max.addScalar(scalar)
+    b
+}
+
+pub fn Box3.expandByObject<T: BoundedObject>(mut b: Box3, object: T, precise: bool = false) -> view Box3 from { b } {
+    object.updateWorld()
+    let count: Option<u64> = if precise { object.preciseCount() } else { Option.None }
+    if count is .Some(n) {
+        let matrix = object.worldMatrixOf()
+        for i: u64 in 0..n {
+            let p = object.precisePoint(i)
+            p.applyMatrix4(matrix)
+            let _ = b.expandByPoint(p)
+        }
+    } else {
+        let bounds = object.localBounds()
+        if bounds is .Some(box) {
+            let bx = box.clone()
+            bx.applyMatrix4(object.worldMatrixOf())
+            let _ = b.union(bx)
+        }
+    }
+    let children = object.childCount()
+    for i: u64 in 0..children {
+        let child = object.childAt(i)
+        let _ = b.expandByObject(child, precise)
+    }
+    b
+}
+
+pub fn Box3.containsPoint(b: Box3, point: Vector3) -> bool {
+    point.x >= b.min.x && point.x <= b.max.x
+        && point.y >= b.min.y && point.y <= b.max.y
+        && point.z >= b.min.z && point.z <= b.max.z
+}
+
+pub fn Box3.containsBox(b: Box3, box: Box3) -> bool {
+    b.min.x <= box.min.x && box.max.x <= b.max.x
+        && b.min.y <= box.min.y && box.max.y <= b.max.y
+        && b.min.z <= box.min.z && box.max.z <= b.max.z
+}
+
+pub fn Box3.getParameter(b: Box3, point: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    target.set(
+        (point.x - b.min.x) / (b.max.x - b.min.x),
+        (point.y - b.min.y) / (b.max.y - b.min.y),
+        (point.z - b.min.z) / (b.max.z - b.min.z)
+    )
+}
+
+pub fn Box3.intersectsBox(b: Box3, box: Box3) -> bool {
+    box.max.x >= b.min.x && box.min.x <= b.max.x
+        && box.max.y >= b.min.y && box.min.y <= b.max.y
+        && box.max.z >= b.min.z && box.min.z <= b.max.z
+}
+
+pub fn Box3.intersectsSphere(b: Box3, sphere: Sphere) -> bool {
+    if sphere.isEmpty() { return false }
+    let temp = Vector3 {}
+    let _ = b.clampPoint(sphere.center, mut temp)
+    temp.distanceToSquared(sphere.center) <= sphere.radius * sphere.radius
+}
+
+pub fn Box3.intersectsPlane(b: Box3, plane: Plane) -> bool {
+    let min: f64 = 0.0
+    let max: f64 = 0.0
+    if plane.normal.x > 0.0 {
+        min = plane.normal.x * b.min.x
+        max = plane.normal.x * b.max.x
+    } else {
+        min = plane.normal.x * b.max.x
+        max = plane.normal.x * b.min.x
+    }
+    if plane.normal.y > 0.0 {
+        min += plane.normal.y * b.min.y
+        max += plane.normal.y * b.max.y
+    } else {
+        min += plane.normal.y * b.max.y
+        max += plane.normal.y * b.min.y
+    }
+    if plane.normal.z > 0.0 {
+        min += plane.normal.z * b.min.z
+        max += plane.normal.z * b.max.z
+    } else {
+        min += plane.normal.z * b.max.z
+        max += plane.normal.z * b.min.z
+    }
+    min <= -plane.constant && max >= -plane.constant
+}
+
+priv fn satForAxes(axes: [f64], v0: Vector3, v1: Vector3, v2: Vector3, extents: Vector3) -> bool {
+    let i: u64 = 0
+    let n = axes.len()
+    while i + 3 <= n {
+        let axis = Vector3 { x: axes[i], y: axes[i + 1], z: axes[i + 2] }
+        let r = extents.x * std.f64.abs(axis.x) + extents.y * std.f64.abs(axis.y) + extents.z * std.f64.abs(axis.z)
+        let p0 = v0.dot(axis)
+        let p1 = v1.dot(axis)
+        let p2 = v2.dot(axis)
+        if mathMax(-mathMax(p0, mathMax(p1, p2)), mathMin(p0, mathMin(p1, p2))) > r {
+            return false
+        }
+        i += 3
+    }
+    true
+}
+
+pub fn Box3.intersectsTriangle(b: Box3, triangle: Triangle) -> bool {
+    if b.isEmpty() { return false }
+    let center = Vector3 {}
+    let _ = b.getCenter(mut center)
+    let extents = Vector3 { x: b.max.x - center.x, y: b.max.y - center.y, z: b.max.z - center.z }
+    let v0 = Vector3 { x: triangle.a.x - center.x, y: triangle.a.y - center.y, z: triangle.a.z - center.z }
+    let v1 = Vector3 { x: triangle.b.x - center.x, y: triangle.b.y - center.y, z: triangle.b.z - center.z }
+    let v2 = Vector3 { x: triangle.c.x - center.x, y: triangle.c.y - center.y, z: triangle.c.z - center.z }
+    let aabbAxes: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    if !satForAxes(aabbAxes[0..9], v0, v1, v2, extents) { return false }
+    let f0 = Vector3 { x: v1.x - v0.x, y: v1.y - v0.y, z: v1.z - v0.z }
+    let f1 = Vector3 { x: v2.x - v1.x, y: v2.y - v1.y, z: v2.z - v1.z }
+    let f2 = Vector3 { x: v0.x - v2.x, y: v0.y - v2.y, z: v0.z - v2.z }
+    let axes: [f64; 27] = [
+        0.0, -f0.z, f0.y, 0.0, -f1.z, f1.y, 0.0, -f2.z, f2.y,
+        f0.z, 0.0, -f0.x, f1.z, 0.0, -f1.x, f2.z, 0.0, -f2.x,
+        -f0.y, f0.x, 0.0, -f1.y, f1.x, 0.0, -f2.y, f2.x, 0.0
+    ]
+    if !satForAxes(axes[0..27], v0, v1, v2, extents) { return false }
+    let triNormal = Vector3 { x: f0.y * f1.z - f0.z * f1.y, y: f0.z * f1.x - f0.x * f1.z, z: f0.x * f1.y - f0.y * f1.x }
+    let normalAxes: [f64; 3] = [triNormal.x, triNormal.y, triNormal.z]
+    satForAxes(normalAxes[0..3], v0, v1, v2, extents)
+}
+
+pub fn Box3.clampPoint(b: Box3, point: Vector3, mut target: Vector3) -> view Vector3 from { target } {
+    target.set(point.x, point.y, point.z)
+    target.clamp(b.min, b.max)
+}
+
+pub fn Box3.distanceToPoint(b: Box3, point: Vector3) -> f64 {
+    let temp = Vector3 {}
+    let _ = b.clampPoint(point, mut temp)
+    temp.distanceTo(point)
+}
+
+pub fn Box3.getBoundingSphere(b: Box3, mut target: Sphere) -> view Sphere from { target } {
+    if b.isEmpty() {
+        let _ = target.makeEmpty()
+    } else {
+        let _ = b.getCenter(mut target.center)
+        let size = Vector3 {}
+        let _ = b.getSize(mut size)
+        target.radius = size.length() * 0.5
+    }
+    target
+}
+
+pub fn Box3.intersect(mut b: Box3, box: Box3) -> view Box3 from { b } {
+    b.min.max(box.min)
+    b.max.min(box.max)
+    if b.isEmpty() { b.makeEmpty() }
+    b
+}
+
+pub fn Box3.union(mut b: Box3, box: Box3) -> view Box3 from { b } {
+    b.min.min(box.min)
+    b.max.max(box.max)
+    b
+}
+
+pub fn Box3.applyMatrix4(mut b: Box3, matrix: Matrix4) -> view Box3 from { b } {
+    if b.isEmpty() { return b }
+    let points: [Vector3; 8] = [
+        Vector3 { x: b.min.x, y: b.min.y, z: b.min.z },
+        Vector3 { x: b.min.x, y: b.min.y, z: b.max.z },
+        Vector3 { x: b.min.x, y: b.max.y, z: b.min.z },
+        Vector3 { x: b.min.x, y: b.max.y, z: b.max.z },
+        Vector3 { x: b.max.x, y: b.min.y, z: b.min.z },
+        Vector3 { x: b.max.x, y: b.min.y, z: b.max.z },
+        Vector3 { x: b.max.x, y: b.max.y, z: b.min.z },
+        Vector3 { x: b.max.x, y: b.max.y, z: b.max.z }
+    ]
+    for i: u64 in 0..8 { points[i].applyMatrix4(matrix) }
+    b.setFromPoints(points[0..8])
+}
+
+pub fn Box3.translate(mut b: Box3, offset: Vector3) -> view Box3 from { b } {
+    b.min.add(offset)
+    b.max.add(offset)
+    b
+}
+
+pub fn Box3.equals(b: Box3, box: Box3) -> bool {
+    box.min.equals(b.min) && box.max.equals(b.max)
+}

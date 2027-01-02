@@ -1,0 +1,51 @@
+namespace web
+pub fn root() {}
+
+// The app is a 64-bit handle, because native addresses do not fit in 32 bits.
+@export("start")
+pub fn start(width: f64, height: f64, time: f64, scale: f64) -> u64 {
+    // The settings of threeblood.json. tools/acl/link writes this function.
+    configure()
+    // GAME.start can make a Clock or Timer, so the host startup time is on the frame timeline first.
+    three.setTime(time)
+    // The native canvas has `scale` pixels for each logical pixel. The browser gives logical sizes and no scale,
+    // which arrives as NaN.
+    let pixels = if scale > 0.0 { scale } else { 1.0 }
+    three.controlsSetElement(width / pixels, height / pixels)
+    std.web.Ref.id(std.web.Ref.new(GAME.start(width, height)))
+}
+
+@export("frame")
+pub fn frame(app: u64, time: f64, mut output: [u32]) -> u32 {
+    three.setTime(time)
+    three.gpu.receive(mut output)
+    // As in r188, a finished load arrives between frames, so an app can wait for it before the first render.
+    three.processAssets()
+    three.controlsDispatch()
+    provide { std.Unsafe } {
+        std.web.Ref.from_id<GAME.App>(app).edit { a =>
+            GAME.animate(mut a, time)
+            a.renderer.flush(mut output)
+        }
+    }
+}
+
+@export("resize")
+pub fn resize(app: u64, width: f64, height: f64) {
+    provide { std.Unsafe } {
+        std.web.Ref.from_id<GAME.App>(app).edit { a => GAME.resize(mut a, width, height) }
+    }
+}
+
+@export("dispose")
+pub fn dispose(app: u64) {
+    provide { std.Unsafe } { std.web.Ref.free(std.web.Ref.from_id<GAME.App>(app)) }
+}
+
+@export("seed_math")
+pub fn seed_math(a: u32, b: u32, c: u32, d: u32) {
+    three.MathUtils.seedHostRandom(a, b, c, d)
+}
+
+@export("device_features")
+pub fn device_features(bits: u32) { three.setDeviceFeatures(bits) }

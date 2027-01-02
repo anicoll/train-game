@@ -1,0 +1,7 @@
+Package {
+    name: "traingame"
+    src: "."
+    entry: "traingame.root"
+    deps: [Dep { name: "threeblood", caps: [] }]
+    caps: []
+}

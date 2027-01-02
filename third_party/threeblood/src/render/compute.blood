@@ -1,0 +1,505 @@
+// Compute dispatches, storage attributes and readback of a WebGPURenderer. r188 sources: Renderer.compute,
+// StorageBufferAttribute.js, StorageInstancedBufferAttribute.js, IndirectStorageBufferAttribute.js, ReadbackBuffer.js.
+// See ../core/LICENSE-three.
+namespace three
+
+// ---------- storage attributes ----------
+// The content of a storage buffer. `size` counts bytes on the GPU, where a vec3 takes 16 bytes.
+priv struct StorageGpu { borrowed: gpu.Buffer = gpu.Buffer {}, written: u64 = 0, cpu: BufferAttribute = BufferAttribute {}, seen: u32 = 0, words: Vec<u32> = [], size: u32 = 0, count: u32 = 0, itemSize: u32 = 0, version: u32 = 0, kind: u32 = 0, gone: bool = false }
+// The buffer of one renderer, and the version of the content that it has.
+@derive(Copy) priv struct StorageCopy { buffer: gpu.Buffer = gpu.Buffer {}, sent: u32 = 0 }
+priv const S_INSTANCED: u32 = 1
+priv const S_INDIRECT: u32 = 2
+
+@derive(Copy, Eq) pub struct StorageBufferAttribute { priv id: u32 }
+pub struct StorageInstancedBufferAttribute {}
+pub struct IndirectStorageBufferAttribute {}
+
+// r188 takes a number of items or a typed array.
+pub trait StorageArray { fn storageWords(v: Self) -> (Vec<u32>, u32) }
+impl StorageArray for f64 { fn storageWords(v: f64) -> (Vec<u32>, u32) { assert v == v.to_u32().to_f64(); ([], v.to_u32()) } }
+impl StorageArray for u32 { fn storageWords(v: u32) -> (Vec<u32>, u32) { ([], v) } }
+impl StorageArray for Vec<f32> { fn storageWords(v: Vec<f32>) -> (Vec<u32>, u32) { let out: Vec<u32> = Vec.with_capacity(v.len()); for x in v { out.push(x.to_bits()) }; (out, 0) } }
+impl StorageArray for Vec<u32> { fn storageWords(v: Vec<u32>) -> (Vec<u32>, u32) { (v.clone(), 0) } }
+impl StorageArray for Vec<i32> { fn storageWords(v: Vec<i32>) -> (Vec<u32>, u32) { let out: Vec<u32> = Vec.with_capacity(v.len()); for x in v { out.push(x.to_u32()) }; (out, 0) } }
+
+priv fn padded(words: Vec<u32>, itemSize: u32) -> Vec<u32> {
+    if itemSize != 3 { return words.clone() }
+    let out: Vec<u32> = Vec.with_capacity(words.len()/3*4)
+    for i: u64 in 0..words.len() { out.push(words[i]); if i % 3 == 2 { out.push(0) } }
+    out
+}
+priv fn openStorage(source: (Vec<u32>, u32), itemSize: u32, kind: u32) -> StorageBufferAttribute {
+    let (words, count) = source
+    assert itemSize > 0
+    let items = if words.len() == 0 { count } else { (words.len()/itemSize.to_u64()).to_u32() }
+    cacheRef().edit { c =>
+        c.storages.push(StorageGpu { words: padded(words, itemSize), size: items*(if itemSize == 3 { 4 } else { itemSize })*4, count: items, itemSize, version: 1, kind })
+        StorageBufferAttribute { id: (c.storages.len()-1).to_u32() }
+    }
+}
+pub fn StorageBufferAttribute.new<C: StorageArray>(array: C, itemSize: u32) -> StorageBufferAttribute { openStorage(array.storageWords(), itemSize, 0) }
+// A word view of caller-owned GPU storage. The caller retains the buffer through the last draw and read.
+pub fn StorageBufferAttribute.fromBuffer(buffer: gpu.Buffer, count: u32) -> StorageBufferAttribute {
+    assert buffer.id != 0 && count > 0 && count <= 0x3fffffffu32
+    cacheRef().edit { c =>
+        c.storages.push(StorageGpu { borrowed: buffer, size: count*4, count, itemSize: 1 })
+        StorageBufferAttribute { id: (c.storages.len()-1).to_u32() }
+    }
+}
+pub fn StorageInstancedBufferAttribute.new<C: StorageArray>(array: C, itemSize: u32) -> StorageBufferAttribute { openStorage(array.storageWords(), itemSize, S_INSTANCED) }
+pub fn IndirectStorageBufferAttribute.new<C: StorageArray>(array: C, itemSize: u32) -> StorageBufferAttribute { openStorage(array.storageWords(), itemSize, S_INDIRECT) }
+priv fn storageKind(a: StorageBufferAttribute) -> u32 { cacheRef().edit { c => c.storages[a.id.to_u64()].kind } }
+pub fn StorageBufferAttribute.isStorageBufferAttribute(a: StorageBufferAttribute) -> bool { storageKind(a) & S_INSTANCED == 0 }
+pub fn StorageBufferAttribute.isStorageInstancedBufferAttribute(a: StorageBufferAttribute) -> bool { storageKind(a) & S_INSTANCED != 0 }
+pub fn StorageBufferAttribute.isIndirectStorageBufferAttribute(a: StorageBufferAttribute) -> bool { storageKind(a) & S_INDIRECT != 0 }
+pub fn StorageBufferAttribute.count(a: StorageBufferAttribute) -> u32 { cacheRef().edit { c => c.storages[a.id.to_u64()].count } }
+pub fn StorageBufferAttribute.itemSize(a: StorageBufferAttribute) -> u32 { cacheRef().edit { c => c.storages[a.id.to_u64()].itemSize } }
+pub fn storageIsInstanced(id: u32) -> bool { storageKind(StorageBufferAttribute { id }) & S_INSTANCED != 0 }
+pub fn storageCount(id: u32) -> u32 { StorageBufferAttribute { id }.count() }
+pub fn StorageBufferAttribute.gpuKey(a: StorageBufferAttribute) -> u32 { a.id | HANDLE_BIT }
+// An array can have been dispatched already. Keep its key and all per-renderer copies.
+pub fn arrayAttribute(key: u32, count: u32, itemSize: u32, instanced: bool) -> StorageBufferAttribute {
+    if key & HANDLE_BIT != 0 { return StorageBufferAttribute { id: key & ~HANDLE_BIT } }
+    cacheRef().edit { c =>
+        let i = c.storageIndex(key, count*(if itemSize == 3 { 4 } else { itemSize })*4)
+        c.storages[i].count = count
+        c.storages[i].itemSize = itemSize
+        c.storages[i].kind = if instanced { S_INSTANCED } else { 0 }
+        StorageBufferAttribute { id: i.to_u32() }
+    }
+}
+impl GeometryAttribute for tsl.Node {
+    fn vertexAttribute(a: tsl.Node) -> BufferAttribute { tsl.storageAttribute(a).vertexAttribute() }
+}
+impl GeometryAttribute for tsl.Value {
+    fn vertexAttribute(a: tsl.Value) -> BufferAttribute { a.storage.vertexAttribute() }
+}
+
+// Only materialize the CPU view when the app reads it or attaches it to a geometry.
+// The storage handle retains it across replacement and disposal of a geometry.
+impl GeometryAttribute for StorageBufferAttribute {
+    fn vertexAttribute(a: StorageBufferAttribute) -> BufferAttribute {
+        cacheRef().edit { c =>
+            let i = a.id.to_u64()
+            let s = c.storages[i]
+            assert !s.gone && s.borrowed.id == 0
+            if s.cpu.ptr != 0 { return s.cpu }
+            let n = s.itemSize.to_u64()
+            let length = s.count.to_u64()*n
+            let attr = if s.kind & S_INDIRECT != 0 {
+                Uint32BufferAttribute.new(Vec.filled<u32>(length, 0), n.to_f64())
+            } else {
+                Float32BufferAttribute.new(Vec.filled<f32>(length, 0f32), n.to_f64())
+            }
+            if s.words.len() != 0 {
+                let address = attr.array().address()
+                for k: u64 in 0..length { put32(address+k*4, s.words[if n == 3 { k+k/3 } else { k }]) }
+            }
+            editAttr(attr) { state =>
+                state.storageKey = a.gpuKey()
+                state.isInstanced = s.kind & S_INSTANCED != 0
+            }
+            attrRetain(attr)
+            c.storages[i].cpu = attr
+            attr
+        }
+    }
+}
+pub fn StorageBufferAttribute.array(a: StorageBufferAttribute) -> TypedArray { a.vertexAttribute().array() }
+pub fn StorageBufferAttribute.setNeedsUpdate(a: StorageBufferAttribute, value: bool) { let _ = a.vertexAttribute().setNeedsUpdate(value) }
+pub fn StorageBufferAttribute.version(a: StorageBufferAttribute) -> f64 { a.vertexAttribute().version() }
+
+// New content from the first item on. The next dispatch uploads it.
+pub fn StorageBufferAttribute.set<C: StorageArray>(a: StorageBufferAttribute, array: C) {
+    let (words, _count) = array.storageWords()
+    cacheRef().edit { c =>
+        let i = a.id.to_u64()
+        assert !c.storages[i].gone && c.storages[i].borrowed.id == 0
+        let cpu = c.storages[i].cpu
+        if cpu.ptr != 0 {
+            assert words.len() <= cpu.array().len()
+            copyWords(std.web.address(words.view_of()), cpu.array().address(), words.len())
+            let _ = cpu.setNeedsUpdate(true)
+            return
+        }
+        let now = padded(words, c.storages[i].itemSize)
+        assert now.len() <= (c.storages[i].size/4).to_u64()
+        // As array.set() and needsUpdate = true in r188: the rest of the array goes to the GPU again too.
+        for _k: u64 in c.storages[i].words.len()..(c.storages[i].size/4).to_u64() { c.storages[i].words.push(0) }
+        for k: u64 in 0..now.len() { c.storages[i].words[k] = now[k] }
+        c.storages[i].version += 1
+    }
+}
+// Frees the GPU buffers of all renderers. The garbage collector does this in r188.
+pub fn StorageBufferAttribute.dispose(a: StorageBufferAttribute) {
+    cacheRef().edit { c =>
+        let i = a.id.to_u64()
+        c.dropStorage(i)
+        attrReleaseRef(c.storages[i].cpu, true)
+        c.storages[i] = StorageGpu { gone: true }
+    }
+}
+fn GpuCache.dropStorage(mut c: GpuCache, i: u64) {
+    for k: u64 in 0..c.copies.len() {
+        if i >= c.copies[k].len() { continue }
+        if c.copies[k][i].buffer.id != 0 { c.copies[k][i].buffer.destroy() }
+        c.copies[k][i] = StorageCopy {}
+    }
+    c.storageEpoch += 1
+}
+
+// ---------- kernels ----------
+// The GPU objects of one compute node in one renderer.
+priv struct Kernel {
+    node: u32, owner: u32, key: u32 = 0
+    slots: Vec<u32> = []
+    layouts: Vec<gpu.BindGroupLayout> = []
+    groups: Vec<gpu.BindGroup> = []
+    uniforms: Vec<Retained> = []
+    // The views and the samplers of the textures.
+    ids: Vec<u32> = []
+    module: gpu.ShaderModule = gpu.ShaderModule {}
+    pipeline: gpu.Pipeline = gpu.Pipeline {}
+    epoch: u32 = 0
+}
+pub trait ComputeNodes {
+    fn nodeCount(v: Self) -> u64
+    fn nodeOf(v: Self, index: u64) -> tsl.Node
+}
+impl ComputeNodes for tsl.Node {
+    fn nodeCount(v: tsl.Node) -> u64 { let _ = v; 1 }
+    fn nodeOf(v: tsl.Node, index: u64) -> tsl.Node { let _ = index; v }
+}
+impl ComputeNodes for Vec<tsl.Node> {
+    fn nodeCount(v: Vec<tsl.Node>) -> u64 { v.len() }
+    fn nodeOf(v: Vec<tsl.Node>, index: u64) -> tsl.Node { v[index] }
+}
+// renderer.compute([a, b]).
+impl ComputeNodes for [tsl.Node; 2] { fn nodeCount(v: [tsl.Node; 2]) -> u64 { let _ = v; 2 }
+    fn nodeOf(v: [tsl.Node; 2], index: u64) -> tsl.Node { v[index] } }
+impl ComputeNodes for [tsl.Node; 3] { fn nodeCount(v: [tsl.Node; 3]) -> u64 { let _ = v; 3 }
+    fn nodeOf(v: [tsl.Node; 3], index: u64) -> tsl.Node { v[index] } }
+impl ComputeNodes for [tsl.Node; 4] { fn nodeCount(v: [tsl.Node; 4]) -> u64 { let _ = v; 4 }
+    fn nodeOf(v: [tsl.Node; 4], index: u64) -> tsl.Node { v[index] } }
+
+priv const HANDLE_BIT: u32 = 0x80000000
+priv fn GpuCache.storageIndex(mut c: GpuCache, key: u32, size: u32) -> u64 {
+    if key & HANDLE_BIT != 0 { return (key & ~HANDLE_BIT).to_u64() }
+    if c.arrays.get_cloned(key) is .Some(known) { return known.to_u64() }
+    assert size > 0
+    let i = c.storages.len()
+    c.storages.push(StorageGpu { size })
+    c.arrays.insert(key, i.to_u32())
+    i
+}
+// Another number after each change of the content: by the app, or by a compute pass. The app itself writes a borrowed buffer, and
+// the renderer fills its own.
+fn GpuCache.storageState(c: GpuCache, key: u32, frame: u64) -> u64 {
+    if key >= tsl.RENDERER_STORAGE { return frame }
+    let at = if key & HANDLE_BIT != 0 { (key & ~HANDLE_BIT).to_u64() } else if c.arrays.get_cloned(key) is .Some(known) { known.to_u64() } else { return 0 }
+    let s = c.storages[at]
+    if s.borrowed.id != 0 { return frame }
+    s.version.to_u64() + s.written + (if s.cpu.ptr != 0 { s.cpu.version().to_u64() << 32 } else { 0 })
+}
+// The buffer of a storage key in the current renderer, with its new content. `size` is the size of an instancedArray.
+fn GpuCache.storageBuffer(mut c: GpuCache, key: u32, size: u32) -> gpu.Buffer {
+    let i = c.storageIndex(key, size)
+    assert !c.storages[i].gone
+    if c.storages[i].borrowed.id != 0 { return c.storages[i].borrowed }
+    let cpu = c.storages[i].cpu
+    if cpu.ptr != 0 && cpu.version().to_u32() != c.storages[i].seen {
+        c.storages[i].seen = cpu.version().to_u32()
+        c.storages[i].version += 1
+        let array = cpu.array()
+        let address = array.address()
+        let vec3 = c.storages[i].itemSize == 3
+        let length = array.len()
+        let capacity = (c.storages[i].size/4).to_u64()
+        if c.storages[i].words.len() == 0 { c.storages[i].words = Vec.filled<u32>(capacity, 0) }
+        for k: u64 in 0..length {
+            c.storages[i].words[if vec3 { k+k/3 } else { k }] = get32(address+k*4)
+        }
+    }
+    let own = (c.owner-1).to_u64()
+    while c.copies[own].len() <= i { c.copies[own].push(StorageCopy {}) }
+    let copy = c.copies[own][i]
+    if copy.buffer.id != 0 && copy.sent == c.storages[i].version { return copy.buffer }
+    if copy.buffer.id == 0 {
+        let usage = gpu.BufferUsage.STORAGE | gpu.BufferUsage.VERTEX | gpu.BufferUsage.INDIRECT | gpu.BufferUsage.COPY_SRC | gpu.BufferUsage.COPY_DST
+        copy.buffer = gpu.createBuffer(gpu.BufferDescriptor { size: std.num.max(c.storages[i].size, 4), usage })
+    }
+    copy.sent = c.storages[i].version
+    c.copies[own][i] = copy
+    let from = std.web.address(c.storages[i].words.view_of())
+    c.write(copy.buffer, 0, from, c.storages[i].words.len())
+    copy.buffer
+}
+priv fn GpuCache.kernel(mut c: GpuCache, node: tsl.Node) -> u64 {
+    for i: u64 in 0..c.kernels.len() { if c.kernels[i].node == node.id && c.kernels[i].owner == c.owner { return i } }
+    let k = Kernel { node: node.id, owner: c.owner }
+    k.key = tsl.build(tsl.Shader { compute: node }, mut k.slots)
+    let program = tsl.program(k.key)
+    k.module = gpu.createShaderModule(if program.error == "" { program.code } else { program.error })
+    let count: u32 = 0
+    for b in program.bindings { count = std.num.max(count, b.group+1) }
+    for group: u32 in 0..count {
+        let entries: Vec<gpu.BindGroupLayoutEntry> = []
+        for b in program.bindings { if b.group == group { entries.push(layoutEntry(b, b.read_only)) } }
+        k.layouts.push(gpu.createBindGroupLayout(entries.view_of()))
+        k.groups.push(gpu.BindGroup {})
+        k.uniforms.push(Retained {})
+    }
+    k.pipeline = gpu.createComputePipeline(k.layouts.view_of(), k.module)
+    c.kernels.push(move k)
+    c.kernels.len()-1
+}
+// Uploads what a kernel reads and makes its groups. All kernels of a pass do this before the pass opens.
+fn GpuCache.prepareKernel(mut c: GpuCache, at: u64) {
+    let key = c.kernels[at].key
+    let fresh = c.kernels[at].epoch != c.storageEpoch
+    c.kernels[at].epoch = c.storageEpoch
+    let program = tsl.program(key)
+    if program.indirect { let last = c.kernels[at].slots[c.kernels[at].slots.len()-1]; let _ = c.storageBuffer(last, 0) }
+    let ids: Vec<u32> = []
+    for b in program.bindings {
+        if b.kind == tsl.UNIFORM_BUFFER || b.kind == tsl.STORAGE_BUFFER || b.builtin != 0 { continue }
+        let source = c.kernels[at].slots[b.slot.to_u64()]
+        assert source >= tsl.APP_TEXTURE
+        let texture = tsl.edit { g => g.textures[(source-tsl.APP_TEXTURE).to_u64()] }
+        if b.kind == tsl.SAMPLER { ids.push(texture.sampler(false).id); continue }
+        tsl.edit { g => g.matrices[(source-tsl.APP_TEXTURE).to_u64()] }.setValue(textureMatrix(texture))
+        ids.push(if b.kind == tsl.TEXTURE_STORE { texture.storageView().id } else { texture.view().id })
+    }
+    if c.kernels[at].ids != ids { fresh = true; c.kernels[at].ids = move ids }
+    let next: u64 = 0
+    for group: u64 in 0..c.kernels[at].layouts.len() {
+        let entries: Vec<gpu.BindGroupEntry> = []
+        let changed = fresh || c.kernels[at].groups[group].id == 0
+        for b in program.bindings {
+            if b.group.to_u64() != group { continue }
+            if b.kind == tsl.UNIFORM_BUFFER {
+                c.scratch.clear()
+                for _i: u32 in 0..b.size/4 { c.scratch.push(0) }
+                tsl.write_uniforms(key, b.group, c.kernels[at].slots.view_of(), mut c.scratch)
+                let held = std.mem.take(mut c.kernels[at].uniforms[group])
+                if c.sync(mut held, std.web.address(c.scratch.view_of()), c.scratch.len(), gpu.BufferUsage.UNIFORM) { changed = true }
+                entries.push(gpu.BindGroupEntry { binding: b.binding, resource: held.buffer.id })
+                c.kernels[at].uniforms[group] = move held
+            } else if b.kind == tsl.STORAGE_BUFFER {
+                let slot = c.kernels[at].slots[b.slot.to_u64()]
+                entries.push(gpu.BindGroupEntry { binding: b.binding, resource: c.storageBuffer(slot, b.size).id })
+            } else if b.builtin != 0 { entries.push(gpu.BindGroupEntry { binding: b.binding, resource: b.builtinResource() }) }
+            else { entries.push(gpu.BindGroupEntry { binding: b.binding, resource: c.kernels[at].ids[next] }); next += 1 }
+        }
+        if !changed { continue }
+        if c.kernels[at].groups[group].id != 0 { c.kernels[at].groups[group].destroy() }
+        c.kernels[at].groups[group] = gpu.createBindGroup(c.kernels[at].layouts[group], entries.view_of())
+    }
+}
+priv fn isKernel(node: tsl.Node) -> bool { tsl.edit { g => g.rows[node.id.to_u64()] }.op == tsl.Op.Compute }
+fn GpuCache.runKernels<N: ComputeNodes>(mut c: GpuCache, computeNodes: N, dispatchSize: Vec<u32>) {
+    let count = computeNodes.nodeCount()
+    for i: u64 in 0..count { let at = c.kernel(computeNodes.nodeOf(i)); c.prepareKernel(at) }
+    gpu.beginComputePass(c.stamps())
+    for i: u64 in 0..count {
+        let at = c.kernel(computeNodes.nodeOf(i))
+        gpu.setPipeline(c.kernels[at].pipeline)
+        for group: u64 in 0..c.kernels[at].groups.len() { gpu.setBindGroup(group.to_u32(), c.kernels[at].groups[group]) }
+        let program = tsl.program(c.kernels[at].key)
+        // r188: a node that has a count takes no dispatch size.
+        assert dispatchSize.len() == 0 || tsl.edit { g => g.rows[c.kernels[at].node.to_u64()].c == tsl.ONCE }
+        if program.indirect {
+            let last = c.kernels[at].slots[c.kernels[at].slots.len()-1]
+            gpu.dispatchWorkgroupsIndirect(c.storageBuffer(last, 0))
+            continue
+        }
+        let d = program.dispatch
+        for k: u64 in 0..dispatchSize.len() { d[k] = dispatchSize[k] }
+        gpu.dispatchWorkgroups(d[0], d[1], d[2])
+    }
+    gpu.endPass()
+    c.computed += 1
+    for i: u64 in 0..count {
+        let at = c.kernel(computeNodes.nodeOf(i))
+        for b in tsl.program(c.kernels[at].key).bindings {
+            if b.kind == tsl.STORAGE_BUFFER && !b.read_only { let k = c.storageIndex(c.kernels[at].slots[b.slot.to_u64()], b.size); c.storages[k].written += 1 }
+            if b.writes() { let source = c.kernels[at].slots[b.slot.to_u64()]; tsl.edit { g => g.textures[(source-tsl.APP_TEXTURE).to_u64()] }.stored() }
+        }
+    }
+}
+// dispatchSize: 1 to 3 numbers of workgroups, only for a node of computeKernel().
+// ---------- tsl.computeSkinning ----------
+// The vertices and the bones of a skinned mesh in storage buffers, and its bind matrices.
+@derive(Copy) priv struct SkinBuffers { mesh: Object3D, positions: StorageBufferAttribute, joints: StorageBufferAttribute, weights: StorageBufferAttribute, bones: StorageBufferAttribute, bind: tsl.Node, inverse: tsl.Node }
+fn skinBuffers(mesh: Object3D) -> SkinBuffers {
+    let known: Option<SkinBuffers> = cacheRef().edit { c => { for s in c.skins { if s.mesh == mesh { return .Some(s) } }; .None } }
+    if known is .Some(s) { return s }
+    let positions: Vec<f32> = []
+    let joints: Vec<u32> = []
+    let weights: Vec<f32> = []
+    if mesh.geometry().getAttribute("position") is .Some(p) {
+        for i: u64 in 0..p.count().to_u64() {
+            let at = i.to_f64()
+            for v in [p.getX(at), p.getY(at), p.getZ(at)] { positions.push(v.to_f32()) }
+            let skin = readSkinSample(mesh, i) ?? SkinSample {}
+            for k: u64 in 0..4 { joints.push(skin.joints[k].to_u32()); weights.push(skin.weights[k].to_f32()) }
+        }
+    }
+    let skin = SkinBuffers { mesh, positions: StorageBufferAttribute.new(positions, 3), joints: StorageBufferAttribute.new(joints, 4), weights: StorageBufferAttribute.new(weights, 4),
+        bones: StorageBufferAttribute.new(mesh.skeleton().boneMatrices(), 16), bind: tsl.uniform(mesh.bindMatrix().get()), inverse: tsl.uniform(mesh.bindMatrixInverse().get()) }
+    cacheRef().edit { c => c.skins.push(skin) }
+    skin
+}
+priv fn sendSkins() {
+    let skins = cacheRef().edit { c => c.skins.clone() }
+    for s in skins {
+        if !isLive(s.mesh) { continue }
+        let skeleton = s.mesh.skeleton()
+        skeleton.update()
+        s.bones.set(skeleton.boneMatrices())
+        s.bind.setValue(s.mesh.bindMatrix().get())
+        s.inverse.setValue(s.mesh.bindMatrixInverse().get())
+    }
+}
+pub fn WebGPURenderer.compute<N: ComputeNodes>(mut r: WebGPURenderer, computeNodes: N, dispatchSize: Vec<u32> = []) {
+    r.startFrameLoop()
+    let count = computeNodes.nodeCount()
+    assert count > 0 && dispatchSize.len() < 4
+    r.info.calls += 1
+    r.info.compute.calls += 1
+    r.info.compute.frameCalls += 1
+    r.tick()
+    tsl.refreshWatched(if r.viewing is .Some(camera) && isLive(camera) { camera.matrixWorldInverse().get() } else { Matrix4.new() }, r.shadowMap.enabled)
+    sendSkins()
+    let owner = r.own()
+    cacheRef().edit { c =>
+        c.owner = owner
+        c.runKernels(computeNodes, dispatchSize)
+    }
+}
+// The host waits for a new pipeline before the picture, so there is no promise.
+pub fn WebGPURenderer.computeAsync<N: ComputeNodes>(mut r: WebGPURenderer, computeNodes: N, dispatchSize: Vec<u32> = []) { r.compute(computeNodes, dispatchSize) }
+pub fn WebGPURenderer.compileComputeAsync<N: ComputeNodes>(mut r: WebGPURenderer, computeNodes: N) {
+    let owner = r.own()
+    cacheRef().edit { c => c.owner = owner; for i: u64 in 0..computeNodes.nodeCount() { let _ = c.kernel(computeNodes.nodeOf(i)) } }
+}
+
+// ---------- readback ----------
+// Words that come from the GPU some frames later.
+priv struct Reading { staging: gpu.Buffer = gpu.Buffer {}, words: Vec<u32> = [], count: u64 = 0, busy: bool = false, ready: bool = false }
+fn Reading.start(mut r: Reading, source: gpu.Buffer, offset: u32, bytes: u32, room: u32) {
+    if r.staging.id == 0 {
+        r.staging = gpu.createBuffer(gpu.BufferDescriptor { size: room, usage: gpu.BufferUsage.COPY_SRC | gpu.BufferUsage.COPY_DST })
+        for _i: u32 in 0..room/4 { r.words.push(0) }
+    }
+    r.count = (bytes/4).to_u64()
+    gpu.copyBufferToBuffer(source, offset, r.staging, 0, bytes)
+    gpu.readBuffer(r.staging, 0, mut r.words[0..r.count])
+    r.busy = true
+    r.ready = false
+}
+// True after the words arrived. Call it in each frame: the news lasts for one frame.
+fn Reading.poll(mut r: Reading) -> bool {
+    if r.busy && gpu.isRead(r.staging) { r.busy = false; r.ready = true }
+    r.ready
+}
+fn Reading.free(mut r: Reading) {
+    if r.staging.id != 0 { r.staging.destroy() }
+    r = Reading {}
+}
+
+priv struct ReadbackData { name: str = "", maxByteLength: u32 = 0, reading: Reading = Reading {}
+    // The words of a row of pixels, without and with its padding.
+    row: [u32; 2] = [0, 0] }
+@derive(Copy, Eq) pub struct ReadbackBuffer { priv at: u64 }
+priv fn ReadbackBuffer.data(b: ReadbackBuffer) -> std.web.Ref<ReadbackData> { std.web.Ref.from_id<ReadbackData>(b.at) }
+pub fn ReadbackBuffer.new(maxByteLength: u32) -> ReadbackBuffer {
+    assert maxByteLength > 0 && maxByteLength % 4 == 0
+    ReadbackBuffer { at: std.web.Ref.new(ReadbackData { maxByteLength }).id() }
+}
+pub fn ReadbackBuffer.isReadbackBuffer(b: ReadbackBuffer) -> bool { let _ = b; true }
+pub fn ReadbackBuffer.name(b: ReadbackBuffer) -> str { b.data().edit { d => d.name.clone() } }
+pub fn ReadbackBuffer.setName(b: ReadbackBuffer, name: str) { b.data().edit { d => d.name = name.clone() } }
+pub fn ReadbackBuffer.maxByteLength(b: ReadbackBuffer) -> u32 { b.data().edit { d => d.maxByteLength } }
+// The words of the last getArrayBufferAsync, or .None until they arrive. f32.from_bits() reads a float.
+pub fn ReadbackBuffer.buffer(b: ReadbackBuffer) -> Option<Vec<u32>> {
+    b.data().edit { d =>
+        if !d.reading.poll() { return .None }
+        if d.row[0] == d.row[1] { return .Some(d.reading.words[0..d.reading.count].to_vec()) }
+        let words: Vec<u32> = []
+        for i: u64 in 0..d.reading.count { if (i % d.row[1].to_u64()) < d.row[0].to_u64() { words.push(d.reading.words[i]) } }
+        .Some(words)
+    }
+}
+// Starts the read of the rows of an image. `row` has the words of a row without and with its padding.
+fn ReadbackBuffer.readRows(b: ReadbackBuffer, source: gpu.Buffer, row: [u32; 2], rows: u32) {
+    b.data().edit { d => d.row = row; d.reading.start(source, 0, row[1]*rows*4, d.maxByteLength) }
+}
+// The buffer is free for the next read.
+pub fn ReadbackBuffer.release(b: ReadbackBuffer) { b.data().edit { d => d.reading.ready = false } }
+pub fn ReadbackBuffer.dispose(b: ReadbackBuffer) {
+    b.data().edit { d => d.reading.free() }
+    cacheRef().edit { c => for i: u64 in 0..c.readbacks.len() { if c.readbacks[i] == b.at { let _ = c.readbacks.swap_remove(i) ?? 0; break } } }
+}
+
+pub trait StorageKey { fn storageKey(v: Self) -> u32 }
+impl StorageKey for StorageBufferAttribute { fn storageKey(v: StorageBufferAttribute) -> u32 { v.id | HANDLE_BIT } }
+// Storage rows hold either an array key or the handle of an existing attribute.
+impl StorageKey for tsl.Node { fn storageKey(v: tsl.Node) -> u32 { tsl.edit { g => g.rows[v.id.to_u64()].a } } }
+impl StorageKey for tsl.Value { fn storageKey(v: tsl.Value) -> u32 { tsl.storageAttribute(v.storage).gpuKey() } }
+// Starts a read of `count` bytes, or of all bytes. r188 returns a promise. Here target.buffer is .Some in a later frame.
+pub fn WebGPURenderer.getArrayBufferAsync<S: StorageKey>(mut r: WebGPURenderer, attribute: S, target: ReadbackBuffer, offset: u32 = 0, count: i32 = -1) {
+    let owner = r.own()
+    assert offset % 4 == 0 && (count <= 0 || count % 4 == 0)
+    cacheRef().edit { c =>
+        c.owner = owner
+        let key = attribute.storageKey()
+        let buffer = c.storageBuffer(key, 0)
+        let i = if key & HANDLE_BIT != 0 { (key & ~HANDLE_BIT).to_u64() } else { (c.arrays.get_cloned(key) ?? 0).to_u64() }
+        let bytes = if count < 0 { c.storages[i].size-offset } else { count.to_u32() }
+        target.data().edit { d =>
+            // r188: release the buffer before its next use.
+            assert !d.reading.busy && !d.reading.ready && bytes <= d.maxByteLength
+            d.reading.start(buffer, offset, bytes, d.maxByteLength)
+        }
+        let known = false
+        for at in c.readbacks { if at == target.at { known = true } }
+        if !known { c.readbacks.push(target.at) }
+    }
+}
+// The end of a frame: the news of this frame about finished reads would be lost after it.
+fn GpuCache.pollReads(c: GpuCache) { for at in c.readbacks { std.web.Ref.from_id<ReadbackData>(at).edit { d => let _ = d.reading.poll() } } }
+
+fn GpuCache.dropCompute(mut c: GpuCache, owner: u32) {
+    let i = c.kernels.len()
+    while i > 0 {
+        i -= 1
+        if c.kernels[i].owner != owner { continue }
+        for k: u64 in 0..c.kernels[i].layouts.len() {
+            c.kernels[i].uniforms[k].free()
+            if c.kernels[i].groups[k].id != 0 { c.kernels[i].groups[k].destroy() }
+            c.kernels[i].layouts[k].destroy()
+        }
+        c.kernels[i].pipeline.destroy()
+        c.kernels[i].module.destroy()
+        let _ = c.kernels.swap_remove(i) ?? Kernel { node: 0, owner: 0 }
+    }
+    let own = (owner-1).to_u64()
+    for copy in c.copies[own] { if copy.buffer.id != 0 { copy.buffer.destroy() } }
+    c.copies[own].clear()
+}
+
+// tsl.storage(attribute, type), and tsl.compute(node, attribute) with a grid from the GPU.
+impl tsl.StorageValue for StorageBufferAttribute { fn storageId(v: StorageBufferAttribute) -> u32 { v.id } }
+// storage() of a plain attribute: the values that it has now, in a storage buffer of their own. The geometry does not see what a
+// compute function writes there.
+impl tsl.StorageValue for BufferAttribute {
+    fn storageId(v: BufferAttribute) -> u32 {
+        let values: Vec<f32> = []
+        let size = v.itemSize().to_u32()
+        for i: u64 in 0..v.count().to_u64() { for j: u32 in 0..size { values.push(v.getComponent(i.to_f64(), j.to_f64()).to_f32()) } }
+        StorageBufferAttribute.new(values, size).id
+    }
+}
+impl tsl.DispatchSize for StorageBufferAttribute { fn dispatch(v: StorageBufferAttribute) -> (u32, u32) { (tsl.INDIRECT, v.id | HANDLE_BIT) } }

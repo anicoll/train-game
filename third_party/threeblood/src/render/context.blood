@@ -1,0 +1,49 @@
+// The contexts that a draw reads: renderer.contextNode, PassNode.contextNode and material.contextNode. Their nodes are more nodes
+// of the look of a material, so the shaders, the bind groups and the pipelines need nothing else.
+namespace three
+
+priv const N_CONTEXT_AO: u32 = 66
+priv const N_CONTEXT_SHADOW: u32 = 67
+priv const N_CONTEXT_PLACE: u32 = 68
+priv const N_CONTEXT_DIFFUSE: u32 = 69
+priv const N_CONTEXT_SPECULAR: u32 = 70
+// Pairs of a node and its replacement, up to the end.
+priv const N_OVERRIDES: u32 = 72
+// The node of DirectRenderPipeline that every material output goes through.
+priv const N_OUTPUT_NODE: u32 = 71
+
+// The context of the draws that follow, and the one before it. A pass with a context has memos of its own, so two passes over one
+// scene do not choose all looks again.
+fn GpuCache.useContext(mut c: GpuCache, node: tsl.Node) -> tsl.Node {
+    let before = c.context
+    if (before == tsl.NONE) != (node == tsl.NONE) { std.mem.swap(mut c.memos, mut c.contextMemos) }
+    c.context = node
+    before
+}
+priv fn addContext(mut nodes: Vec<tsl.Node>, around: tsl.Node, transparent: bool) {
+    let own = if nodes.len() > N_CONTEXT.to_u64() { nodes[N_CONTEXT.to_u64()] } else { tsl.NONE }
+    let node = tsl.mergedContext(around, own)
+    if node == tsl.NONE { return }
+    let v = tsl.contextValue(node)
+    while nodes.len() < N_OVERRIDES.to_u64() { nodes.push(tsl.NONE) }
+    nodes[N_CONTEXT.to_u64()] = tsl.NONE
+    // r188 leaves these out of a transparent material.
+    if !transparent {
+        nodes[N_CONTEXT_AO.to_u64()] = v.ao
+        nodes[N_CONTEXT_DIFFUSE.to_u64()] = v.indirectDiffuse
+        nodes[N_CONTEXT_SPECULAR.to_u64()] = v.indirectSpecular
+    }
+    nodes[N_CONTEXT_SHADOW.to_u64()] = v.shadow
+    nodes[N_CONTEXT_PLACE.to_u64()] = v.place
+    nodes[N_OUTPUT_NODE.to_u64()] = v.output
+    for pair in v.overrideNodes { if pair.1 != tsl.NONE { nodes.push(pair.0); nodes.push(pair.1) } }
+}
+// As in r188, a shadow map draws the casters without the context of their material.
+fn Look.overrides(look: Look) -> Vec<tsl.Node> { [look.nodes[i] for i in N_OVERRIDES.to_u64()..std.num.max(look.nodes.len(), N_OVERRIDES.to_u64())] }
+fn Look.override(look: Look, node: tsl.Node) -> tsl.Node {
+    let pairs = look.overrides()
+    for i: u64 in 0..pairs.len()/2 { if pairs[i*2] == node { return pairs[i*2+1] } }
+    tsl.NONE
+}
+// r188 applyIndirectCoverage.
+priv fn covered(value: tsl.Node, source: tsl.Node) -> tsl.Node { if source == tsl.NONE { value } else { value.mul(oneMinus(source.w())).add(source.xyz()) } }

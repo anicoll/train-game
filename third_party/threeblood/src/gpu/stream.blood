@@ -1,0 +1,266 @@
+namespace three.gpu
+
+// Command streams for the host executors, host/web/gpu/exec.js and host/blood/commands.blood.
+// The frame holds only the addresses of three streams, so commands are not copied and have no size limit:
+//   version 4, 16, width, height, CSS width, CSS height, 0, then (address low, address high, words) of the
+//   create, command and destroy streams.
+// The host runs all creates first, then the commands in order, then the destroys. A command starts with
+// one word, words << 8 | code. src/gpu/commands.blood writes the arguments and is the list of codes.
+// A text is its byte count and its bytes, padded to words. An address is two words, for native hosts.
+
+priv const CREATE: u64 = 0
+priv const COMMAND: u64 = 48
+priv const DESTROY: u64 = 96
+priv const FREE: u64 = 144
+priv const INPUT: u64 = 192
+priv const NEXT: u64 = 240
+priv const CACHE: u64 = 248
+
+// Each stream is a Vec that owns the memory, then its address, length and capacity in words.
+priv const ADDRESS: u64 = 24
+priv const LENGTH: u64 = 32
+priv const CAPACITY: u64 = 40
+
+// 0 is the device or "none", 1 to 3 are the canvas texture and its two views.
+priv const FIRST: u64 = 4
+
+@inline priv fn state() -> u64 {
+    let root = std.web.root(5)
+    if root == 0 { open() } else { root }
+}
+
+@cold priv fn open() -> u64 {
+    let root = std.web.cells<u64>(32)
+    for i: u64 in 0..5 {
+        let stream = root + i * 48
+        std.web.store<Vec<u32>>(stream, Vec.new())
+        std.web.store<u64>(stream + ADDRESS, 0)
+        std.web.store<u64>(stream + LENGTH, 0)
+        std.web.store<u64>(stream + CAPACITY, 0)
+    }
+    std.web.store<u64>(root + NEXT, FIRST)
+    std.web.store<u64>(root + CACHE, 0)
+    std.web.setRoot(5, root)
+    root
+}
+
+@cold priv fn grow(stream: u64, words: u64) {
+    let old = std.web.load<Vec<u32>>(stream)
+    let used = std.web.load<u64>(stream + LENGTH)
+    let capacity = std.num.max(words * 2, 1024)
+    let memory = Vec.with_capacity<u32>(capacity)
+    for i: u64 in 0..capacity { memory.push(if i < used { old[i] } else { 0u32 }) }
+    std.web.store<u64>(stream + ADDRESS, std.web.address(memory.view_of()))
+    std.web.store<u64>(stream + CAPACITY, capacity)
+    std.web.store<Vec<u32>>(stream, move memory)
+}
+
+// The address of the next free words of a stream.
+@inline priv fn reserve(stream: u64, words: u64) -> u64 {
+    let at = std.web.load<u64>(stream + LENGTH)
+    let end = at + words
+    if end > std.web.load<u64>(stream + CAPACITY) { grow(stream, end) }
+    std.web.store<u64>(stream + LENGTH, end)
+    std.web.load<u64>(stream + ADDRESS) + at * 4
+}
+@inline(always) priv fn set(at: u64, index: u64, value: u32) { std.web.store<u32>(at + index * 4, value) }
+@inline(always) priv fn setFloat(at: u64, index: u64, value: f64) { std.web.store<f32>(at + index * 4, value.to_f32()) }
+@inline(always) priv fn setAddress(at: u64, index: u64, address: u64) {
+    set(at, index, (address & 0xffffffff).to_u32())
+    set(at, index + 1, (address >> 32).to_u32())
+}
+// A command with a known number of words. Arguments start at index 1.
+@inline priv fn command(code: u32, words: u64) -> u64 {
+    let at = reserve(state() + COMMAND, words)
+    set(at, 0, (words.to_u32() << 8) | code)
+    at
+}
+
+@inline priv fn push(stream: u64, value: u32) { std.web.store<u32>(reserve(stream, 1), value) }
+priv fn pushFloat(stream: u64, value: f64) { push(stream, value.to_f32().to_bits()) }
+priv fn pushFlag(stream: u64, value: bool) { push(stream, if value { 1 } else { 0 }) }
+priv fn pushText(stream: u64, text: str) {
+    let bytes: [u8] = text
+    let count = bytes.len()
+    push(stream, count.to_u32())
+    let words = (count + 3) / 4
+    let at = reserve(stream, words)
+    for i: u64 in 0..words { set(at, i, 0) }
+    for i: u64 in 0..count { std.web.store<u8>(at + i, bytes[i]) }
+}
+
+// Starts a create command and returns its new object ID. finish writes the length.
+priv fn create(code: u32) -> u32 {
+    let root = state()
+    let free = std.web.load<u64>(root + FREE + LENGTH)
+    let id: u32 = 0
+    if free > 0 {
+        std.web.store<u64>(root + FREE + LENGTH, free - 1)
+        id = std.web.load<u32>(std.web.load<u64>(root + FREE + ADDRESS) + (free - 1) * 4)
+    } else {
+        let next = std.web.load<u64>(root + NEXT)
+        std.web.store<u64>(root + NEXT, next + 1)
+        id = next.to_u32()
+    }
+    push(root + CREATE, code)
+    push(root + CREATE, id)
+    id
+}
+priv fn finish(start: u64) {
+    let stream = state() + CREATE
+    let head = std.web.load<u64>(stream + ADDRESS) + start * 4
+    let words = std.web.load<u64>(stream + LENGTH) - start
+    std.web.store<u32>(head, (words.to_u32() << 8) | std.web.load<u32>(head))
+}
+priv fn creates() -> u64 { std.web.load<u64>(state() + CREATE + LENGTH) }
+
+// The ID becomes free after this frame, because the host destroys last.
+priv fn release(id: u32) {
+    assert id >= FIRST.to_u32()
+    push(state() + DESTROY, id)
+}
+
+// One address that belongs to the renderer: the record of its GPU objects.
+pub fn cache() -> u64 { std.web.load<u64>(state() + CACHE) }
+pub fn setCache(at: u64) { std.web.store<u64>(state() + CACHE, at) }
+
+// Objects that exist now, without the canvas.
+pub fn live() -> u64 {
+    let root = state()
+    std.web.load<u64>(root + NEXT) - FIRST - std.web.load<u64>(root + FREE + LENGTH) - std.web.load<u64>(root + DESTROY + LENGTH)
+}
+
+// SDK entry only. Writes the frame header, or returns zero when it does not fit.
+pub fn flush(mut output: [u32], width: u32, height: u32, cssWidth: u32, cssHeight: u32) -> u32 {
+    if output.len < 16 { return 0 }
+    let root = state()
+    output[0] = 4
+    output[1] = 16
+    output[2] = width
+    output[3] = height
+    output[4] = cssWidth
+    output[5] = cssHeight
+    output[6] = 0
+    let destroyed = std.web.load<u64>(root + DESTROY + LENGTH)
+    for i: u64 in 0..destroyed {
+        push(root + FREE, std.web.load<u32>(std.web.load<u64>(root + DESTROY + ADDRESS) + i * 4))
+    }
+    for i: u64 in 0..3 {
+        let stream = root + i * 48
+        let address = std.web.load<u64>(stream + ADDRESS)
+        output[7 + i * 3] = (address & 0xffffffff).to_u32()
+        output[8 + i * 3] = (address >> 32).to_u32()
+        output[9 + i * 3] = std.web.load<u64>(stream + LENGTH).to_u32()
+        std.web.store<u64>(stream + LENGTH, 0)
+    }
+    16
+}
+
+// Frame input. The host writes it into the output buffer before it calls frame:
+//   INPUT_MARK, total words, then records of (kind, record words, payload).
+// Kinds: 1 shader error, 2 validation error, 3 device loss, each with (object ID, text). 4 finished readBuffer
+// (buffer ID). 5 analyser bytes and 6 ended voice, see src/audio/commands.blood, which also asks for 7 output samples:
+// kind, id, channel, domain, count, f32 values. 16 to 31 are records of the window, and the assets modules own 32 to 47.
+// 8 capture device, 9 capture state and 10 microphone samples are described in src/audio/commands.blood.
+// Kinds 16 to 24 are in host/web/input.js, and after them: 25 movement of a locked or confined pointer (x, y as f64),
+// 26 the pointer mode that the host has, 27 focus (0 lost, 1 back), 28 gamepad: index, connected, standard layout, axis
+// count, button count, pressed bits, axes (f64), button values (f64), name. 29 the window, after windowReport(): x, y,
+// width, height, full screen, scale x 1000, monitor width, height, refresh in mHz, mode count, then width, height and
+// mHz of each mode, then the name of the monitor (a text, empty in a browser). 30 the adapter, once at the start: name, vendor, backend and driver (texts, empty when the host
+// does not show one), limit count, then each limit as f64: maxTextureDimension1D, 2D, 3D, maxTextureArrayLayers,
+// maxBufferSize, maxUniformBufferBindingSize, maxStorageBufferBindingSize, maxComputeWorkgroupStorageSize,
+// maxComputeInvocationsPerWorkgroup, maxComputeWorkgroupSizeX, Y, Z, maxComputeWorkgroupsPerDimension, then feature
+// count and feature names (texts), then the PCI device id and the smallest subgroup size (0 when unknown). A text is its
+// byte length, then its bytes in words.
+priv const INPUT_MARK: u32 = 0x4e494254
+
+// SDK entry only. Keeps the records for one frame.
+pub fn receive(mut input: [u32]) {
+    // Commands from before the first frame, such as in start(), still wait for the host, and so do their bytes.
+    if std.web.root(5) == 0 || std.web.load<u64>(std.web.root(5) + COMMAND + LENGTH) == 0 {
+        three.clearFrameUploads()
+        three.clearSentRequests()
+    }
+    if input.len < 2 || input[0] != INPUT_MARK {
+        let root = std.web.root(5)
+        if root != 0 { std.web.store<u64>(root + INPUT + LENGTH, 0) }
+        return
+    }
+    input[0] = 0
+    let stream = state() + INPUT
+    std.web.store<u64>(stream + LENGTH, 0)
+    let count = std.num.min(input[1].to_u64(), input.len) - 2
+    let at = reserve(stream, count)
+    for i: u64 in 0..count { set(at, i, input[i + 2]) }
+}
+
+// One input record. Payload word i is record.word(i).
+@derive(Copy) pub struct Record { pub kind: u32 = 0, pub words: u64 = 0, priv at: u64 = 0 }
+// The first record of the frame input. Walk with next() while kind is not 0.
+pub fn Record.new() -> Record { Record {} }
+pub fn Record.word(record: Record, index: u64) -> u32 {
+    assert index < record.words
+    std.web.load<u32>(record.at + 8 + index * 4)
+}
+// The bytes of a file or a picture: words with their count and their address. The host keeps them until the frame is
+// over. An address of 0 says that they follow in the record.
+pub fn Record.bytes(record: Record, index: u64) -> Vec<u8> {
+    let count = record.word(index).to_u64()
+    let low = record.word(index + 1)
+    if low != 0 { return std.web.bytes(low.to_u64() + (record.word(index + 2).to_u64() << 32), count) }
+    assert index + 2 + (count + 3) / 4 <= record.words
+    std.web.bytes(record.at + 16 + index * 4, count)
+}
+pub fn Record.text(record: Record, index: u64) -> str {
+    let count = record.word(index).to_u64()
+    assert (count + 3) / 4 + index < record.words
+    let bytes = Vec.with_capacity<u8>(count)
+    for i: u64 in 0..count { bytes.push(std.web.load<u8>(record.at + 12 + index * 4 + i)) }
+    bytes.into_str() ?? ""
+}
+// The first record of the frame input. Walk them with `let r = next(record)` until the kind is 0.
+pub fn records() -> Record { next(Record {}) }
+// Walk the records with `let r = next(Record {})` until the kind is 0.
+pub fn next(record: Record) -> Record {
+    let root = std.web.root(5)
+    if root == 0 { return Record {} }
+    let base = std.web.load<u64>(root + INPUT + ADDRESS)
+    let end = base + std.web.load<u64>(root + INPUT + LENGTH) * 4
+    let at = if record.at == 0 { base } else { record.at + 8 + record.words * 4 }
+    if at + 8 > end { return Record {} }
+    let words = std.web.load<u32>(at + 4).to_u64()
+    assert words >= 2 && at + words * 4 <= end
+    Record { kind: std.web.load<u32>(at), words: words - 2, at }
+}
+
+pub struct Error { pub kind: str, pub id: u32, pub message: str }
+// GPU errors that arrived with this frame. The ID is the object that caused the error, 0 for the device.
+pub fn errors() -> Vec<Error> {
+    let found: Vec<Error> = Vec.new()
+    let record = next(Record {})
+    while record.kind != 0 {
+        if record.kind <= 3 {
+            let kind = if record.kind == 1 { "shader" } else if record.kind == 2 { "validation" } else { "lost" }
+            found.push(Error { kind, id: record.word(0), message: record.text(1) })
+        }
+        record = next(record)
+    }
+    found
+}
+// A new read of a buffer starts: the record of its last read is not the answer to this one. No buffer has the id 0.
+priv fn forgetRead(buffer: Buffer) {
+    let record = next(Record {})
+    while record.kind != 0 {
+        if record.kind == 4 && record.word(0) == buffer.id { std.web.store<u32>(record.at + 8, 0) }
+        record = next(record)
+    }
+}
+// True in the one frame in which the bytes of a readBuffer call arrived, until the next read of the buffer.
+pub fn isRead(buffer: Buffer) -> bool {
+    let record = next(Record {})
+    while record.kind != 0 {
+        if record.kind == 4 && record.word(0) == buffer.id { return true }
+        record = next(record)
+    }
+    false
+}

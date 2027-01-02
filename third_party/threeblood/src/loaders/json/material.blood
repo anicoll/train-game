@@ -1,0 +1,54 @@
+// Port of three r188 MaterialLoader (src/loaders/MaterialLoader.js). See ../../core/LICENSE-three.
+namespace three
+
+pub fn MaterialLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_BASE, manager) }
+
+// The texture map of MaterialLoader, NodeLoader and NodeMaterialLoader.
+pub fn Loader.textures(l: Loader) -> Map<str, Texture> { jsonState(l).edit { s => s.textures.clone() } }
+
+// r188 keeps the given dictionary by reference; Blood copies the map into the loader.
+pub fn Loader.setTextures(l: Loader, value: Map<str, Texture>) -> Loader {
+    jsonState(l).edit { mut s => s.textures = value.clone() }
+    l
+}
+
+// r188 takes a material class; Blood takes a factory function that makes one.
+pub fn MaterialLoader.registerMaterial(type: str, materialClass: fn() -> Material) {
+    jsonStatics().edit { mut g => g.materials.insert(type.clone(), materialClass) }
+}
+
+pub fn MaterialLoader.createMaterialFromType(type: str) -> Material {
+    let statics = jsonStatics()
+    let custom = statics.edit { g => g.materials.get_cloned_str(type) }
+    if custom is .Some(factory) { return factory() }
+    if type == "ShadowMaterial" { return ShadowMaterial.new() }
+    if type == "SpriteMaterial" { return SpriteMaterial.new() }
+    if type == "PointsMaterial" { return PointsMaterial.new() }
+    if type == "MeshPhysicalMaterial" { return MeshPhysicalMaterial.new() }
+    if type == "MeshStandardMaterial" { return MeshStandardMaterial.new() }
+    if type == "MeshPhongMaterial" { return MeshPhongMaterial.new() }
+    if type == "MeshToonMaterial" { return MeshToonMaterial.new() }
+    if type == "MeshNormalMaterial" { return MeshNormalMaterial.new() }
+    if type == "MeshLambertMaterial" { return MeshLambertMaterial.new() }
+    if type == "MeshDepthMaterial" { return MeshDepthMaterial.new() }
+    if type == "MeshBasicMaterial" { return MeshBasicMaterial.new() }
+    if type == "MeshMatcapMaterial" { return MeshMatcapMaterial.new() }
+    if type == "LineDashedMaterial" { return LineDashedMaterial.new() }
+    if type == "LineBasicMaterial" { return LineBasicMaterial.new() }
+    // RawShaderMaterial, ShaderMaterial and MeshDistanceMaterial are not in Blood (WebGL only,
+    // and MeshDepthMaterial covers its place): an unknown type makes a plain Material, as r188 does.
+    Material.new()
+}
+
+pub fn MaterialLoader.parse(l: Loader, json: std.json.Value) -> Material {
+    let material = MaterialLoader.createMaterialFromType(jsonType(json))
+    let textures = jsonState(l).edit { s => s.textures.clone() }
+    material.fromJSON(json, textures)
+}
+
+priv fn jsonType(json: std.json.Value) -> str {
+    if std.json.Value.get_view(json, "type") is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    ""
+}

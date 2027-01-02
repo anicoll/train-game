@@ -1,0 +1,72 @@
+namespace web
+pub fn root() {}
+
+@export("start")
+pub fn start(width: f64, height: f64, files: [u8], view: u32) -> u64 {
+    configure()
+    if files.len < 4 { return 0 }
+    if std.bytes.load_u32_le(files, 0) != 2 { return 0 }
+    let at: u64 = 4
+    if at + 4 > files.len { return 0 }
+    let mannequinLength = std.bytes.load_u32_le(files, at).to_u64()
+    at += 4
+    if at + mannequinLength > files.len { return 0 }
+    let mannequin = files[at..at+mannequinLength]
+    at += ((mannequinLength + 3) / 4) * 4
+    if at + 4 > files.len { return 0 }
+    let meshesLength = std.bytes.load_u32_le(files, at).to_u64()
+    at += 4
+    if at + meshesLength > files.len { return 0 }
+    let meshes = files[at..at+meshesLength]
+    let app = stress.start(width, height, mannequin, meshes, view) ?? return 0
+    let handle = std.web.Ref.new(move app)
+    std.web.Ref.id(handle)
+}
+
+@export("frame")
+pub fn frame(app: u64, time: f64, mut output: [u32]) -> u32 {
+    if app == 0 { return 0 }
+    three.gpu.receive(mut output)
+    provide { std.Unsafe } {
+        let handle = std.web.Ref.from_id<stress.App>(app)
+        handle.edit { a =>
+            stress.animate(mut a, time)
+            a.renderer.flush(mut output)
+        }
+    }
+}
+
+@export("resize")
+pub fn resize(app: u64, width: f64, height: f64) {
+    if app == 0 { return }
+    provide { std.Unsafe } {
+        let handle = std.web.Ref.from_id<stress.App>(app)
+        handle.edit { a => stress.resize(mut a, width, height) }
+    }
+}
+
+@export("report")
+pub fn report(app: u64, mut output: [u32]) -> u32 {
+    if app == 0 { return 0 }
+    provide { std.Unsafe } {
+        let handle = std.web.Ref.from_id<stress.App>(app)
+        handle.edit { a => stress.report(a, mut output) }
+    }
+}
+
+@export("dispose")
+pub fn dispose(app: u64) {
+    if app == 0 { return }
+    provide { std.Unsafe } {
+        let handle = std.web.Ref.from_id<stress.App>(app)
+        std.web.Ref.free(handle)
+    }
+}
+
+@export("seed_math")
+pub fn seed_math(a: u32, b: u32, c: u32, d: u32) {
+    three.MathUtils.seedHostRandom(a, b, c, d)
+}
+
+@export("device_features")
+pub fn device_features(bits: u32) { three.setDeviceFeatures(bits) }

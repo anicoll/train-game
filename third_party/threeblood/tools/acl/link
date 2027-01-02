@@ -1,0 +1,39 @@
+#!/bin/bash
+# tools/acl/link <workspace> <entry folder> <wasm|linux|a target of tools/native/build>
+# Writes the app settings in the workspace and packs the clips of its GLB files.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=$1 entry=$2 app=$1/game target=$3
+# Some engines call this script again when they compile the same workspace.
+[[ ! -f $entry/.acl-linked ]] || exit 0
+[[ $target != linux ]] || target=linux-x64
+if [[ $target != ios-* && ! -f $app/threeblood.json && -z $(find "$app/assets" -name '*.glb' -print -quit 2>/dev/null) ]]; then
+    printf 'namespace web\npriv fn configure() {}\n' > "$entry/config.blood"
+    exit
+fi
+built=$("$here/build" pack)
+"$built/pack" "$app" "$work" "$target" "$here/../../host/platforms/ios/Info.plist" > "$entry/config.blood"
+# An app with no packed clip gets no decoder.
+if ! grep -q 'std\.acl' "$entry/config.blood"; then
+    touch "$entry/.acl-linked"
+    exit 0
+fi
+mkdir -p "$work/acllib/lib"
+[[ $target = wasm ]] || built=$("$here/build" "$target")
+case $target in
+wasm) cp "$here/lib/libacl.wasm.a" "$work/acllib/lib/libacl.a" ;;
+linux-x64) cp "$built/libacl.a" "$work/acllib/lib/" ;;
+windows-x64) cp "$built/libacl.$target.a" "$work/acllib/lib/acl.lib" ;;
+*) cp "$built/libacl.$target.a" "$work/acllib/lib/libacl.a" ;;
+esac
+cp "$here/main.blood" "$here/package.blood" "$work/acllib/"
+cp "$here/acl.blood" "$work/std/"
+if grep -q 'ffi:' "$work/std/package.blood"; then
+    sed -i.bak '/ffi:/s/symbols: \[/symbols: ["acl_pose", /' "$work/std/package.blood"
+else
+    sed -i.bak '$d' "$work/std/package.blood"
+    printf '    ffi: Ffi { symbols: ["acl_pose"] }\n}\n' >> "$work/std/package.blood"
+fi
+sed -i.bak 's/deps: \[/deps: [Dep { name: "acllib", allow_ffi: true, caps: [] }, /' "$entry/package.blood"
+sed -i.bak 's/\] }/, "acllib"] }/' "$work/workspace.blood"
+touch "$entry/.acl-linked"

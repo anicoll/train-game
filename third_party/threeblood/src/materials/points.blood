@@ -1,0 +1,41 @@
+// The r188 points material classes: PointsMaterial and PointsNodeMaterial.
+namespace three
+
+pub fn PointsMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_POINTS_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn PointsNodeMaterial.new(parameters: MaterialParameters = MaterialParameters {}) -> Material {
+    let material = openMaterial(K_POINTS_NODE_MATERIAL)
+    material.setValues(parameters)
+    material
+}
+
+pub fn Material.size(material: Material) -> f64 { std.web.load<f64>(matCell(material, C_SIZE, 8)) }
+pub fn Material.setSize(material: Material, size: f64) { std.web.store<f64>(matCell(material, C_SIZE, 8), size) }
+pub fn Material.sizeAttenuation(material: Material) -> bool { matHasFlag(material, FLAG_SIZE_ATTENUATION) }
+pub fn Material.setSizeAttenuation(material: Material, sizeAttenuation: bool) {
+    let kind = matKindOf(material)
+    let old = matHasFlag(material, FLAG_SIZE_ATTENUATION)
+    // r188 SpriteNodeMaterial's setter bumps the version when the value changes; classic materials
+    // store a plain field, and Line materials have no as-built property.
+    if (kind == K_SPRITE_NODE_MATERIAL || kind == K_POINTS_NODE_MATERIAL) && old != sizeAttenuation { matBumpVersion(material) }
+    matSetFlag(material, FLAG_SIZE_ATTENUATION, sizeAttenuation)
+}
+
+pub fn Material.isPointsMaterial(material: Material) -> bool {
+    let kind = matKindOf(material)
+    kind == K_POINTS_MATERIAL || kind == K_POINTS_NODE_MATERIAL
+}
+pub fn Material.isPointsNodeMaterial(material: Material) -> bool { matKindOf(material) == K_POINTS_NODE_MATERIAL }
+
+priv fn copyPointsExtras(material: Material, source: Material, targetKind: u32, sourceKind: u32) {
+    let pointsTarget = targetKind == K_POINTS_MATERIAL || targetKind == K_POINTS_NODE_MATERIAL
+    let pointsSource = sourceKind == K_POINTS_MATERIAL || sourceKind == K_POINTS_NODE_MATERIAL
+    if pointsTarget && pointsSource { material.setSize(source.size()) }
+    let attenuationTarget = targetKind == K_POINTS_MATERIAL || targetKind == K_SPRITE_MATERIAL || targetKind == K_POINTS_NODE_MATERIAL || targetKind == K_SPRITE_NODE_MATERIAL
+    let attenuationSource = sourceKind == K_POINTS_MATERIAL || sourceKind == K_SPRITE_MATERIAL || sourceKind == K_POINTS_NODE_MATERIAL || sourceKind == K_SPRITE_NODE_MATERIAL
+    if attenuationTarget && attenuationSource { material.setSizeAttenuation(source.sizeAttenuation()) }
+}

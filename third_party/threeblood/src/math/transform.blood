@@ -1,0 +1,12 @@
+// Rotation and Euler sync hooks. PRD-017 removes these after PRD-002 lowering lands.
+namespace three
+
+pub fn fromRotation(e: Euler, mut q: Quaternion) {
+    let _ = q.setFromEuler(e)
+}
+
+pub fn fromQuaternion(q: Quaternion, mut e: Euler) {
+    let m = Matrix4.new()
+    m.compose(Vector3 {}, q, Vector3.new(1.0, 1.0, 1.0))
+    let _ = e.setFromRotationMatrix(m)
+}

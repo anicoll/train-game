@@ -1,0 +1,106 @@
+// Port of three r188 ClippingGroup and BundleGroup. See ../core/LICENSE-three.
+namespace three
+
+priv const CLIPPING: u32 = 33554432
+priv const BUNDLE: u32 = 67108864
+// The PART record of both groups.
+priv struct GroupData { planes: Vec<Plane> = [], enabled: bool = true, intersection: bool = false, shadows: bool = false, version: u32 = 0 }
+priv fn groupData(o: Object3D) -> std.web.Ref<GroupData> { std.web.Ref.from_id<GroupData>(partOf(o, CLIPPING | BUNDLE)) }
+priv fn openGroup(o: Object3D) { put64(cell(o, PART, 8), std.web.Ref.new(GroupData {}).id()) }
+
+pub struct ClippingGroup {}
+pub fn ClippingGroup.new() -> Object3D {
+    let o = openNode(GROUP | CLIPPING)
+    openGroup(o)
+    o
+}
+pub fn Object3D.isClippingGroup(object: Object3D) -> bool { hasState(object, CLIPPING) }
+// A copy of the planes in world space. Set the list again after a change of a plane.
+pub fn Object3D.clippingPlanes(object: Object3D) -> Vec<Plane> { groupData(object).edit { g => g.planes.clone() } }
+pub fn Object3D.setClippingPlanes(object: Object3D, planes: Vec<Plane>) { groupData(object).edit { g => g.planes = planes.clone() } }
+pub fn Object3D.enabled(object: Object3D) -> bool { groupData(object).edit { g => g.enabled } }
+pub fn Object3D.setEnabled(object: Object3D, value: bool) { groupData(object).edit { g => g.enabled = value } }
+pub fn Object3D.clipIntersection(object: Object3D) -> bool { groupData(object).edit { g => g.intersection } }
+pub fn Object3D.setClipIntersection(object: Object3D, value: bool) { groupData(object).edit { g => g.intersection = value } }
+pub fn Object3D.clipShadows(object: Object3D) -> bool { groupData(object).edit { g => g.shadows } }
+pub fn Object3D.setClipShadows(object: Object3D, value: bool) { groupData(object).edit { g => g.shadows = value } }
+
+// The renderer batches all meshes, so a bundle draws as a group and its children stay live.
+pub struct BundleGroup {}
+pub fn BundleGroup.new() -> Object3D {
+    let o = openNode(GROUP | BUNDLE)
+    openGroup(o)
+    o.setStatic(true)
+    o
+}
+pub fn Object3D.isBundleGroup(object: Object3D) -> bool { hasState(object, BUNDLE) }
+pub fn Object3D.version(object: Object3D) -> u32 { groupData(object).edit { g => g.version } }
+// r188 has only the setter.
+pub fn Object3D.needsUpdate(object: Object3D) -> bool { let _ = object; false }
+pub fn Object3D.setNeedsUpdate(object: Object3D, value: bool) { if value { groupData(object).edit { g => g.version += 1 } } }
+
+// ---------- renderer ----------
+// The planes of a group and its parents: `union` planes, then `inter` planes. Slot 0 is for the picture, slot 1 for shadows.
+@derive(Copy) priv struct Clip { at: [u32; 2] = [0; 2], union: [u32; 2] = [0; 2], inter: [u32; 2] = [0; 2] }
+// ponytail: 15 planes of each kind, because the counts are 4 bits each in the pipeline key.
+priv const CLIP_LIMIT: u32 = 15
+// The number of the clip context below a group. 0 is no clipping.
+fn Frame.clip(mut f: Frame, group: Object3D, parent: u32) -> u32 {
+    let (planes, enabled, intersection, shadows) = groupData(group).edit { g => (g.planes.clone(), g.enabled, g.intersection, g.shadows) }
+    if !enabled || planes.len() == 0 { return parent }
+    let outer = if parent == 0 { Clip {} } else { f.clips[(parent-1).to_u64()] }
+    let clip = outer
+    for pass: u64 in 0..2 {
+        if pass == 1 && !shadows { continue }
+        clip.at[pass] = f.planes.len().to_u32()
+        for list: u32 in 0..2 {
+            let from = outer.at[pass]+(if list == 0 { 0 } else { outer.union[pass] })
+            let count = if list == 0 { outer.union[pass] } else { outer.inter[pass] }
+            for i: u32 in from..from+count { let p = f.planes[i.to_u64()]; f.planes.push(p) }
+            if intersection == (list == 1) {
+                for p in planes { f.planes.push([p.normal.x, p.normal.y, p.normal.z, p.constant]) }
+                count += planes.len().to_u32()
+                assert count <= CLIP_LIMIT
+            }
+            if list == 0 { clip.union[pass] = count } else { clip.inter[pass] = count }
+        }
+    }
+    f.clips.push(clip)
+    f.clips.len().to_u32()
+}
+priv fn planeDistance(plane: tsl.Node) -> tsl.Node { tsl.positionWorld.dot(plane.xyz()).add(plane.w()) }
+priv fn outside(plane: tsl.Node) -> tsl.Node { planeDistance(plane).lessThan(0f64) }
+// r188 ClippingNode.setupDefault with the planes in world space. The hardware clips the union planes when it can.
+priv fn discardClipped(planes: Vec<tsl.Node>, union: u64, inter: u64, hardware: bool) {
+    if !hardware { for i: u64 in 0..union { let _ = tsl.Discard(outside(planes[i])) } }
+    if inter == 0 { return }
+    let all = outside(planes[union])
+    for i: u64 in union+1..union+inter { all = all.and(outside(planes[i])) }
+    let _ = tsl.Discard(all)
+}
+// r188 ClippingNode.setupAlphaToCoverage: the clipped edge fades in the width of a pixel.
+priv fn clipAlpha(planes: Vec<tsl.Node>, union: u64, inter: u64, hardware: bool, color: tsl.Node) -> tsl.Node {
+    tsl.Fn({ _ =>
+        let out = color.toVar()
+        let clipOpacity = tsl.float(1f64).toVar()
+        if !hardware {
+            for i: u64 in 0..union {
+                let distance = planeDistance(planes[i])
+                let gradient = tsl.fwidth(distance).div(2.0f64)
+                clipOpacity.mulAssign(tsl.smoothstep(gradient.negate(), gradient, distance))
+            }
+        }
+        if inter > 0 {
+            let interOpacity = tsl.float(1f64).toVar()
+            for i: u64 in union..union+inter {
+                let distance = planeDistance(planes[i])
+                let gradient = tsl.fwidth(distance).div(2.0f64)
+                interOpacity.mulAssign(tsl.smoothstep(gradient.negate(), gradient, distance).oneMinus())
+            }
+            clipOpacity.mulAssign(interOpacity.oneMinus())
+        }
+        out.w().mulAssign(clipOpacity)
+        let _ = tsl.Discard(out.w().equal(0.0f64))
+        out
+    }).call()
+}

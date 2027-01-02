@@ -1,0 +1,113 @@
+namespace three
+
+// GLTF convenience sampling over the new AnimationMixer and Skeleton. Kept for
+// the asset queue tests and callers of the old loader-owned mixer.
+
+priv struct SamplerData {
+    mixer: AnimationMixer = AnimationMixer {}
+    actions: Vec<AnimationAction> = Vec.new()
+}
+
+priv fn updateSkinnedSkeletons(node: Object3D) {
+    if node.isSkinnedMesh() && node.hasSkeleton() {
+        Skeleton.update(node.skeleton())
+    }
+    for child in node.children() { updateSkinnedSkeletons(child) }
+}
+
+priv fn assetSampler(mut asset: GLTF) -> AnimationMixer {
+    if asset.samplerAt == 0 {
+        let mixer = AnimationMixer.new(asset.scene)
+        let id = std.web.Ref.new(SamplerData { mixer }).id()
+        asset.samplerAt = id
+        mixer
+    } else {
+        std.web.Ref.from_id<SamplerData>(asset.samplerAt).edit { s => s.mixer }
+    }
+}
+
+// The app can replace or reorder the animations, so the clip selects the action.
+priv fn samplerAction(asset: GLTF, clip: AnimationClip) -> Option<AnimationAction> {
+    std.web.Ref.from_id<SamplerData>(asset.samplerAt).edit { s =>
+        for a in s.actions { if a.getClip() == clip { return .Some(a) } }
+        let made = s.mixer.clipAction(clip)
+        if made is .Some(a) { s.actions.push(a) }
+        made
+    }
+}
+
+priv fn configureSamplerAction(a: AnimationAction, weight: f64) -> AnimationAction {
+    let _ = a.setLoop(LoopOnce, 1.0)
+    let _ = a.setClampWhenFinished(true)
+    let _ = a.setEffectiveWeight(weight.to_f32().to_f64())
+    let _ = a.play()
+    a
+}
+
+pub fn GLTF.blend(mut asset: GLTF, first: u64, second: u64, seconds: f64, weight: f64) fails { AssetError } {
+    if first >= asset.animations.len() || second >= asset.animations.len() ||
+        !std.f64.is_finite(seconds) || !std.f64.is_finite(weight) || weight < 0.0 || weight > 1.0 { fail .Bounds }
+    let root = asset.scene
+    let mixer = assetSampler(mut asset)
+    let _ = mixer.stopAllAction()
+    let clipA = asset.animations[first]
+    let clipB = asset.animations[second]
+    if clipA == clipB {
+        let a = samplerAction(asset, clipA) ?? fail .Bounds
+        let _ = configureSamplerAction(a, 1.0)
+        let _ = mixer.setTime(seconds)
+    } else {
+        let a = samplerAction(asset, clipA) ?? fail .Bounds
+        let b = samplerAction(asset, clipB) ?? fail .Bounds
+        let _ = configureSamplerAction(a, 1.0 - weight)
+        let _ = configureSamplerAction(b, weight)
+        let _ = mixer.setTime(seconds)
+    }
+    root.updateMatrixWorld(true)
+    updateSkinnedSkeletons(root)
+}
+
+pub fn GLTF.sample(mut asset: GLTF, clipIndex: u64, seconds: f64) fails { AssetError } {
+    asset.blend(clipIndex,clipIndex,seconds,0.0)?
+}
+
+
+pub fn GLTF.dispose(mut asset: GLTF) {
+    if asset.samplerAt != 0 {
+        let ref = std.web.Ref.from_id<SamplerData>(asset.samplerAt)
+        let mixer = ref.edit { s => s.mixer }
+        ref.free()
+        asset.samplerAt = 0
+        mixer.dispose()
+    }
+    // An action of another mixer keeps its clip and tracks until that mixer releases it.
+    if asset.madeClips.len() != 0 {
+        for clip in asset.madeClips { releaseClip(clip); dropClip(clip) }
+        for track in asset.madeTracks { releaseTrack(track); dropTrack(track) }
+        asset.madeClips.clear()
+        asset.madeTracks.clear()
+        asset.animations.clear()
+    }
+    if asset.parser.index != 0 {
+        releaseParser(asset.parser)
+        asset.parser = GLTFParser {}
+    }
+}
+
+pub fn GLTF.boneMatrices(asset: GLTF, mut output: [f32]) fails { AssetError } {
+    let doc = GLTFParser.json(asset.parser)
+    if doc.skins.len() != 1 { fail .Unsupported }
+    let joints = doc.skins[0].joints.len()
+    if output.len < joints*16 { fail .Bounds }
+    asset.scene.updateMatrixWorld(true)
+    let skinned: Option<Object3D> = .None
+    asset.scene.traverse { node => if skinned is .None && node.isSkinnedMesh() && node.hasSkeleton() { skinned = .Some(node) } }
+    if skinned is .None { fail .Unsupported }
+    let mesh = skinned ?? fail .Unsupported
+    let skeleton = mesh.skeleton()
+    Skeleton.update(skeleton)
+    let matrices = skeleton.boneMatrices()
+    let count = if matrices.len() < joints*16 { matrices.len() } else { joints*16 }
+    let i = 0
+    while i < count { output[i] = matrices[i]; i += 1 }
+}

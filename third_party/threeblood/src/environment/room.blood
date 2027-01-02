@@ -1,0 +1,71 @@
+// RoomEnvironment of r188 (examples/jsm/environments/RoomEnvironment.js). See ../core/LICENSE-three.
+namespace three
+
+pub fn RoomEnvironment.new() -> Object3D {
+    let scene = Scene.new()
+    scene.setName("RoomEnvironment")
+    scene.position().setY(-3.5)
+    let geometry = BoxGeometry.new()
+    let _ = geometry.deleteAttribute("uv")
+    let walls = MeshStandardMaterial.new()
+    walls.setSide(BackSide)
+    let mainLight = PointLight.new(.Hex { value: 0xffffff }, 900.0, 28.0, 2.0)
+    mainLight.position().set(0.418, 16.199, 0.300)
+    scene.add(mainLight)
+    roomBox(scene, geometry, walls, [-0.757, 13.219, 0.717, 31.713, 28.305, 28.591])
+    let boxes = InstancedMesh.new(geometry, MeshStandardMaterial.new(), 6)
+    // Position, turn around y and scale of each box.
+    let places = [
+        [-10.906f64, 2.009, 1.846, -0.195, 2.328, 7.905, 4.651],
+        [-5.607, -0.754, -0.758, 0.994, 1.970, 1.534, 3.955],
+        [6.167, 0.857, 7.803, 0.561, 3.927, 6.285, 3.687],
+        [-2.017, 0.018, 6.124, 0.333, 2.002, 4.566, 2.064],
+        [2.291, -0.756, -2.621, -0.286, 1.546, 1.552, 1.496],
+        [-2.193, -0.369, -5.547, 0.516, 3.875, 3.487, 2.986]
+    ]
+    for i: u64 in 0..6 {
+        let p = places[i]
+        let matrix = Matrix4.new()
+        matrix.compose(Vector3.new(p[0], p[1], p[2]), Quaternion.new(0.0, std.f64.sin(p[3] / 2.0), 0.0, std.f64.cos(p[3] / 2.0)), Vector3.new(p[4], p[5], p[6]))
+        boxes.setMatrixAt(i.to_u32(), matrix)
+    }
+    scene.add(boxes)
+    let lights = [
+        [-16.116f64, 14.37, 8.208, 0.1, 2.428, 2.739, 50.0],
+        [-16.109, 18.021, -8.207, 0.1, 2.425, 2.751, 50.0],
+        [14.904, 12.198, -1.832, 0.15, 4.265, 6.331, 17.0],
+        [-0.462, 8.89, 14.520, 4.38, 5.441, 0.088, 43.0],
+        [3.235, 11.486, -12.541, 2.5, 2.0, 0.1, 20.0],
+        [0.0, 20.0, 0.0, 1.0, 0.1, 1.0, 100.0]
+    ]
+    for l in lights {
+        let material = MeshLambertMaterial.new()
+        material.setColor(Color.new(0.0, 0.0, 0.0))
+        material.setEmissive(Color.new(1.0, 1.0, 1.0))
+        material.setEmissiveIntensity(l[6])
+        roomBox(scene, geometry, material, [l[0], l[1], l[2], l[3], l[4], l[5]])
+    }
+    // r188 has its own dispose(). Here Object3D.dispose() tells this listener.
+    scene.addEventListener("dispose", emptyRoom)
+    scene
+}
+priv fn roomBox(scene: Object3D, geometry: BufferGeometry, material: Material, at: [f64; 6]) {
+    let mesh = Mesh.new(geometry, .Some(material))
+    mesh.position().set(at[0], at[1], at[2])
+    mesh.scale().set(at[3], at[4], at[5])
+    let _ = scene.add(mesh)
+}
+// As r188, this also ends the meshes that the app added.
+priv fn emptyRoom(event: Event) {
+    let scene = event.target ?? return
+    let geometries: Vec<BufferGeometry> = Vec.new()
+    let materials: Vec<Material> = Vec.new()
+    scene.traverse { child =>
+        if child.isMesh() {
+            if !geometries.contains(child.geometry()) { geometries.push(child.geometry()) }
+            if !materials.contains(child.material()) { materials.push(child.material()) }
+        }
+    }
+    for geometry in geometries { geometry.dispose() }
+    for material in materials { material.dispose() }
+}

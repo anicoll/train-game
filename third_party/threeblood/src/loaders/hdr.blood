@@ -1,0 +1,261 @@
+// DataTextureLoader, HDRLoader and HDRCubeTextureLoader of r188 (src/loaders/DataTextureLoader.js,
+// examples/jsm/loaders/HDRLoader.js and HDRCubeTextureLoader.js). See ../core/LICENSE-three.
+// The files come through FileLoader's requests, and both hosts share the decoder.
+namespace three
+
+pub enum LoadError { Failed { message: str } }
+
+// What a parser of picture data gives. data has the bytes of the texels, whatever their type is.
+pub struct DataTextureLoaderTexData {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub data: Vec<u8> = Vec.new()
+    pub header: str = ""
+    pub gamma: f64 = 1.0
+    pub exposure: f64 = 1.0
+    pub format: u32 = 1023
+    pub type: u32 = 1009
+    pub colorSpace: str = ""
+    pub wrapS: u32 = 1001
+    pub wrapT: u32 = 1001
+    pub magFilter: u32 = 1006
+    pub minFilter: u32 = 1006
+    pub anisotropy: u32 = 1
+    pub generateMipmaps: bool = false
+    pub flipY: bool = false
+}
+
+pub fn DataTextureLoader.new(manager: Option<LoadingManager> = .None) -> Loader { newLoader(LOADER_DATA, manager) }
+pub fn HDRLoader.new(manager: Option<LoadingManager> = .None) -> Loader { typedLoader(LOADER_HDR, manager) }
+pub fn HDRCubeTextureLoader.new(manager: Option<LoadingManager> = .None) -> Loader {
+    let l = typedLoader(LOADER_HDR_CUBE, manager)
+    let faces = HDRLoader.new()
+    loaderState(l).edit { s => s.inner = faces }
+    l
+}
+priv fn typedLoader(kind: u32, manager: Option<LoadingManager>) -> Loader {
+    let l = newLoader(kind, manager)
+    let _ = l.setType(HalfFloatType)
+    l
+}
+
+// The texel type that HDRLoader, HDRCubeTextureLoader and UltraHDRLoader make.
+pub fn Loader.type(l: Loader) -> u32 { loaderState(l).edit { s => s.texelType } }
+pub fn Loader.setType(l: Loader, value: u32) -> Loader {
+    loaderState(l).edit { s => s.texelType = value }
+    l
+}
+pub fn Loader.setDataType(l: Loader, value: u32) -> Loader {
+    let _ = l.setType(value)
+    if loaderKind(l) == LOADER_HDR_CUBE { let _ = l.hdrLoader().setType(value) }
+    l
+}
+pub fn Loader.hdrLoader(l: Loader) -> Loader { loaderState(l).edit { s => s.inner } }
+pub fn Loader.setHdrLoader(l: Loader, value: Loader) { loaderState(l).edit { s => s.inner = value } }
+
+// r188 leaves parse() to the classes that extend DataTextureLoader.
+pub fn Loader.parse(l: Loader, buffer: [u8]) -> DataTextureLoaderTexData fails { LoadError } {
+    if loaderKind(l) != LOADER_HDR { fail .Failed { message: "THREE.DataTextureLoader: this loader has no parse()" } }
+    parseHDR(buffer, l.type())?
+}
+pub fn Loader.createDataTexture(l: Loader, buffer: [u8]) -> Texture fails { LoadError } {
+    let data = l.parse(buffer)?
+    let texture = DataTexture.new()
+    applyTexData(texture, data)
+    texture
+}
+
+priv fn applyTexData(texture: Texture, data: DataTextureLoaderTexData) {
+    texture.setImage(loaderImage(data.data.view_of(), data.width, data.height))
+    texture.setWrapS(data.wrapS)
+    texture.setWrapT(data.wrapT)
+    texture.setMagFilter(data.magFilter)
+    texture.setMinFilter(data.minFilter)
+    texture.setAnisotropy(data.anisotropy)
+    texture.setColorSpace(data.colorSpace)
+    texture.setFlipY(data.flipY)
+    texture.setFormat(data.format)
+    texture.setType(data.type)
+    texture.setGenerateMipmaps(data.generateMipmaps)
+    texture.setNeedsUpdate(true)
+}
+
+// ---------- requests ----------
+
+priv fn loadData(l: Loader, url: str, onLoad: Option<fn(Texture) -> ()>, onProgress: Option<fn(str, u64, u64) -> ()>, onError: Option<fn(str) -> ()>) -> Texture {
+    let texture = if loaderKind(l) == LOADER_ULTRA_HDR { ultraTexture(l.type()) } else { DataTexture.new() }
+    requestFile(l, url, LoadRequest { texture, generation: nextGeneration(texture), onLoad, onProgress, onError })
+    texture
+}
+
+pub fn HDRCubeTextureLoader.load(l: Loader, urls: [str], onLoad: Option<fn(Texture) -> ()> = .None, onProgress: Option<fn(str, u64, u64) -> ()> = .None, onError: Option<fn(str) -> ()> = .None) -> Texture {
+    let texture = CubeTexture.new()
+    texture.setType(l.type())
+    texture.setColorSpace(LinearSRGBColorSpace)
+    texture.setMinFilter(LinearFilter)
+    texture.setMagFilter(LinearFilter)
+    texture.setGenerateMipmaps(false)
+    let generation = nextGeneration(texture)
+    let group = newCubeGroup(texture, generation, onLoad)
+    for i: u64 in 0..urls.len() {
+        requestFile(l, urls[i], LoadRequest { texture, generation, onProgress, onError, face: i.to_u32(), group })
+    }
+    texture
+}
+
+// The bytes of a file that belongs to a texture. False when r188's onLoad callback throws, which its FileLoader reports.
+priv fn dataArrived(req: LoadRequest, bytes: [u8]) -> bool {
+    if textureDisposed(req.texture) || generationOf(req.texture) != req.generation {
+        if req.group != 0u32 { cubeRelease(req.group, req.texture, req.generation) }
+        return true
+    }
+    let l = if req.group != 0u32 { req.loader.hdrLoader() } else { req.loader }
+    if loaderKind(l) == LOADER_ULTRA_HDR {
+        let started = try parseUltraHDR(l, bytes, req, .None)
+        if started is .Err(LoadError.Failed { message }) { if req.onError is .Some(report) { report(message) } }
+        return true
+    }
+    let parsed = try l.parse(bytes)
+    match move parsed {
+        .Ok(data) => {
+            if req.group != 0u32 { cubeFace(req, data.width, data.height, data.data) }
+            else {
+                applyTexData(req.texture, data)
+                if req.onLoad is .Some(done) { done(req.texture) }
+            }
+            true
+        }
+        .Err(error) => {
+            if req.group != 0u32 { cubeRelease(req.group, req.texture, req.generation) }
+            if req.onError is .Some(report) { report(match error { .Failed { message } => message }) }
+            req.group == 0u32
+        }
+    }
+}
+
+// ---------- the .hdr format ----------
+
+priv struct HDRHeader { text: str = "", gamma: f64 = 1.0, exposure: f64 = 1.0, width: u64 = 0, height: u64 = 0, end: u64 = 0 }
+
+priv fn readFailed(message: str) -> LoadError { LoadError.Failed { message: "THREE.HDRLoader: Read Error: ".concat(message) } }
+priv fn formatFailed(message: str) -> LoadError { LoadError.Failed { message: "THREE.HDRLoader: Bad File Format: ".concat(message) } }
+
+// The line that starts at a byte, or nothing when no line ends within the limit of r188.
+priv fn headerLine(b: [u8], from: u64) -> Option<str> {
+    let line = ""
+    for i: u64 in from..std.num.min(b.len(), from + 1152u64) {
+        if b[i] == 10u8 { return .Some(line) }
+        line.push_scalar(b[i].to_u32())
+    }
+    .None
+}
+// The number of `NAME = number`, where the number has digits and one optional fraction.
+priv fn headerNumber(line: str, name: str) -> Option<f64> {
+    let rest = std.text.strip_prefix(line.trim(), name) ?? return .None
+    let value = std.text.strip_prefix(rest.trim_start(), "=") ?? return .None
+    plainNumber(value.trim(), true)
+}
+priv fn plainNumber(text: str, fraction: bool) -> Option<f64> {
+    let dots: u32 = 0
+    for i: u64 in 0..text.len {
+        let c = text.byte(i)
+        if c == 46u8 && fraction && i > 0 && i + 1u64 < text.len { dots += 1u32 }
+        else if c < 48u8 || c > 57u8 { return .None }
+    }
+    if text.len == 0 || dots > 1u32 { return .None }
+    try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+}
+
+priv fn readHeader(b: [u8]) -> HDRHeader fails { LoadError } {
+    let h = HDRHeader {}
+    let first = headerLine(b, 0) ?? ""
+    if first.len == 0 { fail readFailed("no header found") }
+    if !first.starts_with("#?") || first.len < 3 || first[2u64..first.len].trim_start().len != first.len - 2u64 { fail formatFailed("bad initial token") }
+    let at = 0u64
+    let line = first
+    let format = false
+    let size = false
+    loop {
+        h.text.push(line)
+        h.text.push("\n")
+        for i: u64 in at..b.len() { if b[i] == 10u8 { at = i + 1u64; break } }
+        if format && size { break }
+        line = headerLine(b, at) ?? break
+        if line.starts_with("#") { continue }
+        if headerNumber(line, "GAMMA") is .Some(value) { h.gamma = value }
+        if headerNumber(line, "EXPOSURE") is .Some(value) { h.exposure = value }
+        let words = line.split_whitespace()
+        if words.len() == 1 && words[0].starts_with("FORMAT=") && words[0].len > 7 { format = true }
+        if words.len() == 4 && words[0] == "-Y" && words[2] == "+X" {
+            if plainNumber(words[1], false) is .Some(y) && plainNumber(words[3], false) is .Some(x) {
+                if x > 65535.0 || y > 65535.0 { fail formatFailed("the image is too large") }
+                h.width = x.to_u64()
+                h.height = y.to_u64()
+                size = true
+            }
+        }
+    }
+    if !format { fail formatFailed("missing format specifier") }
+    if !size { fail formatFailed("missing image size specifier") }
+    h.end = at
+    h
+}
+
+// The RGBE bytes of the picture. r188 leaves the rows that a short file does not have black, or makes a short array.
+// Here a short file is an error.
+priv fn readPixels(b: [u8], from: u64, w: u64, h: u64) -> Vec<u8> fails { LoadError } {
+    let size = w * h * 4u64
+    let out: Vec<u8> = Vec.new()
+    if w < 8 || w > 0x7fff || b.len() < from + 4u64 || b[from] != 2u8 || b[from + 1u64] != 2u8 || b[from + 2u64] & 0x80u8 != 0 {
+        if b.len() < from + size { fail readFailed("the file is too short") }
+        out.push_bytes(b[from..from + size])
+        return out
+    }
+    if b[from + 2u64].to_u64() << 8 | b[from + 3u64].to_u64() != w { fail formatFailed("wrong scanline width") }
+    let pos = from
+    let end = w * 4u64
+    let row = Vec.filled(end, 0u8)
+    for _y: u64 in 0..h {
+        if pos + 4u64 > b.len() { fail readFailed("the file is too short") }
+        if b[pos] != 2u8 || b[pos + 1u64] != 2u8 || b[pos + 2u64].to_u64() << 8 | b[pos + 3u64].to_u64() != w { fail formatFailed("bad rgbe scanline format") }
+        pos += 4u64
+        let at = 0u64
+        while at < end {
+            if pos >= b.len() { fail readFailed("the file is too short") }
+            let code = b[pos].to_u64()
+            pos += 1u64
+            let run = code > 128u64
+            let count = if run { code - 128u64 } else { code }
+            if count == 0 || at + count > end { fail formatFailed("bad scanline data") }
+            let bytes = if run { 1u64 } else { count }
+            if pos + bytes > b.len() { fail readFailed("the file is too short") }
+            for i: u64 in 0..count { row[at + i] = b[if run { pos } else { pos + i }] }
+            at += count
+            pos += bytes
+        }
+        // The row has all red values, then green, blue and the exponents.
+        for x: u64 in 0..w { for c: u64 in 0..4 { out.push(row[x + w * c]) } }
+    }
+    out
+}
+
+priv fn parseHDR(b: [u8], type: u32) -> DataTextureLoaderTexData fails { LoadError } {
+    if type != FloatType && type != HalfFloatType { fail .Failed { message: "THREE.HDRLoader: Unsupported type: ".concat(std.text.show(type)) } }
+    let h = readHeader(b)?
+    let texels = readPixels(b, h.end, h.width, h.height)?
+    let half = type == HalfFloatType
+    let data = Vec.with_capacity<u8>(texels.len() * (if half { 2u64 } else { 4u64 }))
+    for i: u64 in 0..texels.len() / 4u64 {
+        let scale = std.f64.exp2(texels[i * 4u64 + 3u64].to_f64() - 128.0) / 255.0
+        for c: u64 in 0..4 {
+            pushTexel(mut data, if c == 3 { 1.0 } else { texels[i * 4u64 + c].to_f64() * scale }, half)
+        }
+    }
+    DataTextureLoaderTexData { width: h.width.to_u32(), height: h.height.to_u32(), data, header: h.text, gamma: h.gamma, exposure: h.exposure,
+        type, colorSpace: LinearSRGBColorSpace, flipY: true }
+}
+// One channel in the bytes of its type. A half float holds at most 65504.
+priv fn pushTexel(mut data: Vec<u8>, value: f64, half: bool) {
+    let bits = if half { DataUtils.toHalfFloat(std.num.min(value, 65504.0)).to_u32() } else { value.to_f32().to_bits() }
+    for i: u32 in 0..(if half { 2u32 } else { 4u32 }) { data.push((bits >> (i * 8u32) & 255u32).to_u8()) }
+}
